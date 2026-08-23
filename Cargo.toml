@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "scheduler",
+    "server",
+]
+
+[profile.dev]
+opt-level = 3
+debug = true
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/13eholder/KubeMeta"
+license = "Apache-2.0"
+description = "A multiple-raft storage backend designed for Kubernetes workloads"
