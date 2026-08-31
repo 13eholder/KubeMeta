@@ -1,11 +1,11 @@
 #![allow(dead_code)]
 #![allow(unused_variables)]
 
-use std::sync::Arc;
+// use std::sync::Arc;
 
-use bytes::Bytes;
-use proto::etcdserverpb::compare::TargetUnion;
-use proto::etcdserverpb::request_op::Request as RequestUnion;
+// use bytes::Bytes;
+// use proto::etcdserverpb::compare::TargetUnion;
+// use proto::etcdserverpb::request_op::Request as RequestUnion;
 
 use proto::etcdserverpb::kv_server::Kv;
 use proto::etcdserverpb::{
@@ -14,7 +14,7 @@ use proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status};
 
-use crate::state::{PutOption, RevisionAllocator, State};
+// use crate::state::{PutOption, RevisionAllocator, State};
 
 pub struct KvStore {
     // state: Arc<State>,
