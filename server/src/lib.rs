@@ -1,3 +1,2 @@
-pub fn run() {
-    println!("kubemeta server");
-}
+mod kv_service;
+mod state;

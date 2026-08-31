@@ -13,7 +13,6 @@ pub mod etcdserverpb {
     include!(concat!(env!("OUT_DIR"), "/etcdserverpb.rs"));
 }
 
-
 mod authpb {
     include!(concat!(env!("OUT_DIR"), "/authpb.rs"));
 }
@@ -21,4 +20,3 @@ mod authpb {
 mod versionpb {
     include!(concat!(env!("OUT_DIR"), "/versionpb.rs"));
 }
-

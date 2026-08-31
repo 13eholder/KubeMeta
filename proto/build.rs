@@ -1,6 +1,7 @@
 use std::env;
-use anyhow::Context;
 use std::path::PathBuf;
+
+use anyhow::Context;
 
 fn main() -> anyhow::Result<()> {
     let proto_root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("protos");

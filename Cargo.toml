@@ -26,3 +26,4 @@ thiserror = "2"
 anyhow = "1"
 imbl = "7"
 proto = { path = "proto" }
+bytes = "1"

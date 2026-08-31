@@ -13,3 +13,5 @@ tokio.workspace = true
 async-stream.workspace = true
 thiserror.workspace = true
 proto.workspace = true
+bytes.workspace = true
+imbl.workspace = true
