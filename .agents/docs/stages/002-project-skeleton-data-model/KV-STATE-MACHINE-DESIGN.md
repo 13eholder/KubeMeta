@@ -351,18 +351,30 @@ apply command
 
 不能先通知 waiter 再发布快照。
 
-## 11. Revision 的确定性要求
+## 11. Revision 与 Lease 最新结论
 
-Revision 必须由 committed command 确定，或者由每个副本基于完全相同的 apply 顺序确定性推导。
+本系统唯一服务的上层应用是 Kubernetes v1.35.5，协议与行为对标 etcd v3.6.5，但只实现 Kubernetes 实际使用的 etcd API 子集。
 
-如果 revision 由 scheduler 全局分配，它必须作为命令字段写入 Raft log。不同副本不能在 apply 阶段分别调用外部 scheduler 获取 revision，否则相同日志可能产生不同状态。
+当前数据模型的核心不变量是：
 
-`RevisionAllocator` 不属于 `KvStore`。其最终归属应是：
+> 每个受支持的 MVCC 写事务最多产生一个 keyspace change。
 
-- 单 Raft group 内按 apply 顺序确定性递增；或
-- scheduler 在 proposal 前分配，并将 revision 固化在 replicated command 中。
+受支持的写入包括单点 Put、单点 Delete，以及 compare 一个 key 后在成功分支执行一次 Put/Delete、失败分支执行一次单点 Range 的事务。RPC 转换层必须拒绝多操作事务、嵌套事务和范围删除，使非法组合无法进入内部 Command。
 
-该选择仍需结合 multiple-Raft 的全局 revision 语义最终确定。
+在该不变量下：
+
+- MVCC revision 统一使用 `i64`；
+- 每次成功的单点 keyspace 修改递增一次 revision；
+- Range 和 compare 失败后的只读分支不递增 revision；
+- 一个 revision 唯一对应一个历史 Value；
+- `rev_value: OrdMap<i64, Value>` 和 `Generation.revisions: Vec<i64>` 足以表达当前历史模型；
+- Watch 可以直接按 `i64` revision 排序和回放事件。
+
+etcd v3.6.5 的 lessor 会记录 lease 关联的 key；撤销时创建一个删除事务，排序 key 后逐个调用单点 `DeleteRange`，最后统一结束事务。这里决定 revision 语义的是这些删除是否属于同一个 MVCC transaction，而不是 `DeleteRange` 是否按单点调用。
+
+KubeMeta 当前只需要支持 Kubernetes v1.35.5 使用的 `LeaseGrant`。LeaseGrant 创建 lease 状态但不修改 MVCC keyspace，因此不递增 MVCC revision，也不改变当前单 `i64` revision 模型。
+
+Revision 必须在确定性的状态机 apply 顺序中推进，不由 RPC handler 分配；`RevisionAllocator` 不属于 `KvStore`。
 
 ## 12. 最终不采用的方案
 

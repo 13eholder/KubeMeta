@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## 项目定位
+- 本系统唯一服务的上层应用是 Kubernetes v1.35.5。
+- 本系统的协议与行为对标 etcd v3.6.5，实现范围以 Kubernetes v1.35.5 实际使用的 etcd API 子集为准。
+
 ## 语言规范
 
 - 文档、提交信息（commit message）一律使用中文编写。

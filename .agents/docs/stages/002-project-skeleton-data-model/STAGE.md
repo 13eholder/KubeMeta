@@ -17,13 +17,16 @@
   - KeyIndex 的 put/lookup/tombstone 数据模型与 etcd v3.6.5 `server/storage/mvcc/key_index.go` 的目标语义对齐
   - 项目骨架可以编译，现有数据模型测试通过
 - **约束**:
+  - 本系统唯一服务的上层应用是 Kubernetes v1.35.5，协议与行为对标 etcd v3.6.5
+  - 只实现 Kubernetes v1.35.5 实际使用的 etcd API 子集
+  - 每个受支持的 MVCC 写事务最多修改一个 key，内部 revision 统一使用 `i64`
+  - 当前 Lease 支持限定为 LeaseGrant；LeaseGrant 不修改 MVCC keyspace，不推进 MVCC revision
   - 主体代码由决策者本人编写（古法编程），Agent 仅做辅助与审阅，不擅自修改代码
-  - 当前 Revision 使用单一 `i64` 表示；Lease 多 key 到期等扩展语义在对应功能实现时重新评估
   - Command 不依赖 proto/tonic，MVCC 不依赖 proto/tonic 或具体 Raft 实现
 - **不做**:
   - KV、Lease、Watch、Maintenance Service 的完整业务实现
   - 具体 Raft handle、proposal、ReadIndex 和 apply waiter 接入
-  - 持久化、Lease 到期、Watch 事件流与多 key revision 语义
+  - 持久化、Lease 到期与撤销、Watch 事件流
 
 ---
 
@@ -80,7 +83,7 @@
 | TODO | — | — |
 
 候选议题（封版时确认）：
-- Revision 使用 u64 而非 etcd 的 (Main, Sub) 二元组
+- Revision 使用 `i64`：当前支持的 Kubernetes MVCC 写事务最多产生一个 keyspace change，LeaseGrant 不修改 MVCC keyspace
 - tombstone 语义对齐 etcd：删除 rev 记入消亡代，再压入空 Generation（已与 v3.6.5 源码核对）
 - KeyIndex 两层 OrdMap（prefix/suffix 拆分）而非 etcd 的单层 B-tree——配合 K8S 按资源类型前缀 range 的访问模式
 
