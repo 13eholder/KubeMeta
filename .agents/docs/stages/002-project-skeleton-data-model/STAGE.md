@@ -16,12 +16,13 @@
   - `State` 与 `KeyIndex` 隐藏在 `mvcc/` 内部，对外只暴露受约束的状态机写能力和不可变快照读能力
   - KeyIndex 的 put/lookup/tombstone 数据模型与 etcd v3.6.5 `server/storage/mvcc/key_index.go` 的目标语义对齐
   - 项目骨架可以编译，现有数据模型测试通过
+  - Kubernetes v1.35.5 实际使用的 etcd API 子集均有内部 Command/Query 与受约束的 proto 转换
 - **约束**:
   - 本系统唯一服务的上层应用是 Kubernetes v1.35.5，协议与行为对标 etcd v3.6.5
   - 只实现 Kubernetes v1.35.5 实际使用的 etcd API 子集
   - 每个受支持的 MVCC 写事务最多修改一个 key，内部 revision 统一使用 `i64`
   - 当前 Lease 支持限定为 LeaseGrant；LeaseGrant 不修改 MVCC keyspace，不推进 MVCC revision
-  - 主体代码由决策者本人编写（古法编程），Agent 仅做辅助与审阅，不擅自修改代码
+  - MVCC 主体代码由决策者本人编写（古法编程）；本轮 Command 与 proto 转换按用户请求由 Agent 实现
   - Command 不依赖 proto/tonic，MVCC 不依赖 proto/tonic 或具体 Raft 实现
 - **不做**:
   - KV、Lease、Watch、Maintenance Service 的完整业务实现
@@ -36,13 +37,18 @@
 - `KeyIndex`：put / lookup / tombstone 三个操作已实现，语义已对照 etcd v3.6.5 `key_index.go`
 - `split_key`：通用前缀 / CRD 前缀 / 特殊 key 三路拆分，已有单测覆盖
 - 已形成 ArcSwap 状态发布、RPC 分层和模块布局设计文档
-- 已创建 KV Service trait 骨架，并开始验证内部命令转换与状态机边界
+- 已按目标布局拆分 `command/`、`service/` 和 `mvcc/`；`State` 与 `KeyIndex` 已迁入 `mvcc/`
+- 已创建 KV、Watch、Lease、Maintenance Service trait 骨架
+- 已依据 `ref.md` 和 etcd client 源码记录 Kubernetes v1.35.5 使用的 API 子集和 Command 转换约束
+- 已为 KV Range/Txn/Compact、WatchCreate/Cancel/Progress、LeaseGrant 定义内部 Command 与 `TryFrom`，Maintenance Status 使用不会失败的 `From`
+- `KvCommand` 已统一包含 `RangeCommand`、`TxnCommand`、`CompactCommand`；Delete 使用携带 key 的 `DeleteCommand` 并在转换边界拒绝其他参数
+- 已接受 [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md)：Maintenance Status 改用 `From`，proto 校验错误直接留在 gRPC 适配层，Watch 负 start revision 约束附上游依据
+- `convert_failure` 保留原始 `Vec<RequestOp>` 输入并直接校验 failure `RangeRequest`，不再构造仅用于校验的 `RangeCommand`
+- Rust 单元测试已统一为 `test_<场景>_<行为>`，Command 与 MVCC 测试分别迁入 `tests::command::<service>` 和 `tests::mvcc::<module>`
 
 **未完成：**
-- 尚未按目标布局拆分 `command/`、`service/` 和 `mvcc/`
-- `State`、`KeyIndex` 仍位于单一 `state.rs`，尚未完成实现隐藏和能力式接口
 - `MvccStateMachine`、`MvccReader`、`MvccSnapshot` 与 ArcSwap 发布边界尚未落地
-- 当前 KV Service 存在未完成逻辑，不属于本 Stage 的完整业务验收范围
+- 当前 Service 仅有 trait 骨架和协议转换，不属于本 Stage 的完整业务验收范围
 - `Generation` 默认空代与 tombstone 的重复删除语义仍待后续数据模型实现确认
 
 ---
@@ -51,10 +57,11 @@
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
-| [proto/protos/etcd/api/etcdserverpb/rpc.proto](../../../../proto/protos/etcd/api/etcdserverpb/rpc.proto) | — | KV service 契约直接采用 etcd 上游 proto（Range/Put/DeleteRange/Txn/Compact） |
+| [proto/protos/etcd/api/etcdserverpb/rpc.proto](../../../../proto/protos/etcd/api/etcdserverpb/rpc.proto) | — | 对外协议直接采用 etcd v3.6.5 上游 proto |
 | etcd v3.6.5 `server/storage/mvcc/key_index.go` | — | 数据模型语义基准（外部引用，非本仓文档） |
 | [KV-STATE-MACHINE-DESIGN.md](./KV-STATE-MACHINE-DESIGN.md) | api-and-interface-design / consistency-and-durability-verification / documentation-and-adrs | ArcSwap 快照发布、Raft apply 单写模型、RPC 分层与线性一致读设计 |
 | [MODULE-LAYOUT-DESIGN.md](./MODULE-LAYOUT-DESIGN.md) | api-and-interface-design / documentation-and-adrs | Command、service、MVCC 的基础数据结构、模块边界和项目布局 |
+| [API-SUBSET.md](./API-SUBSET.md) | api-and-interface-design / documentation-and-adrs | 从 `ref.md` 收敛出的 Kubernetes v1.35.5 API 子集和 proto 转换约束 |
 
 > KV RPC 契约与 MVCC 语义基准沿用 etcd 上游；Raft 接入后的状态发布和职责边界记录于独立设计讨论文档。
 
@@ -64,7 +71,8 @@
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
-| 无（手工推进） | — | 决策者古法编程，无 plan/todo 文档 |
+| [tasks/api-subset-command-plan.md](./tasks/api-subset-command-plan.md) | planning-and-task-breakdown | Kubernetes API 子集的 Command 与 proto 转换实现计划 |
+| [tasks/api-subset-command-todo.md](./tasks/api-subset-command-todo.md) | planning-and-task-breakdown | 本轮实现和验证任务清单 |
 
 ---
 
@@ -74,13 +82,13 @@
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
-| TODO | documentation-and-adrs | ADR（必填，每个 Stage 至少一篇） |
+| [ADR-001：Command 转换与 gRPC 错误边界](./docs/adr/ADR-001-command-conversion-boundary.md) | documentation-and-adrs | Maintenance 的不可失败转换、Watch revision 语义和 gRPC 错误归属 |
 
 ### ADR（必填）
 
 | ADR | 决策内容 | 替代方案 |
 |-----|---------|---------|
-| TODO | — | — |
+| [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md) | proto 输入校验错误留在 gRPC 适配层；Maintenance 使用 `From`；负 watch revision 继续拒绝 | 保留 `CommandError`、统一使用 `TryFrom`、将负 revision 解释为最新 |
 
 候选议题（封版时确认）：
 - Revision 使用 `i64`：当前支持的 Kubernetes MVCC 写事务最多产生一个 keyspace change，LeaseGrant 不修改 MVCC keyspace
@@ -106,7 +114,8 @@
 |--------|------|------|
 | KeyIndex 数据模型测试 | ✅ | `test_key_index` 历史验证通过（2026-08-30） |
 | split_key 数据模型测试 | ✅ | `test_split_key` 历史验证通过（2026-08-30） |
-| Command、Service、MVCC 项目骨架 | ⏳ | 待按 `MODULE-LAYOUT-DESIGN.md` 完成重构并通过编译 |
+| Command、Service、MVCC 项目骨架 | ✅ | 已完成模块拆分；`cargo test -p server` 通过（2026-08-31） |
+| API 子集 Command 与 proto 转换 | ✅ | `cargo test -p server`：25 passed；`cargo test -p server -- --list`：25 个测试均符合命名和领域子模块规范；LSP 对 `server/src/**/*.rs` 无诊断；Command 无 proto/tonic/`CommandError`；`convert_failure` 直接校验原始请求；用户最终审查通过（2026-08-31） |
 | MVCC 能力式接口与 ArcSwap 快照边界 | ⏳ | 待实现 `MvccStateMachine`、`MvccReader`、`MvccSnapshot` |
 | 无回归 | ⏳ | 封版时运行 server crate 测试与静态检查 |
 

@@ -80,7 +80,7 @@ mod service;
 
 ### 4.2 `command.rs + command/`
 
-Command 是 RPC、Raft 和状态机之间的内部领域契约，也是未来 Raft log entry 的稳定载荷。
+Command 是 RPC 与内部执行能力之间的领域契约；其中写 Command 也是未来 Raft log entry 的稳定载荷。
 
 约束：
 
@@ -91,27 +91,46 @@ Command 是 RPC、Raft 和状态机之间的内部领域契约，也是未来 Ra
 - 只表达本系统支持的 Kubernetes 请求子集；
 - 相同命令在每个副本上产生相同结果。
 
-顶层 replicated command 使用 `RaftCommand`，KV 子域使用 `KvCommand`：
+KV 协议无关操作统一使用 `KvCommand`：
 
 ```rust
-pub(crate) enum RaftCommand {
-    Kv(KvCommand),
-}
-
 pub(crate) enum KvCommand {
+    Range(RangeCommand),
     Txn(TxnCommand),
     Compact(CompactCommand),
 }
 ```
 
-Put 和 DeleteRange 在 proto 转换阶段收敛为单点事务命令。Range 是查询，不进入 Raft log。
+`KvCommand` 是 Service 与内部能力之间的统一操作类型，不代表所有变体都写入 Raft log：Range 分派给 MVCC reader，Txn 和 Compact 才进入写入/压缩路径。Put 和 DeleteRange 在 proto 转换阶段收敛为单点事务命令；`TxnCommand.compare` 为必选字段，failure 只表达无操作或回读当前值。Delete 使用 `DeleteCommand { key }`，转换层拒绝 `range_end`、`prev_kv` 及其他非 key 参数。
+
+Watch、Lease 和 Maintenance 按 Kubernetes 实际子集定义独立类型：
+
+```rust
+pub(crate) enum WatchCommand {
+    Create(WatchCreateCommand),
+    Cancel { watch_id: i64 },
+    Progress,
+}
+
+pub(crate) enum LeaseCommand {
+    Grant(LeaseGrantCommand),
+}
+
+pub(crate) enum MaintenanceCommand {
+    Status,
+}
+```
 
 ### 4.3 `service.rs + service/`
 
-每个 tonic service 对应 `service/` 下的一个入口文件。当前只有：
+每个 tonic service 对应 `service/` 下的一个入口文件。当前已有：
 
 ```text
-service/kv.rs
+service/
+├── kv.rs
+├── lease.rs
+├── maintenance.rs
+└── watch.rs
 ```
 
 Service 层只负责：
@@ -295,15 +314,17 @@ state/key_index → service
 - 创建 `mvcc.rs + mvcc/`；
 - 将原 `kv_service.rs` 迁移为 `service/kv.rs`；
 - 将原 `state.rs` 中的 State 和 KeyIndex 拆分到 `mvcc/`；
-- 保持迁移前的实现代码和注释不变；
-- 迁移后 server crate 测试通过。
+- 已创建 KV、Watch、Lease、Maintenance Service trait 骨架；
+- 已定义 Kubernetes 使用的 KV、Watch、Lease、Maintenance Command/Query 子集；
+- 已将 proto 校验和内部类型转换收敛到 Service；
+- Command 模块不依赖 proto/tonic；
+- 迁移和 Command 转换后 server crate 测试通过。
 
 待完成：
 
-- 定义内部 `RaftCommand`、`KvCommand` 和结果类型；
+- 定义顶层 `RaftCommand` 和 apply 结果类型；
 - 实现 `MvccStateMachine`、`MvccReader` 和 `MvccSnapshot`；
 - 引入 ArcSwap 发布边界；
-- 将 proto 校验和内部命令转换收敛到 Service；
 - 将 compare、revision 和状态修改收敛到 MVCC apply。
 
 ## 10. 最终结论
@@ -311,7 +332,7 @@ state/key_index → service
 - 本系统只服务 Kubernetes v1.35.5，对标 etcd v3.6.5；
 - 采用 `模块名.rs + 模块名/`，不使用 `mod.rs`；
 - Service 是 tonic/proto 适配层；
-- Command 是内部 replicated contract；
+- Command 是 Service 与内部执行能力之间的协议无关操作契约；只有写操作进入 replicated log；
 - MVCC 是确定性内存状态机；
 - `State` 和 `KeyIndex` 完全隐藏在 `mvcc/`；
 - MVCC 对外暴露状态机、reader 和 snapshot 能力；

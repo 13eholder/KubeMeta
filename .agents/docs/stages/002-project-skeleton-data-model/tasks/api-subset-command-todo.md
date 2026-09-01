@@ -1,0 +1,32 @@
+# API 子集 Command 转换任务
+
+- [x] KV Range 支持字段和拒绝字段测试
+- [x] KV 四种 Txn 形状与非法形状测试
+- [x] KV Compact 转换测试
+- [x] WatchCreate/Cancel/Progress 转换测试
+- [x] LeaseGrant 转换测试
+- [x] Maintenance Status 转换测试
+- [x] `TxnCommand.compare` 改为必选
+- [x] 定义 Watch、Lease、Maintenance Command
+- [x] 实现 Service 层 TryFrom
+- [x] 运行 `cargo test -p server`
+- [x] 运行 LSP 诊断
+- [x] 回填 Stage 进展和验证证据
+- [x] `RangeQuery` 更名为 `RangeCommand`
+- [x] 增加 `KvCommand::Range`
+- [x] Delete 保存并验证 key
+- [x] 运行回归测试和静态诊断
+- [x] 回填 Stage 验证证据
+- [x] Maintenance Status 改用不会失败的 `From`
+- [x] 删除 `CommandError`，转换错误直接使用 `tonic::Status`
+- [x] 为 Watch 负 start revision 校验补充官方来源
+- [x] 更新转换错误测试并运行回归验证
+- [x] `convert_failure` 直接校验原始 `RangeRequest` 字段
+- [x] 补齐 Txn failure 默认 `OpGet` 形状测试
+- [x] 运行回归测试、静态诊断和代码审查
+- [x] 在 `AGENTS.md` 固化测试命名与子模块规范
+- [x] Command 转换测试迁入 `tests::command::{kv, lease, maintenance, watch}`
+- [x] State 测试迁入 `tests::mvcc::state`
+- [x] 按业务场景重命名并拆分复合测试
+- [x] 核对测试列表、运行回归测试和静态诊断
+- [x] 回填 Stage 验证证据并完成代码审查

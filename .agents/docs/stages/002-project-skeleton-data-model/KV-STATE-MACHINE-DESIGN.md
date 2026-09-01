@@ -304,7 +304,7 @@ self.state.put(...);
 
 ```text
 proto request
-→ RangeQuery
+→ KvCommand::Range(RangeCommand)
 → 获取满足一致性要求的 AppliedState
 → State::range(query)
 → proto response
@@ -393,7 +393,7 @@ Revision 必须在确定性的状态机 apply 顺序中推进，不由 RPC handl
 2. 为 `State`、`KeyIndex` 添加 `Clone`。
 3. 定义 `AppliedState`、`StateReader` 和 `StateMachine`。
 4. 将 compare、分支选择、revision 和状态修改迁入 `StateMachine::apply`。
-5. 定义不包含 proto oneof 的内部 `KvCommand`、`TxnCommand` 和 `RangeQuery`。
+5. 定义不包含 proto oneof 的内部 `KvCommand`、`TxnCommand` 和 `RangeCommand`。
 6. 将 `KvStore` 改为只依赖 Raft handle 与 `StateReader`。
 7. 写 RPC 只提交 proposal 并等待 apply result。
 8. serializable read 直接加载快照。
