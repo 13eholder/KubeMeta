@@ -1,8 +1,6 @@
 #![allow(dead_code)]
 #![allow(unused_variables)]
 
-use std::sync::atomic::AtomicI64;
-
 use bytes::Bytes;
 
 use super::key_index::KeyIndex;
@@ -41,24 +39,6 @@ pub(crate) struct RangeOption {
     pub(crate) with_limit: i64,
     pub(crate) with_count_only: bool,
     pub(crate) with_keys_only: bool,
-}
-
-/// TODO(ZMY): 临时结构，后续从scheduler获取
-pub(crate) struct RevisionAllocator {
-    current: AtomicI64,
-}
-
-impl RevisionAllocator {
-    pub(crate) fn new() -> Self {
-        Self {
-            current: AtomicI64::new(1),
-        }
-    }
-
-    pub(crate) fn allocate(&self) -> i64 {
-        self.current
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-    }
 }
 
 impl State {

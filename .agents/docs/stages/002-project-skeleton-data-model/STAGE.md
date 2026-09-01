@@ -31,11 +31,9 @@
 
 ---
 
-## 当前进展（2026-08-31 核实）
+## 当前进展（2026-09-01 核实）
 
 **已完成：**
-- `KeyIndex`：put / lookup / tombstone 三个操作已实现，语义已对照 etcd v3.6.5 `key_index.go`
-- `split_key`：通用前缀 / CRD 前缀 / 特殊 key 三路拆分，已有单测覆盖
 - 已形成 ArcSwap 状态发布、RPC 分层和模块布局设计文档
 - 已按目标布局拆分 `command/`、`service/` 和 `mvcc/`；`State` 与 `KeyIndex` 已迁入 `mvcc/`
 - 已创建 KV、Watch、Lease、Maintenance Service trait 骨架
@@ -45,11 +43,13 @@
 - 已接受 [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md)：Maintenance Status 改用 `From`，proto 校验错误直接留在 gRPC 适配层，Watch 负 start revision 约束附上游依据
 - `convert_failure` 保留原始 `Vec<RequestOp>` 输入并直接校验 failure `RangeRequest`，不再构造仅用于校验的 `RangeCommand`
 - Rust 单元测试已统一为 `test_<场景>_<行为>`，Command 与 MVCC 测试分别迁入 `tests::command::<service>` 和 `tests::mvcc::<module>`
+- 已接受 [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md)：使用泛型静态分发维护 Etcd、Prefix、TripleMap 三种候选后端，State 不直接接收 Command
 
 **未完成：**
 - `MvccStateMachine`、`MvccReader`、`MvccSnapshot` 与 ArcSwap 发布边界尚未落地
 - 当前 Service 仅有 trait 骨架和协议转换，不属于本 Stage 的完整业务验收范围
 - `Generation` 默认空代与 tombstone 的重复删除语义仍待后续数据模型实现确认
+- 三种 MVCC Backend、统一行为契约、差分测试与 Get/Range 实现尚未落地
 
 ---
 
@@ -73,6 +73,8 @@
 |------|---------|------|
 | [tasks/api-subset-command-plan.md](./tasks/api-subset-command-plan.md) | planning-and-task-breakdown | Kubernetes API 子集的 Command 与 proto 转换实现计划 |
 | [tasks/api-subset-command-todo.md](./tasks/api-subset-command-todo.md) | planning-and-task-breakdown | 本轮实现和验证任务清单 |
+| [tasks/mvcc-get-range-plan.md](./tasks/mvcc-get-range-plan.md) | planning-and-task-breakdown | MVCC 三候选 Backend、统一静态分发接口、Get/Range/条件写与差分验证计划 |
+| [tasks/mvcc-get-range-todo.md](./tasks/mvcc-get-range-todo.md) | planning-and-task-breakdown | 三后端实现、契约测试、差分验证和回填清单 |
 
 ---
 
@@ -83,17 +85,19 @@
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
 | [ADR-001：Command 转换与 gRPC 错误边界](./docs/adr/ADR-001-command-conversion-boundary.md) | documentation-and-adrs | Maintenance 的不可失败转换、Watch revision 语义和 gRPC 错误归属 |
+| [ADR-002：以静态分发维护三种 MVCC State 候选后端](./docs/adr/ADR-002-mvcc-state-backend-candidates.md) | documentation-and-adrs | 三种内部数据布局、泛型 State 边界、全局 revision 与后续数据驱动选型 |
 
 ### ADR（必填）
 
 | ADR | 决策内容 | 替代方案 |
 |-----|---------|---------|
 | [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md) | proto 输入校验错误留在 gRPC 适配层；Maintenance 使用 `From`；负 watch revision 继续拒绝 | 保留 `CommandError`、统一使用 `TryFrom`、将负 revision 解释为最新 |
+| [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md) | 以 `backend.rs + backend/` 布局和泛型静态分发实现 Etcd、Prefix、TripleMap 三种候选后端；State 接收存储参数而非 Command | 立即选择任一布局、动态分发、只实现一个后续重写 |
 
 候选议题（封版时确认）：
 - Revision 使用 `i64`：当前支持的 Kubernetes MVCC 写事务最多产生一个 keyspace change，LeaseGrant 不修改 MVCC keyspace
 - tombstone 语义对齐 etcd：删除 rev 记入消亡代，再压入空 Generation（已与 v3.6.5 源码核对）
-- KeyIndex 两层 OrdMap（prefix/suffix 拆分）而非 etcd 的单层 B-tree——配合 K8S 按资源类型前缀 range 的访问模式
+- 三种候选后端的最终选型——待真实 Kubernetes 读写、clone、split、snapshot、compaction 与 Watch replay 数据
 
 ---
 
@@ -105,6 +109,7 @@
 |------|------------|------------|------|-------------------|
 | put 判空时机 | 对齐 etcd：先判空设 created，再变异 | 初版先变异后 `is_empty()`，created 恒为 0；评审发现后已由决策者修复 | 初版实现顺序笔误 | 是（以 etcd 源码为准修复） |
 | Stage 范围调整 | 完成 MVCC 数据模型并实现可用的 KV Service | 本 Stage 收敛为定义项目骨架和数据模型，完整 RPC 行为后移 | 先稳定模块边界和状态模型，避免在结构未收敛前堆叠 Raft 与 Service 逻辑 | 是 |
+| MVCC 数据布局 | 直接收敛为 prefix/suffix KeyIndex 与独立 RevisionValueStore | 先实现 Etcd 双树、Prefix 双树、TripleMap 三种静态分发候选并做差分验证 | 当前没有真实负载证据证明任一布局最优；multi-Raft 资源拆分与 Watch revision 回放偏好不同索引顺序 | 是（ADR-002 与新计划已记录） |
 
 ---
 
@@ -117,6 +122,7 @@
 | Command、Service、MVCC 项目骨架 | ✅ | 已完成模块拆分；`cargo test -p server` 通过（2026-08-31） |
 | API 子集 Command 与 proto 转换 | ✅ | `cargo test -p server`：25 passed；`cargo test -p server -- --list`：25 个测试均符合命名和领域子模块规范；LSP 对 `server/src/**/*.rs` 无诊断；Command 无 proto/tonic/`CommandError`；`convert_failure` 直接校验原始请求；用户最终审查通过（2026-08-31） |
 | MVCC 能力式接口与 ArcSwap 快照边界 | ⏳ | 待实现 `MvccStateMachine`、`MvccReader`、`MvccSnapshot` |
+| MVCC 三候选后端与 Get/Range | ⏳ | ADR-002 与实现计划已批准，等待实现、差分验证和用户审查 |
 | 无回归 | ⏳ | 封版时运行 server crate 测试与静态检查 |
 
 ---
