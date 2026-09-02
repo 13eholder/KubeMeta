@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use bytes::Bytes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -306,11 +306,15 @@ self.state.put(...);
 proto request
 → KvCommand::Range(RangeCommand)
 → 获取满足一致性要求的 AppliedState
-→ State::range(query)
-→ proto response
+→ 固定该快照的全局 cur_revision
+→ 校验 RangeCommand.revision 对应的 FutureRev
+→ State::range(key, range_end, cur_revision, RangeOption { at_revision, ... })
+→ proto response（header revision 使用 cur_revision）
 ```
 
-具体查询逻辑属于 `State` 或 query service，不应堆积在 tonic handler 中。
+`cur_revision` 是执行上下文，由上层委派并在一次 Range 内保持不变；`RangeOption.at_revision` 来自请求，`0` 表示读取 `cur_revision`，正数表示指定历史快照。State 和 Backend 不自行推导当前 revision。
+
+State 不提供独立的公共 `get`。单点读取统一使用空 `range_end` 的 Range；Backend 可以保留私有 `get` 作为实现优化，但不得形成另一套读取契约。具体查询逻辑属于 `State` 或 query service，不应堆积在 tonic handler 中。
 
 ## 10. 线性一致读
 
@@ -369,6 +373,8 @@ apply command
 - 一个 revision 唯一对应一个历史 Value；
 - `rev_value: OrdMap<i64, Value>` 和 `Generation.revisions: Vec<i64>` 足以表达当前历史模型；
 - Watch 可以直接按 `i64` revision 排序和回放事件。
+
+这里的“唯一”是串行 apply 层必须满足的调用契约，不是三个候选 Backend 当前都能独立验证的结构性保证：EtcdBackend 可通过全局 revision-value store 检测跨 key 重复，PrefixBackend 只能检测单资源内重复，TripleMapBackend 只能检测单 key 历史内重复。未来 apply/revision allocator 必须统一保证全局唯一和单调推进。
 
 etcd v3.6.5 的 lessor 会记录 lease 关联的 key；撤销时创建一个删除事务，排序 key 后逐个调用单点 `DeleteRange`，最后统一结束事务。这里决定 revision 语义的是这些删除是否属于同一个 MVCC transaction，而不是 `DeleteRange` 是否按单点调用。
 

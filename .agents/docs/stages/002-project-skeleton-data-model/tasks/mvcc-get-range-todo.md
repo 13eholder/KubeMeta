@@ -1,6 +1,6 @@
 # MVCC 三后端 Get/Range 实现任务清单
 
-> 状态：设计已批准，等待实现与验证。本轮实现完成后不提交，保留工作区等待用户审批。
+> 状态：实现与验证已完成，代码未提交，等待用户审批。真实性能选型等待代表性 Kubernetes 负载，不以本轮合成测试决定。
 
 ## 文档与基线
 
@@ -9,70 +9,78 @@
 - [x] 记录原有注释、TODO、测试只能迁移不能删除
 - [x] 新增三后端候选 ADR
 - [x] 更新 Stage 应然文档与审批状态
-- [ ] 提交实施前当前工作区全部已有变更
+- [x] 提交实施前当前工作区全部已有变更：`839a424 docs: 确定 MVCC 三后端候选方案`
 
 ## 统一接口与测试契约
 
-- [ ] 新增 `backend.rs + backend/` 模块布局，不创建 `backend/mod.rs`
-- [ ] 定义泛型 `State<B>` 与静态分发 Backend trait
-- [ ] 定义 `PutOption`、`RangeOption`、`KeyValue`、`PutResult`、`RangeResult`
-- [ ] 保证 State 不依赖或接收 Command/proto/tonic/Raft 类型
-- [ ] 将拥有型字节统一为 `Bytes`，借用参数统一为 `&[u8]`
-- [ ] 迁移并保留 `test_index_lifecycle`
-- [ ] 迁移并保留 `test_key_split` 及原有断言
-- [ ] 增加可复用于三个 Backend 的行为契约测试
+- [x] 新增 `backend.rs + backend/` 模块布局，未创建 `backend/mod.rs`
+- [x] 定义泛型 `State<B>` 与静态分发 Backend trait
+- [x] 定义 `PutOption`、`RangeOption`、`KeyValue`、`PutResult`、`RangeResult`
+- [x] 保证 State 不依赖或接收 Command/proto/tonic/Raft 类型
+- [x] 将拥有型字节统一为 `Bytes`，借用参数统一为 `&[u8]`
+- [x] 迁移并保留 `test_index_lifecycle`
+- [x] 迁移并保留 `test_key_split` 及原有断言
+- [x] 增加可复用于三个 Backend 的行为契约测试
 
 ## 双树共享组件
 
-- [ ] 将 KeyIndex 收敛为组件 key 到历史 revision 的完整接口
-- [ ] 实现 latest/historical/tombstone gap/recreate 查询
-- [ ] 实现完整 key 半开区间 revision 枚举
-- [ ] 新建 RevisionValueStore 并迁移原有 Value 与注释
-- [ ] 保留 fake Generation、version、lookup 与 State put 相关说明注释
-- [ ] 增加双树共享组件聚焦测试
+- [x] 将 KeyIndex 收敛为组件 key 到历史 revision 的完整接口
+- [x] 实现 latest/historical/tombstone gap/recreate 查询
+- [x] 实现完整 key 半开区间 revision 枚举
+- [x] 新建 RevisionValueStore 并迁移原有 Value 与注释
+- [x] 保留 fake Generation、version、lookup 与 State put 相关说明注释
+- [x] 增加双树共享组件聚焦测试
 
 ## EtcdBackend
 
-- [ ] 实现不拆 prefix 的完整 key 双树布局
-- [ ] 实现条件 Put/Delete 与 latest/historical Get
-- [ ] 实现半开区间 Range、limit、count、more、count-only、keys-only
-- [ ] 实现扫描式 `split_resource`
-- [ ] 通过统一行为契约测试
+- [x] 实现不拆 prefix 的完整 key 双树布局
+- [x] 实现条件 Put/Delete 与 latest/historical Get
+- [x] 实现半开区间 Range、limit、count、more、count-only、keys-only
+- [x] 实现扫描式 `split_resource`
+- [x] 通过统一行为契约测试
 
 ## PrefixBackend
 
-- [ ] 原样迁移 `split_key` 算法和全部说明注释
-- [ ] 实现 `prefix → DualTreeResource` 布局
-- [ ] 实现条件 Put/Delete 与 latest/historical Get
-- [ ] 实现资源内热路径和跨资源完整 Range 语义
-- [ ] 实现整体移除 ResourceState 的 `split_resource`
-- [ ] 通过统一行为契约测试
+- [x] 原样迁移 `split_key` 算法和全部说明注释
+- [x] 实现 `prefix → DualTreeResource` 布局
+- [x] 实现条件 Put/Delete 与 latest/historical Get
+- [x] 实现资源内读取和跨资源完整 Range 语义
+- [x] 实现整体移除 ResourceState 的 `split_resource`
+- [x] 通过统一行为契约测试
 
 ## TripleMapBackend
 
-- [ ] 实现 `prefix → suffix → revision_be → value` 三重映射
-- [ ] 限制存储 revision 为正数并使用 8-byte 大端序
-- [ ] 实现条件 Put/Delete 与 latest/historical Get
-- [ ] 实现半开区间 Range、limit、count、more、count-only、keys-only
-- [ ] 实现整体移除资源版本树的 `split_resource`
-- [ ] 通过统一行为契约测试
+- [x] 实现 `prefix → suffix → revision_be → value` 三重映射
+- [x] 限制存储 revision 为正数并使用 8-byte 大端序
+- [x] 实现条件 Put/Delete 与 latest/historical Get
+- [x] 实现半开区间 Range、limit、count、more、count-only、keys-only
+- [x] 实现整体移除资源版本树的 `split_resource`
+- [x] 通过统一行为契约测试
 
 ## 差分验证
 
-- [ ] 对三个 Backend 执行相同的创建、更新、删除、重建序列
-- [ ] 比较三个 Backend 的 Get、Range 与 PutResult
-- [ ] 比较 split 前后的源状态与目标状态
-- [ ] 验证资源 prefix LIST 和 `last_key + "\0"` 续页
+- [x] 对三个 Backend 执行相同的创建、更新、删除、重建序列
+- [x] 比较三个 Backend 的单点 Range、范围 Range 与 PutResult
+- [x] 比较 split 前后的源状态、目标状态和历史 `at_revision`
+- [x] 验证资源 prefix LIST 和 `last_key + "\0"` 续页
+- [x] 保留泛型静态入口供后续真实负载 benchmark 直接实例化三个 Backend
+- [x] 比较 tombstone 空档 Range、limit/count-only/keys-only 与资源拆分结果
+- [x] 固定 count-only + limit 的全量 count 和 `more = false`
+- [x] 在 State 边界拒绝负 `cur_revision`、负 `at_revision` 与非规范资源拆分前缀
+- [x] 依据 Kubernetes v1.35.5 源码确认实际 key 为完整对象 key 或带尾斜杠的 recursive 范围前缀
+- [x] 验证 compare 失败和空删除不创建可拆分的空资源状态
+- [x] 以“Backend 最新 revision 大于 `cur_revision`”验证单点、范围、count-only 均使用上层委派水位，并固定 `cur_revision = 0` 为空快照
+- [x] 移除 State 与 Backend trait 的公共 `get`，单点读取统一使用空 `range_end`
 
 ## 验证与回填
 
-- [ ] 运行 MVCC 聚焦测试
-- [ ] 运行 `cargo test -p server`
-- [ ] 运行 `cargo test -p server -- --list`
-- [ ] 运行 Rust 格式检查
-- [ ] 运行 `cargo clippy -p server -- -D warnings`
-- [ ] 运行 LSP workspace diagnostics
-- [ ] 检查原有测试名称、断言、注释和 TODO 仍存在
-- [ ] 完成代码审查并处理全部阻断问题
-- [ ] 回填 Stage 实然结构、差异和验证证据
-- [ ] 保留本轮实现改动且不提交，等待用户审批
+- [x] 运行 MVCC 聚焦测试：15 passed
+- [x] 运行 `cargo test -p server`：38 passed
+- [x] 运行 `cargo test -p server -- --list`：38 tests
+- [x] 运行 Rust 格式检查：通过；stable rustfmt 对 nightly-only 配置项给出提示，不影响结果
+- [x] 运行 `cargo clippy -p server -- -D warnings`：通过
+- [x] 运行 LSP workspace diagnostics：`server/src/**/*.rs` 无诊断
+- [x] 检查原有测试名称、断言、注释和 TODO 仍存在
+- [x] 完成代码审查并处理 State 输入契约、空资源状态、差分覆盖和 revision 归属问题
+- [x] 回填 Stage 实然结构、差异和验证证据
+- [x] 保留本轮实现改动且不提交，等待用户审批

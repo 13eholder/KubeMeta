@@ -16,8 +16,8 @@
 - Range 只实现现有 `RangeCommand` 已保留的 `key`、`range_end`、`limit`、`revision`、`count_only`、`keys_only`。
 - State 接口不依赖 `RangeCommand`、`TxnCommand`、proto、tonic 或 Raft 类型。
 - 拥有型字节使用 `Bytes`；只读借用参数使用 `&[u8]`，不使用 `Vec<u8>` 或 `&Bytes`。
-- `revision = 0` 表示最新值，正数表示历史快照；FutureRev 继续由上层全局 revision watermark 校验。
-- multi-Raft 使用全局 revision；State 只消费已经确定的 write revision，不负责分配 revision。
+- `cur_revision` 由上层在一次读取开始时固定并委派给 State；`RangeOption.at_revision = 0` 表示读取 `cur_revision`，正数表示历史快照。State 拒绝负读取 revision，FutureRev 继续由上层全局 revision watermark 校验。
+- multi-Raft 使用全局 revision；串行 apply 层负责分配全局唯一、单调推进的正 write revision，State 和 Backend 只消费上层委派的 revision，不自行推导当前值，也不负责跨 key 检测重复 revision。
 - 每个受支持的写事务最多修改一个 key，删除使用 `value = None` 表达 tombstone。
 - 本轮不实现 tonic handler、Raft proposal/ReadIndex、全局 revision sequencer、ArcSwap、Watch、Compaction、持久化、迁移 fencing 或物理 snapshot 传输。
 - 不使用动态分发；不引入 `Box<dyn Backend>`。实现和测试使用泛型静态分发或 `impl Backend`。
@@ -44,7 +44,7 @@ server/src/mvcc/revision_value.rs
 - `backend/prefix.rs`：资源 prefix 到双树资源状态的映射。
 - `backend/triple_map.rs`：prefix/suffix/revision 三重映射后端。
 - `key_index.rs`：仅供双树后端复用的完整组件 key 历史索引；组件 key 在 etcd 后端是完整 key，在 prefix 后端是 suffix。
-- `revision_value.rs`：仅供双树后端复用的 revision-value store。
+- `revision_value.rs`：定义三个后端共享的存储版本记录，并为双树后端封装 revision-value store。
 
 ## 4. 统一接口
 
@@ -52,12 +52,11 @@ server/src/mvcc/revision_value.rs
 
 ```rust
 pub(crate) trait Backend: Clone + Default {
-    fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue>;
     fn range(
         &self,
         key: &[u8],
         range_end: &[u8],
-        at_revision: i64,
+        cur_revision: i64,
         option: RangeOption,
     ) -> RangeResult;
     fn put(
@@ -75,12 +74,14 @@ pub(crate) struct State<B: Backend = PrefixBackend> {
 }
 ```
 
-`State<B>` 只委托给 B，不解释 Command，不包含基于后端类型的条件分支。默认类型参数选择当前代码最接近的 `PrefixBackend`，但契约测试和差分测试显式实例化三种后端。
+`State<B>` 不解释 Command，不包含基于后端类型的条件分支；它接收上层固定的 `cur_revision`，并将 Range 存储参数委托给 B。默认类型参数选择当前代码最接近的 `PrefixBackend`，但契约测试和差分测试显式实例化三种后端。
+
+`get` 不作为 State 或 Backend trait 的对外能力。单点读取统一表示为 `range_end` 为空；Backend MAY 使用私有 `get` 辅助函数优化该路径。
 
 ### 4.2 公共语义类型
 
 - `PutOption` 使用 `IfModRevision(i64)` / `IfVersion(i64)` 枚举，类型上排除同时设置、未设置和零值含混。
-- `RangeOption` 只保存 `limit`、`count_only`、`keys_only`；revision 是独立参数。
+- `RangeOption` 保存来自 `RangeCommand` 的 `at_revision`、`limit`、`count_only`、`keys_only`；`cur_revision` 是执行上下文，不属于请求 option。
 - `KeyValue` 使用拥有型 `Bytes` 封装 key/value 与 create/mod/version 元数据。
 - `PutResult` 区分 `Applied` 和 `CompareFailed`，两者均可携带操作时观察到的当前 KV；compare 失败不修改状态。
 - `RangeResult` 保存 `kvs`、limit 前总数 `count` 与 `more`。
@@ -135,29 +136,38 @@ prefix → suffix → revision_be → stored value
 - 删除：只在当前 key 存在且 compare 成功时追加 tombstone；删除后的当前值为 None。
 - tombstone 后重建开启新的生命周期，create revision 和 version 重新开始。
 
-### 6.2 Get
+### 6.2 内部单点读取优化
 
-- `at_revision = 0` 返回最新可见值。
-- 正 revision 返回 `<= at_revision` 的最后一个版本。
-- 目标 revision 早于创建、位于 tombstone 后重建前，或最后记录为 tombstone时返回 None。
+- State 和 Backend trait 不暴露独立 `get`；空 `range_end` 的 `State::range` 是唯一单点读取接口。
+- Backend 可以通过私有 `get(key, read_revision)` 避免范围扫描，但其结果必须与空 `range_end` 的 Range 完全一致。
+- 目标 revision 早于创建、位于 tombstone 后重建前，或最后记录为 tombstone 时返回空结果。
 
 ### 6.3 Range
 
+- `cur_revision` 是上层在一次读取开始时固定的全局已应用 revision；一次跨资源 Range 的所有分片共享该值。
+- `RangeOption.at_revision = 0` 时实际读取 `cur_revision`；正数读取 `<= at_revision` 的最后一个可见版本。
+- 负 `at_revision` 在 State 边界被拒绝；`at_revision > cur_revision` 的 FutureRev 由掌握全局 watermark 的上层在进入 State 前返回。
 - 空 `range_end` 表示单点读取；非空区间为 `[key, range_end)`。
 - 返回结果按完整 key 字节序排序。
 - `limit = 0` 表示无限制；正 limit 只截断 kvs，不截断 count。
-- `more = count > kvs.len()`。
-- `count_only` 优先于 `keys_only`，不物化 KV。
+- `more` 仅表示正 limit 截断了匹配结果；`count_only` 不返回 KV 且 `more = false`。
+- `count_only` 优先于 `keys_only`，只查询可见 key 数量，不读取或复制 value。
 - `keys_only` 保留 key 与 revision/version 元数据，value 返回空 Bytes。
 - 覆盖资源 prefix LIST、命名空间子范围和 `last_key + "\0"` 续页起点。
 - Prefix/TripleMap 后端对单资源范围走资源子树；跨资源范围必须保持与 EtcdBackend 相同的完整 key 半开区间结果，即使该路径不是 Kubernetes 热路径。
+
+### 6.4 资源拆分
+
+- `State::split_resource` 只接受 `split_key` 产生的非空 canonical 资源前缀，且必须以 `/` 结尾。
+- 非规范迁移前缀在 State 边界统一拒绝，不由三个 Backend 分别解释。
+- Kubernetes v1.35.5 的 recursive LIST/WATCH 会由 `storage.PrepareKey` 补上尾斜杠；单对象操作使用完整 key，`/registry`、`/registryX` 不属于实际输入子集。
 
 ## 7. 实现任务与依赖
 
 ### 任务 1：锁定统一行为契约
 
 - 先迁移并保留 `test_index_lifecycle`、`test_key_split`。
-- 编写可对任意 `B: Backend` 运行的 Get/Range/Put 契约测试。
+- 编写可对任意 `B: Backend` 运行的 Range/Put 契约测试；单点读取通过空 `range_end` 覆盖。
 - 测试在后端实现完成前应失败或无法编译，随后由三个实现共同满足。
 
 ### 任务 2：实现双树共享组件

@@ -64,22 +64,37 @@ struct State<B: Backend = PrefixBackend> {
 
 ### State 与 Command 边界
 
-State 接口只接收存储参数：
+State 对外接口只接收存储参数：
 
 ```text
-get(key, at_revision)
-range(key, range_end, at_revision, RangeOption)
+range(key, range_end, cur_revision, RangeOption { at_revision, ... })
 put(key, value, write_revision, PutOption)
 ```
+
+`get` 不属于 State 对外能力；空 `range_end` 表示单点读取。具体 Backend 可以保留私有 `get` 作为单点查询优化，但不能形成第二套公开读取语义。
 
 State、Backend、KeyIndex 和 revision-value store 均不得依赖 Command、proto、tonic 或具体 Raft 类型。未来 TxnCommand 在串行 apply 层转换为一次条件 `State::put`；RangeCommand 在 query 层转换为一次 `State::range`。
 
 ### Revision 与字节边界
 
-- multi-Raft revision 采用全局作用域；State 不负责 revision 分配或 FutureRev 校验；
-- `revision = 0` 只表示读取最新值，不作为版本写入；
+- multi-Raft revision 采用全局作用域；串行 apply 层负责分配全局唯一、单调推进的正 `write_revision`，State 和 Backend 将其视为调用前置条件，不负责跨 key 检测重复 revision；
+- `cur_revision` 是上层在开始读取时固定并委派给 State 的全局已应用 revision，State 和 Backend 不自行推导“当前 revision”；
+- `RangeOption.at_revision` 来自 `RangeCommand.revision`：`0` 表示读取 `cur_revision`，正数表示读取该历史快照；负数由请求转换或 State 边界拒绝，FutureRev 由掌握全局 revision watermark 的上层校验；
+- 一次 Range 涉及的所有资源分片必须共享同一个 `cur_revision`，不能在分片扫描期间重新读取 watermark；
 - TripleMapBackend 把正 i64 revision 编码成 8-byte 大端序，保持字典序与数值序一致；
 - 拥有型 key/value 使用 `Bytes`，只读借用使用 `&[u8]`；MVCC 接口不使用 `Vec<u8>` 或 `&Bytes`。
+
+三个候选后端检测重复 revision 的局部能力不同：EtcdBackend 的全局 revision-value store 能检测跨 key 重复，PrefixBackend 只能在单资源内检测，TripleMapBackend 只能在单 key 历史内检测。这些检查用于尽早暴露局部错误，不构成全局 revision 分配机制。
+
+### Kubernetes key 与资源拆分边界
+
+Kubernetes v1.35.5 的通用 registry 明确规定 `KeyRootFunc` 不带尾斜杠；进入 etcd3 存储时，`storage.PrepareKey` 会为 recursive LIST/WATCH 补上尾斜杠，单对象操作则使用带资源名和对象名的完整 key。因此本系统实际接收的存储 key 是完整对象 key，或以 `/` 结尾的资源/命名空间范围前缀；`/registry`、`/registryX` 不属于 Kubernetes 产生的存储 key。本轮保留只面向该已验证子集的 `split_key` 行为。
+
+- Kubernetes registry key 约束：<https://github.com/kubernetes/kubernetes/blob/v1.35.5/staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go#L121-L129>
+- recursive key 补尾斜杠：<https://github.com/kubernetes/kubernetes/blob/v1.35.5/staging/src/k8s.io/apiserver/pkg/storage/interfaces.go#L395-L422>
+- etcd3 最终 key 拼接：<https://github.com/kubernetes/kubernetes/blob/v1.35.5/staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go#L1110-L1119>
+
+`State::split_resource` 只接受 `split_key` 产生的非空 canonical 资源前缀，且必须以 `/` 结尾；State 在进入 Backend 前统一验证该前置条件。Backend 无需为 `/registry/pods`、空字节串等非规范迁移输入定义行为。
 
 ### 统一语义与验证
 

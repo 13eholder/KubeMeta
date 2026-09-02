@@ -1,183 +1,851 @@
-#![allow(dead_code)]
-#![allow(unused_variables)]
-
 use bytes::Bytes;
 
-use super::key_index::KeyIndex;
+use super::backend::{Backend, PrefixBackend, is_resource_prefix};
 
 /// K8S中的事务操作不会重叠,一次只修改一个Key,因此唯一对应一个Rev,不需要考虑(Main,Sub)布局,使用i64表示revision足够
 ///
 /// State是内存状态机,数据模型和etcd一致,对应etcd中的key_index和bbolt
 ///
 /// 不负责持久化和Revision分配,只维护Revision和Key两个维度的数据
+/// write_revision必须由串行apply层分配且在全局keyspace内唯一
 /// FutureRev由上层校验
-pub(crate) struct State {
-    key_index: KeyIndex,
-    /// 存储时省略Key
-    rev_value: imbl::OrdMap<i64, Value>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Value {
-    value: Option<Bytes>,
-    created_revision: i64,
-    mod_revision: i64,
-    version: i64,
-    // lease: i64,
-}
-
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PutOption {
-    /// revision == 0 表示创建
-    /// revision > 0 表示更新
-    pub(crate) with_revision: i64,
-    pub(crate) with_version: i64,
+pub(crate) struct State<B: Backend = PrefixBackend> {
+    backend: B,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutOption {
+    IfModRevision(i64),
+    IfVersion(i64),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RangeOption {
-    pub(crate) with_revision: i64,
-    pub(crate) with_limit: i64,
-    pub(crate) with_count_only: bool,
-    pub(crate) with_keys_only: bool,
+    pub(crate) at_revision: i64,
+    pub(crate) limit: i64,
+    pub(crate) count_only: bool,
+    pub(crate) keys_only: bool,
 }
 
-impl State {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyValue {
+    pub(crate) key: Bytes,
+    pub(crate) value: Bytes,
+    pub(crate) create_revision: i64,
+    pub(crate) mod_revision: i64,
+    pub(crate) version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PutResult {
+    Applied(Option<KeyValue>),
+    CompareFailed(Option<KeyValue>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RangeResult {
+    pub(crate) kvs: Vec<KeyValue>,
+    pub(crate) count: i64,
+    pub(crate) more: bool,
+}
+
+impl<B: Backend> State<B> {
     pub(crate) fn new() -> Self {
-        Self {
-            key_index: KeyIndex::new(),
-            rev_value: imbl::OrdMap::new(),
-        }
+        Self::default()
     }
 
     pub(crate) fn put(
         &mut self,
-        key: Vec<u8>,
+        key: Bytes,
         value: Option<Bytes>,
-        cur_rev: i64,
-        _opt: PutOption,
-    ) {
-        let (prefix, suffix) = split_key(&key);
-        let prefix = Bytes::copy_from_slice(prefix);
-        let suffix = Bytes::copy_from_slice(suffix);
-
+        write_revision: i64,
+        option: PutOption,
+    ) -> PutResult {
         // TODO(ZMY): 进行SetOption检查
-
-        if let Some((created_revision, mod_revision, version)) =
-            self.key_index.lookup(&prefix, &suffix)
-        {
-            // 追加Key的新版本
-            self.rev_value.insert(
-                cur_rev,
-                Value {
-                    value: value.clone(),
-                    created_revision,
-                    mod_revision: cur_rev,
-                    version: version + 1,
-                },
-            );
-        } else {
-            // 创建Key
-            self.rev_value.insert(
-                cur_rev,
-                Value {
-                    value: value.clone(),
-                    created_revision: cur_rev,
-                    mod_revision: cur_rev,
-                    version: 1,
-                },
-            );
-        }
-
-        // 区分写入和删除
-        if let Some(value) = value {
-            self.key_index.put(prefix, suffix, cur_rev);
-        } else {
-            self.key_index.tombstone(prefix, suffix, cur_rev);
-        }
+        self.backend.put(key, value, write_revision, option)
     }
 
-    pub(crate) fn get(&self, key: Vec<u8>, rev: i64) -> Option<Value> {
-        unimplemented!()
+    pub(crate) fn range(
+        &self,
+        key: &[u8],
+        range_end: &[u8],
+        cur_revision: i64,
+        option: RangeOption,
+    ) -> RangeResult {
+        assert!(cur_revision >= 0, "current revision must not be negative");
+        assert!(
+            option.at_revision >= 0,
+            "read revision must not be negative"
+        );
+        self.backend.range(key, range_end, cur_revision, option)
     }
 
-    pub(crate) fn range(&self, key: Vec<u8>, _opt: RangeOption) -> Vec<Value> {
-        unimplemented!()
+    /// prefix必须是split_key产生的非空资源前缀,并以'/'结尾
+    pub(crate) fn split_resource(&mut self, prefix: &[u8]) -> Option<Self> {
+        assert!(
+            is_resource_prefix(prefix),
+            "resource prefix must be canonical"
+        );
+        self.backend
+            .split_resource(prefix)
+            .map(|backend| Self { backend })
     }
-}
-
-fn split_key(key: &Vec<u8>) -> (&[u8], &[u8]) {
-    // 通用前缀  /registry/resource/namespace/name
-    // CRD前缀  /registry/group/resource/namespace/name; group必须包含'.',例如 apiservice.k8s.io
-    //       s0  s1       s2         s3       s4
-    // 无前缀特殊key compact_rev_key
-    // 特殊Key /registry/health 从不写入,只读用于验证集群状态
-    // 前缀取到资源类型
-
-    if !key.starts_with(b"/registry") {
-        return (&[], key);
-    }
-    let segments = key.splitn(5, |k| *k == b'/').collect::<Vec<_>>();
-    let split_offset: usize = std::cmp::min(
-        segments.len() - 1,
-        if segments[2].contains(&b'.') { 4 } else { 3 },
-    );
-    let prefix_end = segments[split_offset].as_ptr() as usize - key.as_ptr() as usize;
-    (&key[..prefix_end], &key[prefix_end..])
 }
 
 #[cfg(test)]
 mod tests {
     mod mvcc {
         mod state {
+            use bytes::Bytes;
+
             use super::super::super::*;
+            use crate::mvcc::backend::{EtcdBackend, PrefixBackend, TripleMapBackend};
 
-            #[test]
-            fn test_index_lifecycle() {
-                let mut key_index = KeyIndex::new();
-                let key = b"/registry/pods/default".to_vec();
-                let (prefix, suffix) = split_key(&key);
-                let prefix = Bytes::copy_from_slice(prefix);
-                let suffix = Bytes::copy_from_slice(suffix);
+            fn put<B: Backend>(
+                state: &mut State<B>,
+                key: &[u8],
+                value: &[u8],
+                revision: i64,
+                option: PutOption,
+            ) -> PutResult {
+                state.put(
+                    Bytes::copy_from_slice(key),
+                    Some(Bytes::copy_from_slice(value)),
+                    revision,
+                    option,
+                )
+            }
 
-                // 空KeyIndex查询返回None
-                assert_eq!(key_index.lookup(&prefix, &suffix), None);
+            fn delete<B: Backend>(
+                state: &mut State<B>,
+                key: &[u8],
+                revision: i64,
+                option: PutOption,
+            ) -> PutResult {
+                state.put(Bytes::copy_from_slice(key), None, revision, option)
+            }
 
-                // 同一代写入多个值,查询返回最新值: (created=1, mod_revision=3, version=3)
-                key_index.put(prefix.clone(), suffix.clone(), 1);
-                key_index.put(prefix.clone(), suffix.clone(), 2);
-                key_index.put(prefix.clone(), suffix.clone(), 3);
-                assert_eq!(key_index.lookup(&prefix, &suffix), Some((1, 3, 3)));
+            fn range_one<B: Backend>(
+                state: &State<B>,
+                key: &[u8],
+                cur_revision: i64,
+                option: RangeOption,
+            ) -> Option<KeyValue> {
+                state
+                    .range(key, b"", cur_revision, option)
+                    .kvs
+                    .into_iter()
+                    .next()
+            }
 
-                // 写入tombstone后查询返回None
-                key_index.tombstone(prefix.clone(), suffix.clone(), 4);
-                assert_eq!(key_index.lookup(&prefix, &suffix), None);
+            fn assert_kv(
+                value: Option<KeyValue>,
+                key: &[u8],
+                expected_value: &[u8],
+                create_revision: i64,
+                mod_revision: i64,
+                version: i64,
+            ) {
+                assert_eq!(
+                    value,
+                    Some(KeyValue {
+                        key: Bytes::copy_from_slice(key),
+                        value: Bytes::copy_from_slice(expected_value),
+                        create_revision,
+                        mod_revision,
+                        version,
+                    })
+                );
+            }
 
-                // 再写入获得最新代: (created=5, mod_revision=5, version=1)
-                key_index.put(prefix.clone(), suffix.clone(), 5);
-                assert_eq!(key_index.lookup(&prefix, &suffix), Some((5, 5, 1)));
+            pub(crate) fn assert_state_contract<B: Backend>() {
+                let mut state = State::<B>::new();
+                let key = b"/registry/pods/default/pod-a";
+
+                assert_eq!(range_one(&state, key, 0, RangeOption::default()), None);
+                assert!(matches!(
+                    put(&mut state, key, b"v1", 1, PutOption::IfModRevision(0)),
+                    PutResult::Applied(Some(_))
+                ));
+                assert_kv(
+                    range_one(&state, key, 1, RangeOption::default()),
+                    key,
+                    b"v1",
+                    1,
+                    1,
+                    1,
+                );
+
+                assert!(matches!(
+                    put(&mut state, key, b"rejected", 2, PutOption::IfModRevision(9)),
+                    PutResult::CompareFailed(Some(_))
+                ));
+                assert_kv(
+                    range_one(&state, key, 2, RangeOption::default()),
+                    key,
+                    b"v1",
+                    1,
+                    1,
+                    1,
+                );
+
+                assert!(matches!(
+                    put(&mut state, key, b"v2", 3, PutOption::IfVersion(1)),
+                    PutResult::Applied(Some(_))
+                ));
+                assert_kv(
+                    range_one(&state, key, 3, RangeOption::default()),
+                    key,
+                    b"v2",
+                    1,
+                    3,
+                    2,
+                );
+                assert_kv(
+                    range_one(
+                        &state,
+                        key,
+                        3,
+                        RangeOption {
+                            at_revision: 2,
+                            ..RangeOption::default()
+                        },
+                    ),
+                    key,
+                    b"v1",
+                    1,
+                    1,
+                    1,
+                );
+
+                assert_eq!(
+                    delete(&mut state, key, 4, PutOption::IfModRevision(3)),
+                    PutResult::Applied(None)
+                );
+                assert_eq!(range_one(&state, key, 4, RangeOption::default()), None);
+                assert_eq!(range_one(&state, key, 7, RangeOption::default()), None);
+                assert_kv(
+                    range_one(
+                        &state,
+                        key,
+                        4,
+                        RangeOption {
+                            at_revision: 3,
+                            ..RangeOption::default()
+                        },
+                    ),
+                    key,
+                    b"v2",
+                    1,
+                    3,
+                    2,
+                );
+
+                assert!(matches!(
+                    put(&mut state, key, b"rebuilt", 8, PutOption::IfVersion(0)),
+                    PutResult::Applied(Some(_))
+                ));
+                assert_kv(
+                    range_one(&state, key, 8, RangeOption::default()),
+                    key,
+                    b"rebuilt",
+                    8,
+                    8,
+                    1,
+                );
+            }
+
+            fn populated_state<B: Backend>() -> State<B> {
+                let mut state = State::<B>::new();
+                for (revision, key, value) in [
+                    (1, b"/registry/pods/default/a".as_slice(), b"a".as_slice()),
+                    (2, b"/registry/pods/default/b".as_slice(), b"b".as_slice()),
+                    (3, b"/registry/pods/default/c".as_slice(), b"c".as_slice()),
+                    (
+                        4,
+                        b"/registry/secrets/default/s".as_slice(),
+                        b"s".as_slice(),
+                    ),
+                ] {
+                    assert!(matches!(
+                        put(
+                            &mut state,
+                            key,
+                            value,
+                            revision,
+                            PutOption::IfModRevision(0)
+                        ),
+                        PutResult::Applied(Some(_))
+                    ));
+                }
+                state
+            }
+
+            pub(crate) fn assert_range_contract<B: Backend>() {
+                let state = populated_state::<B>();
+                let start = b"/registry/pods/";
+                let end = b"/registry/pods0";
+                let current = 4;
+
+                let all = state.range(start, end, current, RangeOption::default());
+                assert_eq!(all.count, 3);
+                assert_eq!(all.kvs.len(), 3);
+                assert!(!all.more);
+                assert_eq!(all.kvs[0].key.as_ref(), b"/registry/pods/default/a");
+                assert_eq!(all.kvs[2].key.as_ref(), b"/registry/pods/default/c");
+
+                let limited = state.range(
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        limit: 2,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(limited.count, 3);
+                assert_eq!(limited.kvs.len(), 2);
+                assert!(limited.more);
+
+                let continued = state.range(
+                    b"/registry/pods/default/b\0",
+                    end,
+                    current,
+                    RangeOption::default(),
+                );
+                assert_eq!(continued.count, 1);
+                assert_eq!(continued.kvs[0].key.as_ref(), b"/registry/pods/default/c");
+
+                let historical = state.range(
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        at_revision: 2,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(historical.count, 2);
+                assert_eq!(historical.kvs.len(), 2);
+
+                let namespace = state.range(
+                    b"/registry/pods/default/",
+                    b"/registry/pods/default0",
+                    current,
+                    RangeOption::default(),
+                );
+                assert_eq!(namespace.count, 3);
+                let namespace_count = state.range(
+                    b"/registry/pods/default/",
+                    b"/registry/pods/default0",
+                    current,
+                    RangeOption {
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(namespace_count.count, 3);
+
+                let count_only = state.range(
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        count_only: true,
+                        keys_only: true,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(count_only.count, 3);
+                assert!(count_only.kvs.is_empty());
+                assert!(!count_only.more);
+
+                let limited_count = state.range(
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        limit: 2,
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(limited_count.count, 3);
+                assert!(limited_count.kvs.is_empty());
+                assert!(!limited_count.more);
+
+                let keys_only = state.range(
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        keys_only: true,
+                        ..RangeOption::default()
+                    },
+                );
+                assert!(keys_only.kvs.iter().all(|kv| kv.value.is_empty()));
+
+                let cross_resource = state.range(
+                    b"/registry/pods/",
+                    b"/registry/secrets0",
+                    current,
+                    RangeOption::default(),
+                );
+                assert_eq!(cross_resource.count, 4);
+                assert_eq!(
+                    cross_resource.kvs[3].key.as_ref(),
+                    b"/registry/secrets/default/s"
+                );
+            }
+
+            pub(crate) fn assert_split_contract<B: Backend>() {
+                let mut source = populated_state::<B>();
+                let split = source
+                    .split_resource(b"/registry/pods/")
+                    .expect("pods resource must exist");
+                let current = 4;
+
+                assert_eq!(
+                    source
+                        .range(
+                            b"/registry/pods/",
+                            b"/registry/pods0",
+                            current,
+                            RangeOption::default()
+                        )
+                        .count,
+                    0
+                );
+                assert_eq!(
+                    source
+                        .range(
+                            b"/registry/secrets/",
+                            b"/registry/secrets0",
+                            current,
+                            RangeOption::default()
+                        )
+                        .count,
+                    1
+                );
+                assert_eq!(
+                    split
+                        .range(
+                            b"/registry/pods/",
+                            b"/registry/pods0",
+                            current,
+                            RangeOption::default()
+                        )
+                        .count,
+                    3
+                );
+                assert_eq!(
+                    split
+                        .range(
+                            b"/registry/pods/",
+                            b"/registry/pods0",
+                            current,
+                            RangeOption {
+                                at_revision: 2,
+                                ..RangeOption::default()
+                            }
+                        )
+                        .count,
+                    2
+                );
+                assert_eq!(
+                    range_one(
+                        &source,
+                        b"/registry/pods/default/a",
+                        current,
+                        RangeOption::default()
+                    ),
+                    None
+                );
+                assert_eq!(
+                    split
+                        .range(
+                            b"/registry/secrets/",
+                            b"/registry/secrets0",
+                            current,
+                            RangeOption::default()
+                        )
+                        .count,
+                    0
+                );
             }
 
             #[test]
-            fn test_key_split() {
-                let key1 = b"/registry/health".to_vec();
-                let (prefix1, suffix1) = split_key(&key1);
-                assert_eq!(prefix1, b"/registry/");
-                assert_eq!(suffix1, b"health");
+            fn test_resource_split_rejected() {
+                for prefix in [
+                    b"".as_slice(),
+                    b"/registry/".as_slice(),
+                    b"/registry/pods".as_slice(),
+                    b"/registry/pods/default/".as_slice(),
+                    b"/registry/example.com/".as_slice(),
+                    b"/registryX/".as_slice(),
+                ] {
+                    let result = std::panic::catch_unwind(|| {
+                        let mut state = populated_state::<PrefixBackend>();
+                        let _ = state.split_resource(prefix);
+                    });
+                    assert!(result.is_err(), "invalid resource prefix must be rejected");
+                }
+            }
 
-                let key2 = b"/registry/apiservice.k8s.io/v1/namespaces/default/myservice".to_vec();
-                let (prefix2, suffix2) = split_key(&key2);
-                assert_eq!(prefix2, b"/registry/apiservice.k8s.io/v1/");
-                assert_eq!(suffix2, b"namespaces/default/myservice");
+            #[test]
+            fn test_resource_split_supported() {
+                for prefix in [
+                    b"/registry/pods/".as_slice(),
+                    b"/registry/example.com/widgets/".as_slice(),
+                ] {
+                    let mut state = State::<PrefixBackend>::new();
+                    assert!(state.split_resource(prefix).is_none());
+                }
+            }
 
-                let key3 = b"/registry/pods/default/mypod".to_vec();
-                let (prefix3, suffix3) = split_key(&key3);
-                assert_eq!(prefix3, b"/registry/pods/");
-                assert_eq!(suffix3, b"default/mypod");
+            #[test]
+            fn test_revision_negative_rejected() {
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        populated_state::<PrefixBackend>().range(
+                            b"/registry/pods/",
+                            b"/registry/pods0",
+                            -1,
+                            RangeOption::default(),
+                        )
+                    })
+                    .is_err()
+                );
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        populated_state::<PrefixBackend>().range(
+                            b"/registry/pods/",
+                            b"/registry/pods0",
+                            4,
+                            RangeOption {
+                                at_revision: -1,
+                                ..RangeOption::default()
+                            },
+                        )
+                    })
+                    .is_err()
+                );
+            }
 
-                let key4 = b"compact_rev_key".to_vec();
-                let (prefix4, suffix4) = split_key(&key4);
-                assert_eq!(prefix4, b"");
-                assert_eq!(suffix4, b"compact_rev_key");
+            #[test]
+            fn test_etcd_backend_contract() {
+                assert_state_contract::<EtcdBackend>();
+                assert_range_contract::<EtcdBackend>();
+                assert_split_contract::<EtcdBackend>();
+            }
+
+            #[test]
+            fn test_prefix_backend_contract() {
+                assert_state_contract::<PrefixBackend>();
+                assert_range_contract::<PrefixBackend>();
+                assert_split_contract::<PrefixBackend>();
+            }
+
+            #[test]
+            fn test_triple_map_backend_contract() {
+                assert_state_contract::<TripleMapBackend>();
+                assert_range_contract::<TripleMapBackend>();
+                assert_split_contract::<TripleMapBackend>();
+            }
+
+            #[test]
+            fn test_backends_range_equivalence() {
+                let etcd = populated_state::<EtcdBackend>();
+                let prefix = populated_state::<PrefixBackend>();
+                let triple = populated_state::<TripleMapBackend>();
+                let queries = [
+                    (
+                        b"/registry/pods/".as_slice(),
+                        b"/registry/pods0".as_slice(),
+                        4,
+                        RangeOption::default(),
+                    ),
+                    (
+                        b"/registry/pods/".as_slice(),
+                        b"/registry/pods0".as_slice(),
+                        4,
+                        RangeOption {
+                            at_revision: 2,
+                            ..RangeOption::default()
+                        },
+                    ),
+                    (
+                        b"/registry/pods/default/b\0".as_slice(),
+                        b"/registry/pods0".as_slice(),
+                        4,
+                        RangeOption::default(),
+                    ),
+                    (
+                        b"/registry/secrets/default/s".as_slice(),
+                        b"".as_slice(),
+                        4,
+                        RangeOption::default(),
+                    ),
+                    (
+                        b"/registry/pods/".as_slice(),
+                        b"/registry/pods0".as_slice(),
+                        4,
+                        RangeOption {
+                            limit: 2,
+                            ..RangeOption::default()
+                        },
+                    ),
+                    (
+                        b"/registry/pods/".as_slice(),
+                        b"/registry/pods0".as_slice(),
+                        4,
+                        RangeOption {
+                            limit: 2,
+                            count_only: true,
+                            ..RangeOption::default()
+                        },
+                    ),
+                    (
+                        b"/registry/pods/".as_slice(),
+                        b"/registry/pods0".as_slice(),
+                        4,
+                        RangeOption {
+                            keys_only: true,
+                            ..RangeOption::default()
+                        },
+                    ),
+                ];
+
+                for (key, range_end, cur_revision, option) in queries {
+                    let expected = etcd.range(key, range_end, cur_revision, option);
+                    assert_eq!(prefix.range(key, range_end, cur_revision, option), expected);
+                    assert_eq!(triple.range(key, range_end, cur_revision, option), expected);
+                }
+            }
+
+            fn split_trace<B: Backend>() -> (RangeResult, RangeResult, RangeResult) {
+                let mut source = populated_state::<B>();
+                let split = source
+                    .split_resource(b"/registry/pods/")
+                    .expect("pods resource must exist");
+                (
+                    source.range(
+                        b"/registry/pods/",
+                        b"/registry/pods0",
+                        4,
+                        RangeOption::default(),
+                    ),
+                    source.range(
+                        b"/registry/secrets/",
+                        b"/registry/secrets0",
+                        4,
+                        RangeOption::default(),
+                    ),
+                    split.range(
+                        b"/registry/pods/",
+                        b"/registry/pods0",
+                        4,
+                        RangeOption {
+                            at_revision: 2,
+                            ..RangeOption::default()
+                        },
+                    ),
+                )
+            }
+
+            #[test]
+            fn test_backends_split_equivalence() {
+                let expected = split_trace::<EtcdBackend>();
+                assert_eq!(split_trace::<PrefixBackend>(), expected);
+                assert_eq!(split_trace::<TripleMapBackend>(), expected);
+            }
+
+            fn noop_trace<B: Backend>() -> (PutResult, bool, PutResult, bool) {
+                let mut state = State::<B>::new();
+                let key = b"/registry/example.com/widgets/default/missing";
+                let prefix = b"/registry/example.com/widgets/";
+
+                let compare_failed = put(&mut state, key, b"value", 1, PutOption::IfVersion(1));
+                let split_after_compare = state.split_resource(prefix).is_some();
+                let empty_delete = delete(&mut state, key, 2, PutOption::IfModRevision(0));
+                let split_after_delete = state.split_resource(prefix).is_some();
+
+                (
+                    compare_failed,
+                    split_after_compare,
+                    empty_delete,
+                    split_after_delete,
+                )
+            }
+
+            #[test]
+            fn test_backends_noop_equivalence() {
+                let expected = noop_trace::<EtcdBackend>();
+                assert_eq!(noop_trace::<PrefixBackend>(), expected);
+                assert_eq!(noop_trace::<TripleMapBackend>(), expected);
+            }
+
+            fn mutation_trace<B: Backend>() -> (
+                Vec<PutResult>,
+                Vec<Option<KeyValue>>,
+                RangeResult,
+                RangeResult,
+            ) {
+                let mut state = State::<B>::new();
+                let key = b"/registry/pods/default/traced";
+                let results = vec![
+                    put(&mut state, key, b"v1", 10, PutOption::IfModRevision(0)),
+                    put(&mut state, key, b"rejected", 11, PutOption::IfVersion(9)),
+                    put(&mut state, key, b"v2", 12, PutOption::IfVersion(1)),
+                    delete(&mut state, key, 13, PutOption::IfModRevision(12)),
+                    put(&mut state, key, b"rebuilt", 14, PutOption::IfModRevision(0)),
+                ];
+                let reads = (9..=14)
+                    .map(|revision| {
+                        range_one(
+                            &state,
+                            key,
+                            14,
+                            RangeOption {
+                                at_revision: revision,
+                                ..RangeOption::default()
+                            },
+                        )
+                    })
+                    .collect();
+                let latest = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    14,
+                    RangeOption::default(),
+                );
+                let tombstone = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    14,
+                    RangeOption {
+                        at_revision: 13,
+                        ..RangeOption::default()
+                    },
+                );
+                (results, reads, latest, tombstone)
+            }
+
+            #[test]
+            fn test_backends_mutation_equivalence() {
+                let expected = mutation_trace::<EtcdBackend>();
+                assert_eq!(mutation_trace::<PrefixBackend>(), expected);
+                assert_eq!(mutation_trace::<TripleMapBackend>(), expected);
+            }
+
+            fn assert_range_revision_delegated<B: Backend>() {
+                let mut state = State::<B>::new();
+                let key = b"/registry/pods/default/revisioned";
+                let sibling = b"/registry/pods/default/sibling";
+                let future = b"/registry/pods/default/future";
+                assert!(matches!(
+                    put(&mut state, key, b"v1", 1, PutOption::IfModRevision(0)),
+                    PutResult::Applied(Some(_))
+                ));
+                assert!(matches!(
+                    put(
+                        &mut state,
+                        sibling,
+                        b"sibling",
+                        2,
+                        PutOption::IfModRevision(0)
+                    ),
+                    PutResult::Applied(Some(_))
+                ));
+                assert!(matches!(
+                    put(
+                        &mut state,
+                        future,
+                        b"future",
+                        3,
+                        PutOption::IfModRevision(0)
+                    ),
+                    PutResult::Applied(Some(_))
+                ));
+                assert!(matches!(
+                    put(&mut state, key, b"v2", 4, PutOption::IfModRevision(1)),
+                    PutResult::Applied(Some(_))
+                ));
+
+                let historical = range_one(
+                    &state,
+                    key,
+                    4,
+                    RangeOption {
+                        at_revision: 1,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_kv(historical, key, b"v1", 1, 1, 1);
+
+                let delegated = range_one(&state, key, 2, RangeOption::default());
+                assert_kv(delegated, key, b"v1", 1, 1, 1);
+
+                let delegated_range = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    2,
+                    RangeOption::default(),
+                );
+                assert_eq!(delegated_range.count, 2);
+                assert_eq!(delegated_range.kvs[0].value.as_ref(), b"v1");
+
+                let delegated_count = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    2,
+                    RangeOption {
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(delegated_count.count, 2);
+
+                let latest_count = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    4,
+                    RangeOption {
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(latest_count.count, 3);
+
+                assert_eq!(range_one(&state, key, 0, RangeOption::default()), None);
+                let initial = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    0,
+                    RangeOption::default(),
+                );
+                assert_eq!(initial, RangeResult::default());
+                let initial_count = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    0,
+                    RangeOption {
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(initial_count, RangeResult::default());
+
+                let current = range_one(&state, key, 4, RangeOption::default());
+                assert_kv(current, key, b"v2", 1, 4, 2);
+            }
+
+            #[test]
+            fn test_range_revision_delegated() {
+                assert_range_revision_delegated::<EtcdBackend>();
+                assert_range_revision_delegated::<PrefixBackend>();
+                assert_range_revision_delegated::<TripleMapBackend>();
             }
         }
     }

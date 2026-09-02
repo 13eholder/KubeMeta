@@ -42,14 +42,15 @@
 - `KvCommand` 已统一包含 `RangeCommand`、`TxnCommand`、`CompactCommand`；Delete 使用携带 key 的 `DeleteCommand` 并在转换边界拒绝其他参数
 - 已接受 [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md)：Maintenance Status 改用 `From`，proto 校验错误直接留在 gRPC 适配层，Watch 负 start revision 约束附上游依据
 - `convert_failure` 保留原始 `Vec<RequestOp>` 输入并直接校验 failure `RangeRequest`，不再构造仅用于校验的 `RangeCommand`
-- Rust 单元测试已统一为 `test_<场景>_<行为>`，Command 与 MVCC 测试分别迁入 `tests::command::<service>` 和 `tests::mvcc::<module>`
+- Rust 单元测试已统一为 `test_<场景>_<行为>`；每个源文件的测试按领域位于 `tests::command::<service>` 或 `tests::mvcc::<module>`
 - 已接受 [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md)：使用泛型静态分发维护 Etcd、Prefix、TripleMap 三种候选后端，State 不直接接收 Command
+- 已按 `backend.rs + backend/` 布局实现 `EtcdBackend`、`PrefixBackend`、`TripleMapBackend`，由泛型 `State<B>` 静态分发
+- 已实现条件 Put/Delete、latest/historical Get、半开区间 Range、limit/count/more、count-only、keys-only 与资源拆分
+- 已迁移并保留 `test_index_lifecycle`、`test_key_split`、原有说明注释和 TODO；新增三后端统一契约及差分测试
 
 **未完成：**
 - `MvccStateMachine`、`MvccReader`、`MvccSnapshot` 与 ArcSwap 发布边界尚未落地
 - 当前 Service 仅有 trait 骨架和协议转换，不属于本 Stage 的完整业务验收范围
-- `Generation` 默认空代与 tombstone 的重复删除语义仍待后续数据模型实现确认
-- 三种 MVCC Backend、统一行为契约、差分测试与 Get/Range 实现尚未落地
 
 ---
 
@@ -80,12 +81,13 @@
 
 ## 实然文档（我们实际做成了什么样）
 
-> 实现完成后填充本节。
+> 已实现 ADR-002 定义的三种候选后端和统一行为契约；当前实现保持未提交，等待用户审批。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
 | [ADR-001：Command 转换与 gRPC 错误边界](./docs/adr/ADR-001-command-conversion-boundary.md) | documentation-and-adrs | Maintenance 的不可失败转换、Watch revision 语义和 gRPC 错误归属 |
 | [ADR-002：以静态分发维护三种 MVCC State 候选后端](./docs/adr/ADR-002-mvcc-state-backend-candidates.md) | documentation-and-adrs | 三种内部数据布局、泛型 State 边界、全局 revision 与后续数据驱动选型 |
+| [实现评审报告](./docs/review/2026-09-01-implementation-review.md) | code-review-and-quality | Kubernetes key 模式、State 输入契约、三后端差分验证与最终裁决 |
 
 ### ADR（必填）
 
@@ -117,13 +119,13 @@
 
 | 检查项 | 状态 | 证据 |
 |--------|------|------|
-| KeyIndex 数据模型测试 | ✅ | `test_key_index` 历史验证通过（2026-08-30） |
-| split_key 数据模型测试 | ✅ | `test_split_key` 历史验证通过（2026-08-30） |
+| KeyIndex 数据模型测试 | ✅ | 保留 `test_index_lifecycle`，新增 latest/historical/tombstone gap/recreate 验证（2026-09-01） |
+| split_key 数据模型测试 | ✅ | 保留原算法、说明注释、`test_key_split` 名称与原有断言（2026-09-01） |
 | Command、Service、MVCC 项目骨架 | ✅ | 已完成模块拆分；`cargo test -p server` 通过（2026-08-31） |
 | API 子集 Command 与 proto 转换 | ✅ | `cargo test -p server`：25 passed；`cargo test -p server -- --list`：25 个测试均符合命名和领域子模块规范；LSP 对 `server/src/**/*.rs` 无诊断；Command 无 proto/tonic/`CommandError`；`convert_failure` 直接校验原始请求；用户最终审查通过（2026-08-31） |
 | MVCC 能力式接口与 ArcSwap 快照边界 | ⏳ | 待实现 `MvccStateMachine`、`MvccReader`、`MvccSnapshot` |
-| MVCC 三候选后端与 Get/Range | ⏳ | ADR-002 与实现计划已批准，等待实现、差分验证和用户审查 |
-| 无回归 | ⏳ | 封版时运行 server crate 测试与静态检查 |
+| MVCC 三候选后端与 Range（含单点读取） | ✅ | `cargo test -p server mvcc::`：15 passed；上层委派 `cur_revision`，请求历史点进入 `RangeOption.at_revision`；三后端统一覆盖条件写、no-op 状态不变、历史读、Range 选项、tombstone 空档、跨资源范围、续页和 split |
+| 无回归 | ✅ | `cargo test -p server`：38 passed；`cargo test -p server -- --list`：38 tests；`cargo fmt --all -- --check` 通过；`cargo clippy -p server -- -D warnings` 通过；`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断（2026-09-01） |
 
 ---
 

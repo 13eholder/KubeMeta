@@ -1,6 +1,3 @@
-#![allow(dead_code)]
-#![allow(unused_variables)]
-
 use std::pin::Pin;
 
 use bytes::Bytes;
