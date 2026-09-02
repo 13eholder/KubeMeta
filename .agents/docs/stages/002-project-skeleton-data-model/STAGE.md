@@ -44,13 +44,16 @@
 - `convert_failure` 保留原始 `Vec<RequestOp>` 输入并直接校验 failure `RangeRequest`，不再构造仅用于校验的 `RangeCommand`
 - Rust 单元测试已统一为 `test_<场景>_<行为>`；每个源文件的测试按领域位于 `tests::command::<service>` 或 `tests::mvcc::<module>`
 - 已接受 [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md)：使用泛型静态分发维护 Etcd、Prefix、TripleMap 三种候选后端，State 不直接接收 Command；三个后端的 revision 历史统一直接保存完整 `KeyValue`。
+- 已接受 [ADR-003](./docs/adr/ADR-003-backend-range-normalization.md)：保持 `State::range` 的原始借用参数接口，由 `Backend::range` 默认方法统一正规化 Kubernetes 单资源范围、解析 effective revision，再委派具体后端处理完整 key 或资源内 suffix 视图
 - 已按 `backend.rs + backend/` 布局实现 `EtcdBackend`、`PrefixBackend`、`TripleMapBackend`，由泛型 `State<B>` 静态分发
 - 已实现条件 Put/Delete、latest/historical Get、半开区间 Range、limit/count/more、count-only、keys-only 与资源拆分；三个后端的 revision 历史均保存完整 `KeyValue`，普通读取过滤墓碑
 - 已迁移并保留 `test_index_lifecycle`、`test_key_split`、原有说明注释和 TODO；新增三后端统一契约及差分测试
+- 已实现 ADR-003：Backend 默认入口统一正规化 Range 并选择 effective revision；Etcd 使用 full 视图，Prefix/TripleMap 只扫描单个 resource 的 local 视图；已删除跨资源扫描、二次过滤排序和 State revision 重复校验
 
 **未完成：**
 - `MvccStateMachine`、`MvccReader`、`MvccSnapshot` 与 ArcSwap 发布边界尚未落地
 - 当前 Service 仅有 trait 骨架和协议转换，不属于本 Stage 的完整业务验收范围
+
 ---
 
 ## 应然文档（我们计划怎么做）
@@ -80,12 +83,15 @@
 
 ## 实然文档（我们实际做成了什么样）
 
-> 已实现 ADR-002 定义的三种候选后端和统一行为契约；当前实现保持未提交，等待用户审批。
+> 已实现 ADR-002 定义的三种候选后端和统一行为契约；ADR-003 的 Range 正规化与单资源扫描已完成验证和独立审查。ADR-004 已接受索引阶段精确计数、限量物化和墓碑过滤设计，代码实现待本轮后续完成。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
 | [ADR-001：Command 转换与 gRPC 错误边界](./docs/adr/ADR-001-command-conversion-boundary.md) | documentation-and-adrs | Maintenance 的不可失败转换、Watch revision 语义和 gRPC 错误归属 |
 | [ADR-002：以静态分发维护三种 MVCC State 候选后端](./docs/adr/ADR-002-mvcc-state-backend-candidates.md) | documentation-and-adrs | 三种内部数据布局、泛型 State 边界、全局 revision 与后续数据驱动选型 |
+| [ADR-003：在 Backend 默认 Range 入口统一正规化单资源范围](./docs/adr/ADR-003-backend-range-normalization.md) | documentation-and-adrs | 保持 State 调用接口简单，由 Backend 默认入口统一收敛 Kubernetes 单资源 Range 语义 |
+| [ADR-004：在索引阶段限量物化 Range 结果并过滤墓碑](./docs/adr/ADR-004-index-limited-range-materialization.md) | documentation-and-adrs | 保留精确 count，将 limit 下推到索引收集，并由索引或历史选择阶段统一过滤墓碑 |
+| [Range 读取 End Key 情况讨论](./docs/range-end-key-cases.md) | documentation-and-adrs | ADR-003 落地后的 full/resource/local 正规化模型、支持范围与拒绝边界 |
 | [实现评审报告](./docs/review/2026-09-01-implementation-review.md) | code-review-and-quality | Kubernetes key 模式、State 输入契约、三后端差分验证与最终裁决 |
 
 ### ADR（必填）
@@ -94,23 +100,29 @@
 |-----|---------|---------|
 | [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md) | proto 输入校验错误留在 gRPC 适配层；Maintenance 使用 `From`；负 watch revision 继续拒绝 | 保留 `CommandError`、统一使用 `TryFrom`、将负 revision 解释为最新 |
 | [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md) | 以 `backend.rs + backend/` 布局和泛型静态分发实现 Etcd、Prefix、TripleMap 三种候选后端；revision 历史统一直接保存完整 `KeyValue`，State 接收存储参数而非 Command | 立即选择任一布局、动态分发、只实现一个后续重写 |
+| [ADR-003](./docs/adr/ADR-003-backend-range-normalization.md) | `State::range` 保留原始借用参数；`Backend::range` 默认方法统一正规化单资源范围和 effective revision，具体后端只处理 full 或 resource-local 视图 | 在 Command/query 层显式构造范围、在 State 内正规化、各后端分别解析、保留跨资源扫描 |
+| [ADR-004](./docs/adr/ADR-004-index-limited-range-materialization.md) | Range 保留完整索引扫描以计算精确 count，只保存和物化前 limit 个可见 revision；墓碑在索引/历史选择阶段过滤，value 阶段只校验不变量 | 全量物化后裁剪、扫描 limit + 1 后停止、两次扫描、版本化聚合计数 |
 
 已决定的数据契约与后续选型议题：
 - Revision 使用 `i64`；当前支持的 Kubernetes MVCC 写事务最多产生一个 keyspace change，LeaseGrant 不修改 MVCC keyspace
 - revision 记录直接保存完整 `KeyValue`：完整 key、`Option<Bytes>` value、create/mod revision、version；`Bytes` clone 为共享底层字节的轻量句柄，以重复句柄空间换取读取时不重建 key
 - `value = None` 是可存储的 tombstone 和未来 Watch replay 事件载荷；普通 Get/Range 过滤墓碑，`keys_only` 使用 `Some(empty Bytes)`；删除 `PutResult` 继续为 `Applied(None)`
 - 三种候选后端的最终选型——待真实 Kubernetes 读写、clone、split、snapshot、compaction 与 Watch replay 数据
+- Range 对外保持 `State::range(key, range_end, cur_revision, option)`；Backend 默认入口在调用时使用借用型内部结构正规化，接受 Kubernetes 单资源语义子集并以断言拒绝跨资源、逆序、`[0]` 和非 registry 范围
+- 读取上层保证 `cur_revision > 0`，并拒绝负 revision 与 FutureRev；State、Backend 和 effective revision 选择逻辑不重复断言 revision 合法性
+- Range 的 limit 下推到索引或历史扫描：仍完整遍历以计算精确 count，但只保存和物化前 limit 个可见结果；墓碑在可见性判断阶段过滤，value 阶段不得静默过滤内部不一致
 
 ---
 
 ## 应然 vs 实然差异
 
-> 实现完成后填写。当前已记录一处过程性偏差：
+> 实现完成后填写。当前已记录以下过程性偏差：
 
 | 差异 | 应然（计划） | 实然（结果） | 原因 | 是否回溯更新应然文档 |
 |------|------------|------------|------|-------------------|
 | put 判空时机 | 对齐 etcd：先判空设 created，再变异 | 初版先变异后 `is_empty()`，created 恒为 0；评审发现后已由决策者修复 | 初版实现顺序笔误 | 是（以 etcd 源码为准修复） |
 | MVCC 数据布局 | 三个候选后端统一使用完整 `KeyValue` revision 记录：Etcd/Prefix 双树的 revision store 保存完整外部 key，TripleMap 每个历史版本保存完整 `KeyValue`；普通读取过滤墓碑，keys-only 使用 `Some(empty Bytes)` | 已按应然契约迁移三个后端；`Bytes` 句柄共享底层字节，读取路径不再重建 key；完整墓碑记录保留给后续 Watch replay | 先锁定完整记录、字节共享与墓碑可见性契约，再迁移三个后端，避免实现先于数据布局决策 | 是（ADR-002 与新计划已记录） |
+| Range 输入边界 | 初版按任意完整 key 半开区间实现，Prefix/TripleMap 对跨资源范围扫描多个资源并在收尾阶段重新过滤、排序 | 已按 ADR-003 收窄为 Kubernetes 单资源语义子集；Backend 默认 `range` 入口统一正规化并选择 effective revision，三个后端只处理 full 或 resource-local 视图；跨资源成功测试已改为拒绝测试 | 已验证的 Kubernetes v1.35.5 调用不需要跨资源或全 keyspace Range，保留通用能力只会增加分区后端复杂度和扫描成本 | 是（ADR-003、设计与实现计划均已更新） |
 
 ---
 
@@ -122,10 +134,13 @@
 | split_key 数据模型测试 | ✅ | 保留原算法、说明注释、`test_key_split` 名称与原有断言（2026-09-01） |
 | Command、Service、MVCC 项目骨架 | ✅ | 已完成模块拆分；`cargo test -p server` 通过（2026-08-31） |
 | API 子集 Command 与 proto 转换 | ✅ | `cargo test -p server`：25 passed；`cargo test -p server -- --list`：25 个测试均符合命名和领域子模块规范；LSP 对 `server/src/**/*.rs` 无诊断；Command 无 proto/tonic/`CommandError`；`convert_failure` 直接校验原始请求；用户最终审查通过（2026-08-31） |
-| MVCC 三候选后端与 Range（变更前实现） | ✅ | 变更前 `cargo test -p server mvcc::`：15 passed；上层委派 `cur_revision`，请求历史点进入 `RangeOption.at_revision`；三后端统一覆盖条件写、no-op 状态不变、历史读、Range 选项、tombstone 空档、跨资源范围、续页和 split |
+| MVCC 三候选后端与 Range（变更前实现） | ✅ | 变更前 `cargo test -p server mvcc::`：15 passed；上层委派 `cur_revision`，请求历史点进入 `RangeOption.at_revision`；三后端曾统一覆盖跨资源范围；该超范围成功语义已按 ADR-003 删除并改为拒绝测试 |
 | 无回归（变更前实现） | ✅ | 变更前 `cargo test -p server`：38 passed；`cargo test -p server -- --list`：38 tests；`cargo fmt --all -- --check` 通过；`cargo clippy -p server -- -D warnings` 通过；`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断（2026-09-01）|
 | MVCC 完整 `KeyValue` revision 迁移 | ✅ | `cargo test -p server mvcc::`：19 passed；覆盖双树真实删除墓碑、完整记录搬迁、删除后历史读取与重建，以及 TripleMap 真实删除墓碑 |
 | 无回归（完整 `KeyValue` 迁移） | ✅ | `cargo test -p server`：42 passed；`cargo test -p server -- --list`：42 tests，0 benchmarks；`cargo fmt --all -- --check` 通过；`cargo clippy -p server -- -D warnings` 通过；`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断（2026-09-01） |
+| Range 正规化实现 | ✅ | TDD 先确认跨资源拒绝测试在旧实现下失败；实现后 `cargo test -p server mvcc::`：21 passed，覆盖五种 Kubernetes 构造、built-in/CRD、特殊单点、无尾 `/` 资源 LIST、跨资源及其他非法范围拒绝 |
+| 无回归（ADR-003 Range 正规化） | ✅ | `cargo test -p server`：44 passed；`cargo test -p server -- --list`：44 tests，0 benchmarks；`cargo fmt --all -- --check`、`cargo clippy -p server -- -D warnings`、`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断 |
+| ADR-003 独立代码审查 | ✅ | code-reviewer 最终裁决 `APPROVE`，Critical、Required、Optional 均为空 |
 
 ---
 

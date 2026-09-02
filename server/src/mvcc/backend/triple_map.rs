@@ -1,8 +1,7 @@
 use bytes::Bytes;
 
 use super::{
-    Backend, ResourceRangeEnd, condition_matches, effective_revision, finish_range, key_in_range,
-    resource_range_end, revision_bytes, split_key,
+    Backend, KeyRange, NormalizedRange, condition_matches, finish_range, revision_bytes, split_key,
 };
 use crate::mvcc::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult};
 
@@ -70,51 +69,23 @@ impl TripleMapBackend {
 }
 
 impl Backend for TripleMapBackend {
-    fn range(
+    fn range_normalized(
         &self,
-        key: &[u8],
-        range_end: &[u8],
-        cur_revision: i64,
+        range: NormalizedRange<'_>,
+        at_revision: i64,
         option: RangeOption,
     ) -> RangeResult {
-        let Some(at_revision) = effective_revision(cur_revision, option) else {
-            return RangeResult::default();
-        };
-        let (prefix, suffix) = split_key(key);
-        let resource = self.resources.get(prefix);
-
+        let resource = self.resources.get(range.resource.as_ref());
         if option.count_only {
-            let count = if range_end.is_empty() {
-                resource
+            let count = match range.local {
+                KeyRange::Point(suffix) => resource
                     .and_then(|resource| resource.get(suffix))
                     .and_then(|history| Self::entry_at(history, at_revision))
-                    .is_some_and(|(_, value)| value.value.is_some()) as usize
-            } else {
-                match resource_range_end(prefix, range_end) {
-                    ResourceRangeEnd::Bounded(suffix_end) => resource.map_or(0, |resource| {
-                        Self::resource_count(resource, suffix, Some(suffix_end), at_revision)
-                    }),
-                    ResourceRangeEnd::Unbounded => resource.map_or(0, |resource| {
-                        Self::resource_count(resource, suffix, None, at_revision)
-                    }),
-                    ResourceRangeEnd::CrossResource => self
-                        .resources
-                        .iter()
-                        .map(|(_, resource)| {
-                            resource
-                                .iter()
-                                .filter(|(_, history)| {
-                                    Self::entry_at(history, at_revision).is_some_and(
-                                        |(_, value)| {
-                                            value.value.is_some()
-                                                && key_in_range(value.key.as_ref(), key, range_end)
-                                        },
-                                    )
-                                })
-                                .count()
-                        })
-                        .sum(),
-                }
+                    .is_some_and(|(_, value)| value.value.is_some())
+                    as usize,
+                KeyRange::Interval { start, end } => resource.map_or(0, |resource| {
+                    Self::resource_count(resource, start, end, at_revision)
+                }),
             };
             return RangeResult {
                 kvs: Vec::new(),
@@ -123,31 +94,17 @@ impl Backend for TripleMapBackend {
             };
         }
 
-        if range_end.is_empty() {
-            return finish_range(
-                self.get(key, at_revision).into_iter().collect(),
-                key,
-                range_end,
-                option,
-            );
-        }
-
-        let values = match resource_range_end(prefix, range_end) {
-            ResourceRangeEnd::Bounded(suffix_end) => resource.map_or_else(Vec::new, |resource| {
-                Self::resource_values(resource, suffix, Some(suffix_end), at_revision)
+        let values = match range.local {
+            KeyRange::Point(suffix) => resource
+                .and_then(|resource| resource.get(suffix))
+                .and_then(|history| Self::value_at(history, at_revision))
+                .into_iter()
+                .collect(),
+            KeyRange::Interval { start, end } => resource.map_or_else(Vec::new, |resource| {
+                Self::resource_values(resource, start, end, at_revision)
             }),
-            ResourceRangeEnd::Unbounded => resource.map_or_else(Vec::new, |resource| {
-                Self::resource_values(resource, suffix, None, at_revision)
-            }),
-            ResourceRangeEnd::CrossResource => {
-                let mut values = Vec::new();
-                for resource in self.resources.values() {
-                    values.extend(Self::resource_values(resource, b"", None, at_revision));
-                }
-                values
-            }
         };
-        finish_range(values, key, range_end, option)
+        finish_range(values, option)
     }
 
     fn put(

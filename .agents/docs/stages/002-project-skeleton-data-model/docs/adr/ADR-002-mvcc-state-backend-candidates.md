@@ -87,9 +87,9 @@ State、Backend、KeyIndex 和 revision store 均不得依赖 Command、proto、
 ### Revision 与字节边界
 
 - multi-Raft revision 采用全局作用域；串行 apply 层负责分配全局唯一、单调推进的正 `write_revision`，State 和 Backend 将其视为调用前置条件，不负责跨 key 检测重复 revision；
-- `cur_revision` 是上层在开始读取时固定并委派给 State 的全局已应用 revision，State 和 Backend 不自行推导“当前 revision”；
-- `RangeOption.at_revision` 来自 `RangeCommand.revision`：`0` 表示读取 `cur_revision`，正数表示读取该历史快照；负数由请求转换或 State 边界拒绝，FutureRev 由掌握全局 revision watermark 的上层校验；
-- 一次 Range 涉及的所有资源分片必须共享同一个 `cur_revision`，不能在分片扫描期间重新读取 watermark；
+- `cur_revision` 是上层在开始读取时固定并委派给 State 的正全局已应用 revision，State 和 Backend 不自行推导“当前 revision”；
+- `RangeOption.at_revision` 来自 `RangeCommand.revision`：`0` 表示读取 `cur_revision`，正数表示读取该历史快照；负数与 FutureRev 均由掌握全局 revision watermark 的读取上层拒绝，State 和 Backend 不重复校验；
+- Range 的具体输入范围、正规化位置和单资源约束由 [ADR-003](./ADR-003-backend-range-normalization.md) 补充并收窄；
 
 - TripleMapBackend 把正 i64 revision 编码成 8-byte 大端序，保持字典序与数值序一致；
 - 拥有型完整 key/value 与历史记录使用 `Bytes`，clone 只复制共享底层字节的轻量句柄；只读借用使用 `&[u8]`；MVCC 接口不使用 `Vec<u8>` 或 `&Bytes`。
@@ -115,11 +115,11 @@ Kubernetes v1.35.5 的通用 registry 明确规定 `KeyRootFunc` 不带尾斜杠
 - 条件创建、更新、删除和 compare 失败；
 - latest/historical Get；
 - tombstone 空档与重建 generation；
-- 完整 key 字节序的半开区间 Range；
+- 经 Backend 默认入口正规化的 Kubernetes 单资源完整 key 半开区间 Range；
 - 普通 Get/Range 过滤 `value = None` 的墓碑；
 - `keys_only` 对可见记录返回 `Some(Bytes::new())`，而非 `None`；
 - limit、count、more、count-only、keys-only；
-- 资源 prefix LIST、续页与资源拆分前后状态；
+- 资源 prefix LIST、namespace 范围、续页与资源拆分前后状态；
 - 删除返回 `Applied(None)`，同时保留完整墓碑 `KeyValue` 历史。
 
 既有 `test_index_lifecycle`、`test_key_split`、相关断言、注释和 TODO 只能随职责迁移，不能删除或由新测试替代。

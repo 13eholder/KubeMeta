@@ -5,6 +5,8 @@
 **评审基准**：[STAGE.md](../../STAGE.md)、[MODULE-LAYOUT-DESIGN.md](../../MODULE-LAYOUT-DESIGN.md)、[KV-STATE-MACHINE-DESIGN.md](../../KV-STATE-MACHINE-DESIGN.md)、[API-SUBSET.md](../../API-SUBSET.md)、[ADR-001](../adr/ADR-001-command-conversion-boundary.md)、[ADR-002](../adr/ADR-002-mvcc-state-backend-candidates.md)  
 **评审方式**：对照 Kubernetes v1.35.5 官方源码、Stage 设计与当前实现逐项复核，并独立运行聚焦测试、全量测试、格式检查、Clippy 和 LSP diagnostics。
 
+> 本报告记录 ADR-003 实施前的评审快照。其关于跨资源 Range、负 revision State 校验和 `cur_revision = 0` 空快照的描述已由 [ADR-003](../adr/ADR-003-backend-range-normalization.md) 取代；最终 Range 契约以 ADR-003 和 Stage 最新验证记录为准。
+
 ## 裁决
 
 **批准** —— 本轮发现的 MVCC 输入契约和差分测试问题已经处理；当前实现满足 Stage 002 已定义范围，没有阻塞提交的 Required 发现。

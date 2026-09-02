@@ -312,9 +312,21 @@ proto request
 → proto response（header revision 使用 cur_revision）
 ```
 
-`cur_revision` 是执行上下文，由上层委派并在一次 Range 内保持不变；`RangeOption.at_revision` 来自请求，`0` 表示读取 `cur_revision`，正数表示指定历史快照。State 和 Backend 不自行推导当前 revision。
+`cur_revision` 是执行上下文，由上层以正数委派并在一次 Range 内保持不变；`RangeOption.at_revision` 来自请求，`0` 表示读取 `cur_revision`，正数表示指定历史快照。负 revision 与 FutureRev 均由掌握全局 watermark 的读取上层拒绝，State 和 Backend 不重复断言 revision 合法性，也不自行推导当前 revision。
 
 State 不提供独立的公共 `get`。单点读取统一使用空 `range_end` 的 Range；Backend 可以保留私有 `get` 作为实现优化，但不得形成另一套读取契约。具体查询逻辑属于 `State` 或 query service，不应堆积在 tonic handler 中。
+
+### 9.1 Range 正规化边界
+
+`State::range(key, range_end, cur_revision, option)` 保持简单的原始借用参数接口。`Backend::range` 是 trait 默认方法，在每次调用开始时统一：
+
+1. 将原始 key 范围正规化为完整 key 视图、canonical resource 和资源内 suffix 视图；
+2. 当 `at_revision == 0` 时选择上层委派的 `cur_revision`，否则选择指定历史 revision；
+3. 调用具体后端的 `range_normalized`。
+
+正规化结果只在本次同步调用内存在，使用借用切片；仅 `[/registry/pods, /registry/podt)` 这类无尾 `/` 资源范围需要分配一次 `/registry/pods/` canonical prefix。EtcdBackend 读取完整 key 视图，PrefixBackend 和 TripleMapBackend 只定位一棵资源树并读取 suffix 视图。
+
+支持范围是 Kubernetes v1.35.5 已验证调用构成的单资源语义子集：单点、带或不带尾 `/` 的资源 LIST、资源内续页、namespace 范围以及其他同资源有界区间。跨资源、逆序、etcd `[0]` 全 keyspace 和非 registry 范围属于内部调用契约违例，以断言拒绝；不得返回空结果掩盖错误。详见 [ADR-003](./docs/adr/ADR-003-backend-range-normalization.md)。
 
 ## 10. 线性一致读
 

@@ -6,6 +6,8 @@ pub(crate) use etcd::EtcdBackend;
 pub(crate) use prefix::PrefixBackend;
 pub(crate) use triple_map::TripleMapBackend;
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 
 use super::key_index::KeyIndex;
@@ -29,6 +31,17 @@ pub(crate) trait Backend: Clone + Default {
         range_end: &[u8],
         cur_revision: i64,
         option: RangeOption,
+    ) -> RangeResult {
+        let range = NormalizedRange::new(key, range_end);
+        let at_revision = effective_revision(cur_revision, option);
+        self.range_normalized(range, at_revision, option)
+    }
+
+    fn range_normalized(
+        &self,
+        range: NormalizedRange<'_>,
+        at_revision: i64,
+        option: RangeOption,
     ) -> RangeResult;
 
     fn put(
@@ -42,13 +55,85 @@ pub(crate) trait Backend: Clone + Default {
     fn split_resource(&mut self, prefix: &[u8]) -> Option<Self>;
 }
 
-pub(super) fn effective_revision(cur_revision: i64, option: RangeOption) -> Option<i64> {
-    let revision = if option.at_revision == 0 {
+fn effective_revision(cur_revision: i64, option: RangeOption) -> i64 {
+    if option.at_revision == 0 {
         cur_revision
     } else {
         option.at_revision
-    };
-    (revision != 0).then_some(revision)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyRange<'a> {
+    Point(&'a [u8]),
+    Interval {
+        start: &'a [u8],
+        end: Option<&'a [u8]>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NormalizedRange<'a> {
+    /// etcd backend使用
+    pub(super) full: KeyRange<'a>,
+    /// prefix/triple_map backend唯一的resource + local
+    pub(super) resource: Cow<'a, [u8]>,
+    pub(super) local: KeyRange<'a>,
+}
+
+impl<'a> NormalizedRange<'a> {
+    fn new(key: &'a [u8], range_end: &'a [u8]) -> Self {
+        assert!(!key.is_empty(), "range key must not be empty");
+
+        if range_end.is_empty() {
+            let (resource, suffix) = split_key(key);
+            return Self {
+                full: KeyRange::Point(key),
+                resource: Cow::Borrowed(resource),
+                local: KeyRange::Point(suffix),
+            };
+        }
+
+        assert!(key < range_end, "range bounds must be ordered");
+        let full = KeyRange::Interval {
+            start: key,
+            end: Some(range_end),
+        };
+
+        if let Some(resource) = normalize_resource_root(key, range_end) {
+            return Self {
+                full,
+                resource: Cow::Owned(resource),
+                local: KeyRange::Interval {
+                    start: b"",
+                    end: None,
+                },
+            };
+        }
+
+        let (resource, suffix) = split_key(key);
+        assert!(
+            is_resource_prefix(resource),
+            "range must start within a canonical resource"
+        );
+        let suffix_end = if is_prefix_range_end(resource, range_end) {
+            None
+        } else {
+            Some(
+                range_end
+                    .strip_prefix(resource)
+                    .expect("range must stay within one resource"),
+            )
+        };
+        Self {
+            full,
+            resource: Cow::Borrowed(resource),
+            local: KeyRange::Interval {
+                start: suffix,
+                end: suffix_end,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,9 +151,14 @@ impl DualTree {
             .cloned()
     }
 
-    pub(super) fn range(&self, key: &[u8], range_end: &[u8], at_revision: i64) -> Vec<KeyValue> {
-        self.key_index
-            .range(key, range_end, at_revision)
+    pub(super) fn values(&self, range: KeyRange<'_>, at_revision: i64) -> Vec<KeyValue> {
+        let indexes = match range {
+            KeyRange::Point(key) => {
+                return self.get(key, at_revision).into_iter().collect();
+            }
+            KeyRange::Interval { start, end } => self.key_index.range(start, end, at_revision),
+        };
+        indexes
             .into_iter()
             .map(|(_, index)| {
                 self.revision_values
@@ -80,36 +170,13 @@ impl DualTree {
             .collect()
     }
 
-    pub(super) fn all(&self, at_revision: i64) -> Vec<KeyValue> {
-        self.key_index
-            .all(at_revision)
-            .into_iter()
-            .map(|(_, index)| {
-                self.revision_values
-                    .get(index.mod_revision)
-                    .filter(|value| value.value.is_some())
-                    .cloned()
-                    .expect("visible KeyIndex revision must have a value")
-            })
-            .collect()
-    }
-
-    pub(super) fn count(&self, key: &[u8], range_end: &[u8], at_revision: i64) -> usize {
-        self.key_index.range(key, range_end, at_revision).len()
-    }
-
-    pub(super) fn all_keys(&self, at_revision: i64) -> Vec<Bytes> {
-        self.key_index
-            .all(at_revision)
-            .into_iter()
-            .map(|(_, index)| {
-                self.revision_values
-                    .get(index.mod_revision)
-                    .filter(|value| value.value.is_some())
-                    .map(|value| value.key.clone())
-                    .expect("visible KeyIndex revision must have a value")
-            })
-            .collect()
+    pub(super) fn count(&self, range: KeyRange<'_>, at_revision: i64) -> usize {
+        match range {
+            KeyRange::Point(key) => self.key_index.lookup(key, at_revision).is_some() as usize,
+            KeyRange::Interval { start, end } => {
+                self.key_index.range(start, end, at_revision).len()
+            }
+        }
     }
 
     pub(super) fn put(
@@ -151,7 +218,7 @@ impl DualTree {
             self.key_index.put(index_key, write_revision);
             PutResult::Applied(Some(stored))
         } else {
-            assert!(self.key_index.tombstone(&index_key, write_revision));
+            self.key_index.tombstone(&index_key, write_revision);
             PutResult::Applied(None)
         }
     }
@@ -190,25 +257,9 @@ pub(super) fn condition_matches(current: Option<&KeyValue>, option: PutOption) -
     }
 }
 
-pub(super) fn finish_range(
-    mut values: Vec<KeyValue>,
-    key: &[u8],
-    range_end: &[u8],
-    option: RangeOption,
-) -> RangeResult {
+pub(super) fn finish_range(mut values: Vec<KeyValue>, option: RangeOption) -> RangeResult {
     assert!(option.limit >= 0, "range limit must not be negative");
-    values
-        .retain(|value| value.value.is_some() && key_in_range(value.key.as_ref(), key, range_end));
-    values.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-
     let count = values.len() as i64;
-    if option.count_only {
-        return RangeResult {
-            kvs: Vec::new(),
-            count,
-            more: false,
-        };
-    }
 
     let more = option.limit > 0 && count > option.limit;
     if option.limit > 0 {
@@ -226,33 +277,33 @@ pub(super) fn finish_range(
     }
 }
 
-pub(super) fn key_in_range(candidate: &[u8], key: &[u8], range_end: &[u8]) -> bool {
-    if range_end.is_empty() {
-        candidate == key
-    } else {
-        candidate >= key && candidate < range_end
+fn normalize_resource_root(key: &[u8], range_end: &[u8]) -> Option<Vec<u8>> {
+    if !is_prefix_range_end(key, range_end) {
+        return None;
     }
+
+    let mut resource = Vec::with_capacity(key.len() + 1);
+    resource.extend_from_slice(key);
+    resource.push(b'/');
+    is_resource_prefix(&resource).then_some(resource)
 }
 
-pub(super) enum ResourceRangeEnd<'a> {
-    Bounded(&'a [u8]),
-    Unbounded,
-    CrossResource,
-}
-
-pub(super) fn resource_range_end<'a>(prefix: &[u8], range_end: &'a [u8]) -> ResourceRangeEnd<'a> {
-    if let Some(suffix_end) = range_end.strip_prefix(prefix) {
-        return ResourceRangeEnd::Bounded(suffix_end);
-    }
-    if is_prefix_range_end(prefix, range_end) {
-        return ResourceRangeEnd::Unbounded;
-    }
-    ResourceRangeEnd::CrossResource
-}
-
+/// 判断 `range_end` 是否是 `prefix` 的最小字典序后继，即 etcd prefix range 的右开边界。
+///
+/// 构造规则是找到 `prefix` 中最右侧非 `0xff` 字节，将其加一，并丢弃其后的全部字节。
+///
+/// 合法示例：
+/// - `/registry/pods/` → `/registry/pods0`；
+/// - `/registry/pods` → `/registry/podt`；
+/// - `[b'a', 0xff]` → `[b'b']`。
+///
+/// 不合法示例：
+/// - end 等于 prefix、仍以 prefix 开头，或小于 prefix；
+/// - `/registry/pods/` → `/registry/pods0/...`，因为递增字节后的内容必须截断；
+/// - 全部由 `0xff` 组成的 prefix；本系统不把 `[0]` 视为全 keyspace 的合法 end。
 fn is_prefix_range_end(prefix: &[u8], range_end: &[u8]) -> bool {
     let Some(last) = prefix.iter().rposition(|byte| *byte != u8::MAX) else {
-        return range_end == [0];
+        return false;
     };
     range_end.len() == last + 1
         && range_end[..last] == prefix[..last]
@@ -264,6 +315,20 @@ pub(super) fn revision_bytes(revision: i64) -> [u8; 8] {
     revision.to_be_bytes()
 }
 
+/// 判断 `prefix` 是否是 `split_key` 可产生的 canonical Kubernetes 资源前缀。
+///
+/// 合法布局只有两种：
+/// - 内置资源：`/registry/<resource>/`，例如 `/registry/pods/`；
+/// - 带点 API group 的资源：`/registry/<group>/<resource>/`，
+///   例如 `/registry/example.com/widgets/`。
+///
+/// 以下布局不合法：
+/// - registry 根或错误根：`/registry/`、`/registryX/pods/`；
+/// - 缺少尾 `/`：`/registry/pods`；
+/// - 空 segment：`/registry//`、`/registry/example.com//`；
+/// - 内置资源后还有 segment：`/registry/pods/default/`；
+/// - group 含点但缺少 resource：`/registry/example.com/`；
+/// - group 不含点却使用 group/resource 两级：`/registry/apps/deployments/`。
 pub(super) fn is_resource_prefix(prefix: &[u8]) -> bool {
     const REGISTRY_ROOT: &[u8] = b"/registry/";
     if prefix.len() <= REGISTRY_ROOT.len()
@@ -290,14 +355,18 @@ pub(super) fn is_resource_prefix(prefix: &[u8]) -> bool {
     }
 }
 
+/// 通用前缀  /registry/resource/namespace/name
+///
+/// CRD前缀  /registry/group/resource/namespace/name; group必须包含'.',例如 apiservice.k8s.io
+///
+/// segment索引：`s0  s1  s2  s3  s4`
+///
+/// 无前缀特殊key compact_rev_key
+///
+/// 特殊Key /registry/health 从不写入,只读用于验证集群状态
+///
+/// 前缀取到资源类型
 pub(super) fn split_key(key: &[u8]) -> (&[u8], &[u8]) {
-    // 通用前缀  /registry/resource/namespace/name
-    // CRD前缀  /registry/group/resource/namespace/name; group必须包含'.',例如 apiservice.k8s.io
-    //       s0  s1       s2         s3       s4
-    // 无前缀特殊key compact_rev_key
-    // 特殊Key /registry/health 从不写入,只读用于验证集群状态
-    // 前缀取到资源类型
-
     if !key.starts_with(b"/registry") {
         return (&[], key);
     }
@@ -342,6 +411,124 @@ mod tests {
                 let (prefix5, suffix5) = split_key(&key5);
                 assert_eq!(prefix5, b"");
                 assert_eq!(suffix5, b"compact_rev_key");
+            }
+
+            fn assert_normalized(
+                key: &'static [u8],
+                range_end: &'static [u8],
+                full: KeyRange<'static>,
+                resource: &[u8],
+                local: KeyRange<'static>,
+            ) {
+                let normalized = NormalizedRange::new(key, range_end);
+                assert_eq!(normalized.full, full);
+                assert_eq!(normalized.resource.as_ref(), resource);
+                assert_eq!(normalized.local, local);
+            }
+
+            #[test]
+            fn test_range_normalization_supported() {
+                assert_normalized(
+                    b"/registry/pods/default/pod-a",
+                    b"",
+                    KeyRange::Point(b"/registry/pods/default/pod-a"),
+                    b"/registry/pods/",
+                    KeyRange::Point(b"default/pod-a"),
+                );
+                assert_normalized(
+                    b"compact_rev_key",
+                    b"",
+                    KeyRange::Point(b"compact_rev_key"),
+                    b"",
+                    KeyRange::Point(b"compact_rev_key"),
+                );
+                assert_normalized(
+                    b"/registry/pods",
+                    b"/registry/podt",
+                    KeyRange::Interval {
+                        start: b"/registry/pods",
+                        end: Some(b"/registry/podt"),
+                    },
+                    b"/registry/pods/",
+                    KeyRange::Interval {
+                        start: b"",
+                        end: None,
+                    },
+                );
+                assert_normalized(
+                    b"/registry/example.com/widgets",
+                    b"/registry/example.com/widgett",
+                    KeyRange::Interval {
+                        start: b"/registry/example.com/widgets",
+                        end: Some(b"/registry/example.com/widgett"),
+                    },
+                    b"/registry/example.com/widgets/",
+                    KeyRange::Interval {
+                        start: b"",
+                        end: None,
+                    },
+                );
+                assert_normalized(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    KeyRange::Interval {
+                        start: b"/registry/pods/",
+                        end: Some(b"/registry/pods0"),
+                    },
+                    b"/registry/pods/",
+                    KeyRange::Interval {
+                        start: b"",
+                        end: None,
+                    },
+                );
+                assert_normalized(
+                    b"/registry/pods/default/b\0",
+                    b"/registry/pods0",
+                    KeyRange::Interval {
+                        start: b"/registry/pods/default/b\0",
+                        end: Some(b"/registry/pods0"),
+                    },
+                    b"/registry/pods/",
+                    KeyRange::Interval {
+                        start: b"default/b\0",
+                        end: None,
+                    },
+                );
+                assert_normalized(
+                    b"/registry/pods/default/",
+                    b"/registry/pods/default0",
+                    KeyRange::Interval {
+                        start: b"/registry/pods/default/",
+                        end: Some(b"/registry/pods/default0"),
+                    },
+                    b"/registry/pods/",
+                    KeyRange::Interval {
+                        start: b"default/",
+                        end: Some(b"default0"),
+                    },
+                );
+            }
+
+            #[test]
+            fn test_range_normalization_rejected() {
+                for (key, range_end) in [
+                    (b"".as_slice(), b"".as_slice()),
+                    (
+                        b"/registry/pods/default/b".as_slice(),
+                        b"/registry/pods/default/a".as_slice(),
+                    ),
+                    (
+                        b"/registry/pods/".as_slice(),
+                        b"/registry/secrets0".as_slice(),
+                    ),
+                    (b"\0".as_slice(), b"\0".as_slice()),
+                    (b"compact_rev_key".as_slice(), b"compact_rev_kez".as_slice()),
+                ] {
+                    assert!(
+                        std::panic::catch_unwind(|| NormalizedRange::new(key, range_end)).is_err(),
+                        "unsupported range must be rejected"
+                    );
+                }
             }
 
             #[test]

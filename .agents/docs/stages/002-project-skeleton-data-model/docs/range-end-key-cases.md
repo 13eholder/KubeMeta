@@ -1,7 +1,7 @@
 # Range 读取 End Key 情况讨论
 
 **日期**：2026-09-01  
-**状态**：讨论稿，尚未形成最终实现决策
+**状态**：已由 [ADR-003](./adr/ADR-003-backend-range-normalization.md) 接受并实现
 
 ## 问题
 
@@ -9,7 +9,7 @@
 
 ## 回答
 
-从两个层次看：**etcd 协议语义有 3 类；映射到当前按资源分片的 Backend 后，建议明确成 5 类执行情况。**
+从两个层次看：etcd 协议允许更通用的区间，但 KubeMeta 只接受 Kubernetes v1.35.5 已验证的单资源语义子集；Backend 默认入口将其统一正规化为完整 key 与资源内 suffix 两个视图。
 
 ## 一、etcd 协议层：3 类
 
@@ -34,7 +34,7 @@ key == /registry/pods/default/p1
 
 只读取一个完整 key。
 
-当前代码在 `key_in_range`、三个 Backend 中都单独处理了这种情况。
+当前实现由 `Backend::range` 默认方法将空 `range_end` 正规化为 full/local 两个 `KeyRange::Point`，具体后端不再分别判断。
 
 ### 2. `range_end == [0]`：从 key 到整个 keyspace 末尾
 
@@ -64,22 +64,9 @@ range_end = "\0"
 candidate < "\0"
 ```
 
-#### 当前实现的问题
+#### 当前决定
 
-当前 `key_in_range` 将所有非空 `range_end` 都解释为：
-
-```rust
-candidate >= key && candidate < range_end
-```
-
-所以 `range_end == [0]` 会被错误处理。`EtcdBackend` 的 `OrdMap::range(start..end)` 还可能遇到 `start > end`。
-
-目前 Kubernetes 目标子集看起来不需要 `WithFromKey()`，因此有两个选择：
-
-1. **明确拒绝 `[0]`**：最符合“只实现 Kubernetes 实际使用子集”的约束。
-2. 支持它，并增加独立的 `KeyspaceUnbounded` 分支。
-
-不建议让它继续落入普通 `CrossResource`。
+Kubernetes 目标子集不使用 `WithFromKey()`。`Backend::range` 默认入口明确拒绝 `[0]`，不为其增加 `KeyspaceUnbounded` 分支，也不允许其落入普通资源范围。
 
 ### 3. 其他非空 `range_end`：普通半开区间
 
@@ -133,116 +120,82 @@ range_end = /registry/secrets/
 
 官方定义见 [etcd v3.6.5 RangeRequest](https://github.com/etcd-io/etcd/blob/v3.6.5/api/etcdserverpb/rpc.proto)。
 
-## 二、映射到当前资源分片后：建议区分 5 类
+## 二、映射到资源分片后的最终实现
 
-当前 `PrefixBackend` 和 `TripleMapBackend` 需要先判断范围落在哪些资源分片。建议逻辑上定义为：
+Backend 默认入口使用两个内部类型：
 
 ```rust
-enum RangeEnd<'a> {
-    Exact,
-    KeyspaceUnbounded,
-    SameResourceBounded(&'a [u8]),
-    ResourcePrefixEnd,
-    CrossResource(&'a [u8]),
+enum KeyRange<'a> {
+    Point(&'a [u8]),
+    Interval {
+        start: &'a [u8],
+        end: Option<&'a [u8]>,
+    },
+}
+
+struct NormalizedRange<'a> {
+    full: KeyRange<'a>,
+    resource: Cow<'a, [u8]>,
+    local: KeyRange<'a>,
 }
 ```
 
-### 1. `Exact`
+- `full` 是 EtcdBackend 使用的完整 key 视图；
+- `resource + local` 是 PrefixBackend 和 TripleMapBackend 使用的唯一资源及 suffix 视图；
+- `Point` 明确表示单点，不再与空 end 或无界范围混淆；
+- `Interval { end: None }` 只表示当前资源内无上界。
+
+### 1. 单点
+
+空 `range_end` 同时生成完整 key 和 suffix 的 `Point`。特殊单点如 `compact_rev_key` 仍可读取；“非 registry”拒绝仅适用于范围读取。
+
+### 2. 不带尾 `/` 的资源范围
 
 ```text
-range_end = []
+[/registry/pods, /registry/podt)
 ```
 
-单 Key Get。
-
-### 2. `KeyspaceUnbounded`
+正规化器验证追加 `/` 后得到 canonical resource `/registry/pods/`，并生成：
 
 ```text
-range_end = [0]
+full     = [/registry/pods, /registry/podt)
+resource = /registry/pods/
+local    = ["", resource-end)
 ```
 
-读取从 `key` 开始的所有后续资源。
+这是唯一需要分配 canonical resource prefix 的形态；其他形态借用原输入。
 
-当前未正确实现。若不属于 Kubernetes 子集，应在 Service 转换阶段拒绝。
-
-### 3. `SameResourceBounded`
-
-起点和终点都属于同一个资源分片。
-
-例如 namespace LIST：
+### 3. 资源 prefix-end 与续页
 
 ```text
-key       = /registry/pods/default/
-range_end = /registry/pods/default0
+[/registry/pods/, /registry/pods0)
+[/registry/pods/default/p1\0, /registry/pods0)
 ```
 
-拆分后：
+两者都属于 Pods 资源，local end 为 `None`；local start 分别为空 suffix 和 continue suffix。PrefixBackend 与 TripleMapBackend 只扫描 Pods 资源树。
+
+### 4. 同资源有界范围
+
+namespace LIST：
+
+```text
+[/registry/pods/default/, /registry/pods/default0)
+```
+
+正规化为：
 
 ```text
 resource = /registry/pods/
-start    = default/
-end      = default0
+local    = [default/, default0)
 ```
 
-只扫描 Pods 分片中的一个 suffix 区间。
+其他起点和终点都属于同一 canonical resource 的有界区间使用相同表示。
 
-分页也属于这一类：
+### 5. 被拒绝的范围
 
-```text
-key       = /registry/pods/default/p1\0
-range_end = /registry/pods0
-```
+跨资源范围、`[0]`、逆序或退化区间、非 registry 范围都属于内部调用契约违例，由 Backend 默认入口统一断言拒绝。具体后端不再包含 `ResourceRangeEnd`、`CrossResource`、全资源扫描或扫描后完整 key 二次过滤。
 
-这里 start 是 continue key，end 仍是 Pods 资源的 prefix end。
-
-### 4. `ResourcePrefixEnd`
-
-完整资源 LIST：
-
-```text
-key       = /registry/pods/
-range_end = /registry/pods0
-```
-
-表示：
-
-```text
-从 Pods 分片的某个起点，一直扫描到该资源分片末尾
-```
-
-当前 `ResourceRangeEnd::Unbounded` 表示的其实是这种情况——**资源内无上界**，不是 etcd 的 `range_end == [0]` 全 keyspace 无上界。
-
-这个名称容易误解，建议以后改成：
-
-```rust
-ResourceRangeEnd::ResourceEnd
-```
-
-或者：
-
-```rust
-ResourceRangeEnd::SuffixUnbounded
-```
-
-### 5. `CrossResource`
-
-普通 end key 不属于起点的资源分片，也不是该资源前缀的字典序后继。
-
-例如：
-
-```text
-key       = /registry/pods/
-range_end = /registry/secrets/
-```
-
-必须：
-
-1. 扫描 Pods；
-2. 扫描中间资源；
-3. 扫描 Secrets 之前的 key；
-4. 最后按完整 key 执行 `[key, range_end)` 过滤。
-
-当前两个资源分片后端通过扫描所有资源再过滤来实现，正确但不是最优路径。
+单个 `OrdMap` 已按目标顺序迭代，固定 resource 下 suffix 顺序与完整 key 顺序一致，因此结果收尾只处理 count、limit、more 和 keys-only，不再重新排序。
 
 ## 三、还需要考虑退化区间
 
@@ -254,7 +207,7 @@ range_end = /registry/secrets/
 [key, key)
 ```
 
-结果为空。
+该退化区间不属于支持子集，由 Backend 默认入口拒绝。
 
 ### `range_end < key`
 
@@ -265,20 +218,9 @@ key       = /registry/secrets/
 range_end = /registry/pods/
 ```
 
-同样应得到空范围，或者在内部接口边界明确拒绝。
+该逆序区间同样由 Backend 默认入口拒绝。
 
-当前 Service 没有验证 `range_end > key`，而不同 Backend 对逆序范围可能出现行为差异，特别是：
-
-```rust
-OrdMap::range(start..end)
-```
-
-因此必须二选一：
-
-- 在 `RangeCommand::try_from` 拒绝普通非空且 `range_end <= key` 的请求；
-- 或在统一 State/Backend 边界提前返回空结果。
-
-对于当前 Kubernetes 专用实现，**拒绝更简单，也更不容易让三个 Backend 分叉**。
+State 和具体后端不分别处理这些情况；统一正规化保证三个候选实现不会产生分叉。
 
 ## 四、Kubernetes 实际需要的范围
 
@@ -288,6 +230,7 @@ OrdMap::range(start..end)
 |---|---|---|
 | 单对象 Get | 完整对象 key | 空 |
 | 完整资源 LIST | 资源前缀 | 资源 prefix-end |
+| 不带尾 `/` 的完整资源 LIST | 不带尾 `/` 的资源根 | 资源根的 prefix-end |
 | Namespace LIST | namespace 前缀 | namespace prefix-end |
 | LIST 续页 | continue key | 原始 LIST 的 prefix-end |
 | keys-only/count-only | 同上述 LIST | 同上述 LIST |
@@ -322,9 +265,9 @@ State::range(
 )
 ```
 
-- `cur_revision` 是上层在读取开始时固定并委派给 State 的全局已应用 revision；
+- `cur_revision > 0` 由上层在读取开始时保证、固定并委派给 State；
 - `at_revision` 来自 `RangeCommand.revision`，`0` 表示读取 `cur_revision`，正数表示指定历史快照；
-- FutureRev 由掌握全局 revision watermark 的上层在调用 State 前校验；
-- 一次跨资源 Range 的所有分片必须使用同一个 `cur_revision`。
+- 负 revision 与 FutureRev 均由掌握全局 revision watermark 的读取上层在调用 State 前拒绝；
+- State、Backend 和 effective revision 选择逻辑不重复断言 revision 合法性。
 
 State 不提供独立的公共 `get`；空 `range_end` 是唯一的单点读取接口。Backend 可以保留私有 `get(key, read_revision)` 作为内部优化，但必须与空 `range_end` 的 Range 语义一致。

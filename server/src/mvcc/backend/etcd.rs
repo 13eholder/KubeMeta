@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use super::{Backend, DualTree, effective_revision, finish_range};
+use super::{Backend, DualTree, NormalizedRange, finish_range};
 use crate::mvcc::state::{PutOption, PutResult, RangeOption, RangeResult};
 
 #[derive(Debug, Clone, Default)]
@@ -9,29 +9,20 @@ pub(crate) struct EtcdBackend {
 }
 
 impl Backend for EtcdBackend {
-    fn range(
+    fn range_normalized(
         &self,
-        key: &[u8],
-        range_end: &[u8],
-        cur_revision: i64,
+        range: NormalizedRange<'_>,
+        at_revision: i64,
         option: RangeOption,
     ) -> RangeResult {
-        let Some(at_revision) = effective_revision(cur_revision, option) else {
-            return RangeResult::default();
-        };
         if option.count_only {
             return RangeResult {
                 kvs: Vec::new(),
-                count: self.tree.count(key, range_end, at_revision) as i64,
+                count: self.tree.count(range.full, at_revision) as i64,
                 more: false,
             };
         }
-        let values = if range_end.is_empty() {
-            self.tree.get(key, at_revision).into_iter().collect()
-        } else {
-            self.tree.range(key, range_end, at_revision)
-        };
-        finish_range(values, key, range_end, option)
+        finish_range(self.tree.values(range.full, at_revision), option)
     }
 
     fn put(

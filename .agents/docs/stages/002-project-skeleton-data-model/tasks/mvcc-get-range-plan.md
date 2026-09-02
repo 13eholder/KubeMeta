@@ -16,7 +16,7 @@
 - Range 只实现现有 `RangeCommand` 已保留的 `key`、`range_end`、`limit`、`revision`、`count_only`、`keys_only`。
 - State 接口不依赖 `RangeCommand`、`TxnCommand`、proto、tonic 或 Raft 类型。
 - 拥有型 key/value 与历史记录中的完整 key 使用 `Bytes`；clone 只是共享底层字节的轻量句柄。本设计接受重复句柄空间，以换取读取时不重建 key；只读借用参数使用 `&[u8]`，不使用 `Vec<u8>` 或 `&Bytes`。
-- `cur_revision` 由上层在一次读取开始时固定并委派给 State；`RangeOption.at_revision = 0` 表示读取 `cur_revision`，正数表示历史快照。State 拒绝负读取 revision，FutureRev 继续由上层全局 revision watermark 校验。
+- `cur_revision > 0` 由读取上层保证并在一次读取开始时固定后委派给 State；`RangeOption.at_revision = 0` 表示读取 `cur_revision`，正数表示历史快照。负 revision 与 FutureRev 均由掌握全局 revision watermark 的上层拒绝，State、Backend 和 `effective_revision` 不重复校验。
 - multi-Raft 使用全局 revision；串行 apply 层负责分配全局唯一、单调推进的正 write revision，State 和 Backend 只消费上层委派的 revision，不自行推导当前值，也不负责跨 key 检测重复 revision。
 - 每个受支持的写事务最多修改一个 key，删除使用 `value = None` 表达 tombstone；删除的 `PutResult` 仍为 `Applied(None)`，底层历史保留完整墓碑 `KeyValue`。
 - 普通 Get/Range 只返回 `value = Some(...)` 的可见版本并过滤墓碑；`keys_only` 将可见版本的 value 改为 `Some(empty Bytes)`，不使用 `None`。
@@ -59,6 +59,14 @@ pub(crate) trait Backend: Clone + Default {
         range_end: &[u8],
         cur_revision: i64,
         option: RangeOption,
+    ) -> RangeResult {
+        // 正规化单资源范围，选择 effective revision，再委派。
+    }
+    fn range_normalized(
+        &self,
+        range: NormalizedRange<'_>,
+        at_revision: i64,
+        option: RangeOption,
     ) -> RangeResult;
     fn put(
         &mut self,
@@ -75,9 +83,9 @@ pub(crate) struct State<B: Backend = PrefixBackend> {
 }
 ```
 
-`State<B>` 不解释 Command，不包含基于后端类型的条件分支；它接收上层固定的 `cur_revision`，并将 Range 存储参数委托给 B。默认类型参数选择当前代码最接近的 `PrefixBackend`，但契约测试和差分测试显式实例化三种后端。
+`State<B>` 不解释 Command，不包含基于后端类型的条件分支；它接收上层固定的正 `cur_revision`，并将原始 Range 存储参数委托给 B。`Backend::range` 默认方法统一正规化、选择 effective revision 并调用 `range_normalized`。默认类型参数选择当前代码最接近的 `PrefixBackend`，但契约测试和差分测试显式实例化三种后端。
 
-`get` 不作为 State 或 Backend trait 的对外能力。单点读取统一表示为 `range_end` 为空；Backend MAY 使用私有 `get` 辅助函数优化该路径。
+`get` 不作为 State 或 Backend trait 的对外能力。单点读取统一表示为 `range_end` 为空；Backend MAY 使用私有 `get` 辅助函数优化该路径。`NormalizedRange` 是 Backend 内部借用型约束，包含 full、resource 和 local 三个视图；除无尾 `/` 的资源根需要合成 canonical prefix 外不分配。
 
 ### 4.2 公共语义类型
 
@@ -151,17 +159,17 @@ prefix → suffix → revision_be → full KeyValue
 
 ### 6.3 Range
 
-- `cur_revision` 是上层在一次读取开始时固定的全局已应用 revision；一次跨资源 Range 的所有分片共享该值。
-- `RangeOption.at_revision = 0` 时实际读取 `cur_revision`；正数读取 `<= at_revision` 的最后一个可见版本。
-- 负 `at_revision` 在 State 边界被拒绝；`at_revision > cur_revision` 的 FutureRev 由掌握全局 watermark 的上层在进入 State 前返回。
-- 空 `range_end` 表示单点读取；非空区间为 `[key, range_end)`。
-- 返回结果按完整 key 字节序排序。
+- `cur_revision` 是上层在一次读取开始时固定的正全局已应用 revision。
+- `RangeOption.at_revision = 0` 时实际读取 `cur_revision`；正数读取 `<= at_revision` 的最后一个可见版本。revision 合法性与 FutureRev 均由读取上层保证，State 和 Backend 不重复校验。
+- 空 `range_end` 表示单点读取；非空区间由 Backend 默认 `range` 入口正规化为完整 key 视图、canonical resource 和资源内 suffix 视图。
+- 支持 Kubernetes v1.35.5 的单资源语义子集：带或不带尾 `/` 的资源 LIST、namespace 子范围、`last_key + "\0"` 续页及其他同资源有界区间。
+- 跨资源、逆序、etcd `[0]` 全 keyspace 和非 registry 范围属于内部契约违例，以断言拒绝。
+- EtcdBackend 使用完整 key 视图；PrefixBackend 和 TripleMapBackend 只访问一个 resource 并使用 suffix 视图。
+- 单棵 `OrdMap` 已按目标 key 顺序迭代，结果收尾不再二次过滤或排序。
 - `limit = 0` 表示无限制；正 limit 只截断 kvs，不截断 count。
 - `more` 仅表示正 limit 截断了匹配结果；`count_only` 不返回 KV 且 `more = false`。
 - `count_only` 优先于 `keys_only`，只查询可见 key 数量，不读取或复制 value。
 - `keys_only` 保留可见版本的 key 与 revision/version 元数据，value 返回 `Some(empty Bytes)`；墓碑不会因 keys-only 重新可见。
-- 覆盖资源 prefix LIST、命名空间子范围和 `last_key + "\0"` 续页起点。
-- Prefix/TripleMap 后端对单资源范围走资源子树；跨资源范围必须保持与 EtcdBackend 相同的完整 key 半开区间结果，即使该路径不是 Kubernetes 热路径。
 
 ### 6.4 资源拆分
 
@@ -193,14 +201,14 @@ prefix → suffix → revision_be → full KeyValue
 
 - 迁移 `split_key` 原算法和全部说明注释。
 - 使用 `prefix → DualTreeResource` 布局，资源内 revision store 的每条历史记录均为完整 `KeyValue`。
-- 实现完整范围语义和常数级逻辑资源切分。
+- 实现 Kubernetes 单资源范围语义和常数级逻辑资源切分。
 - 运行统一契约测试。
 
 ### 任务 5：实现 TripleMapBackend
 
 - 使用三重 OrdMap 和 8-byte 大端 revision key，每个历史版本直接保存完整 `KeyValue`。
 - 直接从完整版本记录计算 latest/history/tombstone/recreate。
-- 实现完整范围语义和资源切分。
+- 实现 Kubernetes 单资源范围语义和资源切分。
 - 运行统一契约测试。
 
 ### 任务 6：差分验证
@@ -223,9 +231,9 @@ prefix → suffix → revision_be → full KeyValue
 | 三种实现语义漂移 | 相同请求产生不同结果 | 单一契约测试 + 每步差分测试 |
 | PrefixBackend 只迁移索引未迁移 value | 新状态机数据不完整 | ResourceState 类型同时拥有两棵树 |
 | TripleMap tombstone 处理错误 | 历史读穿越删除空档 | 覆盖删除前、删除时、空档和重建后 revision |
-| 大端 revision 误处理负数或 0 | 历史顺序错误 | 写入只接受正 revision；0 仅表示 latest；负数由边界拒绝 |
-| 跨资源范围字节序错误 | LIST 漏项或乱序 | 差分比较 EtcdBackend 的完整 key 结果 |
-| 泛型外观泄漏实现分支 | 调用方依赖后端细节 | State 只委托 Backend；不提供 dyn 或运行时 selector |
+| 大端 revision 误处理 0 | 历史顺序错误 | 写入只接受正 revision；0 只在后端内部 latest 查询中使用；读取 revision 由上层保证合法 |
+| Range 正规化错误 | LIST 泄露其他资源或漏项 | 覆盖五种 Kubernetes 构造、built-in/CRD、namespace、续页和非法范围拒绝，并对三个后端差分比较 |
+| 泛型外观泄漏实现分支 | 调用方依赖后端细节 | State 只委托 Backend 默认入口；不提供 dyn 或运行时 selector |
 | 三候选长期演变为永久三套产品 | Watch/Compaction 成本乘三 | ADR 明确候选状态、选型指标和后续删除条件 |
 | 旧注释或测试在重构中丢失 | 历史约束不可追踪 | 文本检查名称与注释仍存在，新增测试不得替代旧测试 |
 

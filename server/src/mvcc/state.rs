@@ -73,11 +73,6 @@ impl<B: Backend> State<B> {
         cur_revision: i64,
         option: RangeOption,
     ) -> RangeResult {
-        assert!(cur_revision >= 0, "current revision must not be negative");
-        assert!(
-            option.at_revision >= 0,
-            "read revision must not be negative"
-        );
         self.backend.range(key, range_end, cur_revision, option)
     }
 
@@ -163,7 +158,7 @@ mod tests {
                 let mut state = State::<B>::new();
                 let key = b"/registry/pods/default/pod-a";
 
-                assert_eq!(range_one(&state, key, 0, RangeOption::default()), None);
+                assert_eq!(range_one(&state, key, 1, RangeOption::default()), None);
                 assert!(matches!(
                     put(&mut state, key, b"v1", 1, PutOption::IfModRevision(0)),
                     PutResult::Applied(Some(_))
@@ -295,6 +290,14 @@ mod tests {
                 assert_eq!(all.kvs[0].key.as_ref(), b"/registry/pods/default/a");
                 assert_eq!(all.kvs[2].key.as_ref(), b"/registry/pods/default/c");
 
+                let resource_without_slash = state.range(
+                    b"/registry/pods",
+                    b"/registry/podt",
+                    current,
+                    RangeOption::default(),
+                );
+                assert_eq!(resource_without_slash, all);
+
                 let limited = state.range(
                     start,
                     end,
@@ -389,18 +392,6 @@ mod tests {
                         .kvs
                         .iter()
                         .all(|kv| kv.value.as_deref() == Some(b"".as_slice()))
-                );
-
-                let cross_resource = state.range(
-                    b"/registry/pods/",
-                    b"/registry/secrets0",
-                    current,
-                    RangeOption::default(),
-                );
-                assert_eq!(cross_resource.count, 4);
-                assert_eq!(
-                    cross_resource.kvs[3].key.as_ref(),
-                    b"/registry/secrets/default/s"
                 );
             }
 
@@ -509,33 +500,23 @@ mod tests {
                 }
             }
 
+            fn assert_cross_resource_range_rejected<B: Backend>() {
+                let result = std::panic::catch_unwind(|| {
+                    populated_state::<B>().range(
+                        b"/registry/pods/",
+                        b"/registry/secrets0",
+                        4,
+                        RangeOption::default(),
+                    )
+                });
+                assert!(result.is_err(), "cross-resource range must be rejected");
+            }
+
             #[test]
-            fn test_revision_negative_rejected() {
-                assert!(
-                    std::panic::catch_unwind(|| {
-                        populated_state::<PrefixBackend>().range(
-                            b"/registry/pods/",
-                            b"/registry/pods0",
-                            -1,
-                            RangeOption::default(),
-                        )
-                    })
-                    .is_err()
-                );
-                assert!(
-                    std::panic::catch_unwind(|| {
-                        populated_state::<PrefixBackend>().range(
-                            b"/registry/pods/",
-                            b"/registry/pods0",
-                            4,
-                            RangeOption {
-                                at_revision: -1,
-                                ..RangeOption::default()
-                            },
-                        )
-                    })
-                    .is_err()
-                );
+            fn test_cross_resource_range_rejected() {
+                assert_cross_resource_range_rejected::<EtcdBackend>();
+                assert_cross_resource_range_rejected::<PrefixBackend>();
+                assert_cross_resource_range_rejected::<TripleMapBackend>();
             }
 
             #[test]
@@ -873,25 +854,6 @@ mod tests {
                     },
                 );
                 assert_eq!(latest_count.count, 3);
-
-                assert_eq!(range_one(&state, key, 0, RangeOption::default()), None);
-                let initial = state.range(
-                    b"/registry/pods/",
-                    b"/registry/pods0",
-                    0,
-                    RangeOption::default(),
-                );
-                assert_eq!(initial, RangeResult::default());
-                let initial_count = state.range(
-                    b"/registry/pods/",
-                    b"/registry/pods0",
-                    0,
-                    RangeOption {
-                        count_only: true,
-                        ..RangeOption::default()
-                    },
-                );
-                assert_eq!(initial_count, RangeResult::default());
 
                 let current = range_one(&state, key, 4, RangeOption::default());
                 assert_kv(current, key, b"v2", 1, 4, 2);

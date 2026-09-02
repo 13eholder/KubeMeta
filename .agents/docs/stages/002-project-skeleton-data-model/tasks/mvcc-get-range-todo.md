@@ -1,6 +1,6 @@
 # MVCC 三后端 Get/Range 实现任务清单
 
-> 状态：实现与验证已完成，代码未提交，等待用户审批。真实性能选型等待代表性 Kubernetes 负载，不以本轮合成测试决定。
+> 状态：ADR-003 Range 正规化实现、验证与审查已完成，当前改动未提交，等待用户审批。真实性能选型等待代表性 Kubernetes 负载，不以本轮合成测试决定。
 
 ## 文档与基线
 
@@ -46,7 +46,7 @@
 - [x] 原样迁移 `split_key` 算法和全部说明注释
 - [x] 实现 `prefix → DualTreeResource` 布局（变更前布局）
 - [x] 实现条件 Put/Delete 与 latest/historical Get
-- [x] 实现资源内读取和跨资源完整 Range 语义
+- [x] 初版实现资源内读取和跨资源完整 Range；ADR-003 已删除超出 Kubernetes 子集的跨资源成功语义
 - [x] 实现整体移除 ResourceState 的 `split_resource`
 - [x] 通过统一行为契约测试
 - [x] 按已决定契约迁移 ResourceState 内 revision store，使每条历史记录保存完整外部 key 和 `Option<Bytes>`
@@ -70,11 +70,23 @@
 - [x] 保留泛型静态入口供后续真实负载 benchmark 直接实例化三个 Backend
 - [x] 比较 tombstone 空档 Range、limit/count-only/keys-only 与资源拆分结果
 - [x] 固定 count-only + limit 的全量 count 和 `more = false`
-- [x] 在 State 边界拒绝负 `cur_revision`、负 `at_revision` 与非规范资源拆分前缀
+- [x] 初版在 State 拒绝负读取 revision；ADR-003 明确 revision 合法性由读取上层保证并删除 State/Backend 重复校验
 - [x] 依据 Kubernetes v1.35.5 源码确认实际 key 为完整对象 key 或带尾斜杠的 recursive 范围前缀
 - [x] 验证 compare 失败和空删除不创建可拆分的空资源状态
-- [x] 以“Backend 最新 revision 大于 `cur_revision`”验证单点、范围、count-only 均使用上层委派水位，并固定 `cur_revision = 0` 为空快照
+- [x] 以“Backend 最新 revision 大于 `cur_revision`”验证单点、范围、count-only 均使用上层委派水位；ADR-003 将 `cur_revision > 0` 固定为上层前置条件，不再定义 `cur_revision = 0` 空快照
 - [x] 移除 State 与 Backend trait 的公共 `get`，单点读取统一使用空 `range_end`
+
+## ADR-003 Range 正规化增量
+
+- [x] 新增 ADR-003，记录 Backend 默认入口、单资源语义子集、借用型范围和内部断言
+- [x] 先将跨资源成功测试改为拒绝测试，并确认旧实现下测试失败
+- [x] 将 `Backend::range` 实现为统一默认方法，选择 effective revision 后委派 `range_normalized`
+- [x] 实现 full/resource/local 正规化视图，仅无尾 `/` 资源根分配 canonical prefix
+- [x] 迁移 Etcd、Prefix、TripleMap 三个后端并删除跨资源扫描、二次过滤和排序
+- [x] 将 KeyIndex 范围接口改为显式可选上界，区分点查询和资源内无界范围
+- [x] 删除 State 的负 revision 断言和 effective revision 非零分支，读取 revision 完全由上层保证
+- [x] 覆盖五种 Kubernetes Range、built-in/CRD、特殊单点、同资源续页和非法范围拒绝
+- [x] 完成全量验证、独立代码审查和最终文档回填
 
 ## 验证与回填
 
@@ -87,5 +99,10 @@
 - [x] 运行 LSP workspace diagnostics：`server/src/**/*.rs` 无诊断
 - [x] 检查原有测试名称、断言、注释和 TODO 仍存在
 - [x] 完成完整 `KeyValue` 迁移复审并处理全部 Required，最终裁决 `APPROVE`
+- [x] ADR-003 MVCC 聚焦测试：21 passed
+- [x] ADR-003 `cargo test -p server`：44 passed
+- [x] ADR-003 `cargo test -p server -- --list`：44 tests，0 benchmarks
+- [x] ADR-003 Rust 格式、Clippy `-D warnings`、`git diff --check` 与 LSP workspace diagnostics 全部通过
+- [x] ADR-003 独立代码审查最终裁决 `APPROVE`，Critical/Required/Optional 均为空
 - [x] 回填 Stage 实然结构、差异和验证证据
 - [x] 保留本轮实现改动且不提交，等待用户审批

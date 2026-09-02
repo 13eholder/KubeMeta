@@ -1,3 +1,5 @@
+use std::ops::Bound::{Excluded, Included, Unbounded};
+
 use bytes::Bytes;
 
 #[derive(Debug, Clone, Default)]
@@ -45,12 +47,7 @@ impl KeyIndex {
     }
 
     pub(crate) fn put(&mut self, key: Bytes, revision: i64) {
-        // assert!(revision > 0, "revision must be positive");
         let history = self.0.entry(key).or_default();
-        // assert!(
-        //     revision > history.modified_revision,
-        //     "revision must increase for a key"
-        // );
 
         let generation = history
             .generations
@@ -64,18 +61,8 @@ impl KeyIndex {
         history.modified_revision = revision;
     }
 
-    pub(crate) fn tombstone(&mut self, key: &[u8], revision: i64) -> bool {
-        // assert!(revision > 0, "revision must be positive");
-        let Some(history) = self.0.get_mut(key) else {
-            return false;
-        };
-        if history.lookup(0).is_none() {
-            return false;
-        }
-        assert!(
-            revision > history.modified_revision,
-            "revision must increase for a key"
-        );
+    pub(crate) fn tombstone(&mut self, key: &[u8], revision: i64) {
+        let history = self.0.get_mut(key).unwrap();
 
         let generation = history
             .generations
@@ -85,37 +72,18 @@ impl KeyIndex {
         generation.revisions.push(revision);
         history.modified_revision = revision;
         history.generations.push(Generation::default());
-        true
     }
 
     pub(crate) fn range(
         &self,
         key: &[u8],
-        range_end: &[u8],
+        range_end: Option<&[u8]>,
         revision: i64,
     ) -> Vec<(Bytes, IndexRecord)> {
-        if range_end.is_empty() {
-            return self
-                .lookup(key, revision)
-                .map(|record| vec![(Bytes::copy_from_slice(key), record)])
-                .unwrap_or_default();
-        }
-
-        let start = Bytes::copy_from_slice(key);
-        let end = Bytes::copy_from_slice(range_end);
+        let start = Included(Bytes::copy_from_slice(key));
+        let end = range_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
         self.0
-            .range(start..end)
-            .filter_map(|(candidate, history)| {
-                history
-                    .lookup(revision)
-                    .map(|record| (candidate.clone(), record))
-            })
-            .collect()
-    }
-
-    pub(crate) fn all(&self, revision: i64) -> Vec<(Bytes, IndexRecord)> {
-        self.0
-            .iter()
+            .range((start, end))
             .filter_map(|(candidate, history)| {
                 history
                     .lookup(revision)
@@ -225,7 +193,7 @@ mod tests {
                 );
 
                 // 写入tombstone后查询返回None
-                assert!(key_index.tombstone(&key, 4));
+                key_index.tombstone(&key, 4);
                 assert_eq!(key_index.lookup(&key, 0), None);
 
                 // 再写入获得最新代: (created=5, mod_revision=5, version=1)
@@ -246,7 +214,7 @@ mod tests {
                 let key = Bytes::from_static(b"key");
                 key_index.put(key.clone(), 1);
                 key_index.put(key.clone(), 3);
-                assert!(key_index.tombstone(&key, 4));
+                key_index.tombstone(&key, 4);
                 key_index.put(key.clone(), 8);
 
                 assert_eq!(key_index.lookup(&key, 0).unwrap().mod_revision, 8);
