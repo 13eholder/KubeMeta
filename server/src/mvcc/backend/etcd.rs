@@ -16,7 +16,9 @@ impl Backend for EtcdBackend {
         cur_revision: i64,
         option: RangeOption,
     ) -> RangeResult {
-        let at_revision = effective_revision(cur_revision, option);
+        let Some(at_revision) = effective_revision(cur_revision, option) else {
+            return RangeResult::default();
+        };
         if option.count_only {
             return RangeResult {
                 kvs: Vec::new(),
@@ -25,12 +27,9 @@ impl Backend for EtcdBackend {
             };
         }
         let values = if range_end.is_empty() {
-            self.tree
-                .get(key, Bytes::copy_from_slice(key), at_revision)
-                .into_iter()
-                .collect()
+            self.tree.get(key, at_revision).into_iter().collect()
         } else {
-            self.tree.range(key, range_end, at_revision, Bytes::clone)
+            self.tree.range(key, range_end, at_revision)
         };
         finish_range(values, key, range_end, option)
     }

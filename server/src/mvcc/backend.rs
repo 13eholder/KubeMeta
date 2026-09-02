@@ -6,10 +6,10 @@ pub(crate) use etcd::EtcdBackend;
 pub(crate) use prefix::PrefixBackend;
 pub(crate) use triple_map::TripleMapBackend;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
 use super::key_index::KeyIndex;
-use super::revision_value::{RevisionValue, RevisionValueStore};
+use super::revision_value::RevisionValueStore;
 use super::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult};
 
 pub(crate) trait Backend: Clone + Default {
@@ -42,12 +42,13 @@ pub(crate) trait Backend: Clone + Default {
     fn split_resource(&mut self, prefix: &[u8]) -> Option<Self>;
 }
 
-pub(super) fn effective_revision(cur_revision: i64, option: RangeOption) -> i64 {
-    if option.at_revision == 0 {
+pub(super) fn effective_revision(cur_revision: i64, option: RangeOption) -> Option<i64> {
+    let revision = if option.at_revision == 0 {
         cur_revision
     } else {
         option.at_revision
-    }
+    };
+    (revision != 0).then_some(revision)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,49 +58,37 @@ pub(super) struct DualTree {
 }
 
 impl DualTree {
-    pub(super) fn get(
-        &self,
-        index_key: &[u8],
-        result_key: Bytes,
-        at_revision: i64,
-    ) -> Option<KeyValue> {
+    pub(super) fn get(&self, index_key: &[u8], at_revision: i64) -> Option<KeyValue> {
         let index = self.key_index.lookup(index_key, at_revision)?;
         self.revision_values
             .get(index.mod_revision)
-            .and_then(|value| value.key_value(result_key, index.mod_revision))
+            .filter(|value| value.value.is_some())
+            .cloned()
     }
 
-    pub(super) fn range(
-        &self,
-        key: &[u8],
-        range_end: &[u8],
-        at_revision: i64,
-        mut result_key: impl FnMut(&Bytes) -> Bytes,
-    ) -> Vec<KeyValue> {
+    pub(super) fn range(&self, key: &[u8], range_end: &[u8], at_revision: i64) -> Vec<KeyValue> {
         self.key_index
             .range(key, range_end, at_revision)
             .into_iter()
-            .map(|(index_key, index)| {
+            .map(|(_, index)| {
                 self.revision_values
                     .get(index.mod_revision)
-                    .and_then(|value| value.key_value(result_key(&index_key), index.mod_revision))
+                    .filter(|value| value.value.is_some())
+                    .cloned()
                     .expect("visible KeyIndex revision must have a value")
             })
             .collect()
     }
 
-    pub(super) fn all(
-        &self,
-        at_revision: i64,
-        mut result_key: impl FnMut(&Bytes) -> Bytes,
-    ) -> Vec<KeyValue> {
+    pub(super) fn all(&self, at_revision: i64) -> Vec<KeyValue> {
         self.key_index
             .all(at_revision)
             .into_iter()
-            .map(|(index_key, index)| {
+            .map(|(_, index)| {
                 self.revision_values
                     .get(index.mod_revision)
-                    .and_then(|value| value.key_value(result_key(&index_key), index.mod_revision))
+                    .filter(|value| value.value.is_some())
+                    .cloned()
                     .expect("visible KeyIndex revision must have a value")
             })
             .collect()
@@ -113,58 +102,58 @@ impl DualTree {
         self.key_index
             .all(at_revision)
             .into_iter()
-            .map(|(key, _)| key)
+            .map(|(_, index)| {
+                self.revision_values
+                    .get(index.mod_revision)
+                    .filter(|value| value.value.is_some())
+                    .map(|value| value.key.clone())
+                    .expect("visible KeyIndex revision must have a value")
+            })
             .collect()
     }
 
     pub(super) fn put(
         &mut self,
         index_key: Bytes,
-        result_key: Bytes,
+        key: Bytes,
         value: Option<Bytes>,
         write_revision: i64,
         option: PutOption,
     ) -> PutResult {
         assert!(write_revision > 0, "write revision must be positive");
-        let current = self.get(index_key.as_ref(), result_key.clone(), 0);
+        let current = self.get(index_key.as_ref(), 0);
         if !condition_matches(current.as_ref(), option) {
             return PutResult::CompareFailed(current);
         }
 
-        let Some(value) = value else {
-            let Some(current) = current else {
-                return PutResult::Applied(None);
-            };
-            self.revision_values.insert(
-                write_revision,
-                RevisionValue {
-                    value: None,
-                    create_revision: current.create_revision,
-                    version: current.version + 1,
-                },
-            );
-            assert!(self.key_index.tombstone(&index_key, write_revision));
-            return PutResult::Applied(None);
+        let (create_revision, version) = match current {
+            Some(current) => {
+                // 追加Key的新版本
+                (current.create_revision, current.version + 1)
+            }
+            None if value.is_none() => return PutResult::Applied(None),
+            None => {
+                // 创建Key
+                (write_revision, 1)
+            }
         };
-
-        let (create_revision, version) = if let Some(current) = current {
-            // 追加Key的新版本
-            (current.create_revision, current.version + 1)
-        } else {
-            // 创建Key
-            (write_revision, 1)
-        };
-        let revision_value = RevisionValue {
-            value: Some(value),
+        let stored = KeyValue {
+            key,
+            value,
             create_revision,
+            mod_revision: write_revision,
             version,
         };
-        self.revision_values
-            .insert(write_revision, revision_value.clone());
+        self.revision_values.insert(stored.clone());
 
         // 区分写入和删除
-        self.key_index.put(index_key, write_revision);
-        PutResult::Applied(revision_value.key_value(result_key, write_revision))
+        if stored.value.is_some() {
+            self.key_index.put(index_key, write_revision);
+            PutResult::Applied(Some(stored))
+        } else {
+            assert!(self.key_index.tombstone(&index_key, write_revision));
+            PutResult::Applied(None)
+        }
     }
 
     pub(super) fn split_prefix(&mut self, prefix: &[u8]) -> Self {
@@ -175,14 +164,13 @@ impl DualTree {
                 .revision_values
                 .take(revision)
                 .expect("KeyIndex revision must have a stored value");
-            revision_values.insert(revision, value);
+            revision_values.insert(value);
         }
         Self {
             key_index,
             revision_values,
         }
     }
-
     pub(super) fn is_empty(&self) -> bool {
         debug_assert_eq!(
             self.key_index.is_empty(),
@@ -209,7 +197,8 @@ pub(super) fn finish_range(
     option: RangeOption,
 ) -> RangeResult {
     assert!(option.limit >= 0, "range limit must not be negative");
-    values.retain(|value| key_in_range(value.key.as_ref(), key, range_end));
+    values
+        .retain(|value| value.value.is_some() && key_in_range(value.key.as_ref(), key, range_end));
     values.sort_unstable_by(|left, right| left.key.cmp(&right.key));
 
     let count = values.len() as i64;
@@ -227,7 +216,7 @@ pub(super) fn finish_range(
     }
     if option.keys_only {
         for value in &mut values {
-            value.value = Bytes::new();
+            value.value = Some(Bytes::new());
         }
     }
     RangeResult {
@@ -268,13 +257,6 @@ fn is_prefix_range_end(prefix: &[u8], range_end: &[u8]) -> bool {
     range_end.len() == last + 1
         && range_end[..last] == prefix[..last]
         && range_end[last] == prefix[last] + 1
-}
-
-pub(super) fn join_key(prefix: &[u8], suffix: &[u8]) -> Bytes {
-    let mut key = BytesMut::with_capacity(prefix.len() + suffix.len());
-    key.extend_from_slice(prefix);
-    key.extend_from_slice(suffix);
-    key.freeze()
 }
 
 pub(super) fn revision_bytes(revision: i64) -> [u8; 8] {
@@ -360,6 +342,68 @@ mod tests {
                 let (prefix5, suffix5) = split_key(&key5);
                 assert_eq!(prefix5, b"");
                 assert_eq!(suffix5, b"compact_rev_key");
+            }
+
+            #[test]
+            fn test_dual_tree_stores_and_splits_full_tombstone() {
+                let mut tree = DualTree::default();
+                let key = Bytes::from_static(b"/registry/pods/default/pod-a");
+                let suffix = Bytes::from_static(b"default/pod-a");
+
+                assert!(matches!(
+                    tree.put(
+                        suffix.clone(),
+                        key.clone(),
+                        Some(Bytes::from_static(b"v1")),
+                        1,
+                        PutOption::IfModRevision(0),
+                    ),
+                    PutResult::Applied(Some(_))
+                ));
+                assert_eq!(
+                    tree.put(
+                        suffix.clone(),
+                        key.clone(),
+                        None,
+                        2,
+                        PutOption::IfModRevision(1),
+                    ),
+                    PutResult::Applied(None)
+                );
+
+                let tombstone = KeyValue {
+                    key: key.clone(),
+                    value: None,
+                    create_revision: 1,
+                    mod_revision: 2,
+                    version: 2,
+                };
+                assert_eq!(tree.revision_values.get(2), Some(&tombstone));
+
+                let mut split = tree.split_prefix(b"default/");
+                assert!(tree.revision_values.get(2).is_none());
+                assert_eq!(split.revision_values.get(2), Some(&tombstone));
+                assert_eq!(
+                    split.get(suffix.as_ref(), 1).unwrap().value.as_deref(),
+                    Some(b"v1".as_slice())
+                );
+                assert_eq!(split.get(suffix.as_ref(), 2), None);
+
+                assert!(matches!(
+                    split.put(
+                        suffix.clone(),
+                        key,
+                        Some(Bytes::from_static(b"v2")),
+                        3,
+                        PutOption::IfModRevision(0),
+                    ),
+                    PutResult::Applied(Some(KeyValue {
+                        create_revision: 3,
+                        mod_revision: 3,
+                        version: 1,
+                        ..
+                    }))
+                ));
             }
         }
     }

@@ -1,22 +1,20 @@
 use bytes::Bytes;
 
 use super::{
-    Backend, ResourceRangeEnd, condition_matches, effective_revision, finish_range, join_key,
-    key_in_range, resource_range_end, revision_bytes, split_key,
+    Backend, ResourceRangeEnd, condition_matches, effective_revision, finish_range, key_in_range,
+    resource_range_end, revision_bytes, split_key,
 };
-use crate::mvcc::revision_value::RevisionValue;
 use crate::mvcc::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult};
 
-type RevisionHistory = imbl::OrdMap<[u8; 8], RevisionValue>;
+type RevisionHistory = imbl::OrdMap<[u8; 8], KeyValue>;
 type ResourceTree = imbl::OrdMap<Bytes, RevisionHistory>;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TripleMapBackend {
     resources: imbl::OrdMap<Bytes, ResourceTree>,
 }
-
 impl TripleMapBackend {
-    fn entry_at(history: &RevisionHistory, at_revision: i64) -> Option<(&[u8; 8], &RevisionValue)> {
+    fn entry_at(history: &RevisionHistory, at_revision: i64) -> Option<(&[u8; 8], &KeyValue)> {
         if at_revision == 0 {
             let entry = history.get_max()?;
             return Some((&entry.0, &entry.1));
@@ -24,9 +22,11 @@ impl TripleMapBackend {
         history.get_prev(&at_revision.to_be_bytes())
     }
 
-    fn value_at(history: &RevisionHistory, key: Bytes, at_revision: i64) -> Option<KeyValue> {
-        let (revision, value) = Self::entry_at(history, at_revision)?;
-        value.key_value(key, i64::from_be_bytes(*revision))
+    fn value_at(history: &RevisionHistory, at_revision: i64) -> Option<KeyValue> {
+        Self::entry_at(history, at_revision)
+            .map(|(_, value)| value)
+            .filter(|value| value.value.is_some())
+            .cloned()
     }
 
     fn resource_count(
@@ -48,7 +48,6 @@ impl TripleMapBackend {
 
     fn resource_values(
         resource: &ResourceTree,
-        prefix: &[u8],
         suffix: &[u8],
         suffix_end: Option<&[u8]>,
         at_revision: i64,
@@ -59,15 +58,14 @@ impl TripleMapBackend {
                 candidate.as_ref() >= suffix
                     && suffix_end.is_none_or(|end| candidate.as_ref() < end)
             })
-            .filter_map(|(candidate, history)| {
-                Self::value_at(history, join_key(prefix, candidate.as_ref()), at_revision)
-            })
+            .filter_map(|(_, history)| Self::value_at(history, at_revision))
             .collect()
     }
+
     fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
         let (prefix, suffix) = split_key(key);
         let history = self.resources.get(prefix)?.get(suffix)?;
-        Self::value_at(history, Bytes::copy_from_slice(key), at_revision)
+        Self::value_at(history, at_revision)
     }
 }
 
@@ -79,7 +77,9 @@ impl Backend for TripleMapBackend {
         cur_revision: i64,
         option: RangeOption,
     ) -> RangeResult {
-        let at_revision = effective_revision(cur_revision, option);
+        let Some(at_revision) = effective_revision(cur_revision, option) else {
+            return RangeResult::default();
+        };
         let (prefix, suffix) = split_key(key);
         let resource = self.resources.get(prefix);
 
@@ -100,16 +100,14 @@ impl Backend for TripleMapBackend {
                     ResourceRangeEnd::CrossResource => self
                         .resources
                         .iter()
-                        .map(|(prefix, resource)| {
+                        .map(|(_, resource)| {
                             resource
                                 .iter()
-                                .filter(|(suffix, history)| {
+                                .filter(|(_, history)| {
                                     Self::entry_at(history, at_revision).is_some_and(
                                         |(_, value)| {
-                                            let full_key =
-                                                join_key(prefix.as_ref(), suffix.as_ref());
                                             value.value.is_some()
-                                                && key_in_range(full_key.as_ref(), key, range_end)
+                                                && key_in_range(value.key.as_ref(), key, range_end)
                                         },
                                     )
                                 })
@@ -136,21 +134,15 @@ impl Backend for TripleMapBackend {
 
         let values = match resource_range_end(prefix, range_end) {
             ResourceRangeEnd::Bounded(suffix_end) => resource.map_or_else(Vec::new, |resource| {
-                Self::resource_values(resource, prefix, suffix, Some(suffix_end), at_revision)
+                Self::resource_values(resource, suffix, Some(suffix_end), at_revision)
             }),
             ResourceRangeEnd::Unbounded => resource.map_or_else(Vec::new, |resource| {
-                Self::resource_values(resource, prefix, suffix, None, at_revision)
+                Self::resource_values(resource, suffix, None, at_revision)
             }),
             ResourceRangeEnd::CrossResource => {
                 let mut values = Vec::new();
-                for (prefix, resource) in &self.resources {
-                    values.extend(Self::resource_values(
-                        resource,
-                        prefix.as_ref(),
-                        b"",
-                        None,
-                        at_revision,
-                    ));
+                for resource in self.resources.values() {
+                    values.extend(Self::resource_values(resource, b"", None, at_revision));
                 }
                 values
             }
@@ -176,9 +168,11 @@ impl Backend for TripleMapBackend {
             None if value.is_none() => return PutResult::Applied(None),
             None => (write_revision, 1),
         };
-        let stored = RevisionValue {
+        let stored = KeyValue {
+            key: key.clone(),
             value,
             create_revision,
+            mod_revision: write_revision,
             version,
         };
         let (prefix, _) = split_key(&key);
@@ -203,13 +197,62 @@ impl Backend for TripleMapBackend {
                 .is_none(),
             "a key revision may only be inserted once"
         );
-        PutResult::Applied(stored.key_value(key, write_revision))
+        if stored.value.is_some() {
+            PutResult::Applied(Some(stored))
+        } else {
+            PutResult::Applied(None)
+        }
     }
-
     fn split_resource(&mut self, prefix: &[u8]) -> Option<Self> {
         let resource = self.resources.remove(prefix)?;
         let mut resources = imbl::OrdMap::new();
         resources.insert(Bytes::copy_from_slice(prefix), resource);
         Some(Self { resources })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod mvcc {
+        mod triple_map {
+            use super::super::super::*;
+
+            #[test]
+            fn test_triple_map_stores_full_tombstone() {
+                let mut backend = TripleMapBackend::default();
+                let key = Bytes::from_static(b"/registry/pods/default/pod-a");
+
+                assert!(matches!(
+                    backend.put(
+                        key.clone(),
+                        Some(Bytes::from_static(b"v1")),
+                        1,
+                        PutOption::IfModRevision(0),
+                    ),
+                    PutResult::Applied(Some(_))
+                ));
+                assert_eq!(
+                    backend.put(key.clone(), None, 2, PutOption::IfModRevision(1)),
+                    PutResult::Applied(None)
+                );
+
+                let (prefix, suffix) = split_key(&key);
+                let tombstone = backend
+                    .resources
+                    .get(prefix)
+                    .and_then(|resource| resource.get(suffix))
+                    .and_then(|history| history.get(&revision_bytes(2)));
+                assert_eq!(
+                    tombstone,
+                    Some(&KeyValue {
+                        key,
+                        value: None,
+                        create_revision: 1,
+                        mod_revision: 2,
+                        version: 2,
+                    })
+                );
+            }
+        }
     }
 }

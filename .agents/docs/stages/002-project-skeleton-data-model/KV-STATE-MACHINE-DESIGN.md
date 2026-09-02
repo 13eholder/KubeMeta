@@ -365,16 +365,26 @@ apply command
 
 受支持的写入包括单点 Put、单点 Delete，以及 compare 一个 key 后在成功分支执行一次 Put/Delete、失败分支执行一次单点 Range 的事务。RPC 转换层必须拒绝多操作事务、嵌套事务和范围删除，使非法组合无法进入内部 Command。
 
-在该不变量下：
+在该不变量下，revision 数据布局已决定如下：
 
 - MVCC revision 统一使用 `i64`；
 - 每次成功的单点 keyspace 修改递增一次 revision；
 - Range 和 compare 失败后的只读分支不递增 revision；
-- 一个 revision 唯一对应一个历史 Value；
-- `rev_value: OrdMap<i64, Value>` 和 `Generation.revisions: Vec<i64>` 足以表达当前历史模型；
-- Watch 可以直接按 `i64` revision 排序和回放事件。
+- 每个 revision 直接对应一个完整 `KeyValue`，包含完整外部 `key: Bytes`、`value: Option<Bytes>`、`create_revision`、`mod_revision` 和 `version`；
+- `value = None` 是可存储的删除墓碑，也是未来 Watch replay 的删除事件载荷；
+- `Bytes` clone 只是共享底层字节的轻量句柄。本设计选择以重复句柄空间换取读取时直接取得完整 key，不在读取路径重建 key；
+- 普通 Get/Range 过滤 `value = None` 的墓碑，只返回 `value = Some(...)` 的可见版本；`keys_only` 将可见版本的 value 改为 `Some(empty Bytes)`，不使用 `None`；
+- 删除的 `PutResult` 继续为 `Applied(None)`，但底层 revision 历史保留完整墓碑 `KeyValue`。
 
-这里的“唯一”是串行 apply 层必须满足的调用契约，不是三个候选 Backend 当前都能独立验证的结构性保证：EtcdBackend 可通过全局 revision-value store 检测跨 key 重复，PrefixBackend 只能检测单资源内重复，TripleMapBackend 只能检测单 key 历史内重复。未来 apply/revision allocator 必须统一保证全局唯一和单调推进。
+三个候选后端均遵循该记录契约：
+
+- EtcdBackend 的 `KeyIndex(full_key → generations/revisions)` 与 `RevisionValueStore(revision → full KeyValue)` 组成双树；KeyIndex 负责定位 revision，revision store 直接提供完整 key，因此 Range 不需要 `result_key` 重建闭包；
+- PrefixBackend 的每个 `ResourceState` 使用 `KeyIndex(suffix → generations/revisions)` 与 `RevisionValueStore(revision → full KeyValue)`；suffix 只用于定位，历史记录仍保存完整外部 key；
+- TripleMapBackend 使用 `prefix → suffix → revision_be → full KeyValue`，每个历史版本直接保存完整记录，`mod_revision` 不从 map key 推导。
+
+EtcdBackend 的全局 revision store 可直接按 revision 回放完整 `KeyValue`，PrefixBackend 可在单资源内按 revision 回放；TripleMapBackend 虽能直接取得完整事件载荷、无需重建 key，但跨 key 回放仍需扫描归并或增加可重建派生索引。墓碑 `None` 保留为事件载荷，普通读取过滤它。当前 Stage 只记录契约，不实现 Watch。
+
+这里的“唯一”是串行 apply 层必须满足的调用契约，不是三个候选 Backend 当前都能独立验证的结构性保证：EtcdBackend 可通过全局 revision store 检测跨 key 重复，PrefixBackend 只能检测单资源内重复，TripleMapBackend 只能检测单 key 历史内重复。未来 apply/revision allocator 必须统一保证全局唯一和单调推进。
 
 etcd v3.6.5 的 lessor 会记录 lease 关联的 key；撤销时创建一个删除事务，排序 key 后逐个调用单点 `DeleteRange`，最后统一结束事务。这里决定 revision 语义的是这些删除是否属于同一个 MVCC transaction，而不是 `DeleteRange` 是否按单点调用。
 

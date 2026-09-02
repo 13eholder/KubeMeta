@@ -43,15 +43,14 @@
 - 已接受 [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md)：Maintenance Status 改用 `From`，proto 校验错误直接留在 gRPC 适配层，Watch 负 start revision 约束附上游依据
 - `convert_failure` 保留原始 `Vec<RequestOp>` 输入并直接校验 failure `RangeRequest`，不再构造仅用于校验的 `RangeCommand`
 - Rust 单元测试已统一为 `test_<场景>_<行为>`；每个源文件的测试按领域位于 `tests::command::<service>` 或 `tests::mvcc::<module>`
-- 已接受 [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md)：使用泛型静态分发维护 Etcd、Prefix、TripleMap 三种候选后端，State 不直接接收 Command
+- 已接受 [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md)：使用泛型静态分发维护 Etcd、Prefix、TripleMap 三种候选后端，State 不直接接收 Command；三个后端的 revision 历史统一直接保存完整 `KeyValue`。
 - 已按 `backend.rs + backend/` 布局实现 `EtcdBackend`、`PrefixBackend`、`TripleMapBackend`，由泛型 `State<B>` 静态分发
-- 已实现条件 Put/Delete、latest/historical Get、半开区间 Range、limit/count/more、count-only、keys-only 与资源拆分
+- 已实现条件 Put/Delete、latest/historical Get、半开区间 Range、limit/count/more、count-only、keys-only 与资源拆分；三个后端的 revision 历史均保存完整 `KeyValue`，普通读取过滤墓碑
 - 已迁移并保留 `test_index_lifecycle`、`test_key_split`、原有说明注释和 TODO；新增三后端统一契约及差分测试
 
 **未完成：**
 - `MvccStateMachine`、`MvccReader`、`MvccSnapshot` 与 ArcSwap 发布边界尚未落地
 - 当前 Service 仅有 trait 骨架和协议转换，不属于本 Stage 的完整业务验收范围
-
 ---
 
 ## 应然文档（我们计划怎么做）
@@ -60,11 +59,11 @@
 |------|---------|------|
 | [proto/protos/etcd/api/etcdserverpb/rpc.proto](../../../../proto/protos/etcd/api/etcdserverpb/rpc.proto) | — | 对外协议直接采用 etcd v3.6.5 上游 proto |
 | etcd v3.6.5 `server/storage/mvcc/key_index.go` | — | 数据模型语义基准（外部引用，非本仓文档） |
-| [KV-STATE-MACHINE-DESIGN.md](./KV-STATE-MACHINE-DESIGN.md) | api-and-interface-design / consistency-and-durability-verification / documentation-and-adrs | ArcSwap 快照发布、Raft apply 单写模型、RPC 分层与线性一致读设计 |
+| [KV-STATE-MACHINE-DESIGN.md](./KV-STATE-MACHINE-DESIGN.md) | api-and-interface-design / consistency-and-durability-verification / documentation-and-adrs | ArcSwap 快照发布、Raft apply 单写模型、完整 `KeyValue` revision 记录、墓碑与读取可见性、RPC 分层与线性一致读设计 |
 | [MODULE-LAYOUT-DESIGN.md](./MODULE-LAYOUT-DESIGN.md) | api-and-interface-design / documentation-and-adrs | Command、service、MVCC 的基础数据结构、模块边界和项目布局 |
 | [API-SUBSET.md](./API-SUBSET.md) | api-and-interface-design / documentation-and-adrs | 从 `ref.md` 收敛出的 Kubernetes v1.35.5 API 子集和 proto 转换约束 |
 
-> KV RPC 契约与 MVCC 语义基准沿用 etcd 上游；Raft 接入后的状态发布和职责边界记录于独立设计讨论文档。
+> KV RPC 契约与 MVCC 语义基准沿用 etcd 上游；Raft 接入后的状态发布、完整 revision 记录和职责边界记录于独立设计讨论文档。
 
 ---
 
@@ -94,11 +93,12 @@
 | ADR | 决策内容 | 替代方案 |
 |-----|---------|---------|
 | [ADR-001](./docs/adr/ADR-001-command-conversion-boundary.md) | proto 输入校验错误留在 gRPC 适配层；Maintenance 使用 `From`；负 watch revision 继续拒绝 | 保留 `CommandError`、统一使用 `TryFrom`、将负 revision 解释为最新 |
-| [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md) | 以 `backend.rs + backend/` 布局和泛型静态分发实现 Etcd、Prefix、TripleMap 三种候选后端；State 接收存储参数而非 Command | 立即选择任一布局、动态分发、只实现一个后续重写 |
+| [ADR-002](./docs/adr/ADR-002-mvcc-state-backend-candidates.md) | 以 `backend.rs + backend/` 布局和泛型静态分发实现 Etcd、Prefix、TripleMap 三种候选后端；revision 历史统一直接保存完整 `KeyValue`，State 接收存储参数而非 Command | 立即选择任一布局、动态分发、只实现一个后续重写 |
 
-候选议题（封版时确认）：
-- Revision 使用 `i64`：当前支持的 Kubernetes MVCC 写事务最多产生一个 keyspace change，LeaseGrant 不修改 MVCC keyspace
-- tombstone 语义对齐 etcd：删除 rev 记入消亡代，再压入空 Generation（已与 v3.6.5 源码核对）
+已决定的数据契约与后续选型议题：
+- Revision 使用 `i64`；当前支持的 Kubernetes MVCC 写事务最多产生一个 keyspace change，LeaseGrant 不修改 MVCC keyspace
+- revision 记录直接保存完整 `KeyValue`：完整 key、`Option<Bytes>` value、create/mod revision、version；`Bytes` clone 为共享底层字节的轻量句柄，以重复句柄空间换取读取时不重建 key
+- `value = None` 是可存储的 tombstone 和未来 Watch replay 事件载荷；普通 Get/Range 过滤墓碑，`keys_only` 使用 `Some(empty Bytes)`；删除 `PutResult` 继续为 `Applied(None)`
 - 三种候选后端的最终选型——待真实 Kubernetes 读写、clone、split、snapshot、compaction 与 Watch replay 数据
 
 ---
@@ -110,8 +110,7 @@
 | 差异 | 应然（计划） | 实然（结果） | 原因 | 是否回溯更新应然文档 |
 |------|------------|------------|------|-------------------|
 | put 判空时机 | 对齐 etcd：先判空设 created，再变异 | 初版先变异后 `is_empty()`，created 恒为 0；评审发现后已由决策者修复 | 初版实现顺序笔误 | 是（以 etcd 源码为准修复） |
-| Stage 范围调整 | 完成 MVCC 数据模型并实现可用的 KV Service | 本 Stage 收敛为定义项目骨架和数据模型，完整 RPC 行为后移 | 先稳定模块边界和状态模型，避免在结构未收敛前堆叠 Raft 与 Service 逻辑 | 是 |
-| MVCC 数据布局 | 直接收敛为 prefix/suffix KeyIndex 与独立 RevisionValueStore | 先实现 Etcd 双树、Prefix 双树、TripleMap 三种静态分发候选并做差分验证 | 当前没有真实负载证据证明任一布局最优；multi-Raft 资源拆分与 Watch revision 回放偏好不同索引顺序 | 是（ADR-002 与新计划已记录） |
+| MVCC 数据布局 | 三个候选后端统一使用完整 `KeyValue` revision 记录：Etcd/Prefix 双树的 revision store 保存完整外部 key，TripleMap 每个历史版本保存完整 `KeyValue`；普通读取过滤墓碑，keys-only 使用 `Some(empty Bytes)` | 已按应然契约迁移三个后端；`Bytes` 句柄共享底层字节，读取路径不再重建 key；完整墓碑记录保留给后续 Watch replay | 先锁定完整记录、字节共享与墓碑可见性契约，再迁移三个后端，避免实现先于数据布局决策 | 是（ADR-002 与新计划已记录） |
 
 ---
 
@@ -123,9 +122,10 @@
 | split_key 数据模型测试 | ✅ | 保留原算法、说明注释、`test_key_split` 名称与原有断言（2026-09-01） |
 | Command、Service、MVCC 项目骨架 | ✅ | 已完成模块拆分；`cargo test -p server` 通过（2026-08-31） |
 | API 子集 Command 与 proto 转换 | ✅ | `cargo test -p server`：25 passed；`cargo test -p server -- --list`：25 个测试均符合命名和领域子模块规范；LSP 对 `server/src/**/*.rs` 无诊断；Command 无 proto/tonic/`CommandError`；`convert_failure` 直接校验原始请求；用户最终审查通过（2026-08-31） |
-| MVCC 能力式接口与 ArcSwap 快照边界 | ⏳ | 待实现 `MvccStateMachine`、`MvccReader`、`MvccSnapshot` |
-| MVCC 三候选后端与 Range（含单点读取） | ✅ | `cargo test -p server mvcc::`：15 passed；上层委派 `cur_revision`，请求历史点进入 `RangeOption.at_revision`；三后端统一覆盖条件写、no-op 状态不变、历史读、Range 选项、tombstone 空档、跨资源范围、续页和 split |
-| 无回归 | ✅ | `cargo test -p server`：38 passed；`cargo test -p server -- --list`：38 tests；`cargo fmt --all -- --check` 通过；`cargo clippy -p server -- -D warnings` 通过；`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断（2026-09-01） |
+| MVCC 三候选后端与 Range（变更前实现） | ✅ | 变更前 `cargo test -p server mvcc::`：15 passed；上层委派 `cur_revision`，请求历史点进入 `RangeOption.at_revision`；三后端统一覆盖条件写、no-op 状态不变、历史读、Range 选项、tombstone 空档、跨资源范围、续页和 split |
+| 无回归（变更前实现） | ✅ | 变更前 `cargo test -p server`：38 passed；`cargo test -p server -- --list`：38 tests；`cargo fmt --all -- --check` 通过；`cargo clippy -p server -- -D warnings` 通过；`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断（2026-09-01）|
+| MVCC 完整 `KeyValue` revision 迁移 | ✅ | `cargo test -p server mvcc::`：19 passed；覆盖双树真实删除墓碑、完整记录搬迁、删除后历史读取与重建，以及 TripleMap 真实删除墓碑 |
+| 无回归（完整 `KeyValue` 迁移） | ✅ | `cargo test -p server`：42 passed；`cargo test -p server -- --list`：42 tests，0 benchmarks；`cargo fmt --all -- --check` 通过；`cargo clippy -p server -- -D warnings` 通过；`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断（2026-09-01） |
 
 ---
 

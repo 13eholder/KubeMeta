@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use super::{
-    Backend, DualTree, ResourceRangeEnd, effective_revision, finish_range, join_key, key_in_range,
+    Backend, DualTree, ResourceRangeEnd, effective_revision, finish_range, key_in_range,
     resource_range_end, split_key,
 };
 use crate::mvcc::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult};
@@ -16,7 +16,7 @@ impl PrefixBackend {
         let (prefix, suffix) = split_key(key);
         self.resources
             .get(prefix)
-            .and_then(|resource| resource.get(suffix, Bytes::copy_from_slice(key), at_revision))
+            .and_then(|resource| resource.get(suffix, at_revision))
     }
 }
 
@@ -28,7 +28,9 @@ impl Backend for PrefixBackend {
         cur_revision: i64,
         option: RangeOption,
     ) -> RangeResult {
-        let at_revision = effective_revision(cur_revision, option);
+        let Some(at_revision) = effective_revision(cur_revision, option) else {
+            return RangeResult::default();
+        };
         let (prefix, suffix) = split_key(key);
         let resource = self.resources.get(prefix);
 
@@ -48,19 +50,23 @@ impl Backend for PrefixBackend {
                         resource
                             .all_keys(at_revision)
                             .into_iter()
-                            .filter(|candidate| candidate.as_ref() >= suffix)
+                            .filter(|candidate| {
+                                candidate
+                                    .as_ref()
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|candidate| candidate >= suffix)
+                            })
                             .count()
                     }),
                     ResourceRangeEnd::CrossResource => self
                         .resources
-                        .iter()
-                        .map(|(prefix, resource)| {
+                        .values()
+                        .map(|resource| {
                             resource
                                 .all_keys(at_revision)
                                 .into_iter()
-                                .filter(|suffix| {
-                                    let full_key = join_key(prefix.as_ref(), suffix.as_ref());
-                                    key_in_range(full_key.as_ref(), key, range_end)
+                                .filter(|candidate| {
+                                    key_in_range(candidate.as_ref(), key, range_end)
                                 })
                                 .count()
                         })
@@ -88,22 +94,16 @@ impl Backend for PrefixBackend {
                 if suffix_end.is_empty() {
                     Vec::new()
                 } else {
-                    resource.range(suffix, suffix_end, at_revision, |candidate| {
-                        join_key(prefix, candidate.as_ref())
-                    })
+                    resource.range(suffix, suffix_end, at_revision)
                 }
             }),
-            ResourceRangeEnd::Unbounded => resource.map_or_else(Vec::new, |resource| {
-                resource.all(at_revision, |candidate| {
-                    join_key(prefix, candidate.as_ref())
-                })
-            }),
+            ResourceRangeEnd::Unbounded => {
+                resource.map_or_else(Vec::new, |resource| resource.all(at_revision))
+            }
             ResourceRangeEnd::CrossResource => {
                 let mut values = Vec::new();
-                for (prefix, resource) in &self.resources {
-                    values.extend(resource.all(at_revision, |suffix| {
-                        join_key(prefix.as_ref(), suffix.as_ref())
-                    }));
+                for resource in self.resources.values() {
+                    values.extend(resource.all(at_revision));
                 }
                 values
             }

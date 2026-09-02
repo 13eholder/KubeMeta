@@ -31,7 +31,7 @@ pub(crate) struct RangeOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeyValue {
     pub(crate) key: Bytes,
-    pub(crate) value: Bytes,
+    pub(crate) value: Option<Bytes>,
     pub(crate) create_revision: i64,
     pub(crate) mod_revision: i64,
     pub(crate) version: i64,
@@ -151,7 +151,7 @@ mod tests {
                     value,
                     Some(KeyValue {
                         key: Bytes::copy_from_slice(key),
-                        value: Bytes::copy_from_slice(expected_value),
+                        value: Some(Bytes::copy_from_slice(expected_value)),
                         create_revision,
                         mod_revision,
                         version,
@@ -384,7 +384,12 @@ mod tests {
                         ..RangeOption::default()
                     },
                 );
-                assert!(keys_only.kvs.iter().all(|kv| kv.value.is_empty()));
+                assert!(
+                    keys_only
+                        .kvs
+                        .iter()
+                        .all(|kv| kv.value.as_deref() == Some(b"".as_slice()))
+                );
 
                 let cross_resource = state.range(
                     b"/registry/pods/",
@@ -661,6 +666,54 @@ mod tests {
                 assert_eq!(split_trace::<TripleMapBackend>(), expected);
             }
 
+            fn tombstone_split_trace<B: Backend>()
+            -> (Option<KeyValue>, Option<KeyValue>, Option<KeyValue>) {
+                let mut source = State::<B>::new();
+                let key = b"/registry/pods/default/deleted";
+                assert!(matches!(
+                    put(&mut source, key, b"v1", 1, PutOption::IfModRevision(0)),
+                    PutResult::Applied(Some(_))
+                ));
+                assert_eq!(
+                    delete(&mut source, key, 2, PutOption::IfModRevision(1)),
+                    PutResult::Applied(None)
+                );
+
+                let split = source
+                    .split_resource(b"/registry/pods/")
+                    .expect("deleted pods resource must retain history");
+                (
+                    range_one(&source, key, 2, RangeOption::default()),
+                    range_one(
+                        &split,
+                        key,
+                        2,
+                        RangeOption {
+                            at_revision: 1,
+                            ..RangeOption::default()
+                        },
+                    ),
+                    range_one(&split, key, 2, RangeOption::default()),
+                )
+            }
+
+            #[test]
+            fn test_backends_tombstone_split_equivalence() {
+                let expected = tombstone_split_trace::<EtcdBackend>();
+                assert_eq!(expected.0, None);
+                assert_kv(
+                    expected.1.clone(),
+                    b"/registry/pods/default/deleted",
+                    b"v1",
+                    1,
+                    1,
+                    1,
+                );
+                assert_eq!(expected.2, None);
+                assert_eq!(tombstone_split_trace::<PrefixBackend>(), expected);
+                assert_eq!(tombstone_split_trace::<TripleMapBackend>(), expected);
+            }
+
             fn noop_trace<B: Backend>() -> (PutResult, bool, PutResult, bool) {
                 let mut state = State::<B>::new();
                 let key = b"/registry/example.com/widgets/default/missing";
@@ -794,7 +847,10 @@ mod tests {
                     RangeOption::default(),
                 );
                 assert_eq!(delegated_range.count, 2);
-                assert_eq!(delegated_range.kvs[0].value.as_ref(), b"v1");
+                assert_eq!(
+                    delegated_range.kvs[0].value.as_deref(),
+                    Some(b"v1".as_slice())
+                );
 
                 let delegated_count = state.range(
                     b"/registry/pods/",

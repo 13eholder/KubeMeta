@@ -6,19 +6,20 @@
 
 1. 不按资源前缀拆分的 etcd 双树后端；
 2. 按资源前缀拆分的双树后端；
-3. `prefix → suffix → revision → value` 三重有序映射后端。
+3. `prefix → suffix → revision → KeyValue` 三重有序映射后端。
 
-本轮不提前选择最终数据布局。三种后端共享同一行为契约、契约测试和差分测试；待取得真实 Kubernetes 工作负载、快照与资源迁移数据后再基准测试并形成选型 ADR。State 不接收 Command，Command 只在未来的 query/apply 层转换为 `key + value + revision + option` 存储参数。
+三种后端共享同一已决定的数据契约：每个 revision 直接存储完整 `KeyValue`，包含完整外部 key、`Option<Bytes>` value 与 create/mod revision、version；`None` 是可存储的删除墓碑和未来 Watch replay 事件载荷。本轮不提前选择最终后端胜者。三种后端共享同一行为契约、契约测试和差分测试；待取得真实 Kubernetes 工作负载、快照与资源迁移数据后再基准测试并形成选型 ADR。State 不接收 Command，Command 只在未来的 query/apply 层转换为 `key + value + revision + option` 存储参数。
 
 ## 2. 已确认边界
 
 - 上层唯一应用是 Kubernetes v1.35.5，行为对标 etcd v3.6.5 的实际 API 子集。
 - Range 只实现现有 `RangeCommand` 已保留的 `key`、`range_end`、`limit`、`revision`、`count_only`、`keys_only`。
 - State 接口不依赖 `RangeCommand`、`TxnCommand`、proto、tonic 或 Raft 类型。
-- 拥有型字节使用 `Bytes`；只读借用参数使用 `&[u8]`，不使用 `Vec<u8>` 或 `&Bytes`。
+- 拥有型 key/value 与历史记录中的完整 key 使用 `Bytes`；clone 只是共享底层字节的轻量句柄。本设计接受重复句柄空间，以换取读取时不重建 key；只读借用参数使用 `&[u8]`，不使用 `Vec<u8>` 或 `&Bytes`。
 - `cur_revision` 由上层在一次读取开始时固定并委派给 State；`RangeOption.at_revision = 0` 表示读取 `cur_revision`，正数表示历史快照。State 拒绝负读取 revision，FutureRev 继续由上层全局 revision watermark 校验。
 - multi-Raft 使用全局 revision；串行 apply 层负责分配全局唯一、单调推进的正 write revision，State 和 Backend 只消费上层委派的 revision，不自行推导当前值，也不负责跨 key 检测重复 revision。
-- 每个受支持的写事务最多修改一个 key，删除使用 `value = None` 表达 tombstone。
+- 每个受支持的写事务最多修改一个 key，删除使用 `value = None` 表达 tombstone；删除的 `PutResult` 仍为 `Applied(None)`，底层历史保留完整墓碑 `KeyValue`。
+- 普通 Get/Range 只返回 `value = Some(...)` 的可见版本并过滤墓碑；`keys_only` 将可见版本的 value 改为 `Some(empty Bytes)`，不使用 `None`。
 - 本轮不实现 tonic handler、Raft proposal/ReadIndex、全局 revision sequencer、ArcSwap、Watch、Compaction、持久化、迁移 fencing 或物理 snapshot 传输。
 - 不使用动态分发；不引入 `Box<dyn Backend>`。实现和测试使用泛型静态分发或 `impl Backend`。
 - 保留既有注释、TODO 和测试。职责迁移时只移动并按新 API 调整，不删除或用新测试替代 `test_index_lifecycle`、`test_key_split`。
@@ -44,7 +45,7 @@ server/src/mvcc/revision_value.rs
 - `backend/prefix.rs`：资源 prefix 到双树资源状态的映射。
 - `backend/triple_map.rs`：prefix/suffix/revision 三重映射后端。
 - `key_index.rs`：仅供双树后端复用的完整组件 key 历史索引；组件 key 在 etcd 后端是完整 key，在 prefix 后端是 suffix。
-- `revision_value.rs`：定义三个后端共享的存储版本记录，并为双树后端封装 revision-value store。
+- `revision_value.rs`：定义共享的完整历史 `KeyValue` 记录与 revision store；revision 记录不省略外部 key。
 
 ## 4. 统一接口
 
@@ -82,9 +83,9 @@ pub(crate) struct State<B: Backend = PrefixBackend> {
 
 - `PutOption` 使用 `IfModRevision(i64)` / `IfVersion(i64)` 枚举，类型上排除同时设置、未设置和零值含混。
 - `RangeOption` 保存来自 `RangeCommand` 的 `at_revision`、`limit`、`count_only`、`keys_only`；`cur_revision` 是执行上下文，不属于请求 option。
-- `KeyValue` 使用拥有型 `Bytes` 封装 key/value 与 create/mod/version 元数据。
-- `PutResult` 区分 `Applied` 和 `CompareFailed`，两者均可携带操作时观察到的当前 KV；compare 失败不修改状态。
-- `RangeResult` 保存 `kvs`、limit 前总数 `count` 与 `more`。
+- `KeyValue` 使用拥有型 `Bytes` 封装完整 key、`Option<Bytes>` value 与 create/mod/version 元数据；`Bytes` clone 仅复制共享底层字节的轻量句柄。
+- `PutResult` 区分 `Applied` 和 `CompareFailed`，两者均可携带操作时观察到的当前 KV；删除的 `Applied` 继续携带 `None`，但历史 tombstone 仍保存完整 `KeyValue`；compare 失败不修改状态。
+- `RangeResult` 保存 `kvs`、limit 前总数 `count` 与 `more`；普通读取结果不包含 tombstone。
 
 ## 5. 三种后端
 
@@ -92,37 +93,43 @@ pub(crate) struct State<B: Backend = PrefixBackend> {
 
 ```text
 KeyIndex:           full_key → generations/revisions
-RevisionValueStore: revision → stored value
+RevisionValueStore: revision → full KeyValue
 ```
 
-- Get/Range 先从 KeyIndex 定位 revision，再到 RevisionValueStore 取值。
-- `split_resource` 扫描匹配 prefix 的完整 key，迁移相应历史 revision 与 value；这是需要测量的基线成本。
-- revision tree 保留未来按 revision 回放的自然顺序，但本轮不实现 Watch。
+- `KeyIndex` 负责按完整 key 定位历史 revision，`RevisionValueStore` 直接保存完整外部 key 和 `Option<Bytes>` value。
+- Get/Range 先从 KeyIndex 定位 revision，再从 RevisionValueStore 取得完整 `KeyValue`；读取不需要 `result_key` 重建闭包。
+- 普通 Get/Range 过滤 `value = None` 的墓碑；`keys_only` 对可见版本返回 `Some(empty Bytes)`。
+- `split_resource` 扫描匹配 prefix 的完整 key，迁移相应历史 revision 与完整 `KeyValue`；这是需要测量的基线成本。
+- revision tree 保留未来按 revision 回放的自然顺序；未来 Watch 直接使用其中的完整记录，本轮不实现 Watch。
 
 ### 5.2 PrefixBackend：资源分区双树
 
 ```text
 prefix → ResourceState {
     KeyIndex:           suffix → generations/revisions,
-    RevisionValueStore: revision → stored value,
+    RevisionValueStore: revision → full KeyValue,
 }
 ```
 
 - prefix 和 suffix 使用既有 `split_key` 算法获得。
-- 必须把 KeyIndex 与 RevisionValueStore 封装进同一个 ResourceState，禁止只按 prefix 拆 KeyIndex、却保留全局 revision-value map。
+- `KeyIndex` 可用 suffix 定位 revision，但 ResourceState 内的 RevisionValueStore 始终保存完整外部 key、`Option<Bytes>` value 与全部元数据。
+- 必须把 KeyIndex 与 RevisionValueStore 封装进同一个 ResourceState，禁止只按 prefix 拆 KeyIndex、却保留全局 revision store。
+- 普通 Get/Range 过滤墓碑；`keys_only` 只将可见记录的 value 改为 `Some(empty Bytes)`。
 - `split_resource` 从外层映射中整体移除 ResourceState；逻辑切分不扫描资源内部历史。
+- 未来 Watch replay 读取资源内完整历史记录时，删除墓碑作为 `None` value 事件载荷。
 
 ### 5.3 TripleMapBackend：单一版本树
 
 ```text
-prefix → suffix → revision_be → stored value
+prefix → suffix → revision_be → full KeyValue
 ```
 
 - revision 使用非负 `i64::to_be_bytes()`，正 revision 的字典序与数值序一致；0 只用于查询最新，不写入。
-- 每个存储版本直接携带 value/tombstone、create revision 与 version；mod revision 来自内层 map key。
-- 不使用 Generation 或独立 revision-value tree。
+- 每个历史版本直接保存完整 `KeyValue`，包括完整外部 key、`Option<Bytes>` value、create revision、mod revision 与 version；mod revision 不从 map key 推导。
+- 普通 Get/Range 过滤 `value = None` 的墓碑；`keys_only` 对可见版本返回 `Some(empty Bytes)`。
+- 不使用 Generation 或独立 revision store。
 - `split_resource` 整体移除外层资源子树。
-- 未来 Watch 若需要按 revision 高效回放，是否增加可重建派生索引由真实负载另行决策，本轮不预设。
+- 未来 Watch replay 可直接使用完整 `KeyValue` 事件载荷，墓碑 `None` 表示删除且无需重建 key；但 TripleMapBackend 缺少跨 key revision 顺序，仍需扫描归并或未来增加可重建派生索引。
 
 ## 6. 行为契约
 
@@ -133,14 +140,14 @@ prefix → suffix → revision_be → stored value
 - compare 失败返回当前值且状态不变。
 - 创建：`create_revision = mod_revision = write_revision`，`version = 1`。
 - 更新：继承 create revision，`version += 1`，mod revision 使用 write revision。
-- 删除：只在当前 key 存在且 compare 成功时追加 tombstone；删除后的当前值为 None。
-- tombstone 后重建开启新的生命周期，create revision 和 version 重新开始。
+- 删除：只在当前 key 存在且 compare 成功时追加完整 tombstone `KeyValue`；删除的 `PutResult` 为 `Applied(None)`，删除后的普通当前值为 None。
+- tombstone 后重建开启新的生命周期，create revision 和 version 重新开始；历史 tombstone 仍可供历史定位和未来 Watch replay 使用。
 
 ### 6.2 内部单点读取优化
 
 - State 和 Backend trait 不暴露独立 `get`；空 `range_end` 的 `State::range` 是唯一单点读取接口。
 - Backend 可以通过私有 `get(key, read_revision)` 避免范围扫描，但其结果必须与空 `range_end` 的 Range 完全一致。
-- 目标 revision 早于创建、位于 tombstone 后重建前，或最后记录为 tombstone 时返回空结果。
+- 目标 revision 早于创建、位于 tombstone 后重建前，或最后记录为 tombstone 时，普通读取返回空结果。
 
 ### 6.3 Range
 
@@ -152,7 +159,7 @@ prefix → suffix → revision_be → stored value
 - `limit = 0` 表示无限制；正 limit 只截断 kvs，不截断 count。
 - `more` 仅表示正 limit 截断了匹配结果；`count_only` 不返回 KV 且 `more = false`。
 - `count_only` 优先于 `keys_only`，只查询可见 key 数量，不读取或复制 value。
-- `keys_only` 保留 key 与 revision/version 元数据，value 返回空 Bytes。
+- `keys_only` 保留可见版本的 key 与 revision/version 元数据，value 返回 `Some(empty Bytes)`；墓碑不会因 keys-only 重新可见。
 - 覆盖资源 prefix LIST、命名空间子范围和 `last_key + "\0"` 续页起点。
 - Prefix/TripleMap 后端对单资源范围走资源子树；跨资源范围必须保持与 EtcdBackend 相同的完整 key 半开区间结果，即使该路径不是 Kubernetes 热路径。
 
@@ -173,26 +180,26 @@ prefix → suffix → revision_be → stored value
 ### 任务 2：实现双树共享组件
 
 - 将 KeyIndex 收敛为“组件 key → 历史 revision”，支持 latest、历史、tombstone、重建和范围查询。
-- 提取 RevisionValueStore，保留“存储时省略 Key”和 Value/lease 相关注释。
+- 提取 RevisionValueStore，保存完整历史 `KeyValue`（包括完整 key、`Option<Bytes>` value 和全部元数据）。
 - 不让 State 直接访问内部 OrdMap。
 
 ### 任务 3：实现 EtcdBackend
 
-- 使用完整 key 的 KeyIndex 与 RevisionValueStore。
+- 使用完整 key 的 KeyIndex 与保存完整 `KeyValue` 的 RevisionValueStore；Range 直接返回记录中的完整 key。
 - 实现统一接口及扫描式 `split_resource`。
 - 运行统一契约测试。
 
 ### 任务 4：实现 PrefixBackend
 
 - 迁移 `split_key` 原算法和全部说明注释。
-- 使用 `prefix → DualTreeResource` 布局。
+- 使用 `prefix → DualTreeResource` 布局，资源内 revision store 的每条历史记录均为完整 `KeyValue`。
 - 实现完整范围语义和常数级逻辑资源切分。
 - 运行统一契约测试。
 
 ### 任务 5：实现 TripleMapBackend
 
-- 使用三重 OrdMap 和 8-byte 大端 revision key。
-- 直接从版本记录计算 latest/history/tombstone/recreate。
+- 使用三重 OrdMap 和 8-byte 大端 revision key，每个历史版本直接保存完整 `KeyValue`。
+- 直接从完整版本记录计算 latest/history/tombstone/recreate。
 - 实现完整范围语义和资源切分。
 - 运行统一契约测试。
 
