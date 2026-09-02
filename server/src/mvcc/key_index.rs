@@ -35,6 +35,12 @@ pub(crate) struct IndexRecord {
     pub(crate) version: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexRangeResult {
+    pub(crate) mod_revisions: Vec<i64>,
+    pub(crate) count: usize,
+}
+
 impl KeyIndex {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -79,17 +85,36 @@ impl KeyIndex {
         key: &[u8],
         range_end: Option<&[u8]>,
         revision: i64,
-    ) -> Vec<(Bytes, IndexRecord)> {
+        limit: usize,
+    ) -> IndexRangeResult {
+        let start = Included(Bytes::copy_from_slice(key));
+        let end = range_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
+        let mut mod_revisions = Vec::new();
+        let mut count = 0;
+
+        for (_, history) in self.0.range((start, end)) {
+            let Some(record) = history.lookup(revision) else {
+                continue;
+            };
+            count += 1;
+            if limit == 0 || mod_revisions.len() < limit {
+                mod_revisions.push(record.mod_revision);
+            }
+        }
+
+        IndexRangeResult {
+            mod_revisions,
+            count,
+        }
+    }
+
+    pub(crate) fn count(&self, key: &[u8], range_end: Option<&[u8]>, revision: i64) -> usize {
         let start = Included(Bytes::copy_from_slice(key));
         let end = range_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
         self.0
             .range((start, end))
-            .filter_map(|(candidate, history)| {
-                history
-                    .lookup(revision)
-                    .map(|record| (candidate.clone(), record))
-            })
-            .collect()
+            .filter(|(_, history)| history.lookup(revision).is_some())
+            .count()
     }
 
     pub(crate) fn split_prefix(&mut self, prefix: &[u8]) -> (Self, Vec<i64>) {
@@ -223,6 +248,34 @@ mod tests {
                 assert_eq!(key_index.lookup(&key, 4), None);
                 assert_eq!(key_index.lookup(&key, 7), None);
                 assert_eq!(key_index.lookup(&key, 8).unwrap().create_revision, 8);
+            }
+
+            #[test]
+            fn test_range_limits_and_counts_visible_revisions_after_tombstones() {
+                let mut key_index = KeyIndex::new();
+                for (key, revision) in [
+                    (b"a".as_slice(), 1),
+                    (b"b".as_slice(), 2),
+                    (b"c".as_slice(), 3),
+                    (b"d".as_slice(), 4),
+                    (b"e".as_slice(), 5),
+                ] {
+                    key_index.put(Bytes::copy_from_slice(key), revision);
+                }
+                key_index.tombstone(b"b", 6);
+                key_index.tombstone(b"d", 7);
+
+                let latest = key_index.range(b"a", Some(b"f"), 0, 2);
+                assert_eq!(latest.mod_revisions, [1, 3]);
+                assert_eq!(latest.count, 3);
+
+                let historical = key_index.range(b"a", Some(b"f"), 5, 2);
+                assert_eq!(historical.mod_revisions, [1, 2]);
+                assert_eq!(historical.count, 5);
+
+                let unlimited = key_index.range(b"a", Some(b"f"), 0, 0);
+                assert_eq!(unlimited.mod_revisions, [1, 3, 5]);
+                assert_eq!(unlimited.count, 3);
             }
         }
     }

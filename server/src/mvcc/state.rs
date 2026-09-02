@@ -395,6 +395,112 @@ mod tests {
                 );
             }
 
+            fn assert_limited_range_filters_tombstones<B: Backend>() {
+                let mut state = State::<B>::new();
+                for (revision, key) in [
+                    (1, b"/registry/pods/default/a".as_slice()),
+                    (2, b"/registry/pods/default/b".as_slice()),
+                    (3, b"/registry/pods/default/c".as_slice()),
+                    (4, b"/registry/pods/default/d".as_slice()),
+                    (5, b"/registry/pods/default/e".as_slice()),
+                ] {
+                    assert!(matches!(
+                        put(&mut state, key, key, revision, PutOption::IfModRevision(0)),
+                        PutResult::Applied(Some(_))
+                    ));
+                }
+                assert_eq!(
+                    delete(
+                        &mut state,
+                        b"/registry/pods/default/b",
+                        6,
+                        PutOption::IfModRevision(2)
+                    ),
+                    PutResult::Applied(None)
+                );
+                assert_eq!(
+                    delete(
+                        &mut state,
+                        b"/registry/pods/default/d",
+                        7,
+                        PutOption::IfModRevision(4)
+                    ),
+                    PutResult::Applied(None)
+                );
+
+                let latest = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    7,
+                    RangeOption {
+                        limit: 2,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(latest.count, 3);
+                assert_eq!(latest.kvs.len(), 2);
+                assert_eq!(latest.kvs[0].key.as_ref(), b"/registry/pods/default/a");
+                assert_eq!(latest.kvs[1].key.as_ref(), b"/registry/pods/default/c");
+                assert!(latest.more);
+
+                let historical = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    7,
+                    RangeOption {
+                        at_revision: 5,
+                        limit: 2,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(historical.count, 5);
+                assert_eq!(historical.kvs.len(), 2);
+                assert_eq!(historical.kvs[0].key.as_ref(), b"/registry/pods/default/a");
+                assert_eq!(historical.kvs[1].key.as_ref(), b"/registry/pods/default/b");
+                assert!(historical.more);
+
+                let point = state.range(
+                    b"/registry/pods/default/a",
+                    b"",
+                    7,
+                    RangeOption {
+                        limit: 1,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(point.count, 1);
+                assert_eq!(point.kvs.len(), 1);
+                assert!(!point.more);
+
+                let deleted_point = state.range(
+                    b"/registry/pods/default/b",
+                    b"",
+                    7,
+                    RangeOption {
+                        limit: 1,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(deleted_point.count, 0);
+                assert!(deleted_point.kvs.is_empty());
+                assert!(!deleted_point.more);
+
+                let count_only = state.range(
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    7,
+                    RangeOption {
+                        limit: 2,
+                        count_only: true,
+                        at_revision: 5,
+                        ..RangeOption::default()
+                    },
+                );
+                assert_eq!(count_only.count, 5);
+                assert!(count_only.kvs.is_empty());
+                assert!(!count_only.more);
+            }
+
             pub(crate) fn assert_split_contract<B: Backend>() {
                 let mut source = populated_state::<B>();
                 let split = source
@@ -517,6 +623,13 @@ mod tests {
                 assert_cross_resource_range_rejected::<EtcdBackend>();
                 assert_cross_resource_range_rejected::<PrefixBackend>();
                 assert_cross_resource_range_rejected::<TripleMapBackend>();
+            }
+
+            #[test]
+            fn test_backends_limited_range_filters_tombstones() {
+                assert_limited_range_filters_tombstones::<EtcdBackend>();
+                assert_limited_range_filters_tombstones::<PrefixBackend>();
+                assert_limited_range_filters_tombstones::<TripleMapBackend>();
             }
 
             #[test]

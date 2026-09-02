@@ -13,16 +13,19 @@ impl Backend for EtcdBackend {
         &self,
         range: NormalizedRange<'_>,
         at_revision: i64,
+        limit: usize,
         option: RangeOption,
     ) -> RangeResult {
         if option.count_only {
+            let count = self.tree.count(range.full, at_revision);
             return RangeResult {
                 kvs: Vec::new(),
-                count: self.tree.count(range.full, at_revision) as i64,
+                count: count.try_into().expect("range count must fit i64"),
                 more: false,
             };
         }
-        finish_range(self.tree.values(range.full, at_revision), option)
+        let (values, count) = self.tree.values(range.full, at_revision, limit);
+        finish_range(values, count, option)
     }
 
     fn put(

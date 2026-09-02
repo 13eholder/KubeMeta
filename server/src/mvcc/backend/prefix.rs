@@ -13,21 +13,23 @@ impl Backend for PrefixBackend {
         &self,
         range: NormalizedRange<'_>,
         at_revision: i64,
+        limit: usize,
         option: RangeOption,
     ) -> RangeResult {
         let resource = self.resources.get(range.resource.as_ref());
         if option.count_only {
+            let count = resource.map_or(0, |resource| resource.count(range.local, at_revision));
             return RangeResult {
                 kvs: Vec::new(),
-                count: resource.map_or(0, |resource| resource.count(range.local, at_revision))
-                    as i64,
+                count: count.try_into().expect("range count must fit i64"),
                 more: false,
             };
         }
-        let values = resource.map_or_else(Vec::new, |resource| {
-            resource.values(range.local, at_revision)
-        });
-        finish_range(values, option)
+        let (values, count) = resource.map_or_else(
+            || (Vec::new(), 0),
+            |resource| resource.values(range.local, at_revision, limit),
+        );
+        finish_range(values, count, option)
     }
 
     fn put(

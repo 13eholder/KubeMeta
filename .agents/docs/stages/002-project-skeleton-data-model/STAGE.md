@@ -83,7 +83,7 @@
 
 ## 实然文档（我们实际做成了什么样）
 
-> 已实现 ADR-002 定义的三种候选后端和统一行为契约；ADR-003 的 Range 正规化与单资源扫描已完成验证和独立审查。ADR-004 已接受索引阶段精确计数、限量物化和墓碑过滤设计，代码实现待本轮后续完成。
+> 已实现 ADR-002 定义的三种候选后端和统一行为契约；ADR-003 的 Range 正规化与单资源扫描、ADR-004 的索引阶段精确计数、限量物化和墓碑过滤均已完成验证与独立审查。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
@@ -123,6 +123,7 @@
 | put 判空时机 | 对齐 etcd：先判空设 created，再变异 | 初版先变异后 `is_empty()`，created 恒为 0；评审发现后已由决策者修复 | 初版实现顺序笔误 | 是（以 etcd 源码为准修复） |
 | MVCC 数据布局 | 三个候选后端统一使用完整 `KeyValue` revision 记录：Etcd/Prefix 双树的 revision store 保存完整外部 key，TripleMap 每个历史版本保存完整 `KeyValue`；普通读取过滤墓碑，keys-only 使用 `Some(empty Bytes)` | 已按应然契约迁移三个后端；`Bytes` 句柄共享底层字节，读取路径不再重建 key；完整墓碑记录保留给后续 Watch replay | 先锁定完整记录、字节共享与墓碑可见性契约，再迁移三个后端，避免实现先于数据布局决策 | 是（ADR-002 与新计划已记录） |
 | Range 输入边界 | 初版按任意完整 key 半开区间实现，Prefix/TripleMap 对跨资源范围扫描多个资源并在收尾阶段重新过滤、排序 | 已按 ADR-003 收窄为 Kubernetes 单资源语义子集；Backend 默认 `range` 入口统一正规化并选择 effective revision，三个后端只处理 full 或 resource-local 视图；跨资源成功测试已改为拒绝测试 | 已验证的 Kubernetes v1.35.5 调用不需要跨资源或全 keyspace Range，保留通用能力只会增加分区后端复杂度和扫描成本 | 是（ADR-003、设计与实现计划均已更新） |
+| Range limit 执行位置 | 初版先收集全部可见索引和完整 `KeyValue`，再由 `finish_range` 截断 | 已按 ADR-004 在索引或历史选择阶段完整计数、只保存和物化前 limit 个可见结果；DualTree 不再 clone candidate key，value 阶段删除墓碑过滤并断言可见索引不得指向墓碑；`finish_range` 不再处理 count-only 或截断 | limit 只作用于最终 Vec 无法约束主要内存和 value clone 开销，且 value 阶段重复过滤会掩盖索引与 revision store 不一致 | 是（ADR-004 已记录精确 count 与限量物化契约） |
 
 ---
 
@@ -141,6 +142,9 @@
 | Range 正规化实现 | ✅ | TDD 先确认跨资源拒绝测试在旧实现下失败；实现后 `cargo test -p server mvcc::`：21 passed，覆盖五种 Kubernetes 构造、built-in/CRD、特殊单点、无尾 `/` 资源 LIST、跨资源及其他非法范围拒绝 |
 | 无回归（ADR-003 Range 正规化） | ✅ | `cargo test -p server`：44 passed；`cargo test -p server -- --list`：44 tests，0 benchmarks；`cargo fmt --all -- --check`、`cargo clippy -p server -- -D warnings`、`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断 |
 | ADR-003 独立代码审查 | ✅ | code-reviewer 最终裁决 `APPROVE`，Critical、Required、Optional 均为空 |
+| ADR-004 索引限量物化 | ✅ | TDD 先确认新 `KeyIndex::range(..., limit)` 契约在旧实现下因签名和返回类型不匹配而失败；实现后索引聚焦测试与三后端限量墓碑契约测试各 1 passed，`cargo test -p server mvcc::`：23 passed；覆盖 5 个可见对象 `limit = 2` 的精确 count、最新/历史墓碑、count-only、limit=0 和点查询 |
+| 无回归（ADR-004） | ✅ | `cargo test -p server`：46 passed；`cargo test -p server -- --list`：46 tests，0 benchmarks；`cargo fmt --all -- --check`、`cargo clippy -p server -- -D warnings`、`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断 |
+| ADR-004 独立代码审查 | ✅ | code-reviewer 初审要求补强 count-only 大于 `limit + 1` 的精确计数测试并统一 checked count 转换；修正后复审裁决 `APPROVE`，无剩余 Required |
 
 ---
 

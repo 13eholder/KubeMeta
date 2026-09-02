@@ -34,13 +34,16 @@ pub(crate) trait Backend: Clone + Default {
     ) -> RangeResult {
         let range = NormalizedRange::new(key, range_end);
         let at_revision = effective_revision(cur_revision, option);
-        self.range_normalized(range, at_revision, option)
+        let limit =
+            usize::try_from(option.limit).expect("range limit must be non-negative and fit usize");
+        self.range_normalized(range, at_revision, limit, option)
     }
 
     fn range_normalized(
         &self,
         range: NormalizedRange<'_>,
         at_revision: i64,
+        limit: usize,
         option: RangeOption,
     ) -> RangeResult;
 
@@ -143,39 +146,52 @@ pub(super) struct DualTree {
 }
 
 impl DualTree {
-    pub(super) fn get(&self, index_key: &[u8], at_revision: i64) -> Option<KeyValue> {
-        let index = self.key_index.lookup(index_key, at_revision)?;
-        self.revision_values
-            .get(index.mod_revision)
-            .filter(|value| value.value.is_some())
-            .cloned()
+    fn visible_value(&self, mod_revision: i64) -> KeyValue {
+        let value = self
+            .revision_values
+            .get(mod_revision)
+            .expect("visible KeyIndex revision must have a stored value");
+        assert!(
+            value.value.is_some(),
+            "visible KeyIndex revision must not point to a tombstone"
+        );
+        value.clone()
     }
 
-    pub(super) fn values(&self, range: KeyRange<'_>, at_revision: i64) -> Vec<KeyValue> {
-        let indexes = match range {
+    pub(super) fn get(&self, index_key: &[u8], at_revision: i64) -> Option<KeyValue> {
+        let index = self.key_index.lookup(index_key, at_revision)?;
+        Some(self.visible_value(index.mod_revision))
+    }
+
+    pub(super) fn values(
+        &self,
+        range: KeyRange<'_>,
+        at_revision: i64,
+        limit: usize,
+    ) -> (Vec<KeyValue>, usize) {
+        match range {
             KeyRange::Point(key) => {
-                return self.get(key, at_revision).into_iter().collect();
+                let values = self.get(key, at_revision).into_iter().collect::<Vec<_>>();
+                let count = values.len();
+                (values, count)
             }
-            KeyRange::Interval { start, end } => self.key_index.range(start, end, at_revision),
-        };
-        indexes
-            .into_iter()
-            .map(|(_, index)| {
-                self.revision_values
-                    .get(index.mod_revision)
-                    .filter(|value| value.value.is_some())
-                    .cloned()
-                    .expect("visible KeyIndex revision must have a value")
-            })
-            .collect()
+            KeyRange::Interval { start, end } => {
+                let indexes = self.key_index.range(start, end, at_revision, limit);
+                let count = indexes.count;
+                let values = indexes
+                    .mod_revisions
+                    .into_iter()
+                    .map(|revision| self.visible_value(revision))
+                    .collect();
+                (values, count)
+            }
+        }
     }
 
     pub(super) fn count(&self, range: KeyRange<'_>, at_revision: i64) -> usize {
         match range {
             KeyRange::Point(key) => self.key_index.lookup(key, at_revision).is_some() as usize,
-            KeyRange::Interval { start, end } => {
-                self.key_index.range(start, end, at_revision).len()
-            }
+            KeyRange::Interval { start, end } => self.key_index.count(start, end, at_revision),
         }
     }
 
@@ -257,14 +273,12 @@ pub(super) fn condition_matches(current: Option<&KeyValue>, option: PutOption) -
     }
 }
 
-pub(super) fn finish_range(mut values: Vec<KeyValue>, option: RangeOption) -> RangeResult {
-    assert!(option.limit >= 0, "range limit must not be negative");
-    let count = values.len() as i64;
-
-    let more = option.limit > 0 && count > option.limit;
-    if option.limit > 0 {
-        values.truncate(option.limit as usize);
-    }
+pub(super) fn finish_range(
+    mut values: Vec<KeyValue>,
+    count: usize,
+    option: RangeOption,
+) -> RangeResult {
+    let more = count > values.len();
     if option.keys_only {
         for value in &mut values {
             value.value = Some(Bytes::new());
@@ -272,7 +286,7 @@ pub(super) fn finish_range(mut values: Vec<KeyValue>, option: RangeOption) -> Ra
     }
     RangeResult {
         kvs: values,
-        count,
+        count: count.try_into().expect("range count must fit i64"),
         more,
     }
 }

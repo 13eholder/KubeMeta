@@ -1,3 +1,5 @@
+use std::ops::Bound::{Excluded, Included, Unbounded};
+
 use bytes::Bytes;
 
 use super::{
@@ -21,11 +23,10 @@ impl TripleMapBackend {
         history.get_prev(&at_revision.to_be_bytes())
     }
 
-    fn value_at(history: &RevisionHistory, at_revision: i64) -> Option<KeyValue> {
+    fn visible_value_at(history: &RevisionHistory, at_revision: i64) -> Option<&KeyValue> {
         Self::entry_at(history, at_revision)
             .map(|(_, value)| value)
             .filter(|value| value.value.is_some())
-            .cloned()
     }
 
     fn resource_count(
@@ -34,14 +35,11 @@ impl TripleMapBackend {
         suffix_end: Option<&[u8]>,
         at_revision: i64,
     ) -> usize {
+        let start = Included(Bytes::copy_from_slice(suffix));
+        let end = suffix_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
         resource
-            .iter()
-            .filter(|(candidate, history)| {
-                candidate.as_ref() >= suffix
-                    && suffix_end.is_none_or(|end| candidate.as_ref() < end)
-                    && Self::entry_at(history, at_revision)
-                        .is_some_and(|(_, value)| value.value.is_some())
-            })
+            .range((start, end))
+            .filter(|(_, history)| Self::visible_value_at(history, at_revision).is_some())
             .count()
     }
 
@@ -50,21 +48,30 @@ impl TripleMapBackend {
         suffix: &[u8],
         suffix_end: Option<&[u8]>,
         at_revision: i64,
-    ) -> Vec<KeyValue> {
-        resource
-            .iter()
-            .filter(|(candidate, _)| {
-                candidate.as_ref() >= suffix
-                    && suffix_end.is_none_or(|end| candidate.as_ref() < end)
-            })
-            .filter_map(|(_, history)| Self::value_at(history, at_revision))
-            .collect()
+        limit: usize,
+    ) -> (Vec<KeyValue>, usize) {
+        let start = Included(Bytes::copy_from_slice(suffix));
+        let end = suffix_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
+        let mut values = Vec::new();
+        let mut count = 0;
+
+        for (_, history) in resource.range((start, end)) {
+            let Some(value) = Self::visible_value_at(history, at_revision) else {
+                continue;
+            };
+            count += 1;
+            if limit == 0 || values.len() < limit {
+                values.push(value.clone());
+            }
+        }
+
+        (values, count)
     }
 
     fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
         let (prefix, suffix) = split_key(key);
         let history = self.resources.get(prefix)?.get(suffix)?;
-        Self::value_at(history, at_revision)
+        Self::visible_value_at(history, at_revision).cloned()
     }
 }
 
@@ -73,6 +80,7 @@ impl Backend for TripleMapBackend {
         &self,
         range: NormalizedRange<'_>,
         at_revision: i64,
+        limit: usize,
         option: RangeOption,
     ) -> RangeResult {
         let resource = self.resources.get(range.resource.as_ref());
@@ -80,31 +88,36 @@ impl Backend for TripleMapBackend {
             let count = match range.local {
                 KeyRange::Point(suffix) => resource
                     .and_then(|resource| resource.get(suffix))
-                    .and_then(|history| Self::entry_at(history, at_revision))
-                    .is_some_and(|(_, value)| value.value.is_some())
-                    as usize,
+                    .and_then(|history| Self::visible_value_at(history, at_revision))
+                    .is_some() as usize,
                 KeyRange::Interval { start, end } => resource.map_or(0, |resource| {
                     Self::resource_count(resource, start, end, at_revision)
                 }),
             };
             return RangeResult {
                 kvs: Vec::new(),
-                count: count as i64,
+                count: count.try_into().expect("range count must fit i64"),
                 more: false,
             };
         }
 
-        let values = match range.local {
-            KeyRange::Point(suffix) => resource
-                .and_then(|resource| resource.get(suffix))
-                .and_then(|history| Self::value_at(history, at_revision))
-                .into_iter()
-                .collect(),
-            KeyRange::Interval { start, end } => resource.map_or_else(Vec::new, |resource| {
-                Self::resource_values(resource, start, end, at_revision)
-            }),
+        let (values, count) = match range.local {
+            KeyRange::Point(suffix) => {
+                let values = resource
+                    .and_then(|resource| resource.get(suffix))
+                    .and_then(|history| Self::visible_value_at(history, at_revision))
+                    .cloned()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let count = values.len();
+                (values, count)
+            }
+            KeyRange::Interval { start, end } => resource.map_or_else(
+                || (Vec::new(), 0),
+                |resource| Self::resource_values(resource, start, end, at_revision, limit),
+            ),
         };
-        finish_range(values, option)
+        finish_range(values, count, option)
     }
 
     fn put(
