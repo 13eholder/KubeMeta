@@ -93,6 +93,7 @@
 | [ADR-004：在索引阶段限量物化 Range 结果并过滤墓碑](./docs/adr/ADR-004-index-limited-range-materialization.md) | documentation-and-adrs | 保留精确 count，将 limit 下推到索引收集，并由索引或历史选择阶段统一过滤墓碑 |
 | [Range 读取 End Key 情况讨论](./docs/range-end-key-cases.md) | documentation-and-adrs | ADR-003 落地后的 full/resource/local 正规化模型、支持范围与拒绝边界 |
 | [实现评审报告](./docs/review/2026-09-01-implementation-review.md) | code-review-and-quality | Kubernetes key 模式、State 输入契约、三后端差分验证与最终裁决 |
+| [Stage 整体实现审查报告](./docs/review/2026-09-04-stage-review.md) | code-review-and-quality | 成功标准逐项核对、关键语义演算、测试命名修正与剩余 Optional/Nit 清单 |
 
 ### ADR（必填）
 
