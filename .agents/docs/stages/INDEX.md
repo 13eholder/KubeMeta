@@ -4,3 +4,4 @@
 |----|------|------|------|---------|------|
 | 001 | project-deps | feat | done | proto, scheduler, server | 2026-08-23 — 2026-08-23 |
 | 002 | project-skeleton-data-model | feat | done | server | 2026-08-30 — 2026-09-04 |
+| 003 | fake-raft-facade | feat | draft | server | 2026-09-04 — |
