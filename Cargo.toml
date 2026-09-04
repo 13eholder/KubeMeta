@@ -25,5 +25,6 @@ async-stream = "0.3"
 thiserror = "2"
 anyhow = "1"
 imbl = "7"
+arc-swap = "1"
 proto = { path = "proto" }
 bytes = "1"

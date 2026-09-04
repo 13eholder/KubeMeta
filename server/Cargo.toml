@@ -14,3 +14,4 @@ async-stream.workspace = true
 proto.workspace = true
 bytes.workspace = true
 imbl.workspace = true
+arc-swap.workspace = true

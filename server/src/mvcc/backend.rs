@@ -295,6 +295,7 @@ impl DualTree {
     }
 }
 
+/// 验证最新的KeuValue是否满足PutOption,不存在为0是正确语义
 pub(super) fn condition_matches(current: Option<&KeyValue>, option: PutOption) -> bool {
     match option {
         PutOption::IfModRevision(expected) => {
