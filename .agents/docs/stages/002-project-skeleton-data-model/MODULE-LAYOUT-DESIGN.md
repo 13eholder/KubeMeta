@@ -50,7 +50,14 @@ server/src/
 ├── mvcc.rs
 └── mvcc/
     ├── state.rs
-    └── key_index.rs
+    ├── key_index.rs
+    ├── revision_value.rs
+    ├── state_machine.rs
+    ├── backend.rs
+    └── backend/
+        ├── etcd.rs
+        ├── prefix.rs
+        └── triple_map.rs
 ```
 
 尚未实现的 Lease、Watch、Maintenance 不创建空业务模块。真正开始实现对应领域时，再追加：
@@ -152,12 +159,17 @@ Service 层不执行：
 
 ### 4.4 `mvcc.rs + mvcc/`
 
-`mvcc/state.rs` 和 `mvcc/key_index.rs` 是私有实现：
+`mvcc/state.rs`、`mvcc/key_index.rs`、`mvcc/revision_value.rs` 和 `mvcc/backend*.rs` 是私有实现；`mvcc/state_machine.rs` 承载对外能力：
 
 ```rust
 // mvcc.rs
+mod backend;
 mod key_index;
+mod revision_value;
 mod state;
+mod state_machine;
+
+pub(crate) use state_machine::{MvccReader, MvccSnapshot, MvccStateMachine, TxnResult};
 ```
 
 外部模块不能直接获取：
@@ -251,13 +263,12 @@ Lease 到期、撤销和多 key 关联不属于本 Stage 的实现范围，不�
 
 ## 7. ArcSwap 快照边界
 
-完整发布对象包含状态、revision 和 applied index：
+当前发布对象包含状态和 revision；applied index 与 proposal/read waiter 的关联随 Raft 接入再设计：
 
 ```rust
 #[derive(Clone)]
 struct AppliedState {
     state: State,
-    applied_index: u64,
     revision: i64,
 }
 ```
@@ -267,14 +278,12 @@ struct AppliedState {
 apply 顺序固定为：
 
 ```text
-执行 committed command
-→ 完整修改 writer 私有状态
-→ 更新 applied_index/revision
-→ ArcSwap::store(Arc<AppliedState>)
-→ 通知 applied/proposal waiter
+执行写事务
+→ 完整修改 writer 私有状态并推进 revision
+→ 仅在 keyspace 变化时 ArcSwap::store(Arc<AppliedState>)
 ```
 
-不能先通知 waiter 再发布快照。
+compare 失败和空删除不产生 keyspace change，快照内容不变，不重新发布。接入 Raft 后，发布对象需要扩展 applied index，且每次 apply（包括无 keyspace change 的 apply）都必须推进 applied index、先发布快照再通知 waiter——不能先通知 waiter 再发布快照。详见 [KV-STATE-MACHINE-DESIGN.md](./KV-STATE-MACHINE-DESIGN.md)。
 
 ## 8. 模块依赖方向
 
@@ -318,14 +327,14 @@ state/key_index → service
 - 已定义 Kubernetes 使用的 KV、Watch、Lease、Maintenance Command/Query 子集；
 - 已将 proto 校验和内部类型转换收敛到 Service；
 - Command 模块不依赖 proto/tonic；
-- 迁移和 Command 转换后 server crate 测试通过。
+- 迁移和 Command 转换后 server crate 测试通过；
+- 已实现 `MvccStateMachine`、`MvccReader` 和 `MvccSnapshot`（`mvcc/state_machine.rs`），引入 ArcSwap 发布边界；
+- compare、success/failure 分支选择、revision 分配和状态修改已收敛到 `MvccStateMachine::apply_txn`；仅在 keyspace 变化时发布新快照。
 
 待完成：
 
-- 定义顶层 `RaftCommand` 和 apply 结果类型；
-- 实现 `MvccStateMachine`、`MvccReader` 和 `MvccSnapshot`；
-- 引入 ArcSwap 发布边界；
-- 将 compare、revision 和状态修改收敛到 MVCC apply。
+- 定义顶层 `RaftCommand`（随 Raft 接口接入）；
+- 将 `apply_txn` 接入真实 Raft apply loop 与 proposal waiter。
 
 ## 10. 最终结论
 

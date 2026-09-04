@@ -1,8 +1,8 @@
 # Stage: 项目骨架与数据模型定义
 
 **类型**: feat
-**日期**: 2026-08-30 —
-**状态**: in-progress
+**日期**: 2026-08-30 — 2026-09-04
+**状态**: done
 **决策者**: @13eholder
 
 ---
@@ -49,9 +49,9 @@
 - 已实现条件 Put/Delete、latest/historical Get、半开区间 Range、limit/count/more、count-only、keys-only 与资源拆分；三个后端的 revision 历史均保存完整 `KeyValue`，普通读取过滤墓碑
 - 已迁移并保留 `test_index_lifecycle`、`test_key_split`、原有说明注释和 TODO；新增三后端统一契约及差分测试
 - 已实现 ADR-003：Backend 默认入口统一正规化 Range 并选择 effective revision；Etcd 使用 full 视图，Prefix/TripleMap 只扫描单个 resource 的 local 视图；已删除跨资源扫描、二次过滤排序和 State revision 重复校验
+- 已实现 `MvccStateMachine`、`MvccReader`、`MvccSnapshot` 与 ArcSwap 发布边界（`mvcc/state_machine.rs`）；`apply_txn` 收敛 compare 判定、分支选择、revision 分配与状态修改，仅在 keyspace 变化时发布新快照；applied index 与 proposal/read waiter 的关联随 Raft 接入再设计
 
 **未完成：**
-- `MvccStateMachine`、`MvccReader`、`MvccSnapshot` 与 ArcSwap 发布边界尚未落地
 - 当前 Service 仅有 trait 骨架和协议转换，不属于本 Stage 的完整业务验收范围
 
 ---
@@ -125,6 +125,7 @@
 | MVCC 数据布局 | 三个候选后端统一使用完整 `KeyValue` revision 记录：Etcd/Prefix 双树的 revision store 保存完整外部 key，TripleMap 每个历史版本保存完整 `KeyValue`；普通读取过滤墓碑，keys-only 使用 `Some(empty Bytes)` | 已按应然契约迁移三个后端；`Bytes` 句柄共享底层字节，读取路径不再重建 key；完整墓碑记录保留给后续 Watch replay | 先锁定完整记录、字节共享与墓碑可见性契约，再迁移三个后端，避免实现先于数据布局决策 | 是（ADR-002 与新计划已记录） |
 | Range 输入边界 | 初版按任意完整 key 半开区间实现，Prefix/TripleMap 对跨资源范围扫描多个资源并在收尾阶段重新过滤、排序 | 已按 ADR-003 收窄为 Kubernetes 单资源语义子集；Backend 默认 `range` 入口统一正规化并选择 effective revision，三个后端只处理 full 或 resource-local 视图；跨资源成功测试已改为拒绝测试 | 已验证的 Kubernetes v1.35.5 调用不需要跨资源或全 keyspace Range，保留通用能力只会增加分区后端复杂度和扫描成本 | 是（ADR-003、设计与实现计划均已更新） |
 | Range limit 执行位置 | 初版先收集全部可见索引和完整 `KeyValue`，再由 `finish_range` 截断 | 已按 ADR-004 在索引或历史选择阶段完整计数、只保存和物化前 limit 个可见结果；DualTree 不再 clone candidate key，value 阶段删除墓碑过滤并断言可见索引不得指向墓碑；`finish_range` 不再处理 count-only 或截断 | limit 只作用于最终 Vec 无法约束主要内存和 value clone 开销，且 value 阶段重复过滤会掩盖索引与 revision store 不一致 | 是（ADR-004 已记录精确 count 与限量物化契约） |
+| applied_index 归属 | KV-STATE-MACHINE-DESIGN §5/§7 要求发布对象包含 `applied_index`，每次 apply 推进并先发布快照再通知 waiter | 实现移除 `applied_index`：发布对象仅 `state + revision`，仅在 keyspace 变化时发布快照；删除 index 单调断言测试 | applied index 的唯一消费者是 Raft applied/proposal waiter，提前实现即无消费者的设计要素；其语义随 Raft 接入再设计 | 是（MODULE-LAYOUT §7 已更新；KV-STATE-MACHINE-DESIGN 保留为 Raft 时代目标设计） |
 
 ---
 
@@ -146,18 +147,18 @@
 | ADR-004 索引限量物化 | ✅ | TDD 先确认新 `KeyIndex::range(..., limit)` 契约在旧实现下因签名和返回类型不匹配而失败；实现后索引聚焦测试与三后端限量墓碑契约测试各 1 passed，`cargo test -p server mvcc::`：23 passed；覆盖 5 个可见对象 `limit = 2` 的精确 count、最新/历史墓碑、count-only、limit=0 和点查询 |
 | 无回归（ADR-004） | ✅ | `cargo test -p server`：46 passed；`cargo test -p server -- --list`：46 tests，0 benchmarks；`cargo fmt --all -- --check`、`cargo clippy -p server -- -D warnings`、`git diff --check` 通过；LSP 对 `server/src/**/*.rs` 无诊断 |
 | ADR-004 独立代码审查 | ✅ | code-reviewer 初审要求补强 count-only 大于 `limit + 1` 的精确计数测试并统一 checked count 转换；修正后复审裁决 `APPROVE`，无剩余 Required |
+| MVCC 状态机与快照发布 | ✅ | `cargo test -p server`：51 passed；新增 5 个状态机测试覆盖创建、compare 失败不推进 revision 也不重新发布快照、删除、revision 连续性与旧快照隔离；`cargo clippy -p server --all-targets -- -D warnings` 与 `cargo fmt --all -- --check` 通过（2026-09-04） |
 
 ---
 
 ## 学习摘要
 
-> 封版时填写。
-
-TODO
+- **下次这样做**：以 etcd 源码为基准逐项演算语义（version 计算、判空时机），三后端差分测试持续作为语义漂移门禁；每个 ADR 先以失败测试锁定契约再实现。
+- **下次别这样做**：不提前实现尚无消费者的设计要素（`applied_index` 加入后又移除）；客户端可见的错误契约（ErrCompacted/ErrFutureRev）应与读路径同阶段定义，不用 assert 兜底顶替。
 
 ---
 
 ## 关联
 
 - **上一轮 Stage**: [001-project-deps](../001-project-deps/STAGE.md)
-- **下一轮计划**: 无
+- **下一轮计划**: [003-fake-raft-facade](../003-fake-raft-facade/STAGE.md)：进程内 fake Raft facade 接入 Service 与 MVCC，对齐 etcd 错误契约
