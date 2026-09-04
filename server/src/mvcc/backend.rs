@@ -66,6 +66,10 @@ fn effective_revision(cur_revision: i64, option: RangeOption) -> i64 {
     }
 }
 
+/// 单个key或半开区间[start, end)的借用视图。
+///
+/// `Point`明确表示单点读取；`Interval`的`end = None`表示范围内无上界。
+/// 不使用空切片同时表达单点和无界范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyRange<'a> {
     Point(&'a [u8]),
@@ -75,6 +79,15 @@ pub(crate) enum KeyRange<'a> {
     },
 }
 
+/// 一次Range调用内有效的正规化范围，字段借用原始入参，不复制内容。
+///
+/// 同一次读取的等价视图，各后端只取自己需要的部分：
+/// - `full`：完整key视图，EtcdBackend使用；
+/// - `resource` + `local`：canonical资源前缀与资源内suffix视图，
+///   Prefix/TripleMapBackend定位唯一资源树后在suffix空间读取。
+///
+/// 仅`[/registry/pods, /registry/podt)`这类不带尾`/`的资源根范围
+/// 需要合成一次canonical前缀，因此`resource`使用`Cow`；其余形态全部借用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NormalizedRange<'a> {
     /// etcd backend使用
@@ -85,9 +98,18 @@ pub(crate) struct NormalizedRange<'a> {
 }
 
 impl<'a> NormalizedRange<'a> {
+    /// 将原始[key, range_end)正规化为单资源语义子集内的等价视图。
+    ///
+    /// 接受Kubernetes v1.35.5已验证的五种调用形态（见`Backend::range`注释）：
+    /// 点读、带或不带尾`/`的资源LIST、资源内续页、同资源有界区间。
+    ///
+    /// 以下输入属于调用契约违例，以断言拒绝而非返回空结果：
+    /// 空key、逆序或空区间、跨资源范围、etcd `[0]`全keyspace、
+    /// 非registry或无法归属canonical resource的范围读取。
     fn new(key: &'a [u8], range_end: &'a [u8]) -> Self {
         assert!(!key.is_empty(), "range key must not be empty");
 
+        // 单点读取: range_end为空,读取一个完整key
         if range_end.is_empty() {
             let (resource, suffix) = split_key(key);
             return Self {
@@ -103,6 +125,8 @@ impl<'a> NormalizedRange<'a> {
             end: Some(range_end),
         };
 
+        // 形态2: [/registry/pods, /registry/podt),不带尾'/'的资源根LIST,
+        // 合成canonical前缀后等价于该资源内无上界的完整扫描
         if let Some(resource) = normalize_resource_root(key, range_end) {
             return Self {
                 full,
@@ -119,9 +143,16 @@ impl<'a> NormalizedRange<'a> {
             is_resource_prefix(resource),
             "range must start within a canonical resource"
         );
+
         let suffix_end = if is_prefix_range_end(resource, range_end) {
+            // 形态3/4: [/registry/pods/, /registry/pods0)带尾'/'的资源LIST,
+            // 以及续页[/registry/pods/ns/lastReadKey\0, /registry/pods0),
+            // range_end恰为资源prefix-end,资源内无上界
             None
         } else {
+            // 形态5: ["/registry/pods/default/", "/registry/pods/default0")
+            // 这类namespace范围,range_end落在同一资源内,取资源内suffix上界;
+            // 不在同一资源内即跨资源,属于契约违例
             Some(
                 range_end
                     .strip_prefix(resource)
@@ -291,6 +322,11 @@ pub(super) fn finish_range(
     }
 }
 
+/// 识别`[/registry/pods, /registry/podt)`这类不带尾`/`的资源根范围：
+/// `range_end`恰为`key`的最小字典序后继，且`key + /`是canonical资源前缀时，
+/// 返回合成的资源前缀；否则返回None。
+///
+/// 这是正规化中唯一需要分配的路径。
 fn normalize_resource_root(key: &[u8], range_end: &[u8]) -> Option<Vec<u8>> {
     if !is_prefix_range_end(key, range_end) {
         return None;
@@ -546,7 +582,7 @@ mod tests {
             }
 
             #[test]
-            fn test_dual_tree_stores_and_splits_full_tombstone() {
+            fn test_dual_tree_split_tombstone() {
                 let mut tree = DualTree::default();
                 let key = Bytes::from_static(b"/registry/pods/default/pod-a");
                 let suffix = Bytes::from_static(b"default/pod-a");

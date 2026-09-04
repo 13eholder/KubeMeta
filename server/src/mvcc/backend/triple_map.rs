@@ -188,7 +188,7 @@ mod tests {
             use super::super::super::*;
 
             #[test]
-            fn test_triple_map_stores_full_tombstone() {
+            fn test_triple_map_tombstone() {
                 let mut backend = TripleMapBackend::default();
                 let key = Bytes::from_static(b"/registry/pods/default/pod-a");
 

@@ -67,7 +67,7 @@ mod tests {
             }
 
             #[test]
-            fn test_revision_value_stores_full_key_value() {
+            fn test_revision_value_tombstone() {
                 let mut store = RevisionValueStore::new();
                 let tombstone = KeyValue {
                     key: Bytes::from_static(b"/registry/pods/default/pod-a"),

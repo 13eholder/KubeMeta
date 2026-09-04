@@ -626,7 +626,7 @@ mod tests {
             }
 
             #[test]
-            fn test_backends_limited_range_filters_tombstones() {
+            fn test_backends_range_limit_tombstone() {
                 assert_limited_range_filters_tombstones::<EtcdBackend>();
                 assert_limited_range_filters_tombstones::<PrefixBackend>();
                 assert_limited_range_filters_tombstones::<TripleMapBackend>();

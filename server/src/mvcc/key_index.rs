@@ -251,7 +251,7 @@ mod tests {
             }
 
             #[test]
-            fn test_range_limits_and_counts_visible_revisions_after_tombstones() {
+            fn test_index_range_limit() {
                 let mut key_index = KeyIndex::new();
                 for (key, revision) in [
                     (b"a".as_slice(), 1),
