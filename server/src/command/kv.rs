@@ -95,16 +95,18 @@ pub(crate) enum KeyRange {
     Point(Bytes),
     Interval { start: Bytes, end: Option<Bytes> },
 }
-
-/// 一次Range命令内持有的正规化范围，不复制原始key/range_end底层字节。
+/// K8S key range构造规则:
+/// 1. 只存在资源类型或者命名空间内部的范围读取
+/// 2. [/registry/pods, /registry/podt) 尾部不带'/'的资源类型范围读取
+/// 3. [/registry/pods/, /registry/pods0) 尾部带'/'的资源类型范围读取
+/// 4. [/registry/pods/ns/lastReadKey\0x00,/registry/pods0) 分页读取时,range_end不变，将lastKey + \0x00
+///
+/// 转换为内部命令时进行正规化
 ///
 /// 同一次读取的等价视图，各后端只取自己需要的部分：
 /// - `full`：完整key视图，EtcdBackend使用；
 /// - `resource` + `local`：canonical资源前缀与资源内suffix视图，
 ///   Prefix/TripleMapBackend定位唯一资源树后在suffix空间读取。
-///
-/// 仅`[/registry/pods, /registry/podt)`这类不带尾`/`的资源根范围
-/// 需要合成一次canonical前缀；其余形态全部通过Bytes切片共享原始缓冲。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedRange {
     /// EtcdBackend使用的完整keyspace视图。

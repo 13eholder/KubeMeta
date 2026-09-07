@@ -10,8 +10,8 @@ impl Router {
         Self { peer }
     }
 
-    pub(crate) async fn txn(&self, command: TxnCommand) -> Result<TxnOutcome, PeerError> {
-        self.peer.txn(command).await
+    pub(crate) fn txn(&self, command: TxnCommand) -> Result<TxnOutcome, PeerError> {
+        self.peer.txn(command)
     }
 
     pub(crate) fn range(&self, command: RangeCommand) -> Result<RangeOutcome, PeerError> {
@@ -22,7 +22,7 @@ impl Router {
         self.peer.begin_shutdown();
     }
 
-    pub(crate) async fn shutdown(&self) -> Result<(), PeerError> {
-        self.peer.shutdown().await
+    pub(crate) fn shutdown(&self) -> Result<(), PeerError> {
+        self.peer.shutdown()
     }
 }

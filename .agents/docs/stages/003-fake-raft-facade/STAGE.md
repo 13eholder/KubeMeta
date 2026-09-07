@@ -74,6 +74,8 @@
 | [ADR-009：按契约边界精简 Server 测试并保留预留 Command](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | documentation-and-adrs | revision不要求连续；Delete空key由Command转换拒绝；保留预留Command；删除白盒、重复和资源拆分测试 |
 | [ADR-010：使用 TxnResponseKind 保存事务响应类型](./docs/adr/ADR-010-txn-response-kind.md) | documentation-and-adrs | 用Copy-only Put/Delete分类替代TxnSuccess克隆；TxnFailure继续决定compare失败响应；不改变执行与wire语义 |
 | [ADR-011：在 RangeRequest 到 RangeCommand 边界完成范围正则化](./docs/adr/ADR-011-validate-range-at-command-boundary.md) | documentation-and-adrs | 取代ADR-009的下层Range形状校验；Command持有ValidatedRange，FutureRev仍由Peer判断 |
+| [ADR-012：Peer 直接持有并同步驱动 MVCC 状态机](./docs/adr/ADR-012-peer-direct-state-ownership.md) | documentation-and-adrs | 取代owner task/队列/退出遥测；Peer以Mutex直接持有状态机，退出=take+锁中毒 |
+| [Peer 直接持有规格](./spec/peer-direct-ownership.md) | spec-driven-development | 同步接口、drain语义、删除清单、测试计划与成功标准 |
 | [Server、Router、Peer 最小门面验证记录](./verify/minimal-facade.md) | spec-driven-development / verification | 已实现调用链、行为契约、命令结果与应然/实然差异证据 |
 | [Server 测试价值审查](./verify/test-suite-value-audit.md) | test audit | 审阅现有70项测试；最终取舍已由ADR-009收敛，本报告只作为决策输入 |
 | [TxnResponseKind验证记录](./verify/txn-response-kind.md) | verification / code-reviewer | 18项聚焦、38项全量、真实TCP、fmt、clippy、workspace check通过；独立评审PASS且无发现 |
@@ -90,6 +92,7 @@
 | [ADR-009](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | 测试按Command、Service、State/Backend、Peer/Server边界分层；revision允许跳号；保留预留Command；删除私有布局、固定候选等价和重复UNIMPLEMENTED测试 | 删除未接线Command；要求revision连续；全部转换测试迁到handler；保留全部白盒或固定差分测试 |
 | [ADR-010](./docs/adr/ADR-010-txn-response-kind.md) | 使用 `TxnResponseKind::{Put, Delete}` 在Command移交前保存最小响应分类；继续复用TxnFailure，不创建TxnResponsePlan包装 | TxnResponseType；TxnResponsePlan/Shape；克隆完整TxnSuccess；从TxnResult隐式推断 |
 | [ADR-011](./docs/adr/ADR-011-validate-range-at-command-boundary.md) | RangeRequest→RangeCommand完成标量与Kubernetes范围正则化；Backend/State/Snapshot只接收ValidatedRange且不可失败 | Backend返回RangeError；Service与Backend重复校验；原始key/range_end穿过Router |
+| [ADR-012](./docs/adr/ADR-012-peer-direct-state-ownership.md) | Peer以Mutex直接持有MvccStateMachine并同步驱动；退出=take+锁中毒；无队列、背压与退出遥测 | owner task+mpsc/oneshot+完整退出遥测；owner task+单一真值源简化；无锁CAS多写者 |
 
 ---
 
@@ -102,6 +105,7 @@
 | Range语义验证落点 | Backend构造fallible NormalizedRange并经Peer传播RangeError | Request→RangeCommand完成标量与Kubernetes范围正则化；下层只接收ValidatedRange且不可失败 | 无状态请求错误应在唯一不可信边界拒绝；FutureRev仍保留在Snapshot水位边界 | 是：ADR-011、规格、计划、任务和验证记录 |
 | 测试契约与死代码 | 70项测试包含私有布局、固定Backend等价、Router转发和资源拆分占位测试 | 38项测试按Command、Service、State/Backend、Peer/Server边界分层；预留Command保留，资源拆分死链删除 | ADR-009要求测试只保护独立契约，revision允许跳号，Delete空key固定在Command转换边界 | 是：ADR-009、清理规格、计划、任务和验证记录 |
 | Txn响应分类跨await保存 | KvStore克隆完整TxnSuccess以保留响应分支 | 只保存Copy-only TxnResponseKind与TxnFailure | 响应编码不需要Put value、lease或Delete key；ADR-010以最小分类解耦执行载荷 | 是：ADR-010、规格、计划、任务和验证记录 |
+| Peer状态机所有权行使方式 | spawn owner task+有界mpsc+oneshot+watch退出遥测 | Peer直接以Mutex<Option<MvccStateMachine>>持有，txn/range/shutdown全同步 | 用户裁定owner task机制为过度设计；断连提交语义与Raft形状预对齐不属于本阶段契约；ADR-012 | 是：ADR-012、规格 |
 
 ---
 

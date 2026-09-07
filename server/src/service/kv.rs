@@ -58,7 +58,7 @@ impl Kv for KvStore {
         let command = TxnCommand::try_from(request.into_inner())?;
         let response_kind = command.response_kind();
         let failure = command.failure;
-        let outcome = self.router.txn(command).await.map_err(peer_status)?;
+        let outcome = self.router.txn(command).map_err(peer_status)?;
         Ok(Response::new(txn_response(outcome, response_kind, failure)))
     }
 
@@ -1121,7 +1121,7 @@ mod tests {
             assert_eq!(response.header.as_ref().unwrap().revision, deleted_revision);
             assert_eq!(response.deleted, 1);
 
-            router.shutdown().await.unwrap();
+            router.shutdown().unwrap();
         }
 
         #[tokio::test]
@@ -1188,7 +1188,7 @@ mod tests {
             assert_eq!(keys.kvs.len(), 2);
             assert!(keys.kvs.iter().all(|value| value.value.is_empty()));
 
-            router.shutdown().await.unwrap();
+            router.shutdown().unwrap();
         }
         #[tokio::test]
         async fn test_kv_compare_failed_revision() {
@@ -1216,7 +1216,7 @@ mod tests {
             };
             assert_eq!(response.header.as_ref().unwrap().revision, revision);
             assert_eq!(response.kvs[0].value, b"v1");
-            router.shutdown().await.unwrap();
+            router.shutdown().unwrap();
         }
 
         #[tokio::test]
@@ -1248,7 +1248,7 @@ mod tests {
                 failed.header.as_ref().unwrap().revision
             );
             assert_eq!(response.kvs[0].value, b"v1");
-            router.shutdown().await.unwrap();
+            router.shutdown().unwrap();
         }
 
         #[tokio::test]
@@ -1284,7 +1284,7 @@ mod tests {
             );
             assert_eq!(response.kvs[0].value, b"v2");
             assert_eq!(response.kvs[0].version, 2);
-            router.shutdown().await.unwrap();
+            router.shutdown().unwrap();
         }
 
         #[tokio::test]
@@ -1319,7 +1319,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(invalid.code(), Code::InvalidArgument);
 
-            router.shutdown().await.unwrap();
+            router.shutdown().unwrap();
         }
     }
 }

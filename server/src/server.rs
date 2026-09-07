@@ -85,10 +85,7 @@ impl Server {
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await
             .map_err(ServerError::Transport);
-        let shutdown_result = router
-            .shutdown()
-            .await
-            .map_err(|_| ServerError::PeerUnavailable);
+        let shutdown_result = router.shutdown().map_err(|_| ServerError::PeerUnavailable);
         drop(shutdown_guard);
 
         result?;
@@ -137,7 +134,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error, PeerError::Unavailable);
-            router.shutdown().await.unwrap();
+            router.shutdown().unwrap();
         }
     }
 }
