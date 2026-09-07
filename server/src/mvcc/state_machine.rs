@@ -12,9 +12,10 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use super::backend::{Backend, PrefixBackend, condition_matches};
-use super::state::{PutOption, PutResult, RangeOption, State};
+use super::state::{PutOption, PutResult, State};
 use crate::command::{
-    Compare, RangeError, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess,
+    Compare, RangeCommand, RangeOption, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome,
+    TxnResult, TxnSuccess,
 };
 
 /// 一次完整发布的已应用状态。
@@ -77,14 +78,7 @@ impl<B: Backend> MvccStateMachine<B> {
         };
 
         // compare 判定与 failure 回读共用同一次当前值读取
-        let current = self
-            .current
-            .state
-            .range(&key, b"", self.current.revision, RangeOption::default())
-            .expect("point range from a validated TxnCommand must be valid")
-            .kvs
-            .into_iter()
-            .next();
+        let current = self.current.state.get(&key, self.current.revision);
         if !condition_matches(current.as_ref(), option) {
             return match failure {
                 TxnFailure::Nothing => TxnResult::CompareFailed(None),
@@ -151,20 +145,20 @@ impl<B: Backend> MvccSnapshot<B> {
         self.applied.revision
     }
 
-    pub(crate) fn range(
-        &self,
-        key: &[u8],
-        range_end: &[u8],
-        option: RangeOption,
-    ) -> Result<RangeOutcome, RangeError> {
-        let result = self
-            .applied
-            .state
-            .range(key, range_end, self.applied.revision, option)?;
-        Ok(RangeOutcome {
+    pub(crate) fn range(&self, command: &RangeCommand) -> RangeOutcome {
+        let option = command.option();
+        let at_revision = if option.at_revision == 0 {
+            self.applied.revision
+        } else {
+            option.at_revision
+        };
+        RangeOutcome {
             revision: self.applied.revision,
-            result,
-        })
+            result: self
+                .applied
+                .state
+                .range(command.range(), at_revision, option),
+        }
     }
 }
 
@@ -176,10 +170,10 @@ mod tests {
 
             use super::super::super::*;
             use crate::command::{
-                Compare, DeleteCommand, KeyValue, PutCommand, TxnCommand, TxnResult,
+                Compare, DeleteCommand, KeyValue, PutCommand, RangeCommand, RangeOption,
+                TxnCommand, TxnResult,
             };
             use crate::mvcc::backend::PrefixBackend;
-            use crate::mvcc::state::RangeOption;
 
             fn create_txn(key: &'static [u8], value: &'static [u8]) -> TxnCommand {
                 TxnCommand {
@@ -225,20 +219,16 @@ mod tests {
                 key: &'static [u8],
                 at_revision: i64,
             ) -> Option<KeyValue> {
-                snapshot
-                    .range(
-                        key,
-                        b"",
-                        RangeOption {
-                            at_revision,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap()
-                    .result
-                    .kvs
-                    .into_iter()
-                    .next()
+                let command = RangeCommand::new(
+                    Bytes::from_static(key),
+                    Bytes::new(),
+                    RangeOption {
+                        at_revision,
+                        ..RangeOption::default()
+                    },
+                )
+                .unwrap();
+                snapshot.range(&command).result.kvs.into_iter().next()
             }
 
             #[test]

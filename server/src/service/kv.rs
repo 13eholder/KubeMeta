@@ -16,7 +16,8 @@ use tonic::{Request, Response, Status};
 
 use crate::command::{
     CompactCommand, Compare, DeleteCommand, KeyValue, KvCommand, PutCommand, RangeCommand,
-    RangeOutcome, TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess,
+    RangeOption, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome, TxnResponseKind, TxnResult,
+    TxnSuccess,
 };
 use crate::peer::PeerError;
 use crate::router::Router;
@@ -55,10 +56,10 @@ impl Kv for KvStore {
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
         let command = TxnCommand::try_from(request.into_inner())?;
-        let success = command.success.clone();
+        let response_kind = command.response_kind();
         let failure = command.failure;
         let outcome = self.router.txn(command).await.map_err(peer_status)?;
-        Ok(Response::new(txn_response(outcome, success, failure)))
+        Ok(Response::new(txn_response(outcome, response_kind, failure)))
     }
 
     async fn compact(
@@ -73,7 +74,6 @@ fn peer_status(error: PeerError) -> Status {
     match error {
         PeerError::Unavailable => Status::unavailable("peer is unavailable"),
         PeerError::FutureRevision => Status::out_of_range(error.to_string()),
-        PeerError::InvalidRange(error) => Status::invalid_argument(error.to_string()),
     }
 }
 
@@ -111,21 +111,27 @@ fn range_response(outcome: RangeOutcome) -> RangeResponse {
     }
 }
 
-fn txn_response(outcome: TxnOutcome, success: TxnSuccess, failure: TxnFailure) -> TxnResponse {
+fn txn_response(
+    outcome: TxnOutcome,
+    response_kind: TxnResponseKind,
+    failure: TxnFailure,
+) -> TxnResponse {
     let revision = outcome.revision;
     let header = response_header(revision);
     let (succeeded, responses) = match outcome.result {
         TxnResult::Applied(_) => {
-            let response = match success {
-                TxnSuccess::Put(_) => ResponseUnion::ResponsePut(PutResponse {
+            let response = match response_kind {
+                TxnResponseKind::Put => ResponseUnion::ResponsePut(PutResponse {
                     header: Some(header),
                     prev_kv: None,
                 }),
-                TxnSuccess::Delete(_) => ResponseUnion::ResponseDeleteRange(DeleteRangeResponse {
-                    header: Some(header),
-                    deleted: 1,
-                    prev_kvs: Vec::new(),
-                }),
+                TxnResponseKind::Delete => {
+                    ResponseUnion::ResponseDeleteRange(DeleteRangeResponse {
+                        header: Some(header),
+                        deleted: 1,
+                        prev_kvs: Vec::new(),
+                    })
+                }
             };
             (
                 true,
@@ -163,16 +169,8 @@ impl TryFrom<RangeRequest> for RangeCommand {
     type Error = Status;
 
     fn try_from(request: RangeRequest) -> Result<Self, Self::Error> {
-        if request.key.is_empty() {
-            return Err(Status::invalid_argument("range key must not be empty"));
-        }
         let limit = usize::try_from(request.limit)
             .map_err(|_| Status::invalid_argument("range limit must not be negative"))?;
-        if request.revision < 0 {
-            return Err(Status::invalid_argument(
-                "range revision must not be negative",
-            ));
-        }
         if request.sort_order != SortOrder::None as i32
             || request.sort_target != SortTarget::Key as i32
         {
@@ -193,14 +191,17 @@ impl TryFrom<RangeRequest> for RangeCommand {
             ));
         }
 
-        Ok(Self {
-            key: Bytes::from(request.key),
-            range_end: Bytes::from(request.range_end),
-            limit,
-            revision: request.revision,
-            count_only: request.count_only,
-            keys_only: request.keys_only,
-        })
+        RangeCommand::new(
+            Bytes::from(request.key),
+            Bytes::from(request.range_end),
+            RangeOption {
+                at_revision: request.revision,
+                limit,
+                count_only: request.count_only,
+                keys_only: request.keys_only,
+            },
+        )
+        .map_err(|error| Status::invalid_argument(error.to_string()))
     }
 }
 
@@ -433,7 +434,10 @@ mod tests {
             };
 
             use super::super::super::*;
-            use crate::command::{Compare, DeleteCommand, RangeCommand, TxnFailure, TxnSuccess};
+            use crate::command::{
+                Compare, DeleteCommand, KeyRange, RangeCommand, TxnFailure, TxnResponseKind,
+                TxnSuccess,
+            };
 
             fn compare(key: &[u8], target: CompareTarget, value: i64) -> ProtoCompare {
                 let target_union = match target {
@@ -514,12 +518,25 @@ mod tests {
                 })
                 .unwrap();
 
-                assert_eq!(range.key.as_ref(), b"/registry/pods/");
-                assert_eq!(range.range_end.as_ref(), b"/registry/pods0");
-                assert_eq!(range.limit, 101);
-                assert_eq!(range.revision, 42);
-                assert!(range.keys_only);
-                assert!(range.count_only);
+                assert_eq!(range.option().at_revision, 42);
+                assert_eq!(range.option().limit, 101);
+                assert!(range.option().keys_only);
+                assert!(range.option().count_only);
+                assert_eq!(
+                    range.range().full(),
+                    &KeyRange::Interval {
+                        start: Bytes::from_static(b"/registry/pods/"),
+                        end: Some(Bytes::from_static(b"/registry/pods0")),
+                    }
+                );
+                assert_eq!(range.range().resource(), b"/registry/pods/");
+                assert_eq!(
+                    range.range().local(),
+                    &KeyRange::Interval {
+                        start: Bytes::new(),
+                        end: None,
+                    }
+                );
             }
 
             #[test]
@@ -609,6 +626,33 @@ mod tests {
                         },
                         "range revision filters are not supported",
                     ),
+                    (
+                        "reversed bounds",
+                        RangeRequest {
+                            key: b"/registry/pods/default/b".to_vec(),
+                            range_end: b"/registry/pods/default/a".to_vec(),
+                            ..Default::default()
+                        },
+                        "range bounds must be ordered",
+                    ),
+                    (
+                        "cross resource",
+                        RangeRequest {
+                            key: b"/registry/pods/".to_vec(),
+                            range_end: b"/registry/secrets0".to_vec(),
+                            ..Default::default()
+                        },
+                        "range must stay within one Kubernetes resource",
+                    ),
+                    (
+                        "unsupported special range",
+                        RangeRequest {
+                            key: b"compact_rev_key".to_vec(),
+                            range_end: b"compact_rev_kez".to_vec(),
+                            ..Default::default()
+                        },
+                        "range must stay within one Kubernetes resource",
+                    ),
                 ];
 
                 for (name, request, message) in invalid {
@@ -630,6 +674,7 @@ mod tests {
                         },
                         Compare::ModRevision(0),
                         TxnFailure::Nothing,
+                        TxnResponseKind::Put,
                         TxnSuccess::Put(crate::command::PutCommand {
                             value: b"value".to_vec().into(),
                             lease_id: 0,
@@ -644,6 +689,7 @@ mod tests {
                         },
                         Compare::ModRevision(0),
                         TxnFailure::ReadCurrent,
+                        TxnResponseKind::Put,
                         TxnSuccess::Put(crate::command::PutCommand {
                             value: b"next".to_vec().into(),
                             lease_id: 0,
@@ -658,6 +704,7 @@ mod tests {
                         },
                         Compare::ModRevision(9),
                         TxnFailure::ReadCurrent,
+                        TxnResponseKind::Put,
                         TxnSuccess::Put(crate::command::PutCommand {
                             value: b"next".to_vec().into(),
                             lease_id: 0,
@@ -672,6 +719,7 @@ mod tests {
                         },
                         Compare::Version(3),
                         TxnFailure::ReadCurrent,
+                        TxnResponseKind::Put,
                         TxnSuccess::Put(crate::command::PutCommand {
                             value: b"next".to_vec().into(),
                             lease_id: 0,
@@ -691,17 +739,19 @@ mod tests {
                         },
                         Compare::ModRevision(9),
                         TxnFailure::ReadCurrent,
+                        TxnResponseKind::Delete,
                         TxnSuccess::Delete(DeleteCommand {
                             key: b"k".to_vec().into(),
                         }),
                     ),
                 ];
 
-                for (name, request, compare, failure, success) in cases {
+                for (name, request, compare, failure, response_kind, success) in cases {
                     let command = TxnCommand::try_from(request).unwrap();
                     assert_eq!(command.key.as_ref(), b"k", "{name}");
                     assert_eq!(command.compare, compare, "{name}");
                     assert_eq!(command.failure, failure, "{name}");
+                    assert_eq!(command.response_kind(), response_kind, "{name}");
                     assert_eq!(command.success, success, "{name}");
                 }
             }
@@ -1017,6 +1067,17 @@ mod tests {
                 panic!("create must return a put response");
             };
             assert_eq!(response.header.as_ref().unwrap().revision, created_revision);
+
+            let duplicate = Kv::txn(&store, Request::new(txn(0, put(b"duplicate"), Vec::new())))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!duplicate.succeeded);
+            assert_eq!(
+                duplicate.header.as_ref().unwrap().revision,
+                created_revision
+            );
+            assert!(duplicate.responses.is_empty());
 
             let updated = Kv::txn(
                 &store,

@@ -2,11 +2,9 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use bytes::Bytes;
 
-use super::{
-    Backend, KeyRange, NormalizedRange, condition_matches, finish_range, revision_bytes, split_key,
-};
-use crate::command::{KeyValue, RangeResult};
-use crate::mvcc::state::{PutOption, PutResult, RangeOption};
+use super::{Backend, condition_matches, finish_range, revision_bytes};
+use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, ValidatedRange, split_key};
+use crate::mvcc::state::{PutOption, PutResult};
 
 type RevisionHistory = imbl::OrdMap<[u8; 8], KeyValue>;
 type ResourceTree = imbl::OrdMap<Bytes, RevisionHistory>;
@@ -69,7 +67,7 @@ impl TripleMapBackend {
         (values, count)
     }
 
-    fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
+    fn get_value(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
         let (prefix, suffix) = split_key(key);
         let history = self.resources.get(prefix)?.get(suffix)?;
         Self::visible_value_at(history, at_revision).cloned()
@@ -77,22 +75,20 @@ impl TripleMapBackend {
 }
 
 impl Backend for TripleMapBackend {
-    fn range_normalized(
-        &self,
-        range: NormalizedRange<'_>,
-        at_revision: i64,
-        limit: usize,
-        option: RangeOption,
-    ) -> RangeResult {
-        let resource = self.resources.get(range.resource.as_ref());
+    fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
+        self.get_value(key, at_revision)
+    }
+
+    fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult {
+        let resource = self.resources.get(range.resource());
         if option.count_only {
-            let count = match range.local {
+            let count = match range.local() {
                 KeyRange::Point(suffix) => resource
                     .and_then(|resource| resource.get(suffix))
                     .and_then(|history| Self::visible_value_at(history, at_revision))
                     .is_some() as usize,
                 KeyRange::Interval { start, end } => resource.map_or(0, |resource| {
-                    Self::resource_count(resource, start, end, at_revision)
+                    Self::resource_count(resource, start, end.as_deref(), at_revision)
                 }),
             };
             return RangeResult {
@@ -102,7 +98,7 @@ impl Backend for TripleMapBackend {
             };
         }
 
-        let (values, count) = match range.local {
+        let (values, count) = match range.local() {
             KeyRange::Point(suffix) => {
                 let values = resource
                     .and_then(|resource| resource.get(suffix))
@@ -115,7 +111,15 @@ impl Backend for TripleMapBackend {
             }
             KeyRange::Interval { start, end } => resource.map_or_else(
                 || (Vec::new(), 0),
-                |resource| Self::resource_values(resource, start, end, at_revision, limit),
+                |resource| {
+                    Self::resource_values(
+                        resource,
+                        start,
+                        end.as_deref(),
+                        at_revision,
+                        option.limit,
+                    )
+                },
             ),
         };
         finish_range(values, count, option)
@@ -129,7 +133,7 @@ impl Backend for TripleMapBackend {
         option: PutOption,
     ) -> PutResult {
         assert!(write_revision > 0, "write revision must be positive");
-        let current = self.get(&key, 0);
+        let current = self.get_value(&key, 0);
         if !condition_matches(current.as_ref(), option) {
             return PutResult::CompareFailed(current);
         }

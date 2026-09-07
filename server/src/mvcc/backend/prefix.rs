@@ -1,8 +1,8 @@
 use bytes::Bytes;
 
-use super::{Backend, DualTree, NormalizedRange, finish_range, split_key};
-use crate::command::RangeResult;
-use crate::mvcc::state::{PutOption, PutResult, RangeOption};
+use super::{Backend, DualTree, finish_range};
+use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange, split_key};
+use crate::mvcc::state::{PutOption, PutResult};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrefixBackend {
@@ -10,16 +10,15 @@ pub(crate) struct PrefixBackend {
 }
 
 impl Backend for PrefixBackend {
-    fn range_normalized(
-        &self,
-        range: NormalizedRange<'_>,
-        at_revision: i64,
-        limit: usize,
-        option: RangeOption,
-    ) -> RangeResult {
-        let resource = self.resources.get(range.resource.as_ref());
+    fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
+        let (resource, suffix) = split_key(key);
+        self.resources.get(resource)?.get(suffix, at_revision)
+    }
+
+    fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult {
+        let resource = self.resources.get(range.resource());
         if option.count_only {
-            let count = resource.map_or(0, |resource| resource.count(range.local, at_revision));
+            let count = resource.map_or(0, |resource| resource.count(range.local(), at_revision));
             return RangeResult {
                 kvs: Vec::new(),
                 count: count.try_into().expect("range count must fit i64"),
@@ -28,7 +27,7 @@ impl Backend for PrefixBackend {
         }
         let (values, count) = resource.map_or_else(
             || (Vec::new(), 0),
-            |resource| resource.values(range.local, at_revision, limit),
+            |resource| resource.values(range.local(), at_revision, option.limit),
         );
         finish_range(values, count, option)
     }

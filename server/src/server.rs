@@ -106,7 +106,7 @@ mod tests {
         use bytes::Bytes;
 
         use super::super::*;
-        use crate::command::RangeCommand;
+        use crate::command::{RangeCommand, RangeOption};
         use crate::peer::PeerError;
 
         #[tokio::test]
@@ -127,14 +127,14 @@ mod tests {
             drop(serve);
 
             let error = router
-                .range(RangeCommand {
-                    key: Bytes::from_static(b"/registry/pods/default/pod-a"),
-                    range_end: Bytes::new(),
-                    limit: 0,
-                    revision: 0,
-                    count_only: false,
-                    keys_only: false,
-                })
+                .range(
+                    RangeCommand::new(
+                        Bytes::from_static(b"/registry/pods/default/pod-a"),
+                        Bytes::new(),
+                        RangeOption::default(),
+                    )
+                    .unwrap(),
+                )
                 .unwrap_err();
             assert_eq!(error, PeerError::Unavailable);
             router.shutdown().await.unwrap();

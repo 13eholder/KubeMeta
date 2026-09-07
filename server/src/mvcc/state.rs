@@ -1,4 +1,4 @@
-use crate::command::{KeyValue, RangeError, RangeResult};
+use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange};
 use bytes::Bytes;
 
 use super::backend::{Backend, PrefixBackend};
@@ -19,14 +19,6 @@ pub(crate) struct State<B: Backend = PrefixBackend> {
 pub(crate) enum PutOption {
     IfModRevision(i64),
     IfVersion(i64),
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RangeOption {
-    pub(crate) at_revision: i64,
-    pub(crate) limit: usize,
-    pub(crate) count_only: bool,
-    pub(crate) keys_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,14 +42,17 @@ impl<B: Backend> State<B> {
         self.backend.put(key, value, write_revision, option)
     }
 
+    pub(crate) fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
+        self.backend.get(key, at_revision)
+    }
+
     pub(crate) fn range(
         &self,
-        key: &[u8],
-        range_end: &[u8],
-        cur_revision: i64,
+        range: &ValidatedRange,
+        at_revision: i64,
         option: RangeOption,
-    ) -> Result<RangeResult, RangeError> {
-        self.backend.range(key, range_end, cur_revision, option)
+    ) -> RangeResult {
+        self.backend.range(range, at_revision, option)
     }
 }
 
@@ -68,6 +63,7 @@ mod tests {
             use bytes::Bytes;
 
             use super::super::super::*;
+            use crate::command::RangeCommand;
             use crate::mvcc::backend::{EtcdBackend, PrefixBackend, TripleMapBackend};
 
             fn put<B: Backend>(
@@ -94,15 +90,34 @@ mod tests {
                 state.put(Bytes::copy_from_slice(key), None, revision, option)
             }
 
+            fn range<B: Backend>(
+                source: &State<B>,
+                key: &[u8],
+                range_end: &[u8],
+                cur_revision: i64,
+                option: RangeOption,
+            ) -> RangeResult {
+                let command = RangeCommand::new(
+                    Bytes::copy_from_slice(key),
+                    Bytes::copy_from_slice(range_end),
+                    option,
+                )
+                .unwrap();
+                let at_revision = if option.at_revision == 0 {
+                    cur_revision
+                } else {
+                    option.at_revision
+                };
+                source.range(command.range(), at_revision, option)
+            }
+
             fn range_one<B: Backend>(
                 state: &State<B>,
                 key: &[u8],
                 cur_revision: i64,
                 option: RangeOption,
             ) -> Option<KeyValue> {
-                state
-                    .range(key, b"", cur_revision, option)
-                    .unwrap()
+                range(state, key, b"", cur_revision, option)
                     .kvs
                     .into_iter()
                     .next()
@@ -235,6 +250,38 @@ mod tests {
                 );
             }
 
+            fn assert_get_contract<B: Backend>() {
+                let mut state = State::<B>::new();
+                let key = b"compact_rev_key";
+                let missing = b"missing_special_key";
+                assert!(matches!(
+                    put(&mut state, key, b"v1", 1, PutOption::IfModRevision(0)),
+                    PutResult::Applied(Some(_))
+                ));
+                assert!(matches!(
+                    put(&mut state, key, b"v2", 3, PutOption::IfModRevision(1)),
+                    PutResult::Applied(Some(_))
+                ));
+                assert_eq!(
+                    delete(&mut state, key, 4, PutOption::IfModRevision(3)),
+                    PutResult::Applied(None)
+                );
+
+                for revision in [0, 1, 2, 3, 4] {
+                    let option = RangeOption {
+                        at_revision: revision,
+                        ..RangeOption::default()
+                    };
+                    assert_eq!(
+                        state.get(key, revision),
+                        range_one(&state, key, 4, option),
+                        "revision {revision}"
+                    );
+                }
+                assert_eq!(state.get(missing, 0), None);
+                assert_eq!(state.get(missing, 2), None);
+            }
+
             fn populated_state<B: Backend>() -> State<B> {
                 let mut state = State::<B>::new();
                 for (revision, key, value) in [
@@ -267,153 +314,141 @@ mod tests {
                 let end = b"/registry/pods0";
                 let current = 4;
 
-                let all = state
-                    .range(start, end, current, RangeOption::default())
-                    .unwrap();
+                let all = range(&state, start, end, current, RangeOption::default());
                 assert_eq!(all.count, 3);
                 assert_eq!(all.kvs.len(), 3);
                 assert!(!all.more);
                 assert_eq!(all.kvs[0].key.as_ref(), b"/registry/pods/default/a");
                 assert_eq!(all.kvs[2].key.as_ref(), b"/registry/pods/default/c");
 
-                let resource_without_slash = state
-                    .range(
-                        b"/registry/pods",
-                        b"/registry/podt",
-                        current,
-                        RangeOption::default(),
-                    )
-                    .unwrap();
+                let resource_without_slash = range(
+                    &state,
+                    b"/registry/pods",
+                    b"/registry/podt",
+                    current,
+                    RangeOption::default(),
+                );
                 assert_eq!(resource_without_slash, all);
 
-                let limited = state
-                    .range(
-                        start,
-                        end,
-                        current,
-                        RangeOption {
-                            limit: 2,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let limited = range(
+                    &state,
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        limit: 2,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(limited.count, 3);
                 assert_eq!(limited.kvs.len(), 2);
                 assert!(limited.more);
 
-                let continued = state
-                    .range(
-                        b"/registry/pods/default/b\0",
-                        end,
-                        current,
-                        RangeOption::default(),
-                    )
-                    .unwrap();
+                let continued = range(
+                    &state,
+                    b"/registry/pods/default/b\0",
+                    end,
+                    current,
+                    RangeOption::default(),
+                );
                 assert_eq!(continued.count, 1);
                 assert_eq!(continued.kvs[0].key.as_ref(), b"/registry/pods/default/c");
 
-                let historical = state
-                    .range(
-                        start,
-                        end,
-                        current,
-                        RangeOption {
-                            at_revision: 2,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let historical = range(
+                    &state,
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        at_revision: 2,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(historical.count, 2);
                 assert_eq!(historical.kvs.len(), 2);
 
-                let namespace = state
-                    .range(
-                        b"/registry/pods/default/",
-                        b"/registry/pods/default0",
-                        current,
-                        RangeOption::default(),
-                    )
-                    .unwrap();
+                let namespace = range(
+                    &state,
+                    b"/registry/pods/default/",
+                    b"/registry/pods/default0",
+                    current,
+                    RangeOption::default(),
+                );
                 assert_eq!(namespace.count, 3);
-                let namespace_count = state
-                    .range(
-                        b"/registry/pods/default/",
-                        b"/registry/pods/default0",
-                        current,
-                        RangeOption {
-                            count_only: true,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let namespace_count = range(
+                    &state,
+                    b"/registry/pods/default/",
+                    b"/registry/pods/default0",
+                    current,
+                    RangeOption {
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(namespace_count.count, 3);
 
-                let count_only = state
-                    .range(
-                        start,
-                        end,
-                        current,
-                        RangeOption {
-                            count_only: true,
-                            keys_only: true,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let count_only = range(
+                    &state,
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        count_only: true,
+                        keys_only: true,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(count_only.count, 3);
                 assert!(count_only.kvs.is_empty());
                 assert!(!count_only.more);
 
-                let limited_count = state
-                    .range(
-                        start,
-                        end,
-                        current,
-                        RangeOption {
-                            limit: 2,
-                            count_only: true,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let limited_count = range(
+                    &state,
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        limit: 2,
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(limited_count.count, 3);
                 assert!(limited_count.kvs.is_empty());
                 assert!(!limited_count.more);
 
-                let keys_only = state
-                    .range(
-                        start,
-                        end,
-                        current,
-                        RangeOption {
-                            keys_only: true,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let keys_only = range(
+                    &state,
+                    start,
+                    end,
+                    current,
+                    RangeOption {
+                        keys_only: true,
+                        ..RangeOption::default()
+                    },
+                );
                 assert!(
                     keys_only
                         .kvs
                         .iter()
                         .all(|kv| kv.value.as_deref() == Some(b"".as_slice()))
                 );
-                let requested = state.range(start, end, 2, RangeOption::default()).unwrap();
+                let requested = range(&state, start, end, 2, RangeOption::default());
                 assert_eq!(requested.count, 2);
                 assert_eq!(requested.kvs.len(), 2);
                 assert_eq!(requested.kvs[0].key.as_ref(), b"/registry/pods/default/a");
                 assert_eq!(requested.kvs[1].key.as_ref(), b"/registry/pods/default/b");
 
-                let requested_count = state
-                    .range(
-                        start,
-                        end,
-                        2,
-                        RangeOption {
-                            count_only: true,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let requested_count = range(
+                    &state,
+                    start,
+                    end,
+                    2,
+                    RangeOption {
+                        count_only: true,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(requested_count.count, 2);
                 assert!(requested_count.kvs.is_empty());
 
@@ -437,24 +472,22 @@ mod tests {
                     1,
                     1,
                 );
-                let grouped_with_slash = grouped
-                    .range(
-                        b"/registry/example.com/widgets/",
-                        b"/registry/example.com/widgets0",
-                        1,
-                        RangeOption::default(),
-                    )
-                    .unwrap();
+                let grouped_with_slash = range(
+                    &grouped,
+                    b"/registry/example.com/widgets/",
+                    b"/registry/example.com/widgets0",
+                    1,
+                    RangeOption::default(),
+                );
                 assert_eq!(grouped_with_slash.count, 1);
                 assert_eq!(grouped_with_slash.kvs[0].key.as_ref(), grouped_key);
-                let grouped_without_slash = grouped
-                    .range(
-                        b"/registry/example.com/widgets",
-                        b"/registry/example.com/widgett",
-                        1,
-                        RangeOption::default(),
-                    )
-                    .unwrap();
+                let grouped_without_slash = range(
+                    &grouped,
+                    b"/registry/example.com/widgets",
+                    b"/registry/example.com/widgett",
+                    1,
+                    RangeOption::default(),
+                );
                 assert_eq!(grouped_without_slash, grouped_with_slash);
             }
 
@@ -491,84 +524,79 @@ mod tests {
                     PutResult::Applied(None)
                 );
 
-                let latest = state
-                    .range(
-                        b"/registry/pods/",
-                        b"/registry/pods0",
-                        7,
-                        RangeOption {
-                            limit: 2,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let latest = range(
+                    &state,
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    7,
+                    RangeOption {
+                        limit: 2,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(latest.count, 3);
                 assert_eq!(latest.kvs.len(), 2);
                 assert_eq!(latest.kvs[0].key.as_ref(), b"/registry/pods/default/a");
                 assert_eq!(latest.kvs[1].key.as_ref(), b"/registry/pods/default/c");
                 assert!(latest.more);
 
-                let historical = state
-                    .range(
-                        b"/registry/pods/",
-                        b"/registry/pods0",
-                        7,
-                        RangeOption {
-                            at_revision: 5,
-                            limit: 2,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let historical = range(
+                    &state,
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    7,
+                    RangeOption {
+                        at_revision: 5,
+                        limit: 2,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(historical.count, 5);
                 assert_eq!(historical.kvs.len(), 2);
                 assert_eq!(historical.kvs[0].key.as_ref(), b"/registry/pods/default/a");
                 assert_eq!(historical.kvs[1].key.as_ref(), b"/registry/pods/default/b");
                 assert!(historical.more);
 
-                let point = state
-                    .range(
-                        b"/registry/pods/default/a",
-                        b"",
-                        7,
-                        RangeOption {
-                            limit: 1,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let point = range(
+                    &state,
+                    b"/registry/pods/default/a",
+                    b"",
+                    7,
+                    RangeOption {
+                        limit: 1,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(point.count, 1);
                 assert_eq!(point.kvs.len(), 1);
                 assert!(!point.more);
 
-                let deleted_point = state
-                    .range(
-                        b"/registry/pods/default/b",
-                        b"",
-                        7,
-                        RangeOption {
-                            limit: 1,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let deleted_point = range(
+                    &state,
+                    b"/registry/pods/default/b",
+                    b"",
+                    7,
+                    RangeOption {
+                        limit: 1,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(deleted_point.count, 0);
                 assert!(deleted_point.kvs.is_empty());
                 assert!(!deleted_point.more);
 
-                let count_only = state
-                    .range(
-                        b"/registry/pods/",
-                        b"/registry/pods0",
-                        7,
-                        RangeOption {
-                            limit: 2,
-                            count_only: true,
-                            at_revision: 5,
-                            ..RangeOption::default()
-                        },
-                    )
-                    .unwrap();
+                let count_only = range(
+                    &state,
+                    b"/registry/pods/",
+                    b"/registry/pods0",
+                    7,
+                    RangeOption {
+                        limit: 2,
+                        count_only: true,
+                        at_revision: 5,
+                        ..RangeOption::default()
+                    },
+                );
                 assert_eq!(count_only.count, 5);
                 assert!(count_only.kvs.is_empty());
                 assert!(!count_only.more);
@@ -581,21 +609,60 @@ mod tests {
                 assert_limited_range_filters_tombstones::<TripleMapBackend>();
             }
 
+            fn root_literal_prefix_range<B: Backend>() -> RangeResult {
+                let mut state = State::<B>::new();
+                assert!(matches!(
+                    put(
+                        &mut state,
+                        b"/registry/pods",
+                        b"v",
+                        1,
+                        PutOption::IfModRevision(0)
+                    ),
+                    PutResult::Applied(Some(_))
+                ));
+                range(
+                    &state,
+                    b"/registry/pods",
+                    b"/registry/podt",
+                    1,
+                    RangeOption::default(),
+                )
+            }
+
+            /// 已知三后端不一致：写入无斜线 resource root 字面量 key 后做前缀范围读取，
+            /// 写入经 split_key 归入 /registry/ 资源，读取经 normalize_resource_root
+            /// 路由到 /registry/pods/ 资源；EtcdBackend 按完整区间返回该 key，
+            /// Prefix/TripleMap 按资源路由返回空。修复方向（Txn 边界拒绝该类写入，
+            /// 或锁定三后端统一行为）待审批，此前保持 ignore。
+            #[test]
+            #[ignore = "known backend inconsistency; fix pending approval"]
+            fn test_backends_root_literal_key_prefix_range() {
+                let etcd = root_literal_prefix_range::<EtcdBackend>();
+                let prefix = root_literal_prefix_range::<PrefixBackend>();
+                let triple_map = root_literal_prefix_range::<TripleMapBackend>();
+                assert_eq!(etcd, prefix);
+                assert_eq!(prefix, triple_map);
+            }
+
             #[test]
             fn test_etcd_backend_contract() {
                 assert_state_contract::<EtcdBackend>();
+                assert_get_contract::<EtcdBackend>();
                 assert_range_contract::<EtcdBackend>();
             }
 
             #[test]
             fn test_prefix_backend_contract() {
                 assert_state_contract::<PrefixBackend>();
+                assert_get_contract::<PrefixBackend>();
                 assert_range_contract::<PrefixBackend>();
             }
 
             #[test]
             fn test_triple_map_backend_contract() {
                 assert_state_contract::<TripleMapBackend>();
+                assert_get_contract::<TripleMapBackend>();
                 assert_range_contract::<TripleMapBackend>();
             }
         }

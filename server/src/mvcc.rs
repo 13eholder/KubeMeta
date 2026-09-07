@@ -6,6 +6,4 @@ mod revision_value;
 mod state;
 mod state_machine;
 
-pub(crate) use state::RangeOption;
-
 pub(crate) use state_machine::{MvccReader, MvccSnapshot, MvccStateMachine};

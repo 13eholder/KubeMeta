@@ -5,8 +5,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[cfg(test)]
 use tokio::task::AbortHandle;
 
-use crate::command::{RangeCommand, RangeError, RangeOutcome, TxnCommand, TxnOutcome};
-use crate::mvcc::{MvccReader, MvccStateMachine, RangeOption};
+use crate::command::{RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use crate::mvcc::{MvccReader, MvccStateMachine};
 
 const REQUEST_QUEUE_CAPACITY: usize = 256;
 
@@ -16,8 +16,6 @@ pub(crate) enum PeerError {
     Unavailable,
     #[error("etcdserver: mvcc: required revision is a future revision")]
     FutureRevision,
-    #[error(transparent)]
-    InvalidRange(#[from] RangeError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,21 +119,10 @@ impl Peer {
             return Err(PeerError::Unavailable);
         }
         let snapshot = self.reader.load();
-        if command.revision > snapshot.revision() {
+        if command.option().at_revision > snapshot.revision() {
             return Err(PeerError::FutureRevision);
         }
-        let outcome = snapshot
-            .range(
-                &command.key,
-                &command.range_end,
-                RangeOption {
-                    at_revision: command.revision,
-                    limit: command.limit,
-                    count_only: command.count_only,
-                    keys_only: command.keys_only,
-                },
-            )
-            .map_err(PeerError::InvalidRange)?;
+        let outcome = snapshot.range(&command);
         if !self.owner_available.load(Ordering::Acquire) {
             return Err(PeerError::Unavailable);
         }
@@ -236,7 +223,7 @@ mod tests {
 
         use super::super::*;
         use crate::command::{
-            Compare, PutCommand, RangeCommand, TxnCommand, TxnFailure, TxnSuccess,
+            Compare, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnSuccess,
         };
 
         fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
@@ -249,14 +236,7 @@ mod tests {
         }
 
         fn point(key: Bytes) -> RangeCommand {
-            RangeCommand {
-                key,
-                range_end: Bytes::new(),
-                limit: 0,
-                revision: 0,
-                count_only: false,
-                keys_only: false,
-            }
+            RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap()
         }
 
         #[tokio::test]
