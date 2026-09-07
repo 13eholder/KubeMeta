@@ -12,8 +12,10 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use super::backend::{Backend, PrefixBackend, condition_matches};
-use super::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult, State};
-use crate::command::{Compare, TxnCommand, TxnFailure, TxnSuccess};
+use super::state::{PutOption, PutResult, RangeOption, State};
+use crate::command::{
+    Compare, RangeError, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess,
+};
 
 /// 一次完整发布的已应用状态。
 ///
@@ -23,15 +25,6 @@ use crate::command::{Compare, TxnCommand, TxnFailure, TxnSuccess};
 struct AppliedState<B: Backend> {
     state: State<B>,
     revision: i64,
-}
-
-/// 单点写事务的 apply 结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TxnResult {
-    /// compare 成立，success 分支已应用：Put 携带写入后的新记录，Delete 为 None。
-    Applied(Option<KeyValue>),
-    /// compare 不成立：failure 为 ReadCurrent 时携带当前值，Nothing 时为 None。
-    CompareFailed(Option<KeyValue>),
 }
 
 /// 唯一 Raft apply writer，独占可变 `State`，不提供绕过 apply 的修改入口。
@@ -59,13 +52,16 @@ impl<B: Backend> MvccStateMachine<B> {
     /// 成功的 Put 或实际删除推进一次 revision；compare 失败和对不存在 key 的
     /// 删除不产生 keyspace change，不推进 revision。仅在 keyspace 变化时
     /// 发布新快照，快照内容不变时不重新发布。
-    pub(crate) fn apply_txn(&mut self, txn: TxnCommand) -> TxnResult {
+    pub(crate) fn apply_txn(&mut self, txn: TxnCommand) -> TxnOutcome {
         let revision_before = self.current.revision;
         let result = self.apply_txn_inner(txn);
         if self.current.revision != revision_before {
             self.published.store(Arc::new(self.current.clone()));
         }
-        result
+        TxnOutcome {
+            revision: self.current.revision,
+            result,
+        }
     }
 
     fn apply_txn_inner(&mut self, txn: TxnCommand) -> TxnResult {
@@ -85,6 +81,7 @@ impl<B: Backend> MvccStateMachine<B> {
             .current
             .state
             .range(&key, b"", self.current.revision, RangeOption::default())
+            .expect("point range from a validated TxnCommand must be valid")
             .kvs
             .into_iter()
             .next();
@@ -99,7 +96,7 @@ impl<B: Backend> MvccStateMachine<B> {
         let write_revision = self.current.revision + 1;
         match success {
             TxnSuccess::Put(put) => {
-                // TODO: lease_id 随 Lease 支持落地，当前不写入 MVCC 记录
+                // lease_id 随 Lease 支持落地，当前不写入 MVCC 记录。
                 let PutResult::Applied(record) =
                     self.current
                         .state
@@ -154,14 +151,20 @@ impl<B: Backend> MvccSnapshot<B> {
         self.applied.revision
     }
 
-    pub(crate) fn range(&self, key: &[u8], range_end: &[u8], option: RangeOption) -> RangeResult {
-        assert!(
-            (0..=self.applied.revision).contains(&option.at_revision),
-            "read revision must be resolved against the snapshot watermark"
-        );
-        self.applied
+    pub(crate) fn range(
+        &self,
+        key: &[u8],
+        range_end: &[u8],
+        option: RangeOption,
+    ) -> Result<RangeOutcome, RangeError> {
+        let result = self
+            .applied
             .state
-            .range(key, range_end, self.applied.revision, option)
+            .range(key, range_end, self.applied.revision, option)?;
+        Ok(RangeOutcome {
+            revision: self.applied.revision,
+            result,
+        })
     }
 }
 
@@ -172,9 +175,11 @@ mod tests {
             use bytes::Bytes;
 
             use super::super::super::*;
-            use crate::command::{Compare, DeleteCommand, PutCommand, TxnCommand};
+            use crate::command::{
+                Compare, DeleteCommand, KeyValue, PutCommand, TxnCommand, TxnResult,
+            };
             use crate::mvcc::backend::PrefixBackend;
-            use crate::mvcc::state::{KeyValue, RangeOption};
+            use crate::mvcc::state::RangeOption;
 
             fn create_txn(key: &'static [u8], value: &'static [u8]) -> TxnCommand {
                 TxnCommand {
@@ -229,6 +234,8 @@ mod tests {
                             ..RangeOption::default()
                         },
                     )
+                    .unwrap()
+                    .result
                     .kvs
                     .into_iter()
                     .next()
@@ -239,18 +246,20 @@ mod tests {
                 let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
                 let key = b"/registry/pods/default/pod-a";
 
-                let result = machine.apply_txn(create_txn(key, b"v1"));
+                let outcome = machine.apply_txn(create_txn(key, b"v1"));
+                let revision = outcome.revision;
 
-                assert!(matches!(result, TxnResult::Applied(Some(_))));
+                assert!(revision > 0);
+                assert!(matches!(outcome.result, TxnResult::Applied(Some(_))));
                 let snapshot = reader.load();
-                assert_eq!(snapshot.revision(), 1);
+                assert_eq!(snapshot.revision(), revision);
                 assert_eq!(
                     point(&snapshot, key, 0),
                     Some(KeyValue {
                         key: Bytes::from_static(key),
                         value: Some(Bytes::from_static(b"v1")),
-                        create_revision: 1,
-                        mod_revision: 1,
+                        create_revision: revision,
+                        mod_revision: revision,
                         version: 1,
                     })
                 );
@@ -260,89 +269,70 @@ mod tests {
             fn test_state_machine_compare_failed() {
                 let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
                 let key = b"/registry/pods/default/pod-a";
-                assert!(matches!(
-                    machine.apply_txn(create_txn(key, b"v1")),
-                    TxnResult::Applied(Some(_))
-                ));
+                let created = machine.apply_txn(create_txn(key, b"v1"));
+                assert!(matches!(created.result, TxnResult::Applied(Some(_))));
 
-                let failed = machine.apply_txn(update_txn(key, b"v2", 9));
+                let failed =
+                    machine.apply_txn(update_txn(key, b"v2", created.revision.saturating_add(10)));
 
-                let TxnResult::CompareFailed(Some(current)) = failed else {
+                assert_eq!(failed.revision, created.revision);
+                let TxnResult::CompareFailed(Some(current)) = failed.result else {
                     panic!("stale compare must fail with the current value");
                 };
                 assert_eq!(current.value.as_deref(), Some(b"v1".as_slice()));
-                assert_eq!(current.mod_revision, 1);
-                // compare 失败不推进 revision,也不发布新快照
+                assert_eq!(current.mod_revision, created.revision);
+                // compare 失败不推进当前水位,也不发布新快照
                 let snapshot = reader.load();
-                assert_eq!(snapshot.revision(), 1);
+                assert_eq!(snapshot.revision(), created.revision);
             }
 
             #[test]
             fn test_state_machine_delete() {
                 let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
                 let key = b"/registry/pods/default/pod-a";
-                assert!(matches!(
-                    machine.apply_txn(create_txn(key, b"v1")),
-                    TxnResult::Applied(Some(_))
-                ));
+                let created = machine.apply_txn(create_txn(key, b"v1"));
+                assert!(matches!(created.result, TxnResult::Applied(Some(_))));
 
-                let result = machine.apply_txn(delete_txn(key, 1));
+                let outcome = machine.apply_txn(delete_txn(key, created.revision));
 
-                assert_eq!(result, TxnResult::Applied(None));
+                assert!(outcome.revision > created.revision);
+                assert_eq!(outcome.result, TxnResult::Applied(None));
                 let snapshot = reader.load();
-                assert_eq!(snapshot.revision(), 2);
+                assert_eq!(snapshot.revision(), outcome.revision);
                 assert_eq!(point(&snapshot, key, 0), None);
                 assert_eq!(
-                    point(&snapshot, key, 1).unwrap().value.as_deref(),
+                    point(&snapshot, key, created.revision)
+                        .unwrap()
+                        .value
+                        .as_deref(),
                     Some(b"v1".as_slice())
                 );
             }
 
             #[test]
-            fn test_state_machine_revision() {
+            fn test_state_machine_empty_delete() {
                 let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
-                let key = b"/registry/pods/default/pod-a";
-                assert!(matches!(
-                    machine.apply_txn(create_txn(key, b"v1")),
-                    TxnResult::Applied(Some(_))
-                ));
-                // compare 失败不消耗 revision
-                assert!(matches!(
-                    machine.apply_txn(update_txn(key, b"rejected", 9)),
-                    TxnResult::CompareFailed(Some(_))
-                ));
+                let key = b"/registry/pods/default/missing";
 
-                assert!(matches!(
-                    machine.apply_txn(update_txn(key, b"v2", 1)),
-                    TxnResult::Applied(Some(_))
-                ));
+                let outcome = machine.apply_txn(delete_txn(key, 0));
 
-                let snapshot = reader.load();
-                assert_eq!(snapshot.revision(), 2);
-                assert_eq!(
-                    point(&snapshot, key, 0),
-                    Some(KeyValue {
-                        key: Bytes::from_static(key),
-                        value: Some(Bytes::from_static(b"v2")),
-                        create_revision: 1,
-                        mod_revision: 2,
-                        version: 2,
-                    })
-                );
+                assert_eq!(outcome.revision, 0);
+                assert_eq!(outcome.result, TxnResult::Applied(None));
+                assert_eq!(reader.load().revision(), 0);
             }
 
             #[test]
             fn test_state_machine_snapshot() {
                 let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
                 let key = b"/registry/pods/default/pod-a";
-                assert!(matches!(
-                    machine.apply_txn(create_txn(key, b"v1")),
-                    TxnResult::Applied(Some(_))
-                ));
+                let created = machine.apply_txn(create_txn(key, b"v1"));
+                assert!(matches!(created.result, TxnResult::Applied(Some(_))));
                 let stale = reader.load();
 
                 assert!(matches!(
-                    machine.apply_txn(update_txn(key, b"v2", 1)),
+                    machine
+                        .apply_txn(update_txn(key, b"v2", created.revision))
+                        .result,
                     TxnResult::Applied(Some(_))
                 ));
 

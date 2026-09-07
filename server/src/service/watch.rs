@@ -19,7 +19,7 @@ impl Watch for WatchStore {
         &self,
         _request: Request<Streaming<WatchRequest>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        unimplemented!()
+        Err(Status::unimplemented("Watch is not implemented"))
     }
 }
 
@@ -128,7 +128,7 @@ mod tests {
             }
 
             #[test]
-            fn test_watch_cancel() {
+            fn test_watch_control_commands() {
                 assert_eq!(
                     WatchCommand::try_from(WatchRequest {
                         request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
@@ -138,10 +138,6 @@ mod tests {
                     .unwrap(),
                     WatchCommand::Cancel { watch_id: 0 }
                 );
-            }
-
-            #[test]
-            fn test_watch_progress() {
                 assert_eq!(
                     WatchCommand::try_from(WatchRequest {
                         request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),

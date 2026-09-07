@@ -1,7 +1,8 @@
 use bytes::Bytes;
 
 use super::{Backend, DualTree, NormalizedRange, finish_range};
-use crate::mvcc::state::{PutOption, PutResult, RangeOption, RangeResult};
+use crate::command::RangeResult;
+use crate::mvcc::state::{PutOption, PutResult, RangeOption};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EtcdBackend {
@@ -37,10 +38,5 @@ impl Backend for EtcdBackend {
     ) -> PutResult {
         self.tree
             .put(key.clone(), key, value, write_revision, option)
-    }
-
-    fn split_resource(&mut self, prefix: &[u8]) -> Option<Self> {
-        let tree = self.tree.split_prefix(prefix);
-        (!tree.is_empty()).then_some(Self { tree })
     }
 }

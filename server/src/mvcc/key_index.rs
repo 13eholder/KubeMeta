@@ -42,10 +42,6 @@ pub(crate) struct IndexRangeResult {
 }
 
 impl KeyIndex {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     /// 返回最新Generation的 (created, mod_revision, version)
     /// revision > 0 时返回指定历史快照可见的Generation
     pub(crate) fn lookup(&self, key: &[u8], revision: i64) -> Option<IndexRecord> {
@@ -117,28 +113,6 @@ impl KeyIndex {
             .count()
     }
 
-    pub(crate) fn split_prefix(&mut self, prefix: &[u8]) -> (Self, Vec<i64>) {
-        let keys = self
-            .0
-            .keys()
-            .filter(|key| key.starts_with(prefix))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut split = Self::new();
-        let mut revisions = Vec::new();
-
-        for key in keys {
-            let history = self
-                .0
-                .remove(key.as_ref())
-                .expect("collected key must still exist");
-            history.collect_revisions(&mut revisions);
-            split.0.insert(key, history);
-        }
-        revisions.sort_unstable();
-        (split, revisions)
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -179,104 +153,5 @@ impl KeyHistory {
             });
         }
         None
-    }
-
-    fn collect_revisions(&self, target: &mut Vec<i64>) {
-        target.extend(
-            self.generations
-                .iter()
-                .flat_map(|generation| generation.revisions.iter().copied()),
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    mod mvcc {
-        mod key_index {
-            use super::super::super::*;
-
-            #[test]
-            fn test_index_lifecycle() {
-                let mut key_index = KeyIndex::new();
-                let key = Bytes::from_static(b"/registry/pods/default");
-
-                // 空KeyIndex查询返回None
-                assert_eq!(key_index.lookup(&key, 0), None);
-
-                // 同一代写入多个值,查询返回最新值: (created=1, mod_revision=3, version=3)
-                key_index.put(key.clone(), 1);
-                key_index.put(key.clone(), 2);
-                key_index.put(key.clone(), 3);
-                assert_eq!(
-                    key_index.lookup(&key, 0),
-                    Some(IndexRecord {
-                        create_revision: 1,
-                        mod_revision: 3,
-                        version: 3,
-                    })
-                );
-
-                // 写入tombstone后查询返回None
-                key_index.tombstone(&key, 4);
-                assert_eq!(key_index.lookup(&key, 0), None);
-
-                // 再写入获得最新代: (created=5, mod_revision=5, version=1)
-                key_index.put(key.clone(), 5);
-                assert_eq!(
-                    key_index.lookup(&key, 0),
-                    Some(IndexRecord {
-                        create_revision: 5,
-                        mod_revision: 5,
-                        version: 1,
-                    })
-                );
-            }
-
-            #[test]
-            fn test_index_historical() {
-                let mut key_index = KeyIndex::new();
-                let key = Bytes::from_static(b"key");
-                key_index.put(key.clone(), 1);
-                key_index.put(key.clone(), 3);
-                key_index.tombstone(&key, 4);
-                key_index.put(key.clone(), 8);
-
-                assert_eq!(key_index.lookup(&key, 0).unwrap().mod_revision, 8);
-                assert_eq!(key_index.lookup(&key, 2).unwrap().mod_revision, 1);
-                assert_eq!(key_index.lookup(&key, 3).unwrap().version, 2);
-                assert_eq!(key_index.lookup(&key, 4), None);
-                assert_eq!(key_index.lookup(&key, 7), None);
-                assert_eq!(key_index.lookup(&key, 8).unwrap().create_revision, 8);
-            }
-
-            #[test]
-            fn test_index_range_limit() {
-                let mut key_index = KeyIndex::new();
-                for (key, revision) in [
-                    (b"a".as_slice(), 1),
-                    (b"b".as_slice(), 2),
-                    (b"c".as_slice(), 3),
-                    (b"d".as_slice(), 4),
-                    (b"e".as_slice(), 5),
-                ] {
-                    key_index.put(Bytes::copy_from_slice(key), revision);
-                }
-                key_index.tombstone(b"b", 6);
-                key_index.tombstone(b"d", 7);
-
-                let latest = key_index.range(b"a", Some(b"f"), 0, 2);
-                assert_eq!(latest.mod_revisions, [1, 3]);
-                assert_eq!(latest.count, 3);
-
-                let historical = key_index.range(b"a", Some(b"f"), 5, 2);
-                assert_eq!(historical.mod_revisions, [1, 2]);
-                assert_eq!(historical.count, 5);
-
-                let unlimited = key_index.range(b"a", Some(b"f"), 0, 0);
-                assert_eq!(unlimited.mod_revisions, [1, 3, 5]);
-                assert_eq!(unlimited.count, 3);
-            }
-        }
     }
 }

@@ -1,4 +1,13 @@
 use bytes::Bytes;
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeError {
+    #[error("range bounds must be ordered")]
+    InvalidBounds,
+    #[error("range must stay within one Kubernetes resource")]
+    UnsupportedRange,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KvCommand {
@@ -53,7 +62,7 @@ pub(crate) enum TxnFailure {
 pub(crate) struct RangeCommand {
     pub(crate) key: Bytes,
     pub(crate) range_end: Bytes,
-    pub(crate) limit: i64,
+    pub(crate) limit: usize,
     pub(crate) revision: i64,
     pub(crate) count_only: bool,
     pub(crate) keys_only: bool,

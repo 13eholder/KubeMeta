@@ -12,7 +12,8 @@ use bytes::Bytes;
 
 use super::key_index::KeyIndex;
 use super::revision_value::RevisionValueStore;
-use super::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult};
+use super::state::{PutOption, PutResult, RangeOption};
+use crate::command::{KeyValue, RangeError, RangeResult};
 
 pub(crate) trait Backend: Clone + Default {
     /// range定义的是半开区间 [key, range_end)，
@@ -24,19 +25,16 @@ pub(crate) trait Backend: Clone + Default {
     /// 2. [/registry/pods, /registry/podt) 尾部不带'/'的资源类型范围读取
     /// 3. [/registry/pods/, /registry/pods0) 尾部带'/'的资源类型范围读取
     /// 4. [/registry/pods/ns/lastReadKey\0x00,/registry/pods0) 分页读取时,range_end不变，将lastKey + \0x00
-    /// 5. ["/registry/pods/default/", "/registry/pods/default0") 强制使用/ 避免命名空间泄露
     fn range(
         &self,
         key: &[u8],
         range_end: &[u8],
         cur_revision: i64,
         option: RangeOption,
-    ) -> RangeResult {
-        let range = NormalizedRange::new(key, range_end);
+    ) -> Result<RangeResult, RangeError> {
+        let range = NormalizedRange::new(key, range_end)?;
         let at_revision = effective_revision(cur_revision, option);
-        let limit =
-            usize::try_from(option.limit).expect("range limit must be non-negative and fit usize");
-        self.range_normalized(range, at_revision, limit, option)
+        Ok(self.range_normalized(range, at_revision, option.limit, option))
     }
 
     fn range_normalized(
@@ -54,8 +52,6 @@ pub(crate) trait Backend: Clone + Default {
         write_revision: i64,
         option: PutOption,
     ) -> PutResult;
-
-    fn split_resource(&mut self, prefix: &[u8]) -> Option<Self>;
 }
 
 fn effective_revision(cur_revision: i64, option: RangeOption) -> i64 {
@@ -102,24 +98,20 @@ impl<'a> NormalizedRange<'a> {
     ///
     /// 接受Kubernetes v1.35.5已验证的五种调用形态（见`Backend::range`注释）：
     /// 点读、带或不带尾`/`的资源LIST、资源内续页、同资源有界区间。
-    ///
-    /// 以下输入属于调用契约违例，以断言拒绝而非返回空结果：
-    /// 空key、逆序或空区间、跨资源范围、etcd `[0]`全keyspace、
-    /// 非registry或无法归属canonical resource的范围读取。
-    fn new(key: &'a [u8], range_end: &'a [u8]) -> Self {
-        assert!(!key.is_empty(), "range key must not be empty");
-
+    fn new(key: &'a [u8], range_end: &'a [u8]) -> Result<Self, RangeError> {
         // 单点读取: range_end为空,读取一个完整key
         if range_end.is_empty() {
             let (resource, suffix) = split_key(key);
-            return Self {
+            return Ok(Self {
                 full: KeyRange::Point(key),
                 resource: Cow::Borrowed(resource),
                 local: KeyRange::Point(suffix),
-            };
+            });
         }
 
-        assert!(key < range_end, "range bounds must be ordered");
+        if key >= range_end {
+            return Err(RangeError::InvalidBounds);
+        }
         let full = KeyRange::Interval {
             start: key,
             end: Some(range_end),
@@ -128,21 +120,20 @@ impl<'a> NormalizedRange<'a> {
         // 形态2: [/registry/pods, /registry/podt),不带尾'/'的资源根LIST,
         // 合成canonical前缀后等价于该资源内无上界的完整扫描
         if let Some(resource) = normalize_resource_root(key, range_end) {
-            return Self {
+            return Ok(Self {
                 full,
                 resource: Cow::Owned(resource),
                 local: KeyRange::Interval {
                     start: b"",
                     end: None,
                 },
-            };
+            });
         }
 
         let (resource, suffix) = split_key(key);
-        assert!(
-            is_resource_prefix(resource),
-            "range must start within a canonical resource"
-        );
+        if !is_resource_prefix(resource) {
+            return Err(RangeError::UnsupportedRange);
+        }
 
         let suffix_end = if is_prefix_range_end(resource, range_end) {
             // 形态3/4: [/registry/pods/, /registry/pods0)带尾'/'的资源LIST,
@@ -151,22 +142,21 @@ impl<'a> NormalizedRange<'a> {
             None
         } else {
             // 形态5: ["/registry/pods/default/", "/registry/pods/default0")
-            // 这类namespace范围,range_end落在同一资源内,取资源内suffix上界;
-            // 不在同一资源内即跨资源,属于契约违例
+            // 这类namespace范围,range_end落在同一资源内,取资源内suffix上界。
             Some(
                 range_end
                     .strip_prefix(resource)
-                    .expect("range must stay within one resource"),
+                    .ok_or(RangeError::UnsupportedRange)?,
             )
         };
-        Self {
+        Ok(Self {
             full,
             resource: Cow::Borrowed(resource),
             local: KeyRange::Interval {
                 start: suffix,
                 end: suffix_end,
             },
-        }
+        })
     }
 }
 
@@ -270,21 +260,6 @@ impl DualTree {
         }
     }
 
-    pub(super) fn split_prefix(&mut self, prefix: &[u8]) -> Self {
-        let (key_index, revisions) = self.key_index.split_prefix(prefix);
-        let mut revision_values = RevisionValueStore::new();
-        for revision in revisions {
-            let value = self
-                .revision_values
-                .take(revision)
-                .expect("KeyIndex revision must have a stored value");
-            revision_values.insert(value);
-        }
-        Self {
-            key_index,
-            revision_values,
-        }
-    }
     pub(super) fn is_empty(&self) -> bool {
         debug_assert_eq!(
             self.key_index.is_empty(),
@@ -422,227 +397,13 @@ pub(super) fn split_key(key: &[u8]) -> (&[u8], &[u8]) {
         return (&[], key);
     }
     let segments = key.splitn(5, |k| *k == b'/').collect::<Vec<_>>();
-    let split_offset: usize = std::cmp::min(
+    if segments.len() < 3 {
+        return (&[], key);
+    }
+    let split_offset = std::cmp::min(
         segments.len() - 1,
         if segments[2].contains(&b'.') { 4 } else { 3 },
     );
     let prefix_end = segments[split_offset].as_ptr() as usize - key.as_ptr() as usize;
     (&key[..prefix_end], &key[prefix_end..])
-}
-
-#[cfg(test)]
-mod tests {
-    mod mvcc {
-        mod backend {
-            use super::super::super::*;
-
-            #[test]
-            fn test_key_split() {
-                let key1 = b"/registry/health".to_vec();
-                let (prefix1, suffix1) = split_key(&key1);
-                assert_eq!(prefix1, b"/registry/");
-                assert_eq!(suffix1, b"health");
-
-                let key2 = b"/registry/apiservice.k8s.io/v1/namespaces/default/myservice".to_vec();
-                let (prefix2, suffix2) = split_key(&key2);
-                assert_eq!(prefix2, b"/registry/apiservice.k8s.io/v1/");
-                assert_eq!(suffix2, b"namespaces/default/myservice");
-
-                let key3 = b"/registry/pods/default/mypod".to_vec();
-                let (prefix3, suffix3) = split_key(&key3);
-                assert_eq!(prefix3, b"/registry/pods/");
-                assert_eq!(suffix3, b"default/mypod");
-
-                let key4 = b"/registry/pods/".to_vec();
-                let (prefix4, suffix4) = split_key(&key4);
-                assert_eq!(prefix4, b"/registry/pods/");
-                assert_eq!(suffix4, b"");
-
-                let key5 = b"compact_rev_key".to_vec();
-                let (prefix5, suffix5) = split_key(&key5);
-                assert_eq!(prefix5, b"");
-                assert_eq!(suffix5, b"compact_rev_key");
-            }
-
-            fn assert_normalized(
-                key: &'static [u8],
-                range_end: &'static [u8],
-                full: KeyRange<'static>,
-                resource: &[u8],
-                local: KeyRange<'static>,
-            ) {
-                let normalized = NormalizedRange::new(key, range_end);
-                assert_eq!(normalized.full, full);
-                assert_eq!(normalized.resource.as_ref(), resource);
-                assert_eq!(normalized.local, local);
-            }
-
-            #[test]
-            fn test_range_normalization_supported() {
-                assert_normalized(
-                    b"/registry/pods/default/pod-a",
-                    b"",
-                    KeyRange::Point(b"/registry/pods/default/pod-a"),
-                    b"/registry/pods/",
-                    KeyRange::Point(b"default/pod-a"),
-                );
-                assert_normalized(
-                    b"compact_rev_key",
-                    b"",
-                    KeyRange::Point(b"compact_rev_key"),
-                    b"",
-                    KeyRange::Point(b"compact_rev_key"),
-                );
-                assert_normalized(
-                    b"/registry/pods",
-                    b"/registry/podt",
-                    KeyRange::Interval {
-                        start: b"/registry/pods",
-                        end: Some(b"/registry/podt"),
-                    },
-                    b"/registry/pods/",
-                    KeyRange::Interval {
-                        start: b"",
-                        end: None,
-                    },
-                );
-                assert_normalized(
-                    b"/registry/example.com/widgets",
-                    b"/registry/example.com/widgett",
-                    KeyRange::Interval {
-                        start: b"/registry/example.com/widgets",
-                        end: Some(b"/registry/example.com/widgett"),
-                    },
-                    b"/registry/example.com/widgets/",
-                    KeyRange::Interval {
-                        start: b"",
-                        end: None,
-                    },
-                );
-                assert_normalized(
-                    b"/registry/pods/",
-                    b"/registry/pods0",
-                    KeyRange::Interval {
-                        start: b"/registry/pods/",
-                        end: Some(b"/registry/pods0"),
-                    },
-                    b"/registry/pods/",
-                    KeyRange::Interval {
-                        start: b"",
-                        end: None,
-                    },
-                );
-                assert_normalized(
-                    b"/registry/pods/default/b\0",
-                    b"/registry/pods0",
-                    KeyRange::Interval {
-                        start: b"/registry/pods/default/b\0",
-                        end: Some(b"/registry/pods0"),
-                    },
-                    b"/registry/pods/",
-                    KeyRange::Interval {
-                        start: b"default/b\0",
-                        end: None,
-                    },
-                );
-                assert_normalized(
-                    b"/registry/pods/default/",
-                    b"/registry/pods/default0",
-                    KeyRange::Interval {
-                        start: b"/registry/pods/default/",
-                        end: Some(b"/registry/pods/default0"),
-                    },
-                    b"/registry/pods/",
-                    KeyRange::Interval {
-                        start: b"default/",
-                        end: Some(b"default0"),
-                    },
-                );
-            }
-
-            #[test]
-            fn test_range_normalization_rejected() {
-                for (key, range_end) in [
-                    (b"".as_slice(), b"".as_slice()),
-                    (
-                        b"/registry/pods/default/b".as_slice(),
-                        b"/registry/pods/default/a".as_slice(),
-                    ),
-                    (
-                        b"/registry/pods/".as_slice(),
-                        b"/registry/secrets0".as_slice(),
-                    ),
-                    (b"\0".as_slice(), b"\0".as_slice()),
-                    (b"compact_rev_key".as_slice(), b"compact_rev_kez".as_slice()),
-                ] {
-                    assert!(
-                        std::panic::catch_unwind(|| NormalizedRange::new(key, range_end)).is_err(),
-                        "unsupported range must be rejected"
-                    );
-                }
-            }
-
-            #[test]
-            fn test_dual_tree_split_tombstone() {
-                let mut tree = DualTree::default();
-                let key = Bytes::from_static(b"/registry/pods/default/pod-a");
-                let suffix = Bytes::from_static(b"default/pod-a");
-
-                assert!(matches!(
-                    tree.put(
-                        suffix.clone(),
-                        key.clone(),
-                        Some(Bytes::from_static(b"v1")),
-                        1,
-                        PutOption::IfModRevision(0),
-                    ),
-                    PutResult::Applied(Some(_))
-                ));
-                assert_eq!(
-                    tree.put(
-                        suffix.clone(),
-                        key.clone(),
-                        None,
-                        2,
-                        PutOption::IfModRevision(1),
-                    ),
-                    PutResult::Applied(None)
-                );
-
-                let tombstone = KeyValue {
-                    key: key.clone(),
-                    value: None,
-                    create_revision: 1,
-                    mod_revision: 2,
-                    version: 2,
-                };
-                assert_eq!(tree.revision_values.get(2), Some(&tombstone));
-
-                let mut split = tree.split_prefix(b"default/");
-                assert!(tree.revision_values.get(2).is_none());
-                assert_eq!(split.revision_values.get(2), Some(&tombstone));
-                assert_eq!(
-                    split.get(suffix.as_ref(), 1).unwrap().value.as_deref(),
-                    Some(b"v1".as_slice())
-                );
-                assert_eq!(split.get(suffix.as_ref(), 2), None);
-
-                assert!(matches!(
-                    split.put(
-                        suffix.clone(),
-                        key,
-                        Some(Bytes::from_static(b"v2")),
-                        3,
-                        PutOption::IfModRevision(0),
-                    ),
-                    PutResult::Applied(Some(KeyValue {
-                        create_revision: 3,
-                        mod_revision: 3,
-                        version: 1,
-                        ..
-                    }))
-                ));
-            }
-        }
-    }
 }

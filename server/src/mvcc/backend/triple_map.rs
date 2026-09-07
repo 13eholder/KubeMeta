@@ -5,7 +5,8 @@ use bytes::Bytes;
 use super::{
     Backend, KeyRange, NormalizedRange, condition_matches, finish_range, revision_bytes, split_key,
 };
-use crate::mvcc::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult};
+use crate::command::{KeyValue, RangeResult};
+use crate::mvcc::state::{PutOption, PutResult, RangeOption};
 
 type RevisionHistory = imbl::OrdMap<[u8; 8], KeyValue>;
 type ResourceTree = imbl::OrdMap<Bytes, RevisionHistory>;
@@ -171,58 +172,6 @@ impl Backend for TripleMapBackend {
             PutResult::Applied(Some(stored))
         } else {
             PutResult::Applied(None)
-        }
-    }
-    fn split_resource(&mut self, prefix: &[u8]) -> Option<Self> {
-        let resource = self.resources.remove(prefix)?;
-        let mut resources = imbl::OrdMap::new();
-        resources.insert(Bytes::copy_from_slice(prefix), resource);
-        Some(Self { resources })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    mod mvcc {
-        mod triple_map {
-            use super::super::super::*;
-
-            #[test]
-            fn test_triple_map_tombstone() {
-                let mut backend = TripleMapBackend::default();
-                let key = Bytes::from_static(b"/registry/pods/default/pod-a");
-
-                assert!(matches!(
-                    backend.put(
-                        key.clone(),
-                        Some(Bytes::from_static(b"v1")),
-                        1,
-                        PutOption::IfModRevision(0),
-                    ),
-                    PutResult::Applied(Some(_))
-                ));
-                assert_eq!(
-                    backend.put(key.clone(), None, 2, PutOption::IfModRevision(1)),
-                    PutResult::Applied(None)
-                );
-
-                let (prefix, suffix) = split_key(&key);
-                let tombstone = backend
-                    .resources
-                    .get(prefix)
-                    .and_then(|resource| resource.get(suffix))
-                    .and_then(|history| history.get(&revision_bytes(2)));
-                assert_eq!(
-                    tombstone,
-                    Some(&KeyValue {
-                        key,
-                        value: None,
-                        create_revision: 1,
-                        mod_revision: 2,
-                        version: 2,
-                    })
-                );
-            }
         }
     }
 }

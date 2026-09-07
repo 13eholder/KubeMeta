@@ -22,35 +22,35 @@ impl Lease for LeaseStore {
         &self,
         _request: Request<LeaseGrantRequest>,
     ) -> Result<Response<LeaseGrantResponse>, Status> {
-        unimplemented!()
+        Err(Status::unimplemented("LeaseGrant is not implemented"))
     }
 
     async fn lease_revoke(
         &self,
         _request: Request<LeaseRevokeRequest>,
     ) -> Result<Response<LeaseRevokeResponse>, Status> {
-        unimplemented!()
+        Err(Status::unimplemented("LeaseRevoke is not implemented"))
     }
 
     async fn lease_keep_alive(
         &self,
         _request: Request<Streaming<LeaseKeepAliveRequest>>,
     ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
-        unimplemented!()
+        Err(Status::unimplemented("LeaseKeepAlive is not implemented"))
     }
 
     async fn lease_time_to_live(
         &self,
         _request: Request<LeaseTimeToLiveRequest>,
     ) -> Result<Response<LeaseTimeToLiveResponse>, Status> {
-        unimplemented!()
+        Err(Status::unimplemented("LeaseTimeToLive is not implemented"))
     }
 
     async fn lease_leases(
         &self,
         _request: Request<LeaseLeasesRequest>,
     ) -> Result<Response<LeaseLeasesResponse>, Status> {
-        unimplemented!()
+        Err(Status::unimplemented("LeaseLeases is not implemented"))
     }
 }
 

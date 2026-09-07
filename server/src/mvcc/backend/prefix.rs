@@ -1,7 +1,8 @@
 use bytes::Bytes;
 
 use super::{Backend, DualTree, NormalizedRange, finish_range, split_key};
-use crate::mvcc::state::{KeyValue, PutOption, PutResult, RangeOption, RangeResult};
+use crate::command::RangeResult;
+use crate::mvcc::state::{PutOption, PutResult, RangeOption};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrefixBackend {
@@ -53,12 +54,5 @@ impl Backend for PrefixBackend {
             self.resources.insert(prefix, resource);
         }
         result
-    }
-
-    fn split_resource(&mut self, prefix: &[u8]) -> Option<Self> {
-        let resource = self.resources.remove(prefix)?;
-        let mut resources = imbl::OrdMap::new();
-        resources.insert(Bytes::copy_from_slice(prefix), resource);
-        Some(Self { resources })
     }
 }
