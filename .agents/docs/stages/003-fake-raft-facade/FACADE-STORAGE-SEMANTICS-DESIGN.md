@@ -1,11 +1,13 @@
 # Fake Raft Facade、Watch、Lease 与物理压缩设计
 
 **日期**：2026-09-04
-**状态**：应然设计
+**状态**：应然设计（部分范围外）
 **所属 Stage**：[003-fake-raft-facade](./STAGE.md)
 **上游基准**：Kubernetes v1.35.5、etcd v3.6.5
 
-> **决策更新（2026-09-07）**：本文涉及当前 facade 组件分层、Fake 类型、Region/Peer 元数据、PeerStorage、RegionStateMachine 与 system Region 的实现要求，已被 [ADR-008](./docs/adr/ADR-008-minimal-server-router-peer-facade.md) 取代。Stage 003 当前只实现 `Server → Router → Peer → MvccStateMachine`；本文的存储、错误、Watch、Lease 与 Compact 行为语义继续有效。
+> **决策更新（2026-09-07）**：本文涉及当前 facade 组件分层、Fake 类型、Region/Peer 元数据、PeerStorage、RegionStateMachine 与 system Region 的实现要求，已被 [ADR-008](./docs/adr/ADR-008-minimal-server-router-peer-facade.md) 取代。Stage 003 当前只实现 `Server → Router → Peer → MvccStateMachine`；Peer 以 Mutex 直接持有状态机并同步驱动（[ADR-012](./docs/adr/ADR-012-peer-direct-state-ownership.md)）。
+>
+> **范围收缩（2026-09-07）**：Stage 003 MISSION 已收敛为 facade 与网络接入；本文 §5（物理压缩）、§6（Watch 事件流）、§7（Lease）及关联 ADR-005/ADR-006 转为范围外参考，仅在相关功能未来重新立项时作为输入。facade/Command/Result 边界（§3）与错误契约（§4）对本 Stage 继续有效。
 
 ## 1. 目标与边界
 

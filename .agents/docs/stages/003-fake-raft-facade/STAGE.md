@@ -1,4 +1,4 @@
-# Stage: Fake Raft Facade、真实存储语义与 etcd 错误契约
+# Stage: Fake Raft Facade 与网络接入
 
 **类型**: feat
 **日期**: 2026-09-04 —
@@ -8,23 +8,21 @@
 ---
 ## MISSION（本轮目标）
 
-- **目标**: 实现进程内 fake Raft facade——内部直连完整内存 MVCC 状态机，Service 经 facade 的 propose/apply/读快照路径正常对外提供 KV/Watch/Lease 服务；落地真实 Watch 事件流、Lease 到期与物理压缩，返回与 etcd v3.6.5 一致的错误
-- **用户**: KubeMeta 开发者——无需部署真实 Raft 集群即可端到端验证 Service 适配层与 MVCC 状态机，并为真实 Raft 接入固定接口形状
+- **目标**: 实现进程内 fake Raft facade——Peer 直连完整内存 MVCC 状态机，Service 经 Server/Router/Peer 路径对外提供 KV Txn/Range 服务并接入真实 gRPC 网络；返回与 etcd v3.6.5 一致的错误
+- **用户**: KubeMeta 开发者——无需部署真实 Raft 集群即可端到端验证 Service 适配层与 MVCC 状态机，并为真实 Raft 接入固定调用链结构
 - **成功标准**:
-  - KV Range/Txn RPC 不再是 `unimplemented!()`，写请求经 facade propose → `MvccStateMachine::apply_txn` → 快照发布，读请求经 `MvccReader`/`MvccSnapshot` 完成
-  - facade 接口形状与真实 Raft 接入点一致（proposal、apply 结果、快照读），未来替换为真实 Raft 时 Service 层不变
-  - Range/Compact 历史读返回与 etcd 一致的 `ErrCompacted`/`ErrFutureRev`：gRPC `OutOfRange` + 相同消息文本（`etcdserver: mvcc: required revision has been compacted` / `is a future revision`）
-  - Watch：Create/Cancel/Progress 经共享流工作；apply 产生的事件按键范围分发给 watcher；`start_revision` 支持历史回放；过旧的 start_revision 按 etcd 语义返回带 compact_revision 的 canceled WatchResponse；支持 `prev_kv` 与 `progress_notify`
-  - Lease：LeaseGrant 创建带 TTL 的 lease；Put 携带 lease 关联；lease 到期自动撤销并按键序逐个删除关联 key（每 key 一个 revision，不破坏单事务单 keyspace change 不变量）
-  - Compact：推进 compacted revision 水位并对三个候选后端执行物理裁剪；裁剪后的历史读返回 ErrCompacted
-  - `cargo test -p server` 通过，覆盖正常读写、watch 事件流、lease 到期、压缩与两类错误的转换传播
+  - KV Range/Txn RPC 不再是 `unimplemented!()`，写请求经 Peer → `MvccStateMachine::apply_txn` → 快照发布，读请求经 `MvccReader`/`MvccSnapshot` 完成
+  - Server 真实监听 TCP，注册 KV/Watch/Lease/Maintenance 四类 tonic Service；未实现方法返回 `UNIMPLEMENTED`，不使用 `unimplemented!()` panic
+  - Range 历史读返回与 etcd 一致的 `ErrFutureRev`：gRPC `OutOfRange` + 相同消息文本（`etcdserver: mvcc: required revision is a future revision`）
+  - `cargo test -p server` 通过，覆盖正常读写、非法输入、FutureRev 的转换传播与真实 TCP 端到端
 - **约束**:
-  - facade 是单进程内存直通实现，不引入共识、网络、多副本与持久化
-  - 命令以 `TxnCommand` 进入 apply；读路径的 FutureRev/Compacted 判定收敛在掌握 revision 水位的快照边界
+  - facade 是单进程内存直通实现，不引入共识、网络复制、多副本与持久化
+  - 命令以 `TxnCommand` 进入 apply；读路径的 FutureRev 判定收敛在掌握 revision 水位的快照边界
   - 错误契约对标 etcd v3.6.5；协议行为以 Kubernetes v1.35.5 实际使用子集为准
-  - Watch/压缩行为在三候选后端上保持同一可观察契约，差分测试继续作为门禁
+  - Peer 以 Mutex 直接持有状态机并同步驱动（ADR-012）
 - **不做**:
-  - 真实 Raft 共识、日志复制、成员管理与网络
+  - Watch 事件流、Lease 生命周期、Compact 水位与物理压缩（移出本 Stage，未来按各自规格重新立项）
+  - 真实 Raft 共识、日志复制、成员管理与网络复制
   - LeaseRevoke/LeaseKeepAlive/LeaseTimeToLive/LeaseLeases 等其他 Lease RPC 的对外服务（Kubernetes 只使用 LeaseGrant；到期撤销是内部行为）
   - 持久化与快照恢复
 
@@ -35,14 +33,19 @@
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
 | [Stage 002 KV-STATE-MACHINE-DESIGN](../002-project-skeleton-data-model/KV-STATE-MACHINE-DESIGN.md) | api-and-interface-design | RPC 分层、KvStore 边界、apply 顺序与发布/通知约束（§7~§13 为接口形状来源） |
-| [Fake Raft Facade、Watch、Lease 与物理压缩设计](./FACADE-STORAGE-SEMANTICS-DESIGN.md) | api-and-interface-design | facade/Command/Result 边界、etcd 错误、三后端压缩、Watch 有界流与回放、Lease 确定性状态与到期驱动 |
-| [Server、Router、Peer 最小门面规格](./spec/minimal-facade.md) | spec-driven-development | 已批准执行方案的结构化规格；定义真实 Server、唯一 Peer Router、owner、KV Txn/Range、UNIMPLEMENTED 与 TCP smoke 契约 |
+| [Fake Raft Facade 设计](./FACADE-STORAGE-SEMANTICS-DESIGN.md) | api-and-interface-design | facade/Command/Result 边界与 etcd 错误契约仍有效；Watch/Lease/Compact 章节已随 MISSION 收缩转为范围外参考 |
+| [Server、Router、Peer 最小门面规格](./spec/minimal-facade.md) | spec-driven-development | 已批准执行方案的结构化规格；定义真实 Server、唯一 Peer Router、KV Txn/Range、UNIMPLEMENTED 与 TCP smoke 契约 |
 | [Server 测试契约边界清理规格](./spec/test-suite-contract-boundaries.md) | spec-driven-development | ADR-009 的可执行规格；固定revision跳号、Delete转换校验、预留Command与测试分层验收条件 |
 | [TxnResponseKind规格](./spec/txn-response-kind.md) | spec-driven-development | 定义Copy-only响应分类、TxnFailure复用、wire不变、独立评审与不提交门禁 |
 | [Validated Range Command规格](./spec/validated-range-command.md) | spec-driven-development | Request→Command完成无状态范围校验与owned正则化；下层Range无错误返回 |
-| [Compact 异步批量执行讨论记录](./docs/compact-batch-worker-discussion.md) | api-and-interface-design / performance-optimization / doubt-driven-development | 批次节流、唯一 State owner、逻辑/物理水位与 worker 恢复边界 |
-| [WatchDispatcher 资源级有序分发讨论记录](./docs/watch-dispatcher-discussion.md) | api-and-interface-design / doubt-driven-development | OS Dispatcher、资源级顺序、无界入口、单 watcher 有界背压、resolved revision 与 replay/live fence |
-| [Peer、PeerStorage 与 RegionStateMachine 边界讨论记录](./docs/peer-region-storage-boundary-discussion.md) | api-and-interface-design / doubt-driven-development | Peer/Region 中间层、TiKV PeerStorage 命名、KV/Watch/Lease/Compact/Maintenance 作用域与生命周期 |
+
+**范围外参考**（MISSION 收缩后不再构成本 Stage 应然；未来重新立项时的输入）：
+
+| 文档 | 说明 |
+|------|------|
+| [Compact 异步批量执行讨论记录](./docs/compact-batch-worker-discussion.md) | 批次节流、唯一 State owner、逻辑/物理水位与 worker 恢复边界 |
+| [WatchDispatcher 资源级有序分发讨论记录](./docs/watch-dispatcher-discussion.md) | OS Dispatcher、资源级顺序、无界入口、单 watcher 有界背压、resolved revision 与 replay/live fence |
+| [Peer、PeerStorage 与 RegionStateMachine 边界讨论记录](./docs/peer-region-storage-boundary-discussion.md) | Peer/Region 中间层、TiKV PeerStorage 命名、KV/Watch/Lease/Compact/Maintenance 作用域与生命周期 |
 
 ---
 
@@ -67,8 +70,8 @@
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
-| [ADR-005：由唯一 State owner 串行执行异步批量物理压缩](./docs/adr/ADR-005-serialized-batched-compaction.md) | documentation-and-adrs | RaftApply/CompactBatch 平级入队、单常驻 worker、500 revision 批次与 200ms 节流 |
-| [ADR-006：使用独立 OS WatchDispatcher 提供资源级有序事件分发](./docs/adr/ADR-006-resource-ordered-watch-dispatcher.md) | documentation-and-adrs | 不做跨资源全局排序；无界 State owner 入口与每 watcher 有界通道；资源级 resolved/replay/catch-up |
+| [ADR-005：由唯一 State owner 串行执行异步批量物理压缩](./docs/adr/ADR-005-serialized-batched-compaction.md) | documentation-and-adrs | 范围外参考：Compact 移出本 Stage 后仅为未来立项保留的决策记录；RaftApply/CompactBatch 平级入队、单常驻 worker、500 revision 批次与 200ms 节流 |
+| [ADR-006：使用独立 OS WatchDispatcher 提供资源级有序事件分发](./docs/adr/ADR-006-resource-ordered-watch-dispatcher.md) | documentation-and-adrs | 范围外参考：Watch 移出本 Stage 后仅为未来立项保留的决策记录；不做跨资源全局排序；无界 State owner 入口与每 watcher 有界通道；资源级 resolved/replay/catch-up |
 | [ADR-007：在 RaftFacade 与 MVCC 之间引入 Peer 和 RegionStateMachine](./docs/adr/ADR-007-peer-region-storage-boundary.md) | documentation-and-adrs | 已被 ADR-008 取代当前实现范围；Peer/Region 分层只保留为未来 multi-Raft 设计参考 |
 | [ADR-008：当前阶段采用 Server、Router、Peer 最小门面](./docs/adr/ADR-008-minimal-server-router-peer-facade.md) | documentation-and-adrs | 不模拟 Raft/Region；当前只保留 Server→Router→Peer→MVCC，真实 multi-Raft 到来后再扩展内部结构 |
 | [ADR-009：按契约边界精简 Server 测试并保留预留 Command](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | documentation-and-adrs | revision不要求连续；Delete空key由Command转换拒绝；保留预留Command；删除白盒、重复和资源拆分测试 |
@@ -106,6 +109,7 @@
 | 测试契约与死代码 | 70项测试包含私有布局、固定Backend等价、Router转发和资源拆分占位测试 | 38项测试按Command、Service、State/Backend、Peer/Server边界分层；预留Command保留，资源拆分死链删除 | ADR-009要求测试只保护独立契约，revision允许跳号，Delete空key固定在Command转换边界 | 是：ADR-009、清理规格、计划、任务和验证记录 |
 | Txn响应分类跨await保存 | KvStore克隆完整TxnSuccess以保留响应分支 | 只保存Copy-only TxnResponseKind与TxnFailure | 响应编码不需要Put value、lease或Delete key；ADR-010以最小分类解耦执行载荷 | 是：ADR-010、规格、计划、任务和验证记录 |
 | Peer状态机所有权行使方式 | spawn owner task+有界mpsc+oneshot+watch退出遥测 | Peer直接以Mutex<Option<MvccStateMachine>>持有，txn/range/shutdown全同步 | 用户裁定owner task机制为过度设计；断连提交语义与Raft形状预对齐不属于本阶段契约；ADR-012 | 是：ADR-012、规格 |
+| Stage范围 | 原MISSION包含Watch事件流、Lease到期与物理压缩 | 收缩为facade+网络接入：KV Txn/Range、四类Service注册、错误契约与TCP端到端 | 用户裁定三项主体功能不属于本Stage；相关设计与ADR转为范围外参考，未来按各自规格重新立项 | 是：MISSION、应然文档表已更新 |
 
 ---
 
