@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受
+已被 [ADR-011](../../../003-fake-raft-facade/docs/adr/ADR-011-validate-range-at-command-boundary.md) 取代：Range 正则化职责从 `Backend::range` 默认入口迁至 `RangeRequest → RangeCommand` 边界，借用型 `NormalizedRange` 由 owned `ValidatedRange` 替代，非法范围在 Command 边界返回 `RangeError` 而非内部断言。本 ADR 归纳的五种已验证 Kubernetes 调用形态与单资源语义子集继续有效，由 `ValidatedRange::new` 实现。
 
 ## 日期
 

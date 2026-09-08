@@ -2,16 +2,29 @@ mod etcd;
 mod prefix;
 mod triple_map;
 
+// ADR-002保留三候选后端：生产默认仅PrefixBackend，Etcd/TripleMap由契约测试与未来benchmark消费。
+use bytes::Bytes;
+#[allow(unused_imports)]
 pub(crate) use etcd::EtcdBackend;
 pub(crate) use prefix::PrefixBackend;
+#[allow(unused_imports)]
 pub(crate) use triple_map::TripleMapBackend;
 
-use bytes::Bytes;
-
-use super::key_index::KeyIndex;
+use super::key_index::{KeyIndex, LATEST_REVISION};
 use super::revision_value::RevisionValueStore;
-use super::state::{PutOption, PutResult};
 use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, ValidatedRange};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutOption {
+    IfModRevision(i64),
+    IfVersion(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PutResult {
+    Applied(Option<KeyValue>),
+    CompareFailed(Option<KeyValue>),
+}
 
 pub(crate) trait Backend: Clone + Default {
     fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue>;
@@ -76,6 +89,7 @@ impl DualTree {
             }
         }
     }
+
     pub(super) fn count(&self, range: &KeyRange, at_revision: i64) -> usize {
         match range {
             KeyRange::Point(key) => self.key_index.lookup(key, at_revision).is_some() as usize,
@@ -84,6 +98,7 @@ impl DualTree {
             }
         }
     }
+
     pub(super) fn put(
         &mut self,
         index_key: Bytes,
@@ -93,7 +108,7 @@ impl DualTree {
         option: PutOption,
     ) -> PutResult {
         assert!(write_revision > 0, "write revision must be positive");
-        let current = self.get(index_key.as_ref(), 0);
+        let current = self.get(index_key.as_ref(), LATEST_REVISION);
         if !condition_matches(current.as_ref(), option) {
             return PutResult::CompareFailed(current);
         }
@@ -138,7 +153,7 @@ impl DualTree {
     }
 }
 
-/// 验证最新的KeuValue是否满足PutOption,不存在为0是正确语义
+/// 验证最新的KeyValue是否满足PutOption,不存在为0是正确语义
 pub(super) fn condition_matches(current: Option<&KeyValue>, option: PutOption) -> bool {
     match option {
         PutOption::IfModRevision(expected) => {
@@ -166,6 +181,8 @@ pub(super) fn finish_range(
     }
 }
 
+/// 仅TripleMapBackend（ADR-002保留候选）消费，生产默认后端不经过该编码。
+#[allow(dead_code)]
 pub(super) fn revision_bytes(revision: i64) -> [u8; 8] {
     assert!(revision > 0, "stored revision must be positive");
     revision.to_be_bytes()

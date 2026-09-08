@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use proto::etcdserverpb::kv_server::Kv;
 use proto::etcdserverpb::response_op::Response as ResponseUnion;
 use proto::etcdserverpb::{
@@ -69,7 +68,7 @@ impl Kv for KvStore {
 
 fn peer_status(error: PeerError) -> Status {
     match error {
-        PeerError::Unavailable => Status::unavailable("peer is unavailable"),
+        PeerError::Unavailable => Status::unavailable(error.to_string()),
         PeerError::FutureRevision => Status::out_of_range(error.to_string()),
     }
 }

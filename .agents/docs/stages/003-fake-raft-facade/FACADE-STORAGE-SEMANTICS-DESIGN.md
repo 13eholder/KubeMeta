@@ -93,6 +93,8 @@ pub(crate) trait RaftFacade: Send + Sync {
 
 ### 3.3 apply 结果归属
 
+> **决策更新（2026-09-08）**：`RangeResult` 已随 `RangeOutcome` 归入 `command/result.rs`——`RangeOutcome` 引用它，而“command 不依赖 mvcc”是硬约束，“留在 mvcc”不再成立。`ApplyResult`/`AppliedEvent` 未随 facade 范围收缩落地（[ADR-008](./docs/adr/ADR-008-minimal-server-router-peer-facade.md) 明确不预先建立总 ApplyResult 枚举），本节二者仅为未来 Watch 立项时的设计参考。
+
 本 Stage 出现了第一个真实消费者——facade proposal 响应，因此将跨层 apply 结果放入 `command/result.rs`：
 
 ```rust

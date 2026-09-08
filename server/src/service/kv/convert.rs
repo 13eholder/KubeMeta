@@ -3,15 +3,14 @@ use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use proto::etcdserverpb::range_request::{SortOrder, SortTarget};
 use proto::etcdserverpb::request_op::Request as RequestUnion;
 use proto::etcdserverpb::{
-    CompactionRequest, Compare as ProtoCompare, DeleteRangeRequest, DeleteRangeResponse,
-    PutRequest, PutResponse, RangeRequest, RangeResponse, RequestOp, ResponseOp, TxnRequest,
-    TxnResponse,
+    CompactionRequest, Compare as ProtoCompare, DeleteRangeRequest, RangeRequest, RequestOp,
+    TxnRequest,
 };
 use tonic::Status;
 
 use crate::command::{
-    CompactCommand, Compare, DeleteCommand, KeyValue, KvCommand, PutCommand, RangeCommand,
-    RangeOption, TxnCommand, TxnFailure, TxnResponseKind, TxnResult, TxnSuccess,
+    CompactCommand, Compare, DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand,
+    TxnFailure, TxnSuccess,
 };
 
 impl TryFrom<RangeRequest> for RangeCommand {
@@ -54,14 +53,6 @@ impl TryFrom<RangeRequest> for RangeCommand {
     }
 }
 
-impl TryFrom<RangeRequest> for KvCommand {
-    type Error = Status;
-
-    fn try_from(request: RangeRequest) -> Result<Self, Self::Error> {
-        RangeCommand::try_from(request).map(Self::Range)
-    }
-}
-
 impl TryFrom<DeleteRangeRequest> for DeleteCommand {
     type Error = Status;
 
@@ -73,9 +64,7 @@ impl TryFrom<DeleteRangeRequest> for DeleteCommand {
             return Err(Status::invalid_argument("delete only accepts a single key"));
         }
 
-        Ok(Self {
-            key: Bytes::from(request.key),
-        })
+        Ok(Self)
     }
 }
 
@@ -128,14 +117,6 @@ impl TryFrom<TxnRequest> for TxnCommand {
     }
 }
 
-impl TryFrom<TxnRequest> for KvCommand {
-    type Error = Status;
-
-    fn try_from(request: TxnRequest) -> Result<Self, Self::Error> {
-        TxnCommand::try_from(request).map(Self::Txn)
-    }
-}
-
 impl TryFrom<CompactionRequest> for CompactCommand {
     type Error = Status;
 
@@ -154,14 +135,6 @@ impl TryFrom<CompactionRequest> for CompactCommand {
         Ok(Self {
             revision: request.revision,
         })
-    }
-}
-
-impl TryFrom<CompactionRequest> for KvCommand {
-    type Error = Status;
-
-    fn try_from(request: CompactionRequest) -> Result<Self, Self::Error> {
-        CompactCommand::try_from(request).map(Self::Compact)
     }
 }
 
@@ -226,8 +199,9 @@ fn convert_success(operation: RequestOp, key: &[u8]) -> Result<TxnSuccess, Statu
             }))
         }
         Some(RequestUnion::RequestDeleteRange(delete)) => {
+            let same_key = delete.key == key;
             let delete = DeleteCommand::try_from(delete)?;
-            if delete.key.as_ref() != key {
+            if !same_key {
                 return Err(Status::invalid_argument(
                     "txn success key must match compare key",
                 ));
@@ -589,9 +563,7 @@ mod tests {
                         Compare::ModRevision(9),
                         TxnFailure::ReadCurrent,
                         TxnResponseKind::Delete,
-                        TxnSuccess::Delete(DeleteCommand {
-                            key: b"k".to_vec().into(),
-                        }),
+                        TxnSuccess::Delete(DeleteCommand),
                     ),
                 ];
 
@@ -612,7 +584,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-                assert_eq!(command.key.as_ref(), b"k");
+                assert_eq!(command, DeleteCommand);
             }
 
             #[test]

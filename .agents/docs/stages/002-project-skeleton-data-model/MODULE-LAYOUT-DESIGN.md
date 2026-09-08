@@ -169,8 +169,10 @@ mod revision_value;
 mod state;
 mod state_machine;
 
-pub(crate) use state_machine::{MvccReader, MvccSnapshot, MvccStateMachine, TxnResult};
+pub(crate) use state_machine::{MvccReader, MvccSnapshot, MvccStateMachine};
 ```
+
+`TxnResult` 等跨层结果类型已迁至 `command/result.rs`，不由 `mvcc.rs` 导出。
 
 外部模块不能直接获取：
 

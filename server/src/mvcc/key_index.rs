@@ -2,11 +2,16 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use bytes::Bytes;
 
+/// 读取接口的at_revision约定：0读取最新可见revision，正数选择指定历史快照。
+pub(super) const LATEST_REVISION: i64 = 0;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct KeyIndex(imbl::OrdMap<Bytes, KeyHistory>);
 
 #[derive(Debug, Clone)]
 struct KeyHistory {
+    /// 对齐etcd KeyIndex的modified revision保留；当前读路径未消费，待Watch/Compact落地使用。
+    #[allow(dead_code)]
     modified_revision: i64,
     generations: Vec<Generation>,
 }
@@ -83,12 +88,11 @@ impl KeyIndex {
         revision: i64,
         limit: usize,
     ) -> IndexRangeResult {
-        let start = Included(Bytes::copy_from_slice(key));
-        let end = range_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
+        let end = range_end.map_or(Unbounded, Excluded);
         let mut mod_revisions = Vec::new();
         let mut count = 0;
 
-        for (_, history) in self.0.range((start, end)) {
+        for (_, history) in self.0.range::<_, [u8]>((Included(key), end)) {
             let Some(record) = history.lookup(revision) else {
                 continue;
             };
@@ -105,10 +109,9 @@ impl KeyIndex {
     }
 
     pub(crate) fn count(&self, key: &[u8], range_end: Option<&[u8]>, revision: i64) -> usize {
-        let start = Included(Bytes::copy_from_slice(key));
-        let end = range_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
+        let end = range_end.map_or(Unbounded, Excluded);
         self.0
-            .range((start, end))
+            .range::<_, [u8]>((Included(key), end))
             .filter(|(_, history)| history.lookup(revision).is_some())
             .count()
     }
@@ -121,7 +124,9 @@ impl KeyIndex {
 impl KeyHistory {
     fn lookup(&self, revision: i64) -> Option<IndexRecord> {
         for (index, generation) in self.generations.iter().enumerate().rev() {
-            if generation.revisions.is_empty() || (revision > 0 && revision < generation.created) {
+            if generation.revisions.is_empty()
+                || (revision > LATEST_REVISION && revision < generation.created)
+            {
                 continue;
             }
 
@@ -131,13 +136,13 @@ impl KeyHistory {
                     .revisions
                     .last()
                     .expect("closed Generation must contain a tombstone");
-                if revision == 0 || revision >= tombstone_revision {
+                if revision == LATEST_REVISION || revision >= tombstone_revision {
                     return None;
                 }
             }
 
             let visible_end = generation.revisions.len() - usize::from(is_closed);
-            let position = if revision == 0 {
+            let position = if revision == LATEST_REVISION {
                 visible_end.checked_sub(1)
             } else {
                 generation.revisions[..visible_end]

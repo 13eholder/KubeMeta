@@ -1,8 +1,10 @@
+// ADR-002保留候选后端：非生产默认，仅由契约测试与未来benchmark消费。
+#![allow(dead_code)]
+
 use bytes::Bytes;
 
-use super::{Backend, DualTree, finish_range};
+use super::{Backend, DualTree, PutOption, PutResult, finish_range};
 use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange};
-use crate::mvcc::state::{PutOption, PutResult};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EtcdBackend {

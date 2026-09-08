@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
-use crate::peer::Peer;
+use crate::peer::{Peer, PeerError};
 use crate::router::Router;
 use crate::service::{KvStore, LeaseStore, MaintenanceStore, WatchStore};
 
@@ -27,8 +27,8 @@ pub enum ServerError {
     LocalAddress(#[source] std::io::Error),
     #[error("serve gRPC endpoint: {0}")]
     Transport(#[source] tonic::transport::Error),
-    #[error("shut down peer: peer is unavailable")]
-    PeerUnavailable,
+    #[error("shut down peer: {0}")]
+    PeerUnavailable(#[source] PeerError),
 }
 
 pub struct Server {
@@ -85,7 +85,7 @@ impl Server {
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await
             .map_err(ServerError::Transport);
-        let shutdown_result = router.shutdown().map_err(|_| ServerError::PeerUnavailable);
+        let shutdown_result = router.shutdown().map_err(ServerError::PeerUnavailable);
         drop(shutdown_guard);
 
         result?;

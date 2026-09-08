@@ -1,10 +1,10 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::command::{RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
 use crate::mvcc::{MvccReader, MvccStateMachine};
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PeerError {
+pub enum PeerError {
     #[error("peer is unavailable")]
     Unavailable,
     #[error("etcdserver: mvcc: required revision is a future revision")]

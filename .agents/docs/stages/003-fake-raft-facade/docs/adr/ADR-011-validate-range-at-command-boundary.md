@@ -39,6 +39,7 @@ command不依赖proto、tonic或mvcc
 ## 关联
 
 - [Stage 003](../../STAGE.md)
+- [ADR-003：在 Backend 默认 Range 入口统一正规化单资源范围（已被本 ADR 取代）](../../../002-project-skeleton-data-model/docs/adr/ADR-003-backend-range-normalization.md)
 - [ADR-008](./ADR-008-minimal-server-router-peer-facade.md)
 - [ADR-009](./ADR-009-test-suite-contract-boundaries.md)
 - [Validated Range Command规格](../../spec/validated-range-command.md)

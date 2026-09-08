@@ -74,7 +74,7 @@
 | [ADR-006：使用独立 OS WatchDispatcher 提供资源级有序事件分发](./docs/adr/ADR-006-resource-ordered-watch-dispatcher.md) | documentation-and-adrs | 范围外参考：Watch 移出本 Stage 后仅为未来立项保留的决策记录；不做跨资源全局排序；无界 State owner 入口与每 watcher 有界通道；资源级 resolved/replay/catch-up |
 | [ADR-007：在 RaftFacade 与 MVCC 之间引入 Peer 和 RegionStateMachine](./docs/adr/ADR-007-peer-region-storage-boundary.md) | documentation-and-adrs | 已被 ADR-008 取代当前实现范围；Peer/Region 分层只保留为未来 multi-Raft 设计参考 |
 | [ADR-008：当前阶段采用 Server、Router、Peer 最小门面](./docs/adr/ADR-008-minimal-server-router-peer-facade.md) | documentation-and-adrs | 不模拟 Raft/Region；当前只保留 Server→Router→Peer→MVCC，真实 multi-Raft 到来后再扩展内部结构 |
-| [ADR-009：按契约边界精简 Server 测试并保留预留 Command](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | documentation-and-adrs | revision不要求连续；Delete空key由Command转换拒绝；保留预留Command；删除白盒、重复和资源拆分测试 |
+| [ADR-009：按契约边界精简 Server 测试并保留预留 Command](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | documentation-and-adrs | revision不要求连续；Delete空key由Command转换拒绝；保留预留Command；删除白盒、重复和资源拆分测试。2026-09-08 决策更新：`KvCommand` 与 `DeleteCommand::key` 经用户裁定删除，`DeleteCommand` 收敛为单元结构体 |
 | [ADR-010：使用 TxnResponseKind 保存事务响应类型](./docs/adr/ADR-010-txn-response-kind.md) | documentation-and-adrs | 用Copy-only Put/Delete分类替代TxnSuccess克隆；TxnFailure继续决定compare失败响应；不改变执行与wire语义 |
 | [ADR-011：在 RangeRequest 到 RangeCommand 边界完成范围正则化](./docs/adr/ADR-011-validate-range-at-command-boundary.md) | documentation-and-adrs | 取代ADR-009的下层Range形状校验；Command持有ValidatedRange，FutureRev仍由Peer判断 |
 | [ADR-012：Peer 直接持有并同步驱动 MVCC 状态机](./docs/adr/ADR-012-peer-direct-state-ownership.md) | documentation-and-adrs | 取代owner task/队列/退出遥测；Peer以Mutex直接持有状态机，退出=take+锁中毒 |
@@ -83,6 +83,8 @@
 | [Server 测试价值审查](./verify/test-suite-value-audit.md) | test audit | 审阅现有70项测试；最终取舍已由ADR-009收敛，本报告只作为决策输入 |
 | [TxnResponseKind验证记录](./verify/txn-response-kind.md) | verification / code-reviewer | 18项聚焦、38项全量、真实TCP、fmt、clippy、workspace check通过；独立评审PASS且无发现 |
 | [Validated Range Command验证记录](./verify/validated-range-command.md) | verification / code-reviewer | 7项Range、9项State、38项全量、真实TCP和静态门禁通过；首轮Important修复后复审PASS |
+| [三维度一致性评审与处置记录](./verify/consistency-review.md) | code-simplification | 从概念/设计/实现三维度评审 server/（排除 Watch/Lease/Compact 与三后端实现体）；发现项按 C/D/I 分级，文末处置记录逐项落地并通过门禁 |
+| [三后端 root-literal key 不一致取证](./verify/backend-root-literal-key-inconsistency.md) | verification | 取证 EtcdBackend 与 Prefix/TripleMap 在无尾斜线 resource root 字面量 key 上的前缀读分歧；2026-09-08 裁定为非法输入/子集外、不修复并关闭 |
 
 ### ADR（必填）
 
@@ -110,6 +112,7 @@
 | Txn响应分类跨await保存 | KvStore克隆完整TxnSuccess以保留响应分支 | 只保存Copy-only TxnResponseKind与TxnFailure | 响应编码不需要Put value、lease或Delete key；ADR-010以最小分类解耦执行载荷 | 是：ADR-010、规格、计划、任务和验证记录 |
 | Peer状态机所有权行使方式 | spawn owner task+有界mpsc+oneshot+watch退出遥测 | Peer直接以Mutex<Option<MvccStateMachine>>持有，txn/range/shutdown全同步 | 用户裁定owner task机制为过度设计；断连提交语义与Raft形状预对齐不属于本阶段契约；ADR-012 | 是：ADR-012、规格 |
 | Stage范围 | 原MISSION包含Watch事件流、Lease到期与物理压缩 | 收缩为facade+网络接入：KV Txn/Range、四类Service注册、错误契约与TCP端到端 | 用户裁定三项主体功能不属于本Stage；相关设计与ADR转为范围外参考，未来按各自规格重新立项 | 是：MISSION、应然文档表已更新 |
+| 预留 Command 边界与 lint 收敛 | ADR-009 保留 `KvCommand` 统一入口枚举与 `DeleteCommand::key` 字段；`lib.rs` crate 级 `allow(dead_code, unused_imports, unused_variables)` 为预留 Command 放宽 | 删除 `KvCommand` 枚举及三个一行包装 `TryFrom`；`DeleteCommand` 收敛为单元结构体（key 由 `TxnCommand` 携带）；crate 级 allow 删除，收敛为 `command.rs`/`etcd.rs`/`triple_map.rs` 模块级与逐项针对性 allow | 三维度一致性评审发现 `KvCommand` 零消费者、`DeleteCommand::key` 与 `TxnCommand::key` 冗余、crate 级 lint 放宽掩盖真实死代码；用户裁定收敛，推翻 ADR-009 原保留决定 | 是：ADR-009 已加 2026-09-08 决策更新注记 |
 
 ---
 
@@ -127,6 +130,7 @@
 | 用户审阅错误边界修正 | ✅ | thiserror统一错误派生；revision/limit/空key仅在gRPC→Command边界校验；Delete空key精确拒绝；预留Command保持；38 tests与clippy通过 |
 | TxnResponseKind实现与评审 | ✅ | 五种Txn形态分类、Put/Delete及两类compare失败wire行为通过；Service无TxnSuccess克隆；独立code-reviewer PASS且无关键、重要或建议项 |
 | Validated Range Command实现与评审 | ✅ | Backend/State/Snapshot Range无错误返回；三Backend get覆盖特殊key、历史、墓碑、missing；首轮Important修复后code-reviewer复审PASS |
+| 三维度一致性评审处置 | ✅ | 概念/设计/实现评审的 C1/C3/C5/C6/D1/D3/I1-I4 及 `KvCommand`/`DeleteCommand.key` 收敛、I5-1 关闭全部落地；`cargo test -p server` 37 过 + 0 ignored、`--test server` 1 过、fmt、clippy `-D warnings`、`cargo check --workspace` 零警告（详见 [consistency-review.md](./verify/consistency-review.md) 处置记录） |
 
 → 详见 [verify/minimal-facade.md](./verify/minimal-facade.md)
 

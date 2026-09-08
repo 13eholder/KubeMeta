@@ -4,6 +4,13 @@
 
 已接受并实现。ADR-011 取代本 ADR 中“Range语义形状由MVCC normalizer校验”的部分；其余测试边界、revision跳号、Delete校验与预留Command决策继续有效。
 
+> **决策更新（2026-09-08）**：经用户裁定收敛两处冗余：
+>
+> 1. 删除 `KvCommand` 枚举及 `RangeRequest`/`TxnRequest`/`CompactionRequest` 到它的三个一行包装 `TryFrom`。它不承担统一入口职责、零生产消费者，各 Request 直接转换为目标 Command。
+> 2. 删除 `DeleteCommand::key` 字段，`DeleteCommand` 收敛为单元结构体；单点删除的 key 统一由外层 `TxnCommand::key` 携带，key 匹配在 `TxnRequest → TxnCommand` 转换边界校验。
+>
+> 据此，下文“保留 `KvCommand`”（保留列表）、“不删除 `DeleteCommand::key`”、以及“删除 KvCommand 包装断言 / 不为 KvCommand 一行包装增加测试”等测试取舍条目作废。`DeleteCommand` 类型本身、`DeleteRangeRequest → DeleteCommand` 校验边界，以及“Delete 空 key 只在该边界拒绝”不变量继续有效——单元结构体下该边界仍校验空 key、`range_end`、`prev_kv` 并返回既定错误消息，`test_delete_supported`/`test_delete_unsupported` 保留。
+
 ## 日期
 
 2026-09-07

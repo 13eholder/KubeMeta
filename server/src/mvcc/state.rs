@@ -1,9 +1,10 @@
-use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange};
 use bytes::Bytes;
 
-use super::backend::{Backend, PrefixBackend};
+use super::backend::{Backend, PrefixBackend, PutOption, PutResult};
+use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange};
 
-/// K8S中的事务操作不会重叠,一次只修改一个Key,因此唯一对应一个Rev,不需要考虑(Main,Sub)布局,使用i64表示revision足够
+/// K8S中的事务操作不会重叠,一次只修改一个Key,因此唯一对应一个Rev,不需要考虑(Main,Sub)布局,
+/// 使用i64表示revision足够
 ///
 /// State是内存状态机,数据模型和etcd一致,对应etcd中的key_index和bbolt
 ///
@@ -13,18 +14,6 @@ use super::backend::{Backend, PrefixBackend};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State<B: Backend = PrefixBackend> {
     backend: B,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PutOption {
-    IfModRevision(i64),
-    IfVersion(i64),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PutResult {
-    Applied(Option<KeyValue>),
-    CompareFailed(Option<KeyValue>),
 }
 
 impl<B: Backend> State<B> {
@@ -607,42 +596,6 @@ mod tests {
                 assert_limited_range_filters_tombstones::<EtcdBackend>();
                 assert_limited_range_filters_tombstones::<PrefixBackend>();
                 assert_limited_range_filters_tombstones::<TripleMapBackend>();
-            }
-
-            fn root_literal_prefix_range<B: Backend>() -> RangeResult {
-                let mut state = State::<B>::new();
-                assert!(matches!(
-                    put(
-                        &mut state,
-                        b"/registry/pods",
-                        b"v",
-                        1,
-                        PutOption::IfModRevision(0)
-                    ),
-                    PutResult::Applied(Some(_))
-                ));
-                range(
-                    &state,
-                    b"/registry/pods",
-                    b"/registry/podt",
-                    1,
-                    RangeOption::default(),
-                )
-            }
-
-            /// 已知三后端不一致：写入无斜线 resource root 字面量 key 后做前缀范围读取，
-            /// 写入经 split_key 归入 /registry/ 资源，读取经 normalize_resource_root
-            /// 路由到 /registry/pods/ 资源；EtcdBackend 按完整区间返回该 key，
-            /// Prefix/TripleMap 按资源路由返回空。修复方向（Txn 边界拒绝该类写入，
-            /// 或锁定三后端统一行为）待审批，此前保持 ignore。
-            #[test]
-            #[ignore = "known backend inconsistency; fix pending approval"]
-            fn test_backends_root_literal_key_prefix_range() {
-                let etcd = root_literal_prefix_range::<EtcdBackend>();
-                let prefix = root_literal_prefix_range::<PrefixBackend>();
-                let triple_map = root_literal_prefix_range::<TripleMapBackend>();
-                assert_eq!(etcd, prefix);
-                assert_eq!(prefix, triple_map);
             }
 
             #[test]

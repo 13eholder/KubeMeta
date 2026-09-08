@@ -13,13 +13,6 @@ pub(crate) enum RangeError {
     UnsupportedRange,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum KvCommand {
-    Range(RangeCommand),
-    Txn(TxnCommand),
-    Compact(CompactCommand),
-}
-
 /// Kubernetes 不使用嵌套事务，成功分支只执行单点 put/delete，
 /// 失败分支只允许无操作或回读同一个 key 的最新数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +57,12 @@ pub(crate) struct PutCommand {
     pub(crate) lease_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeleteCommand {
-    pub(crate) key: Bytes,
-}
+/// 单点删除标记：key 由外层 `TxnCommand` 携带，本命令不重复持有。
+///
+/// `DeleteRangeRequest → DeleteCommand` 边界负责校验并保证只接受单个 key，
+/// 成功分支执行时直接对 `TxnCommand::key` 生效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeleteCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxnFailure {
@@ -95,17 +90,10 @@ pub(crate) enum KeyRange {
     Point(Bytes),
     Interval { start: Bytes, end: Option<Bytes> },
 }
-/// K8S key range构造规则:
-/// 1. 只存在资源类型或者命名空间内部的范围读取
-/// 2. [/registry/pods, /registry/podt) 尾部不带'/'的资源类型范围读取
-/// 3. [/registry/pods/, /registry/pods0) 尾部带'/'的资源类型范围读取
-/// 4. [/registry/pods/ns/lastReadKey\0x00,/registry/pods0) 分页读取时,range_end不变，将lastKey + \0x00
-///
-/// 转换为内部命令时进行正规化
-///
+
 /// 同一次读取的等价视图，各后端只取自己需要的部分：
-/// - `full`：完整key视图，EtcdBackend使用；
-/// - `resource` + `local`：canonical资源前缀与资源内suffix视图，
+/// - `full`: 完整key视图，EtcdBackend使用；
+/// - `resource` + `local`: 资源前缀与资源内suffix视图，
 ///   Prefix/TripleMapBackend定位唯一资源树后在suffix空间读取。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedRange {
@@ -139,7 +127,7 @@ impl ValidatedRange {
             return Err(RangeError::InvalidBounds);
         }
         // 形态2：[/registry/pods, /registry/podt)，不带尾'/'的资源根LIST；
-        // 合成canonical前缀后等价于该资源内无上界的完整扫描。
+        // 合成带尾'/'的资源前缀后等价于该资源内无上界的完整扫描。
         if let Some(resource) = normalize_resource_root(&key, &range_end) {
             return Ok(Self {
                 full: KeyRange::Interval {
@@ -242,10 +230,11 @@ impl RangeCommand {
 }
 
 /// 识别`[/registry/pods, /registry/podt)`这类不带尾`/`的资源根范围：
-/// `range_end`恰为`key`的最小字典序后继，且`key + /`是canonical资源前缀时，
+/// `range_end`恰为`key`的最小字典序后继，且`key + /`是资源前缀时，
 /// 返回合成的前缀；否则返回None。
 ///
-/// 这是正规化中唯一需要分配新底层字节的路径。
+/// 这是正规化中唯一需要分配新底层字节的路径；
+/// 其余full/resource/local视图都使用Bytes clone/slice共享原始缓冲。
 fn normalize_resource_root(key: &[u8], range_end: &[u8]) -> Option<Bytes> {
     if !is_prefix_range_end(key, range_end) {
         return None;
@@ -278,12 +267,11 @@ fn is_prefix_range_end(prefix: &[u8], range_end: &[u8]) -> bool {
         && range_end[last] == prefix[last] + 1
 }
 
-/// 判断 `prefix` 是否是 `split_key` 可产生的canonical Kubernetes资源前缀。
+/// 判断 `prefix` 是否是 `split_key` 可产生的带尾 `/` 的 Kubernetes 资源前缀。
 ///
 /// 合法布局只有两种：
 /// - 内置资源：`/registry/<resource>/`，例如 `/registry/pods/`；
-/// - 带点API group的资源：`/registry/<group>/<resource>/`，
-///   例如 `/registry/example.com/widgets/`。
+/// - 带点API group的资源：`/registry/<group>/<resource>/`， 例如 `/registry/example.com/widgets/`。
 ///
 /// 以下布局不合法：
 /// - registry根或错误根：`/registry/`、`/registryX/pods/`；

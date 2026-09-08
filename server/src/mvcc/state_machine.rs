@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use super::backend::{Backend, PrefixBackend, condition_matches};
-use super::state::{PutOption, PutResult, State};
+use super::backend::{Backend, PrefixBackend, PutOption, PutResult, condition_matches};
+use super::key_index::LATEST_REVISION;
+use super::state::State;
 use crate::command::{
-    Compare, RangeCommand, RangeOption, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome,
-    TxnResult, TxnSuccess,
+    Compare, RangeCommand, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess,
 };
 
 /// 一次完整发布的已应用状态。
@@ -78,7 +78,7 @@ impl<B: Backend> MvccStateMachine<B> {
         };
 
         // compare 判定与 failure 回读共用同一次当前值读取
-        let current = self.current.state.get(&key, self.current.revision);
+        let current = self.current.state.get(&key, LATEST_REVISION);
         if !condition_matches(current.as_ref(), option) {
             return match failure {
                 TxnFailure::Nothing => TxnResult::CompareFailed(None),
@@ -101,8 +101,7 @@ impl<B: Backend> MvccStateMachine<B> {
                 self.current.revision = write_revision;
                 TxnResult::Applied(record)
             }
-            TxnSuccess::Delete(delete) => {
-                debug_assert_eq!(delete.key, key, "delete key must match compare key");
+            TxnSuccess::Delete(_) => {
                 if current.is_none() {
                     // 对不存在 key 的删除不产生 keyspace change
                     return TxnResult::Applied(None);
@@ -147,7 +146,7 @@ impl<B: Backend> MvccSnapshot<B> {
 
     pub(crate) fn range(&self, command: &RangeCommand) -> RangeOutcome {
         let option = command.option();
-        let at_revision = if option.at_revision == 0 {
+        let at_revision = if option.at_revision == LATEST_REVISION {
             self.applied.revision
         } else {
             option.at_revision
@@ -207,9 +206,7 @@ mod tests {
                 TxnCommand {
                     key: Bytes::from_static(key),
                     compare: Compare::ModRevision(mod_revision),
-                    success: TxnSuccess::Delete(DeleteCommand {
-                        key: Bytes::from_static(key),
-                    }),
+                    success: TxnSuccess::Delete(DeleteCommand),
                     failure: TxnFailure::ReadCurrent,
                 }
             }

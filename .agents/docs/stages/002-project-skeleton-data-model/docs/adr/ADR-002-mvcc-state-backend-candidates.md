@@ -56,7 +56,7 @@ mvcc/backend/triple_map.rs
 
 不创建 `mvcc/backend/mod.rs`。
 
-`backend.rs` 定义统一 Backend trait、声明三个子模块并承载共享的 key 路由辅助逻辑。`state.rs` 定义协议无关的公共输入/输出类型和泛型 State 外观。
+`backend.rs` 定义统一 Backend trait、协议无关的公共输入/输出类型（`PutOption`/`PutResult`），声明三个子模块并承载共享的 key 路由辅助逻辑。`state.rs` 只承载泛型 State 外观。
 
 ### 静态分发
 

@@ -1,8 +1,7 @@
 use bytes::Bytes;
 
-use super::{Backend, DualTree, finish_range};
+use super::{Backend, DualTree, PutOption, PutResult, finish_range};
 use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange, split_key};
-use crate::mvcc::state::{PutOption, PutResult};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrefixBackend {

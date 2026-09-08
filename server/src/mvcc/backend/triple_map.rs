@@ -1,10 +1,12 @@
+// ADR-002保留候选后端：非生产默认，仅由契约测试与未来benchmark消费。
+#![allow(dead_code)]
+
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use bytes::Bytes;
 
-use super::{Backend, condition_matches, finish_range, revision_bytes};
+use super::{Backend, PutOption, PutResult, condition_matches, finish_range, revision_bytes};
 use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, ValidatedRange, split_key};
-use crate::mvcc::state::{PutOption, PutResult};
 
 type RevisionHistory = imbl::OrdMap<[u8; 8], KeyValue>;
 type ResourceTree = imbl::OrdMap<Bytes, RevisionHistory>;
