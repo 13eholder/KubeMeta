@@ -163,390 +163,377 @@ fn txn_response(
 
 #[cfg(test)]
 mod tests {
-    mod service {
-        mod kv {
-            use std::sync::Arc;
+    use std::sync::Arc;
 
-            use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
-            use proto::etcdserverpb::request_op::Request as RequestUnion;
-            use proto::etcdserverpb::response_op::Response as ResponseUnion;
-            use proto::etcdserverpb::{
-                Compare as ProtoCompare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp,
-                TxnRequest,
-            };
-            use tonic::{Code, Request};
+    use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
+    use proto::etcdserverpb::request_op::Request as RequestUnion;
+    use proto::etcdserverpb::response_op::Response as ResponseUnion;
+    use proto::etcdserverpb::{
+        Compare as ProtoCompare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp,
+        TxnRequest,
+    };
+    use tonic::{Code, Request};
 
-            use super::super::super::*;
-            use crate::peer::Peer;
+    use super::*;
+    use crate::peer::Peer;
 
-            const KEY: &[u8] = b"/registry/pods/default/pod-a";
-            const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
+    const KEY: &[u8] = b"/registry/pods/default/pod-a";
+    const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
 
-            fn compare(mod_revision: i64) -> ProtoCompare {
-                ProtoCompare {
-                    result: CompareResult::Equal as i32,
-                    target: CompareTarget::Mod as i32,
-                    key: KEY.to_vec(),
-                    target_union: Some(TargetUnion::ModRevision(mod_revision)),
-                    ..Default::default()
-                }
-            }
-
-            fn version_compare(version: i64) -> ProtoCompare {
-                ProtoCompare {
-                    result: CompareResult::Equal as i32,
-                    target: CompareTarget::Version as i32,
-                    key: KEY.to_vec(),
-                    target_union: Some(TargetUnion::Version(version)),
-                    ..Default::default()
-                }
-            }
-
-            fn put(value: &[u8]) -> RequestOp {
-                RequestOp {
-                    request: Some(RequestUnion::RequestPut(PutRequest {
-                        key: KEY.to_vec(),
-                        value: value.to_vec(),
-                        ..Default::default()
-                    })),
-                }
-            }
-
-            fn delete() -> RequestOp {
-                RequestOp {
-                    request: Some(RequestUnion::RequestDeleteRange(DeleteRangeRequest {
-                        key: KEY.to_vec(),
-                        ..Default::default()
-                    })),
-                }
-            }
-
-            fn get() -> RequestOp {
-                RequestOp {
-                    request: Some(RequestUnion::RequestRange(RangeRequest {
-                        key: KEY.to_vec(),
-                        ..Default::default()
-                    })),
-                }
-            }
-
-            fn txn(
-                compare_revision: i64,
-                success: RequestOp,
-                failure: Vec<RequestOp>,
-            ) -> TxnRequest {
-                TxnRequest {
-                    compare: vec![compare(compare_revision)],
-                    success: vec![success],
-                    failure,
-                }
-            }
-
-            fn version_txn(version: i64, value: &[u8]) -> TxnRequest {
-                TxnRequest {
-                    compare: vec![version_compare(version)],
-                    success: vec![put(value)],
-                    failure: vec![get()],
-                }
-            }
-
-            fn create(key: &[u8], value: &[u8]) -> TxnRequest {
-                TxnRequest {
-                    compare: vec![ProtoCompare {
-                        result: CompareResult::Equal as i32,
-                        target: CompareTarget::Mod as i32,
-                        key: key.to_vec(),
-                        target_union: Some(TargetUnion::ModRevision(0)),
-                        ..Default::default()
-                    }],
-                    success: vec![RequestOp {
-                        request: Some(RequestUnion::RequestPut(PutRequest {
-                            key: key.to_vec(),
-                            value: value.to_vec(),
-                            ..Default::default()
-                        })),
-                    }],
-                    failure: Vec::new(),
-                }
-            }
-
-            fn store() -> (KvStore, Arc<Router>) {
-                let router = Arc::new(Router::new(Peer::new()));
-                (KvStore::new(Arc::clone(&router)), router)
-            }
-
-            #[tokio::test]
-            async fn test_kv_txn_range() {
-                let (store, router) = store();
-
-                let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                assert!(created.succeeded);
-                let created_revision = created.header.as_ref().unwrap().revision;
-                assert!(created_revision > 0);
-                let Some(ResponseUnion::ResponsePut(response)) =
-                    created.responses[0].response.as_ref()
-                else {
-                    panic!("create must return a put response");
-                };
-                assert_eq!(response.header.as_ref().unwrap().revision, created_revision);
-
-                let duplicate =
-                    Kv::txn(&store, Request::new(txn(0, put(b"duplicate"), Vec::new())))
-                        .await
-                        .unwrap()
-                        .into_inner();
-                assert!(!duplicate.succeeded);
-                assert_eq!(
-                    duplicate.header.as_ref().unwrap().revision,
-                    created_revision
-                );
-                assert!(duplicate.responses.is_empty());
-
-                let updated = Kv::txn(
-                    &store,
-                    Request::new(txn(created_revision, put(b"v2"), vec![get()])),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-                assert!(updated.succeeded);
-                let updated_revision = updated.header.as_ref().unwrap().revision;
-                assert!(updated_revision > created_revision);
-
-                let range = Kv::range(
-                    &store,
-                    Request::new(RangeRequest {
-                        key: KEY.to_vec(),
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-                assert_eq!(range.header.as_ref().unwrap().revision, updated_revision);
-                assert_eq!(range.kvs[0].value, b"v2");
-
-                let deleted = Kv::txn(
-                    &store,
-                    Request::new(txn(updated_revision, delete(), vec![get()])),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-                assert!(deleted.succeeded);
-                let deleted_revision = deleted.header.as_ref().unwrap().revision;
-                assert!(deleted_revision > updated_revision);
-                let Some(ResponseUnion::ResponseDeleteRange(response)) =
-                    deleted.responses[0].response.as_ref()
-                else {
-                    panic!("delete must return a delete response");
-                };
-                assert_eq!(response.header.as_ref().unwrap().revision, deleted_revision);
-                assert_eq!(response.deleted, 1);
-
-                router.shutdown().unwrap();
-            }
-
-            #[tokio::test]
-            async fn test_kv_range_options() {
-                let (store, router) = store();
-                let first = Kv::txn(&store, Request::new(create(KEY, b"v1")))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                let second = Kv::txn(&store, Request::new(create(KEY_B, b"v2")))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                let revision = second.header.as_ref().unwrap().revision;
-                assert!(revision > first.header.as_ref().unwrap().revision);
-
-                let limited = Kv::range(
-                    &store,
-                    Request::new(RangeRequest {
-                        key: b"/registry/pods/".to_vec(),
-                        range_end: b"/registry/pods0".to_vec(),
-                        limit: 1,
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-                assert_eq!(limited.header.as_ref().unwrap().revision, revision);
-                assert_eq!(limited.kvs.len(), 1);
-                assert_eq!(limited.count, 2);
-                assert!(limited.more);
-
-                let count = Kv::range(
-                    &store,
-                    Request::new(RangeRequest {
-                        key: b"/registry/pods/".to_vec(),
-                        range_end: b"/registry/pods0".to_vec(),
-                        count_only: true,
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-                assert_eq!(count.header.as_ref().unwrap().revision, revision);
-                assert!(count.kvs.is_empty());
-                assert_eq!(count.count, 2);
-                assert!(!count.more);
-
-                let keys = Kv::range(
-                    &store,
-                    Request::new(RangeRequest {
-                        key: b"/registry/pods/".to_vec(),
-                        range_end: b"/registry/pods0".to_vec(),
-                        keys_only: true,
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-                assert_eq!(keys.header.as_ref().unwrap().revision, revision);
-                assert_eq!(keys.kvs.len(), 2);
-                assert!(keys.kvs.iter().all(|value| value.value.is_empty()));
-
-                router.shutdown().unwrap();
-            }
-            #[tokio::test]
-            async fn test_kv_compare_failed_revision() {
-                let (store, router) = store();
-                let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                let revision = created.header.as_ref().unwrap().revision;
-
-                let failed = Kv::txn(
-                    &store,
-                    Request::new(txn(revision.saturating_add(10), put(b"v2"), vec![get()])),
-                )
-                .await
-                .unwrap()
-                .into_inner();
-
-                assert!(!failed.succeeded);
-                assert_eq!(failed.header.as_ref().unwrap().revision, revision);
-                let Some(ResponseUnion::ResponseRange(response)) =
-                    failed.responses[0].response.as_ref()
-                else {
-                    panic!("compare failure must return a range response");
-                };
-                assert_eq!(response.header.as_ref().unwrap().revision, revision);
-                assert_eq!(response.kvs[0].value, b"v1");
-                router.shutdown().unwrap();
-            }
-
-            #[tokio::test]
-            async fn test_kv_txn_upsert() {
-                let (store, router) = store();
-
-                let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), vec![get()])))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                assert!(created.succeeded);
-
-                let failed = Kv::txn(&store, Request::new(txn(0, put(b"v2"), vec![get()])))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                assert!(!failed.succeeded);
-                assert_eq!(
-                    failed.header.as_ref().unwrap().revision,
-                    created.header.as_ref().unwrap().revision
-                );
-                let Some(ResponseUnion::ResponseRange(response)) =
-                    failed.responses[0].response.as_ref()
-                else {
-                    panic!("upsert failure must return a range response");
-                };
-                assert_eq!(
-                    response.header.as_ref().unwrap().revision,
-                    failed.header.as_ref().unwrap().revision
-                );
-                assert_eq!(response.kvs[0].value, b"v1");
-                router.shutdown().unwrap();
-            }
-
-            #[tokio::test]
-            async fn test_kv_txn_version() {
-                let (store, router) = store();
-                Kv::txn(&store, Request::new(create(KEY, b"v1")))
-                    .await
-                    .unwrap();
-
-                let updated = Kv::txn(&store, Request::new(version_txn(1, b"v2")))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                assert!(updated.succeeded);
-
-                let failed = Kv::txn(&store, Request::new(version_txn(1, b"v3")))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                assert!(!failed.succeeded);
-                assert_eq!(
-                    failed.header.as_ref().unwrap().revision,
-                    updated.header.as_ref().unwrap().revision
-                );
-                let Some(ResponseUnion::ResponseRange(response)) =
-                    failed.responses[0].response.as_ref()
-                else {
-                    panic!("stale version must return a range response");
-                };
-                assert_eq!(
-                    response.header.as_ref().unwrap().revision,
-                    failed.header.as_ref().unwrap().revision
-                );
-                assert_eq!(response.kvs[0].value, b"v2");
-                assert_eq!(response.kvs[0].version, 2);
-                router.shutdown().unwrap();
-            }
-
-            #[tokio::test]
-            async fn test_kv_range_errors() {
-                let (store, router) = store();
-
-                let future = Kv::range(
-                    &store,
-                    Request::new(RangeRequest {
-                        key: KEY.to_vec(),
-                        revision: 1,
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap_err();
-                assert_eq!(future.code(), Code::OutOfRange);
-                assert_eq!(
-                    future.message(),
-                    "etcdserver: mvcc: required revision is a future revision"
-                );
-
-                let invalid = Kv::range(
-                    &store,
-                    Request::new(RangeRequest {
-                        key: b"/registry/pods/".to_vec(),
-                        range_end: b"/registry/secrets0".to_vec(),
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap_err();
-                assert_eq!(invalid.code(), Code::InvalidArgument);
-
-                router.shutdown().unwrap();
-            }
+    fn compare(mod_revision: i64) -> ProtoCompare {
+        ProtoCompare {
+            result: CompareResult::Equal as i32,
+            target: CompareTarget::Mod as i32,
+            key: KEY.to_vec(),
+            target_union: Some(TargetUnion::ModRevision(mod_revision)),
+            ..Default::default()
         }
+    }
+
+    fn version_compare(version: i64) -> ProtoCompare {
+        ProtoCompare {
+            result: CompareResult::Equal as i32,
+            target: CompareTarget::Version as i32,
+            key: KEY.to_vec(),
+            target_union: Some(TargetUnion::Version(version)),
+            ..Default::default()
+        }
+    }
+
+    fn put(value: &[u8]) -> RequestOp {
+        RequestOp {
+            request: Some(RequestUnion::RequestPut(PutRequest {
+                key: KEY.to_vec(),
+                value: value.to_vec(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn delete() -> RequestOp {
+        RequestOp {
+            request: Some(RequestUnion::RequestDeleteRange(DeleteRangeRequest {
+                key: KEY.to_vec(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn get() -> RequestOp {
+        RequestOp {
+            request: Some(RequestUnion::RequestRange(RangeRequest {
+                key: KEY.to_vec(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn txn(compare_revision: i64, success: RequestOp, failure: Vec<RequestOp>) -> TxnRequest {
+        TxnRequest {
+            compare: vec![compare(compare_revision)],
+            success: vec![success],
+            failure,
+        }
+    }
+
+    fn version_txn(version: i64, value: &[u8]) -> TxnRequest {
+        TxnRequest {
+            compare: vec![version_compare(version)],
+            success: vec![put(value)],
+            failure: vec![get()],
+        }
+    }
+
+    fn create(key: &[u8], value: &[u8]) -> TxnRequest {
+        TxnRequest {
+            compare: vec![ProtoCompare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Mod as i32,
+                key: key.to_vec(),
+                target_union: Some(TargetUnion::ModRevision(0)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(RequestUnion::RequestPut(PutRequest {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: Vec::new(),
+        }
+    }
+
+    fn store() -> (KvStore, Arc<Router>) {
+        let router = Arc::new(Router::new(Peer::new()));
+        (KvStore::new(Arc::clone(&router)), router)
+    }
+
+    #[tokio::test]
+    async fn test_kv_txn_range() {
+        let (store, router) = store();
+
+        let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.succeeded);
+        let created_revision = created.header.as_ref().unwrap().revision;
+        assert!(created_revision > 0);
+        let Some(ResponseUnion::ResponsePut(response)) = created.responses[0].response.as_ref()
+        else {
+            panic!("create must return a put response");
+        };
+        assert_eq!(response.header.as_ref().unwrap().revision, created_revision);
+
+        let duplicate = Kv::txn(&store, Request::new(txn(0, put(b"duplicate"), Vec::new())))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!duplicate.succeeded);
+        assert_eq!(
+            duplicate.header.as_ref().unwrap().revision,
+            created_revision
+        );
+        assert!(duplicate.responses.is_empty());
+
+        let updated = Kv::txn(
+            &store,
+            Request::new(txn(created_revision, put(b"v2"), vec![get()])),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(updated.succeeded);
+        let updated_revision = updated.header.as_ref().unwrap().revision;
+        assert!(updated_revision > created_revision);
+
+        let range = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                key: KEY.to_vec(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(range.header.as_ref().unwrap().revision, updated_revision);
+        assert_eq!(range.kvs[0].value, b"v2");
+
+        let deleted = Kv::txn(
+            &store,
+            Request::new(txn(updated_revision, delete(), vec![get()])),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(deleted.succeeded);
+        let deleted_revision = deleted.header.as_ref().unwrap().revision;
+        assert!(deleted_revision > updated_revision);
+        let Some(ResponseUnion::ResponseDeleteRange(response)) =
+            deleted.responses[0].response.as_ref()
+        else {
+            panic!("delete must return a delete response");
+        };
+        assert_eq!(response.header.as_ref().unwrap().revision, deleted_revision);
+        assert_eq!(response.deleted, 1);
+
+        router.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_kv_range_options() {
+        let (store, router) = store();
+        let first = Kv::txn(&store, Request::new(create(KEY, b"v1")))
+            .await
+            .unwrap()
+            .into_inner();
+        let second = Kv::txn(&store, Request::new(create(KEY_B, b"v2")))
+            .await
+            .unwrap()
+            .into_inner();
+        let revision = second.header.as_ref().unwrap().revision;
+        assert!(revision > first.header.as_ref().unwrap().revision);
+
+        let limited = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                key: b"/registry/pods/".to_vec(),
+                range_end: b"/registry/pods0".to_vec(),
+                limit: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(limited.header.as_ref().unwrap().revision, revision);
+        assert_eq!(limited.kvs.len(), 1);
+        assert_eq!(limited.count, 2);
+        assert!(limited.more);
+
+        let count = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                key: b"/registry/pods/".to_vec(),
+                range_end: b"/registry/pods0".to_vec(),
+                count_only: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(count.header.as_ref().unwrap().revision, revision);
+        assert!(count.kvs.is_empty());
+        assert_eq!(count.count, 2);
+        assert!(!count.more);
+
+        let keys = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                key: b"/registry/pods/".to_vec(),
+                range_end: b"/registry/pods0".to_vec(),
+                keys_only: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(keys.header.as_ref().unwrap().revision, revision);
+        assert_eq!(keys.kvs.len(), 2);
+        assert!(keys.kvs.iter().all(|value| value.value.is_empty()));
+
+        router.shutdown().unwrap();
+    }
+    #[tokio::test]
+    async fn test_kv_compare_failed_revision() {
+        let (store, router) = store();
+        let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
+            .await
+            .unwrap()
+            .into_inner();
+        let revision = created.header.as_ref().unwrap().revision;
+
+        let failed = Kv::txn(
+            &store,
+            Request::new(txn(revision.saturating_add(10), put(b"v2"), vec![get()])),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert!(!failed.succeeded);
+        assert_eq!(failed.header.as_ref().unwrap().revision, revision);
+        let Some(ResponseUnion::ResponseRange(response)) = failed.responses[0].response.as_ref()
+        else {
+            panic!("compare failure must return a range response");
+        };
+        assert_eq!(response.header.as_ref().unwrap().revision, revision);
+        assert_eq!(response.kvs[0].value, b"v1");
+        router.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_kv_txn_upsert() {
+        let (store, router) = store();
+
+        let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), vec![get()])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.succeeded);
+
+        let failed = Kv::txn(&store, Request::new(txn(0, put(b"v2"), vec![get()])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!failed.succeeded);
+        assert_eq!(
+            failed.header.as_ref().unwrap().revision,
+            created.header.as_ref().unwrap().revision
+        );
+        let Some(ResponseUnion::ResponseRange(response)) = failed.responses[0].response.as_ref()
+        else {
+            panic!("upsert failure must return a range response");
+        };
+        assert_eq!(
+            response.header.as_ref().unwrap().revision,
+            failed.header.as_ref().unwrap().revision
+        );
+        assert_eq!(response.kvs[0].value, b"v1");
+        router.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_kv_txn_version() {
+        let (store, router) = store();
+        Kv::txn(&store, Request::new(create(KEY, b"v1")))
+            .await
+            .unwrap();
+
+        let updated = Kv::txn(&store, Request::new(version_txn(1, b"v2")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(updated.succeeded);
+
+        let failed = Kv::txn(&store, Request::new(version_txn(1, b"v3")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!failed.succeeded);
+        assert_eq!(
+            failed.header.as_ref().unwrap().revision,
+            updated.header.as_ref().unwrap().revision
+        );
+        let Some(ResponseUnion::ResponseRange(response)) = failed.responses[0].response.as_ref()
+        else {
+            panic!("stale version must return a range response");
+        };
+        assert_eq!(
+            response.header.as_ref().unwrap().revision,
+            failed.header.as_ref().unwrap().revision
+        );
+        assert_eq!(response.kvs[0].value, b"v2");
+        assert_eq!(response.kvs[0].version, 2);
+        router.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_kv_range_errors() {
+        let (store, router) = store();
+
+        let future = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                key: KEY.to_vec(),
+                revision: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(future.code(), Code::OutOfRange);
+        assert_eq!(
+            future.message(),
+            "etcdserver: mvcc: required revision is a future revision"
+        );
+
+        let invalid = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                key: b"/registry/pods/".to_vec(),
+                range_end: b"/registry/secrets0".to_vec(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid.code(), Code::InvalidArgument);
+
+        router.shutdown().unwrap();
     }
 }

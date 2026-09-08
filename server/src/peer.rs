@@ -68,138 +68,136 @@ impl Peer {
 
 #[cfg(test)]
 mod tests {
-    mod peer {
-        use std::collections::HashSet;
-        use std::sync::Arc;
+    use std::collections::HashSet;
+    use std::sync::Arc;
 
-        use bytes::Bytes;
+    use bytes::Bytes;
 
-        use super::super::*;
-        use crate::command::{
-            Compare, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnSuccess,
-        };
+    use super::*;
+    use crate::command::{
+        Compare, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnSuccess,
+    };
 
-        fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
-            TxnCommand {
-                key,
-                compare: Compare::ModRevision(0),
-                success: TxnSuccess::Put(PutCommand { value, lease_id: 0 }),
-                failure: TxnFailure::Nothing,
-            }
+    fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
+        TxnCommand {
+            key,
+            compare: Compare::ModRevision(0),
+            success: TxnSuccess::Put(PutCommand { value, lease_id: 0 }),
+            failure: TxnFailure::Nothing,
         }
+    }
 
-        fn point(key: Bytes) -> RangeCommand {
-            RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap()
-        }
+    fn point(key: Bytes) -> RangeCommand {
+        RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap()
+    }
 
-        #[test]
-        fn test_peer_concurrent_writes() {
-            let peer = Arc::new(Peer::new());
-            let results = std::thread::scope(|scope| {
-                let tasks: Vec<_> = (0..16)
-                    .map(|index| {
-                        let peer = Arc::clone(&peer);
-                        scope.spawn(move || {
-                            let key = Bytes::from(format!("/registry/pods/default/pod-{index}"));
-                            let revision = peer
-                                .txn(create_txn(key.clone(), Bytes::from_static(b"value")))
-                                .unwrap()
-                                .revision;
-                            (key, revision)
-                        })
+    #[test]
+    fn test_peer_concurrent_writes() {
+        let peer = Arc::new(Peer::new());
+        let results = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..16)
+                .map(|index| {
+                    let peer = Arc::clone(&peer);
+                    scope.spawn(move || {
+                        let key = Bytes::from(format!("/registry/pods/default/pod-{index}"));
+                        let revision = peer
+                            .txn(create_txn(key.clone(), Bytes::from_static(b"value")))
+                            .unwrap()
+                            .revision;
+                        (key, revision)
                     })
-                    .collect();
-                tasks
-                    .into_iter()
-                    .map(|task| task.join().unwrap())
-                    .collect::<Vec<_>>()
-            });
-
-            let mut revisions = HashSet::new();
-            let mut keys = Vec::new();
-            for (key, revision) in results {
-                assert!(revision > 0);
-                assert!(revisions.insert(revision));
-                keys.push(key);
-            }
-            assert_eq!(revisions.len(), 16);
-            for key in keys {
-                let range = peer.range(point(key)).unwrap();
-                assert_eq!(range.result.kvs.len(), 1);
-            }
-            peer.shutdown().unwrap();
-        }
-
-        #[test]
-        fn test_peer_shutdown_unavailable() {
-            let peer = Peer::new();
-            let created = peer
-                .txn(create_txn(
-                    Bytes::from_static(b"/registry/pods/default/pod-a"),
-                    Bytes::from_static(b"value"),
-                ))
-                .unwrap();
-            assert!(created.revision > 0);
-
-            peer.shutdown().unwrap();
-
-            let txn_error = peer
-                .txn(create_txn(
-                    Bytes::from_static(b"/registry/pods/default/rejected"),
-                    Bytes::from_static(b"value"),
-                ))
-                .unwrap_err();
-            assert_eq!(txn_error, PeerError::Unavailable);
-            let range_error = peer
-                .range(point(Bytes::from_static(b"/registry/pods/default/pod-a")))
-                .unwrap_err();
-            assert_eq!(range_error, PeerError::Unavailable);
-        }
-
-        #[test]
-        fn test_peer_shutdown_drains() {
-            let peer = Peer::new();
-            let in_flight = peer.state.lock().unwrap();
-
-            std::thread::scope(|scope| {
-                let task = scope.spawn(|| peer.shutdown());
-                drop(in_flight);
-                task.join().unwrap().unwrap();
-            });
-
-            let txn_error = peer
-                .txn(create_txn(
-                    Bytes::from_static(b"/registry/pods/default/rejected"),
-                    Bytes::from_static(b"value"),
-                ))
-                .unwrap_err();
-            assert_eq!(txn_error, PeerError::Unavailable);
-        }
-
-        #[test]
-        fn test_peer_owner_failure() {
-            let peer = Arc::new(Peer::new());
-            let poisoner = {
-                let peer = Arc::clone(&peer);
-                std::thread::spawn(move || {
-                    let _guard = peer.state.lock().unwrap();
-                    panic!("owner failed");
                 })
-            };
-            assert!(poisoner.join().is_err());
+                .collect();
+            tasks
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .collect::<Vec<_>>()
+        });
 
-            let range_error = peer
-                .range(point(Bytes::from_static(b"/registry/pods/default/pod-a")))
-                .unwrap_err();
-            assert_eq!(range_error, PeerError::Unavailable);
-            let txn_error = peer
-                .txn(create_txn(
-                    Bytes::from_static(b"/registry/pods/default/pod-a"),
-                    Bytes::from_static(b"value"),
-                ))
-                .unwrap_err();
-            assert_eq!(txn_error, PeerError::Unavailable);
-            assert_eq!(peer.shutdown(), Err(PeerError::Unavailable));
+        let mut revisions = HashSet::new();
+        let mut keys = Vec::new();
+        for (key, revision) in results {
+            assert!(revision > 0);
+            assert!(revisions.insert(revision));
+            keys.push(key);
         }
+        assert_eq!(revisions.len(), 16);
+        for key in keys {
+            let range = peer.range(point(key)).unwrap();
+            assert_eq!(range.result.kvs.len(), 1);
+        }
+        peer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_peer_shutdown_unavailable() {
+        let peer = Peer::new();
+        let created = peer
+            .txn(create_txn(
+                Bytes::from_static(b"/registry/pods/default/pod-a"),
+                Bytes::from_static(b"value"),
+            ))
+            .unwrap();
+        assert!(created.revision > 0);
+
+        peer.shutdown().unwrap();
+
+        let txn_error = peer
+            .txn(create_txn(
+                Bytes::from_static(b"/registry/pods/default/rejected"),
+                Bytes::from_static(b"value"),
+            ))
+            .unwrap_err();
+        assert_eq!(txn_error, PeerError::Unavailable);
+        let range_error = peer
+            .range(point(Bytes::from_static(b"/registry/pods/default/pod-a")))
+            .unwrap_err();
+        assert_eq!(range_error, PeerError::Unavailable);
+    }
+
+    #[test]
+    fn test_peer_shutdown_drains() {
+        let peer = Peer::new();
+        let in_flight = peer.state.lock().unwrap();
+
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| peer.shutdown());
+            drop(in_flight);
+            task.join().unwrap().unwrap();
+        });
+
+        let txn_error = peer
+            .txn(create_txn(
+                Bytes::from_static(b"/registry/pods/default/rejected"),
+                Bytes::from_static(b"value"),
+            ))
+            .unwrap_err();
+        assert_eq!(txn_error, PeerError::Unavailable);
+    }
+
+    #[test]
+    fn test_peer_owner_failure() {
+        let peer = Arc::new(Peer::new());
+        let poisoner = {
+            let peer = Arc::clone(&peer);
+            std::thread::spawn(move || {
+                let _guard = peer.state.lock().unwrap();
+                panic!("owner failed");
+            })
+        };
+        assert!(poisoner.join().is_err());
+
+        let range_error = peer
+            .range(point(Bytes::from_static(b"/registry/pods/default/pod-a")))
+            .unwrap_err();
+        assert_eq!(range_error, PeerError::Unavailable);
+        let txn_error = peer
+            .txn(create_txn(
+                Bytes::from_static(b"/registry/pods/default/pod-a"),
+                Bytes::from_static(b"value"),
+            ))
+            .unwrap_err();
+        assert_eq!(txn_error, PeerError::Unavailable);
+        assert_eq!(peer.shutdown(), Err(PeerError::Unavailable));
     }
 }

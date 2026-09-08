@@ -17,4 +17,3 @@
 
 - Rust 单元测试函数统一命名为 `test_<场景>_<行为>`。
 - 场景和行为使用业务语义；行为不得写成“动词 + 名词”的冗长形式，不重复测试场景已经隐含的前置条件。例如 `test_txn_create` 已隐含 `Compare(ModRevision == 0) + Success(Put) + NoFailure`。
-- 每个文件的测试必须按领域放入 `tests` 下的子模块，不得直接放在 `tests` 根模块。例如 Command KV 转换测试位于 `tests::command::kv`，MVCC State 测试位于 `tests::mvcc::state`。

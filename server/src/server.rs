@@ -95,46 +95,44 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    mod server {
-        use std::future::{pending, poll_fn};
-        use std::net::{IpAddr, Ipv4Addr};
-        use std::task::Poll;
+    use std::future::{pending, poll_fn};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::task::Poll;
 
-        use bytes::Bytes;
+    use bytes::Bytes;
 
-        use super::super::*;
-        use crate::command::{RangeCommand, RangeOption};
-        use crate::peer::PeerError;
+    use super::*;
+    use crate::command::{RangeCommand, RangeOption};
+    use crate::peer::PeerError;
 
-        #[tokio::test]
-        async fn test_server_serve_cancellation_stops_peer() {
-            let server = Server::bind(ServerConfig {
-                listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            })
-            .await
-            .unwrap();
-            let router = Arc::clone(&server.router);
-            let mut serve = Box::pin(server.serve(pending()));
+    #[tokio::test]
+    async fn test_server_cancellation() {
+        let server = Server::bind(ServerConfig {
+            listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        })
+        .await
+        .unwrap();
+        let router = Arc::clone(&server.router);
+        let mut serve = Box::pin(server.serve(pending()));
 
-            poll_fn(|context| match serve.as_mut().poll(context) {
-                Poll::Pending => Poll::Ready(()),
-                Poll::Ready(_) => panic!("server must still be serving"),
-            })
-            .await;
-            drop(serve);
+        poll_fn(|context| match serve.as_mut().poll(context) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => panic!("server must still be serving"),
+        })
+        .await;
+        drop(serve);
 
-            let error = router
-                .range(
-                    RangeCommand::new(
-                        Bytes::from_static(b"/registry/pods/default/pod-a"),
-                        Bytes::new(),
-                        RangeOption::default(),
-                    )
-                    .unwrap(),
+        let error = router
+            .range(
+                RangeCommand::new(
+                    Bytes::from_static(b"/registry/pods/default/pod-a"),
+                    Bytes::new(),
+                    RangeOption::default(),
                 )
-                .unwrap_err();
-            assert_eq!(error, PeerError::Unavailable);
-            router.shutdown().unwrap();
-        }
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(error, PeerError::Unavailable);
+        router.shutdown().unwrap();
     }
 }
