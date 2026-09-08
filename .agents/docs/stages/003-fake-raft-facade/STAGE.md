@@ -1,8 +1,8 @@
 # Stage: Fake Raft Facade 与网络接入
 
 **类型**: feat
-**日期**: 2026-09-04 —
-**状态**: draft
+**日期**: 2026-09-04 — 2026-09-08
+**状态**: done
 **决策者**: @13eholder
 
 ---
@@ -64,9 +64,18 @@
 
 ---
 
+## Task Contracts（委派执行边界）
+
+> 本 Stage 未使用可写委派，无 Task Contract。
+
+| Task | Contract | 状态 | Deviation / Evidence |
+|------|----------|------|----------------------|
+
+---
+
 ## 实然文档（我们实际做成了什么样）
 
-> 实现完成后继续补充本节；当前已记录实现前接受的关键 ADR。
+> 本节记录封版时的最终实现、关键决策与验证证据。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
@@ -74,7 +83,7 @@
 | [ADR-006：使用独立 OS WatchDispatcher 提供资源级有序事件分发](./docs/adr/ADR-006-resource-ordered-watch-dispatcher.md) | documentation-and-adrs | 范围外参考：Watch 移出本 Stage 后仅为未来立项保留的决策记录；不做跨资源全局排序；无界 State owner 入口与每 watcher 有界通道；资源级 resolved/replay/catch-up |
 | [ADR-007：在 RaftFacade 与 MVCC 之间引入 Peer 和 RegionStateMachine](./docs/adr/ADR-007-peer-region-storage-boundary.md) | documentation-and-adrs | 已被 ADR-008 取代当前实现范围；Peer/Region 分层只保留为未来 multi-Raft 设计参考 |
 | [ADR-008：当前阶段采用 Server、Router、Peer 最小门面](./docs/adr/ADR-008-minimal-server-router-peer-facade.md) | documentation-and-adrs | 不模拟 Raft/Region；当前只保留 Server→Router→Peer→MVCC，真实 multi-Raft 到来后再扩展内部结构 |
-| [ADR-009：按契约边界精简 Server 测试并保留预留 Command](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | documentation-and-adrs | revision不要求连续；Delete空key由Command转换拒绝；保留预留Command；删除白盒、重复和资源拆分测试。2026-09-08 决策更新：`KvCommand` 与 `DeleteCommand::key` 经用户裁定删除，`DeleteCommand` 收敛为单元结构体 |
+| [ADR-009：按契约边界精简 Server 测试并保留预留 Command](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | documentation-and-adrs | revision不要求连续；Delete空key由Command转换拒绝；删除白盒、重复和资源拆分测试。2026-09-08 决策更新：删除无消费者的 `KvCommand` 与一行包装转换，`DeleteCommand` 收敛为单元结构体 |
 | [ADR-010：使用 TxnResponseKind 保存事务响应类型](./docs/adr/ADR-010-txn-response-kind.md) | documentation-and-adrs | 用Copy-only Put/Delete分类替代TxnSuccess克隆；TxnFailure继续决定compare失败响应；不改变执行与wire语义 |
 | [ADR-011：在 RangeRequest 到 RangeCommand 边界完成范围正则化](./docs/adr/ADR-011-validate-range-at-command-boundary.md) | documentation-and-adrs | 取代ADR-009的下层Range形状校验；Command持有ValidatedRange，FutureRev仍由Peer判断 |
 | [ADR-012：Peer 直接持有并同步驱动 MVCC 状态机](./docs/adr/ADR-012-peer-direct-state-ownership.md) | documentation-and-adrs | 取代owner task/队列/退出遥测；Peer以Mutex直接持有状态机，退出=take+锁中毒 |
@@ -94,7 +103,7 @@
 | [ADR-006](./docs/adr/ADR-006-resource-ordered-watch-dispatcher.md) | WatchDispatcher OS 线程按 resource/range 过滤，仅保证单 watcher revision 递增且允许跳号；State owner 使用无界入口，每 watcher 使用有界通道并在 Full 时转 CatchingUp | 跨资源全局排序；`Map<(KeyRange,StartRevision),Watcher>`；StateMachine 直接发送；有界 owner 入口；共享 watcher 输出队列；普通 Range 回放 |
 | [ADR-007](./docs/adr/ADR-007-peer-region-storage-boundary.md) | 已被 ADR-008 取代其 Stage 003 当前实现范围；未来 multi-Raft 的 Peer/Region 分层需在真实约束下重新讨论 | facade 直连 MVCC；PeerStorage 同时承载 Raft 与四类 Service；每 Peer 独立 Lease；Watch 注册下沉；Compact/Maintenance 路由到任意 Peer |
 | [ADR-008](./docs/adr/ADR-008-minimal-server-router-peer-facade.md) | Stage 003 只实现 Server、唯一 Peer Router、Peer owner 与 MVCC；不创建 Fake 类型、Region 元数据、PeerStorage、空 Log/Snapshot 或其他占位抽象 | 预建完整 Peer/Region 分层；FakeRaftFacade/FakePeer；Service 直连 MVCC；Mutex 共享状态机；空 Log/Snapshot 对象 |
-| [ADR-009](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | 测试按Command、Service、State/Backend、Peer/Server边界分层；revision允许跳号；保留预留Command；删除私有布局、固定候选等价和重复UNIMPLEMENTED测试 | 删除未接线Command；要求revision连续；全部转换测试迁到handler；保留全部白盒或固定差分测试 |
+| [ADR-009](./docs/adr/ADR-009-test-suite-contract-boundaries.md) | 测试按Command、Service、State/Backend、Peer/Server边界分层；revision允许跳号；删除私有布局、固定候选等价和重复UNIMPLEMENTED测试；最终删除无消费者的 `KvCommand` 与冗余 `DeleteCommand::key` | 要求revision连续；全部转换测试迁到handler；保留全部白盒或固定差分测试；保留无消费者的统一入口枚举 |
 | [ADR-010](./docs/adr/ADR-010-txn-response-kind.md) | 使用 `TxnResponseKind::{Put, Delete}` 在Command移交前保存最小响应分类；继续复用TxnFailure，不创建TxnResponsePlan包装 | TxnResponseType；TxnResponsePlan/Shape；克隆完整TxnSuccess；从TxnResult隐式推断 |
 | [ADR-011](./docs/adr/ADR-011-validate-range-at-command-boundary.md) | RangeRequest→RangeCommand完成标量与Kubernetes范围正则化；Backend/State/Snapshot只接收ValidatedRange且不可失败 | Backend返回RangeError；Service与Backend重复校验；原始key/range_end穿过Router |
 | [ADR-012](./docs/adr/ADR-012-peer-direct-state-ownership.md) | Peer以Mutex直接持有MvccStateMachine并同步驱动；退出=take+锁中毒；无队列、背压与退出遥测 | owner task+mpsc/oneshot+完整退出遥测；owner task+单一真值源简化；无锁CAS多写者 |
@@ -124,13 +133,14 @@
 | revision与响应同点 | ✅ | StateMachine、KV Service及TCP测试 |
 | FutureRev与非法Range | ✅ | FutureRev保持精确OutOfRange消息；空key、负revision、逆序、跨资源和不支持范围在Command转换返回InvalidArgument |
 | 四类Service安全注册 | ✅ | TCP调用KV/Watch/Lease/Maintenance；未实现方法返回UNIMPLEMENTED |
-| Peer并发与关闭 | ✅ | 16并发Txn revision正且唯一但不要求连续；全部写入最终可见；已接收请求drain、关闭后拒绝、owner abort fail-closed、确定性并发shutdown cancellation；Ctrl-C exit 0 |
+| Peer并发与关闭 | ✅ | 16线程并发Txn revision正且唯一但不要求连续；全部写入最终可见；shutdown等待在途写释放锁，关闭后拒绝；锁中毒fail-closed；Ctrl-C exit 0 |
 | 构建与静态门禁 | ✅ | `cargo build`、38 tests、真实TCP、fmt check、clippy `-D warnings`、workspace check全部通过 |
 | Advisor sub-agent审阅 | ✅ | 两轮FAIL问题全部修复；最终PASS；非阻断分配建议修复后复核仍PASS |
-| 用户审阅错误边界修正 | ✅ | thiserror统一错误派生；revision/limit/空key仅在gRPC→Command边界校验；Delete空key精确拒绝；预留Command保持；38 tests与clippy通过 |
+| 用户审阅错误边界修正 | ✅ | thiserror统一错误派生；revision/limit/空key仅在gRPC→Command边界校验；Delete空key精确拒绝；后续一致性评审删除无消费者的 `KvCommand` 与冗余 `DeleteCommand::key`；38 tests与clippy通过 |
 | TxnResponseKind实现与评审 | ✅ | 五种Txn形态分类、Put/Delete及两类compare失败wire行为通过；Service无TxnSuccess克隆；独立code-reviewer PASS且无关键、重要或建议项 |
 | Validated Range Command实现与评审 | ✅ | Backend/State/Snapshot Range无错误返回；三Backend get覆盖特殊key、历史、墓碑、missing；首轮Important修复后code-reviewer复审PASS |
 | 三维度一致性评审处置 | ✅ | 概念/设计/实现评审的 C1/C3/C5/C6/D1/D3/I1-I4 及 `KvCommand`/`DeleteCommand.key` 收敛、I5-1 关闭全部落地；`cargo test -p server` 37 过 + 0 ignored、`--test server` 1 过、fmt、clippy `-D warnings`、`cargo check --workspace` 零警告（详见 [consistency-review.md](./verify/consistency-review.md) 处置记录） |
+| 封版复核 | ✅ | 2026-09-08：`cargo test -p server` 38项通过，真实TCP集成测试1项通过；fmt check、clippy `-D warnings`、workspace check通过 |
 
 → 详见 [verify/minimal-facade.md](./verify/minimal-facade.md)
 
@@ -138,9 +148,8 @@
 
 ## 学习摘要
 
-> 封版时填写。
-
-TODO
+- **下次这样做**：先用真实 TCP 和错误契约固定最小可观察路径，再用独立评审把范围校验、响应分类与 Peer 所有权逐层收敛。
+- **下次别这样做**：不要为尚未存在的 Raft、Watch 或 Compact 约束预建 owner task、Region 分层和预留 Command；无消费者的抽象应在当前 Stage 删除。
 
 ---
 

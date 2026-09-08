@@ -1,7 +1,7 @@
 # 规格：Server、Router、Peer 最小门面
 
 **日期**：2026-09-07
-**状态**：已批准
+**状态**：已完成
 **所属 Stage**：[003-fake-raft-facade](../STAGE.md)
 **架构决策**：[ADR-008：当前阶段采用 Server、Router、Peer 最小门面](../docs/adr/ADR-008-minimal-server-router-peer-facade.md)
 
@@ -11,7 +11,7 @@
 2. 当前只有一个 Peer；不存在 Region、Peer ID、leader、term、Raft log、snapshot 或全局 revision 协议。
 3. Router 将所有请求投递给唯一 Peer，不制造路由元数据。
 4. revision 继续由单个 Peer 内的 `MvccStateMachine` 分配。
-5. Peer 使用有界 owner 队列串行写入，不用共享 `Mutex<MvccStateMachine>`。
+5. Peer 直接持有 `Mutex<Option<MvccStateMachine>>`，同步串行执行写入，不引入 owner task 或请求队列。
 6. Server 注册 KV、Watch、Lease、Maintenance 四类 tonic Service；未实现 RPC 返回 `UNIMPLEMENTED`，不得 panic。
 7. binary 使用 clap 解析参数，并把 shutdown future 传给 library Server。
 8. 本规格实现期间不使用 sub-agent；各切片共享类型和调用边界，按依赖顺序串行执行。
@@ -141,7 +141,7 @@ impl Server {
 - `bind` 必须在返回前完成 socket bind；绑定失败直接返回错误；
 - `local_addr` 返回实际地址，允许测试使用端口 `0`；
 - `serve` 注册全部四类 Service并响应 shutdown；
-- shutdown 后停止接收请求，关闭 Peer owner并等待 owner 退出；
+- shutdown 后停止接收请求，等待在途 Peer 调用结束并关闭状态机；
 - Server 不暴露 Router、Peer、MVCC 或 tonic builder。
 
 ### CLI
@@ -191,7 +191,7 @@ command ↛ mvcc
 Peer 是唯一状态写入入口，对外只提供当前所需能力：
 
 ```rust
-pub(crate) async fn txn(
+pub(crate) fn txn(
     &self,
     command: TxnCommand,
 ) -> Result<TxnOutcome, PeerError>;
@@ -201,21 +201,16 @@ pub(crate) fn range(
     command: RangeCommand,
 ) -> Result<RangeOutcome, PeerError>;
 
-pub(crate) async fn shutdown(&self) -> Result<(), PeerError>;
+pub(crate) fn begin_shutdown(&self);
+
+pub(crate) fn shutdown(&self) -> Result<(), PeerError>;
 ```
 
-写请求通过有界 Tokio mpsc channel 进入 owner。channel 满时调用方等待，形成有界背压；不得改用无界队列。owner 独占 `MvccStateMachine`，按接收顺序 apply并通过 oneshot 返回结果。
+写请求在 `Mutex<Option<MvccStateMachine>>` 临界区内同步 apply；锁竞争序决定并发写入顺序，不承诺 FIFO。锁内不得出现 await 点。
 
-Range 加载一次已发布快照，先用该快照 revision 判定 FutureRev，再读取数据。当前没有 ReadIndex、leader lease 或 applied index。
+Range 在确认 Peer 仍接收请求后加载一次已发布快照，先用该快照 revision 判定 FutureRev，再读取数据。当前没有 ReadIndex、leader lease 或 applied index。
 
-owner 收到 shutdown 后：
-
-1. 不再接受新请求；
-2. 完成已经接收的请求；
-3. 退出循环；
-4. `shutdown` 等待 owner task结束。
-
-owner 意外关闭映射为可重试的 gRPC `UNAVAILABLE`；不得 panic或静默返回空结果。
+`begin_shutdown` 或 `shutdown` 通过 `Option::take` 停止接收新请求；`shutdown` 获取锁时等待在途 Txn 释放，形成 drain。锁中毒和关闭后的请求均映射为可重试的 gRPC `UNAVAILABLE`，不得 panic 或静默返回空结果。
 
 ### Router
 
@@ -263,10 +258,10 @@ KV 响应 header：
 |---|---|---|
 | Range revision 大于快照 revision | `OutOfRange` | `etcdserver: mvcc: required revision is a future revision` |
 | 客户端请求结构不受支持 | `InvalidArgument` | 使用现有明确校验消息 |
-| Peer owner/channel 意外关闭 | `Unavailable` | 稳定、非空且不泄露内部 channel 类型的消息 |
+| Peer 已关闭或状态机锁中毒 | `Unavailable` | 稳定、非空且不泄露内部锁实现的消息 |
 | 尚未实现的 RPC | `Unimplemented` | 明确指出对应 RPC 尚未实现 |
 
-原始proto标量字段只在Service→Command转换边界校验：revision保持i64但下游信任其非负不重复判断，limit在边界转换为usize后向下传递。依赖Kubernetes key布局的范围形态由Peer调用唯一fallible MVCC normalizer校验，并在访问Backend数据前映射为领域错误。不得在Service和Backend复制两套范围算法，客户端输入不得触发Backend的 `assert!`。
+原始 proto 标量字段和依赖 Kubernetes key 布局的范围形态统一在 Service→`RangeCommand` 转换边界校验：revision 保持 i64，但下游信任其非负；limit 在边界转换为 usize；key/range_end 正则化为 `ValidatedRange`。Backend、State 与 Snapshot 只接收已验证范围且不再返回形状错误；FutureRev 仍在掌握快照 revision 水位的 Peer 边界判定。不得复制范围算法，客户端输入不得触发 Backend 的 `assert!`。
 
 ## 代码风格
 
@@ -274,11 +269,11 @@ KV 响应 header：
 
 ```rust
 impl Router {
-    pub(crate) async fn txn(
+    pub(crate) fn txn(
         &self,
         command: TxnCommand,
     ) -> Result<TxnOutcome, PeerError> {
-        self.peer.txn(command).await
+        self.peer.txn(command)
     }
 }
 ```
@@ -355,27 +350,27 @@ impl Router {
 - 创建 Fake 类型、虚假 Region/Peer ID、term 或 Raft 状态；
 - 创建 no-op Log/Snapshot storage或无行为 manager；
 - 让 Service 直接访问 Peer/MVCC/Backend；
-- 用 `Mutex<MvccStateMachine>` 替代 Peer owner；
+- 为 Peer 状态机所有权引入 owner task、请求队列或退出遥测；
 - 从 response 构造阶段重新读取最新 revision；
 - 在 RPC handler 使用 `unwrap`、`expect`、`panic!` 或 `unimplemented!()`；
 - 编辑 vendor proto、生成文件、构建产物或报告。
 
 ## 成功标准
 
-- [ ] `cargo build -p server --bin server` 成功；
-- [ ] `--help` 展示 `--listen-address`，默认值为 `127.0.0.1:2379`；
-- [ ] Server 可绑定端口 0并通过 `local_addr()` 返回实际监听地址；
-- [ ] KV、Watch、Lease、Maintenance 四类 Service 均完成注册；
-- [ ] 真实 TCP client 可执行 create Txn并由 Range 读回；
-- [ ] compare failed 和空删除不推进 revision；
-- [ ] Txn/Range header 与嵌套响应使用准确的同点 revision；
-- [ ] future revision 返回 `OutOfRange` 和 etcd v3.6.5 精确消息；
-- [ ] 所有未实现 RPC 返回 `Unimplemented`，源码无 `unimplemented!()`；
-- [ ] 非法客户端范围不会触发 Backend assertion；
-- [ ] shutdown 后 tonic server和 Peer owner均退出，无遗留任务；
-- [ ] `cargo test -p server` 通过；
-- [ ] `cargo fmt --all -- --check` 通过；
-- [ ] `cargo clippy -p server --all-targets -- -D warnings` 通过。
+- [x] `cargo build -p server --bin server` 成功；
+- [x] `--help` 展示 `--listen-address`，默认值为 `127.0.0.1:2379`；
+- [x] Server 可绑定端口 0并通过 `local_addr()` 返回实际监听地址；
+- [x] KV、Watch、Lease、Maintenance 四类 Service 均完成注册；
+- [x] 真实 TCP client 可执行 create Txn并由 Range 读回；
+- [x] compare failed 和空删除不推进 revision；
+- [x] Txn/Range header 与嵌套响应使用准确的同点 revision；
+- [x] future revision 返回 `OutOfRange` 和 etcd v3.6.5 精确消息；
+- [x] 所有未实现 RPC 返回 `Unimplemented`，源码无 `unimplemented!()`；
+- [x] 非法客户端范围不会触发 Backend assertion；
+- [x] shutdown 后 tonic server 和 Peer 状态机均关闭，无遗留任务；
+- [x] `cargo test -p server` 通过；
+- [x] `cargo fmt --all -- --check` 通过；
+- [x] `cargo clippy -p server --all-targets -- -D warnings` 通过。
 
 ## 待解决问题
 
