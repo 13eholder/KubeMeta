@@ -236,7 +236,7 @@ impl RangeCommand {
 /// 这是正规化中唯一需要分配新底层字节的路径；
 /// 其余full/resource/local视图都使用Bytes clone/slice共享原始缓冲。
 fn normalize_resource_root(key: &[u8], range_end: &[u8]) -> Option<Bytes> {
-    if !is_prefix_range_end(key, range_end) {
+    if key.ends_with(b"/") || !is_prefix_range_end(key, range_end) {
         return None;
     }
     let mut resource = Vec::with_capacity(key.len() + 1);

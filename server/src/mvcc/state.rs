@@ -235,6 +235,43 @@ mod tests {
             8,
             1,
         );
+
+        // 重建后仍须保留旧世代历史，以及删除到重建之间的不可见空档。
+        for (revision, expected) in [
+            (3, Some((b"v2".as_slice(), 1, 3, 2))),
+            (4, None),
+            (7, None),
+            (8, Some((b"rebuilt".as_slice(), 8, 8, 1))),
+        ] {
+            let option = RangeOption {
+                at_revision: revision,
+                ..RangeOption::default()
+            };
+            let point = range_one(&state, key, 8, option);
+            match expected {
+                Some((value, created, modified, version)) => {
+                    assert_kv(point.clone(), key, value, created, modified, version);
+                }
+                None => assert_eq!(point, None),
+            }
+            assert_eq!(state.get(key, revision), point);
+            let listed = range(&state, b"/registry/pods/", b"/registry/pods0", 8, option);
+            assert_eq!(listed.count, i64::from(point.is_some()));
+            assert!(!listed.more);
+            assert_eq!(listed.kvs, point.into_iter().collect::<Vec<_>>());
+            let counted = range(
+                &state,
+                b"/registry/pods/",
+                b"/registry/pods0",
+                8,
+                RangeOption {
+                    count_only: true,
+                    ..option
+                },
+            );
+            assert_eq!(counted.count, listed.count);
+            assert!(counted.kvs.is_empty());
+        }
     }
 
     fn assert_get_contract<B: Backend>() {

@@ -138,6 +138,47 @@ async fn test_server_txn_range() {
     let lease_put_error = kv.txn(leased).await.unwrap_err();
     assert_eq!(lease_put_error.code(), Code::InvalidArgument);
 
+    let updated = kv
+        .txn(txn(created_revision, b"v2", vec![get()]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(updated.succeeded);
+    let updated_revision = updated.header.as_ref().unwrap().revision;
+    assert!(updated_revision > created_revision);
+
+    let historical = kv
+        .range(RangeRequest {
+            key: KEY.to_vec(),
+            revision: created_revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        historical.header.as_ref().unwrap().revision,
+        updated_revision
+    );
+    assert_eq!(historical.count, 1);
+    assert!(!historical.more);
+    assert_eq!(historical.kvs, range.kvs);
+
+    let current = kv
+        .range(RangeRequest {
+            key: KEY.to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.header.as_ref().unwrap().revision, updated_revision);
+    assert_eq!(current.kvs.len(), 1);
+    assert_eq!(current.kvs[0].value, b"v2");
+    assert_eq!(current.kvs[0].create_revision, created_revision);
+    assert_eq!(current.kvs[0].mod_revision, updated_revision);
+    assert_eq!(current.kvs[0].version, 2);
+
     let put_error = kv.put(PutRequest::default()).await.unwrap_err();
     assert_eq!(put_error.code(), Code::Unimplemented);
 

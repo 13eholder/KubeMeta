@@ -24,7 +24,7 @@ impl TripleMapBackend {
         history.get_prev(&at_revision.to_be_bytes())
     }
 
-    fn visible_value_at(history: &RevisionHistory, at_revision: i64) -> Option<&KeyValue> {
+    fn value_at(history: &RevisionHistory, at_revision: i64) -> Option<&KeyValue> {
         Self::entry_at(history, at_revision)
             .map(|(_, value)| value)
             .filter(|value| value.value.is_some())
@@ -36,11 +36,11 @@ impl TripleMapBackend {
         suffix_end: Option<&[u8]>,
         at_revision: i64,
     ) -> usize {
-        let start = Included(Bytes::copy_from_slice(suffix));
-        let end = suffix_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
+        let start = Included(suffix);
+        let end = suffix_end.map_or(Unbounded, Excluded);
         resource
-            .range((start, end))
-            .filter(|(_, history)| Self::visible_value_at(history, at_revision).is_some())
+            .range::<_, [u8]>((start, end))
+            .filter(|(_, history)| Self::value_at(history, at_revision).is_some())
             .count()
     }
 
@@ -51,13 +51,13 @@ impl TripleMapBackend {
         at_revision: i64,
         limit: usize,
     ) -> (Vec<KeyValue>, usize) {
-        let start = Included(Bytes::copy_from_slice(suffix));
-        let end = suffix_end.map_or(Unbounded, |end| Excluded(Bytes::copy_from_slice(end)));
+        let start = Included(suffix);
+        let end = suffix_end.map_or(Unbounded, Excluded);
         let mut values = Vec::new();
         let mut count = 0;
 
-        for (_, history) in resource.range((start, end)) {
-            let Some(value) = Self::visible_value_at(history, at_revision) else {
+        for (_, history) in resource.range::<_, [u8]>((start, end)) {
+            let Some(value) = Self::value_at(history, at_revision) else {
                 continue;
             };
             count += 1;
@@ -72,7 +72,7 @@ impl TripleMapBackend {
     fn get_value(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
         let (prefix, suffix) = split_key(key);
         let history = self.resources.get(prefix)?.get(suffix)?;
-        Self::visible_value_at(history, at_revision).cloned()
+        Self::value_at(history, at_revision).cloned()
     }
 }
 
@@ -87,7 +87,7 @@ impl Backend for TripleMapBackend {
             let count = match range.local() {
                 KeyRange::Point(suffix) => resource
                     .and_then(|resource| resource.get(suffix))
-                    .and_then(|history| Self::visible_value_at(history, at_revision))
+                    .and_then(|history| Self::value_at(history, at_revision))
                     .is_some() as usize,
                 KeyRange::Interval { start, end } => resource.map_or(0, |resource| {
                     Self::resource_count(resource, start, end.as_deref(), at_revision)
@@ -104,7 +104,7 @@ impl Backend for TripleMapBackend {
             KeyRange::Point(suffix) => {
                 let values = resource
                     .and_then(|resource| resource.get(suffix))
-                    .and_then(|history| Self::visible_value_at(history, at_revision))
+                    .and_then(|history| Self::value_at(history, at_revision))
                     .cloned()
                     .into_iter()
                     .collect::<Vec<_>>();

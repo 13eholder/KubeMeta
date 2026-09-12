@@ -46,21 +46,16 @@ pub(super) struct DualTree {
 }
 
 impl DualTree {
-    fn visible_value(&self, mod_revision: i64) -> KeyValue {
-        let value = self
-            .revision_values
+    fn value_at(&self, mod_revision: i64) -> KeyValue {
+        self.revision_values
             .get(mod_revision)
-            .expect("visible KeyIndex revision must have a stored value");
-        assert!(
-            value.value.is_some(),
-            "visible KeyIndex revision must not point to a tombstone"
-        );
-        value.clone()
+            .expect("visible KeyIndex revision must have a stored value")
+            .clone()
     }
 
     pub(super) fn get(&self, index_key: &[u8], at_revision: i64) -> Option<KeyValue> {
         let index = self.key_index.lookup(index_key, at_revision)?;
-        Some(self.visible_value(index.mod_revision))
+        Some(self.value_at(index.mod_revision))
     }
 
     pub(super) fn values(
@@ -83,7 +78,7 @@ impl DualTree {
                 let values = indexes
                     .mod_revisions
                     .into_iter()
-                    .map(|revision| self.visible_value(revision))
+                    .map(|revision| self.value_at(revision))
                     .collect();
                 (values, count)
             }
