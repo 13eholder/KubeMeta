@@ -55,6 +55,11 @@
 | routing-nonzero | [身份元数据非可选化适配](./task-contract/routing-nonzero.md) | COMPLETED | 非零身份拒绝语义与测试适配完成；Main 统一验收通过，无 deviation |
 | node-module-rename | [node_storage 模块改名](./task-contract/node-module-rename.md) | COMPLETED | node.rs 与原文件逐字节一致（md5 相同）；Main 统一验收通过，无 deviation |
 | config-path-behavior | [配置路径迁移与行为化测试](./task-contract/config-path-behavior.md) | COMPLETED | 9 拒绝场景+真实监听正向用例；Main 统一验收与 smoke 通过，无 deviation |
+| command-meta | [CommandMeta 与转换层元数据](./task-contract/command-meta.md) | COMPLETED | 六个冻结符号逐字落地；Main 统一验收通过，无 deviation |
+| actor-pipeline | [Peer actor 化与 Router 邮箱管道](./task-contract/actor-pipeline.md) | COMPLETED | PeerError 保持 pub 的偏离已记录并采纳；52 项测试与 smoke 通过 |
+| service-error-boundary | [Service 错误边界统一为 ServerError](./task-contract/service-error-boundary.md) | COMPLETED | kv.rs 只处理 ServerError；Main 统一验收通过，无 deviation |
+| shutdown-removal | [关闭协议移除与启动 panic](./task-contract/shutdown-removal.md) | COMPLETED | 关闭协议全链移除、启动 panic；Main 统一验收与双路径 smoke 通过，无 deviation |
+| service-shared-helpers | [Service 共享辅助函数上移](./task-contract/service-shared-helpers.md) | COMPLETED | 四个共享项上移 service.rs，纯移动；Main 统一验收通过，无 deviation |
 
 ---
 
@@ -68,6 +73,10 @@
 | [首字段修正验收](./verify/request-header-first.md) | documentation-and-adrs | 最新header=1、proto测试删除、全targets构建、49项测试与严格Clippy |
 | [响应头顺序验收](./verify/response-header-order.md) | documentation-and-adrs | 用户验收修订：ResponseHeader 身份三元组连续声明，49项测试与严格Clippy |
 | [三次修订验收](./verify/third-revision-acceptance.md) | documentation-and-adrs | 用户 proto 定稿适配、配置路径迁移、模块改名；50项测试、严格Clippy与真实进程smoke |
+| [actor 迁移验收](./verify/peer-actor-pipeline.md) | documentation-and-adrs | Peer actor 化、Router 邮箱与生命周期、GlobalCtx 注入；52项测试、严格Clippy与真实进程smoke；本轮不提交待人工验收 |
+| [错误边界验收](./verify/service-error-boundary.md) | documentation-and-adrs | Node 返回 ServerError、kv.rs server_status 映射；52项测试与严格Clippy |
+| [关闭移除验收](./verify/shutdown-removal.md) | documentation-and-adrs | 关闭协议移除、启动 panic；49项测试、严格Clippy与双路径 smoke |
+| [共享辅助函数验收](./verify/service-shared-helpers.md) | documentation-and-adrs | server_status/response_header/command_meta 上移 service.rs；49项测试与严格Clippy |
 
 ### ADR（必填）
 
@@ -78,7 +87,7 @@
 | [ADR-013](./docs/adr/ADR-013-proto-routing-metadata.md) | 协议元数据与当前调用点已实现；真实身份、RegionMeta 转发和 Go 客户端未实现 | 原生 etcd 客户端直接兼容；转发时固定原始 member_id；以 member_id 表示 Region |
 | [ADR-014](./docs/adr/ADR-014-node-storage-boundary.md) | NodeStorage 入口与内部 Router 装配已实现；用户矫正后所有 Peer 生命周期由 Router 承载；共享设施及 Region 管道能力未实现 | 以 Router 充当完整存储边界；删除或重命名 Router；每个 Peer 重复建设共享设施 |
 | [ADR-015](./docs/adr/ADR-015-static-toml-config.md) | 已实现固定 config.toml 替换命令行配置，仅包含本机监听地址，新增 TOML/Serde 依赖 | 继续扩充命令行参数；文件与命令行覆盖并存；通用配置框架及预建配置树 |
-| [ADR-016](./docs/adr/ADR-016-peer-mailbox-model.md) | Peer 邮箱模型与 Router 并发结构已定稿（讨论结论，未实现）：Proposal 信封（CommandMeta+命令+oneshot）、raft 消息入 loop 校验、PeerState 持 sender+JoinHandle、出站汇聚管道 | PeerState 同时持 Arc<Peer>；Peer 持 Weak<Router>；raft 消息直达不进 loop；流水线派发；dashmap |
+| [ADR-016](./docs/adr/ADR-016-peer-mailbox-model.md) | Peer 邮箱模型与 Router 并发结构：Proposal 信封（CommandMeta+命令+oneshot）、PeerState 持 sender+JoinHandle、GlobalCtx 注入；命令路径已实现，raft 消息/dispatch/多 Region 未实现 | PeerState 同时持 Arc<Peer>；Peer 持 Weak<Router>；raft 消息直达不进 loop；流水线派发；dashmap |
 
 ---
 
@@ -96,7 +105,12 @@
 | proto 身份字段 presence 与响应编号 | 此前为 optional 标量、ResponseHeader region_id=5 | 用户人工定稿为非可选标量，region_id=3、revision=4、raft_term=5，0 即未指定 | 用户直接修订 proto 定稿 | 已更新 spec 与 ADR-013 |
 | 配置文件位置 | 进程工作目录 config.toml | 进程工作目录 server/config/config.toml，测试改为可观测行为断言 | 用户验收要求 | 已更新 spec 与 ADR-015 |
 | 节点存储模块名 | node_storage.rs | node.rs，类型名 NodeStorage 不变 | 用户验收要求 | 已更新 spec |
-| Peer 生命周期承载方 | 原实现 NodeStorage 持有 Arc<Peer> 并直接执行关闭 | 用户矫正为 Router 承载所有 Peer 生命周期，Node 仅持有全局共享数据；结构体注释已由用户同步 | 用户矫正设计 | 已更新 spec 与 ADR-014；当前代码关闭路径仍经 NodeStorage 直接作用于 Peer，对齐待后续实现 |
+| config 测试存废 | 三轮验收均含真实二进制配置测试 | 按用户指示整体删除 server/tests/config.rs | 用户验收判断 | 已更新 spec 与 ADR-015 |
+| shared-helpers 验收竞态 | Main 应在执行者最终交付后验收 | Main 据进度消息提前验收，执行者最终态丢失常量与拒绝检查；集成测试捕获，Main 修复 | 验收时序失误 + 执行者未保持函数体逐字 | 已记录于契约与验收文档 |
+| Peer 生命周期承载方 | 原实现 NodeStorage 持有 Arc<Peer> 并直接执行关闭 | 用户矫正为 Router 承载所有 Peer 生命周期，Node 仅持有全局共享数据 | 用户矫正设计 | 已更新 spec 与 ADR-014；actor 迁移轮已在代码层对齐 |
+| PeerError 可见性 | spec 冻结片段写 pub(crate) | 保持 Stage 003 确立的 pub | 公开 ServerError::PeerUnavailable 的 #[source] 需要类型可达 | 已更新 spec |
+| Service 错误边界 | Service 直接消费 PeerError，仅 serve 末尾包装 | Node 统一返回 ServerError，Service 只处理 ServerError | 用户核实后指出不一致 | 已更新 spec 与代码 |
+| 关闭协议与启动错误处理 | actor 迁移轮实现 begin_shutdown/drain/join，启动错误经 main 返回 Err | 按用户指示整体移除关闭协议（actor 随 channel 关闭退出），启动阶段错误直接 panic | 用户验收修订 | 已更新 spec、ADR-014/015/016 |
 
 ---
 
@@ -110,6 +124,11 @@
 | 真实二进制静态配置 smoke | 配置端口 0 → 实际监听 34803；TCP 成功；SIGINT 后退出 0，临时目录已清理 | [进程证据](./verify/adr-interface-integration.md) |
 | 响应头身份字段顺序：fmt / build全部targets / workspace test / Clippy | 通过；49项测试；Clippy -D warnings；wire 格式不变 | [响应头顺序验收](./verify/response-header-order.md) |
 | proto定稿适配/配置迁移/模块改名：fmt / build全部targets / workspace test / Clippy / 真实二进制smoke | 通过；50项测试；监听127.0.0.1:2379 TCP成功、SIGINT退出0 | [三次修订验收](./verify/third-revision-acceptance.md) |
+| Peer actor 化与邮箱管道：fmt / build全部targets / workspace test / Clippy / 真实二进制smoke | 通过；52项测试（40单元+10配置+2真实RPC）；监听127.0.0.1:2379 TCP成功、SIGINT退出0；tests/server.rs与config.rs零改动 | [actor迁移验收](./verify/peer-actor-pipeline.md) |
+| Service 错误边界统一：fmt / build全部targets / workspace test / Clippy | 通过；52项测试 | [错误边界验收](./verify/service-error-boundary.md) |
+| 关闭协议移除与启动 panic：fmt / build全部targets / workspace test / Clippy / 双路径 smoke | 通过；49项测试；正常路径 SIGINT 退出 0、缺配置 panic 退出 101 诊断完整 | [关闭移除验收](./verify/shutdown-removal.md) |
+| Service 共享辅助函数上移：fmt / build全部targets / workspace test / Clippy | 通过；49项测试；纯移动零行为变化 | [共享辅助函数验收](./verify/service-shared-helpers.md) |
+| config 测试删除与 command_meta 修复：fmt / build全部targets / workspace test / Clippy | 通过；39项测试（37单元+2真实RPC） | [共享辅助函数验收补记](./verify/service-shared-helpers.md) |
 
 ---
 

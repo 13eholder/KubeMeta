@@ -16,3 +16,22 @@ pub(crate) use lease::{LeaseCommand, LeaseGrantCommand};
 pub(crate) use maintenance::MaintenanceCommand;
 pub(crate) use result::{KeyValue, RangeOutcome, RangeResult, TxnOutcome, TxnResult};
 pub(crate) use watch::{WatchCommand, WatchCreateCommand};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CommandMeta {
+    pub cluster_id: u64,
+    pub member_id: u64,
+    pub region_id: u64,
+}
+
+#[derive(Debug)]
+pub(crate) enum PeerCommand {
+    Txn(TxnCommand),
+    Range(RangeCommand),
+}
+
+#[derive(Debug)]
+pub(crate) enum PeerOutcome {
+    Txn(TxnOutcome),
+    Range(RangeOutcome),
+}

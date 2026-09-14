@@ -37,16 +37,6 @@ pub struct Server {
     node: Arc<NodeStorage>,
 }
 
-struct ServeShutdownGuard {
-    node: Arc<NodeStorage>,
-}
-
-impl Drop for ServeShutdownGuard {
-    fn drop(&mut self) {
-        self.node.begin_shutdown();
-    }
-}
-
 impl Server {
     pub async fn bind(config: ServerConfig) -> Result<Self, ServerError> {
         let listener = TcpListener::bind(config.listen_address)
@@ -70,67 +60,15 @@ impl Server {
         F: Future<Output = ()> + Send + 'static,
     {
         let Self { listener, node, .. } = self;
-        let shutdown_guard = ServeShutdownGuard {
-            node: Arc::clone(&node),
-        };
         let incoming = TcpIncoming::from(listener);
 
-        let result = TonicServer::builder()
+        TonicServer::builder()
             .add_service(KvServer::new(KvStore::new(Arc::clone(&node))))
             .add_service(WatchServer::new(WatchStore {}))
             .add_service(LeaseServer::new(LeaseStore {}))
             .add_service(MaintenanceServer::new(MaintenanceStore {}))
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await
-            .map_err(ServerError::Transport);
-        let shutdown_result = node.shutdown().map_err(ServerError::PeerUnavailable);
-        drop(shutdown_guard);
-
-        result?;
-        shutdown_result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::future::{pending, poll_fn};
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::task::Poll;
-
-    use bytes::Bytes;
-
-    use super::*;
-    use crate::command::{RangeCommand, RangeOption};
-    use crate::peer::PeerError;
-
-    #[tokio::test]
-    async fn test_server_cancellation() {
-        let server = Server::bind(ServerConfig {
-            listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        })
-        .await
-        .unwrap();
-        let node = Arc::clone(&server.node);
-        let mut serve = Box::pin(server.serve(pending()));
-
-        poll_fn(|context| match serve.as_mut().poll(context) {
-            Poll::Pending => Poll::Ready(()),
-            Poll::Ready(_) => panic!("server must still be serving"),
-        })
-        .await;
-        drop(serve);
-
-        let error = node
-            .range(
-                RangeCommand::new(
-                    Bytes::from_static(b"/registry/pods/default/pod-a"),
-                    Bytes::new(),
-                    RangeOption::default(),
-                )
-                .unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(error, PeerError::Unavailable);
-        node.shutdown().unwrap();
+            .map_err(ServerError::Transport)
     }
 }

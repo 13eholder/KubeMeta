@@ -1,12 +1,10 @@
 use std::sync::Arc;
 
 use proto::etcdserverpb::kv_server::Kv;
-use proto::etcdserverpb::request_op::Request as RequestUnion;
 use proto::etcdserverpb::response_op::Response as ResponseUnion;
 use proto::etcdserverpb::{
     CompactionRequest, CompactionResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest,
-    PutResponse, RangeRequest, RangeResponse, RequestHeader, ResponseHeader, ResponseOp,
-    TxnRequest, TxnResponse,
+    PutResponse, RangeRequest, RangeResponse, ResponseOp, TxnRequest, TxnResponse,
 };
 use proto::mvccpb::KeyValue as ProtoKeyValue;
 use tonic::{Request, Response, Status};
@@ -16,12 +14,11 @@ use crate::command::{
     TxnResult,
 };
 use crate::node::NodeStorage;
-use crate::peer::PeerError;
+use crate::service::{command_meta, response_header, server_status};
 
 mod convert;
 
-/// 当前节点没有真实 Cluster/Member/Region 身份，显式定向元数据无法执行。
-const EXPLICIT_ROUTING_METADATA: &str = "explicit routing metadata is not supported";
+use convert::txn_command_meta;
 
 pub struct KvStore {
     node: Arc<NodeStorage>,
@@ -40,9 +37,13 @@ impl Kv for KvStore {
         request: Request<RangeRequest>,
     ) -> Result<Response<RangeResponse>, Status> {
         let request = request.into_inner();
-        reject_routing_metadata(request.header.as_ref())?;
+        let meta = command_meta(request.header.as_ref())?;
         let command = RangeCommand::try_from(request)?;
-        let outcome = self.node.range(command).map_err(peer_status)?;
+        let outcome = self
+            .node
+            .range(meta, command)
+            .await
+            .map_err(server_status)?;
         Ok(Response::new(range_response(outcome)))
     }
 
@@ -59,11 +60,11 @@ impl Kv for KvStore {
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
         let request = request.into_inner();
-        reject_txn_routing_metadata(&request)?;
+        let meta = txn_command_meta(&request)?;
         let command = TxnCommand::try_from(request)?;
         let response_kind = command.response_kind();
         let failure = command.failure;
-        let outcome = self.node.txn(command).map_err(peer_status)?;
+        let outcome = self.node.txn(meta, command).await.map_err(server_status)?;
         Ok(Response::new(txn_response(outcome, response_kind, failure)))
     }
 
@@ -72,64 +73,6 @@ impl Kv for KvStore {
         _request: Request<CompactionRequest>,
     ) -> Result<Response<CompactionResponse>, Status> {
         Err(Status::unimplemented("KV Compact is not implemented"))
-    }
-}
-
-/// 任一身份字段非零时，当前节点无法执行定向请求，必须在业务转换前拒绝。
-/// 缺失 header 或三字段均为零时保持原有请求行为。
-fn reject_routing_metadata(header: Option<&RequestHeader>) -> Result<(), Status> {
-    let targeted = header.is_some_and(|header| {
-        header.cluster_id != 0 || header.member_id != 0 || header.region_id != 0
-    });
-    if targeted {
-        return Err(Status::unimplemented(EXPLICIT_ROUTING_METADATA));
-    }
-    Ok(())
-}
-
-/// Txn 整个请求树都遵守同一规则：先查根与直接分支，仅嵌套 Txn 才压栈，
-/// 因此遍历不使用递归，也不为普通单层 Txn 分配额外容器。
-fn reject_txn_routing_metadata(request: &TxnRequest) -> Result<(), Status> {
-    let mut pending = Vec::new();
-    let mut current = request;
-    loop {
-        reject_routing_metadata(current.header.as_ref())?;
-        for operation in current.success.iter().chain(&current.failure) {
-            match operation.request.as_ref() {
-                Some(RequestUnion::RequestRange(request)) => {
-                    reject_routing_metadata(request.header.as_ref())?;
-                }
-                Some(RequestUnion::RequestPut(request)) => {
-                    reject_routing_metadata(request.header.as_ref())?;
-                }
-                Some(RequestUnion::RequestDeleteRange(request)) => {
-                    reject_routing_metadata(request.header.as_ref())?;
-                }
-                Some(RequestUnion::RequestTxn(request)) => pending.push(request),
-                None => {}
-            }
-        }
-        match pending.pop() {
-            Some(nested) => current = nested,
-            None => return Ok(()),
-        }
-    }
-}
-
-fn peer_status(error: PeerError) -> Status {
-    match error {
-        PeerError::Unavailable => Status::unavailable(error.to_string()),
-        PeerError::FutureRevision => Status::out_of_range(error.to_string()),
-    }
-}
-
-fn response_header(revision: i64) -> ResponseHeader {
-    ResponseHeader {
-        cluster_id: 0,
-        member_id: 0,
-        revision,
-        raft_term: 0,
-        region_id: 0,
     }
 }
 
@@ -318,14 +261,14 @@ mod tests {
         }
     }
 
-    fn store() -> (KvStore, Arc<NodeStorage>) {
+    fn store() -> KvStore {
         let node = Arc::new(NodeStorage::new());
-        (KvStore::new(Arc::clone(&node)), node)
+        KvStore::new(node)
     }
 
     #[tokio::test]
     async fn test_kv_txn_range() {
-        let (store, node) = store();
+        let store = store();
 
         let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
             .await
@@ -392,13 +335,11 @@ mod tests {
         };
         assert_eq!(response.header.as_ref().unwrap().revision, deleted_revision);
         assert_eq!(response.deleted, 1);
-
-        node.shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn test_kv_range_options() {
-        let (store, node) = store();
+        let store = store();
         let first = Kv::txn(&store, Request::new(create(KEY, b"v1")))
             .await
             .unwrap()
@@ -459,12 +400,10 @@ mod tests {
         assert_eq!(keys.header.as_ref().unwrap().revision, revision);
         assert_eq!(keys.kvs.len(), 2);
         assert!(keys.kvs.iter().all(|value| value.value.is_empty()));
-
-        node.shutdown().unwrap();
     }
     #[tokio::test]
     async fn test_kv_compare_failed_revision() {
-        let (store, node) = store();
+        let store = store();
         let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
             .await
             .unwrap()
@@ -487,12 +426,11 @@ mod tests {
         };
         assert_eq!(response.header.as_ref().unwrap().revision, revision);
         assert_eq!(response.kvs[0].value, b"v1");
-        node.shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn test_kv_txn_upsert() {
-        let (store, node) = store();
+        let store = store();
 
         let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), vec![get()])))
             .await
@@ -518,12 +456,11 @@ mod tests {
             failed.header.as_ref().unwrap().revision
         );
         assert_eq!(response.kvs[0].value, b"v1");
-        node.shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn test_kv_txn_version() {
-        let (store, node) = store();
+        let store = store();
         Kv::txn(&store, Request::new(create(KEY, b"v1")))
             .await
             .unwrap();
@@ -553,12 +490,11 @@ mod tests {
         );
         assert_eq!(response.kvs[0].value, b"v2");
         assert_eq!(response.kvs[0].version, 2);
-        node.shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn test_kv_range_errors() {
-        let (store, node) = store();
+        let store = store();
 
         let future = Kv::range(
             &store,
@@ -587,7 +523,5 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(invalid.code(), Code::InvalidArgument);
-
-        node.shutdown().unwrap();
     }
 }

@@ -32,3 +32,30 @@
 
 - [x] Main 核对用户修改的结构体注释与当前代码差距。
 - [x] 更新 spec、ADR-014 与 Stage 差异表。
+
+## Peer actor 化与 Router 邮箱管道
+
+- [x] Main 冻结 actor 迁移规格与两份执行契约。
+- [x] command-meta：CommandMeta/PeerCommand/PeerOutcome 与转换函数。
+- [x] actor-pipeline：Peer actor 化、Router 邮箱与生命周期、NodeStorage 收敛。
+- [x] Main 统一验收与真实进程 smoke，更新文档；不提交，等用户人工验收。
+
+## Service 错误边界统一
+- [x] Main 修正规格并冻结 service-error-boundary 契约。
+- [x] service-error-boundary：Node 返回 ServerError，kv.rs 只处理 ServerError。
+- [x] Main 统一验收并更新文档；不提交，等用户人工验收。
+
+## 关闭协议移除与启动 panic
+
+- [x] shutdown-removal：移除全部关闭功能代码，启动错误改 panic。
+- [x] Main 统一验收与 smoke，同步 ADR/文档；不提交，等用户人工验收。
+
+## Service 共享辅助函数上移
+
+- [x] service-shared-helpers：server_status/response_header/command_meta 上移 service.rs。
+- [x] Main 统一验收并更新文档；不提交，等用户人工验收。
+
+## config 测试删除与缺陷修复
+
+- [x] 按用户指示删除 server/tests/config.rs。
+- [x] Main 修复 command_meta 丢失的拒绝检查与常量（验收竞态缺陷），复验 39 项测试全绿。

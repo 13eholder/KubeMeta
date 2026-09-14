@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受（2026-09-14 设计讨论定稿）；尚未实现，当前 Peer 仍为同步 Mutex 调用的过渡形态。
+已接受。2026-09-14 设计讨论定稿；命令邮箱、Peer actor、Router 生命周期承载与 GlobalCtx 注入已实现并验收（证据见 [actor 迁移验收](../../verify/peer-actor-pipeline.md)）；raft 消息邮箱、dispatch 循环、多 Region、流水线派发与命令超时随 raft 轮次实现；显式关闭协议已按用户指示整体移除。
 
 ## 日期
 
@@ -32,8 +32,7 @@
 ### 3. Router 并发结构
 
 - `peers: RwLock<HashMap<RegionId, PeerState>>`，std 锁，读多写少；不引入 dashmap。
-- `PeerState = { cmd_sender: mpsc::Sender<Proposal>, task: JoinHandle<()> }`，不存 `Arc<Peer>`：邮箱是 Peer 的唯一命令入口，不允许绕过信箱的直接调用形成第二套并发语义。
-- `JoinHandle` 是 task 的所有权句柄：`await` 它得到 drain 完成信号；task panic 时解析为 `Err(JoinError)`；drop 句柄不停止 task，因此 PeerState 必须持有它（以 `Option` 存储，shutdown 时 take 后 await）。
+- `PeerState = { cmd_sender: mpsc::Sender<Proposal> }`：邮箱是 Peer 的唯一命令入口；不存 `Arc<Peer>`（避免绕过邮箱的第二套并发语义），不存 `JoinHandle`（无 drain 协议后没有 await 对象，spawn 即 detach，actor 随发送端释放退出）。
 - Proposal 的构造归 Router：Service 转换产物 `(CommandMeta, Command)` 以参数形式经 NodeStorage 传入 Router，Router 查表后连同新建 oneshot 组装 Proposal 投入邮箱并 await 回执。聚合只发生在异步边界（邮箱、未来的网络转发）——队列使收发时间解耦，条目必须自包含；同步调用链上参数不会分离，不过早聚合。oneshot 与邮箱机制不泄漏给 Service，Service 只面对普通 async 签名。
 
 ### 4. 消息分级：命令不可丢弃，raft 消息可丢弃
@@ -42,17 +41,17 @@
 - raft 消息邮箱：`try_send`，满即丢弃视为网络丢包——raft 协议自身重试，与 openraft Network 语义一致。
 - actor 循环内绝不 await 另一个 Peer 的邮箱，防止背压形成 ABBA 死锁。
 
-### 5. Peer 不持 Router：出站走汇聚管道
+### 5. Peer 不持 Router：共享能力经 GlobalCtx 注入
 
-- Peer 仅持有 `outbound_tx: mpsc::Sender<PeerMessage>`，把发往其他 Peer 的消息推给 Router 的 dispatch 循环；dispatch 按 `(region_id, member_id)` 查表转发：本地 Peer 进其 raft 邮箱（try_send），远端 member 走网络连接（未来实现）。
-- 不存在 Router→Peer→Router 的 Arc 环；这也符合 ADR-014「Peer 仅获得自身需要的能力」。
+- 共享能力不逐个注入 Peer，而是聚合为 NodeStorage 持有的 `GlobalCtx`，Peer 构造时整体获得；后续新增共享设施（存储句柄、快照、网络、Watch 等）加入 GlobalCtx，Peer 的获取方式不变。
+- 当前 GlobalCtx 仅含 `router_sender: mpsc::Sender<PeerMessage>`：Peer 把发往其他 Peer 的消息推给 Router 的 dispatch 循环；dispatch 按 `(region_id, member_id)` 查表转发：本地 Peer 进其 raft 邮箱（try_send），远端 member 走网络连接（未来实现）。
+- GlobalCtx 只持有窄句柄（sender 与共享句柄），不持 `Arc<Router>` 或 `Arc<NodeStorage>`：不存在 Router→Peer→Router 的所有权环，Peer 也无法经 GlobalCtx 触达子系统本体。
 
-### 6. 生命周期归 Router，映射现有 drain 语义
+### 6. 生命周期归 Router：无显式关闭协议
 
 - 创建：锁外构造 Peer 与通道，spawn run，写锁内 insert PeerState。
-- 关闭：从 map 摘除 PeerState（新路由立即 `Unavailable`）→ cmd_sender 销毁 → peer 排空积压后 `recv()` 返回 `None` 退出 → await JoinHandle 完成。
+- 2026-09-14 用户指示移除全部显式关闭功能：不存在 begin_shutdown/shutdown/drain/join；Router 持有 cmd_sender 即生命周期锚点，Router 被 drop 或进程退出时发送端释放，actor 排空邮箱后退出。
 - task 死亡检测是惰性的：send 遇通道关闭即映射 `PeerError::Unavailable`，不另设监督循环。
-- 现有 `begin_shutdown`（拒新）与 `shutdown`（drain 后完成）语义逐点保留。
 
 ## 考虑的替代方案
 
@@ -62,10 +61,11 @@
 - **流水线派发（loop 不阻塞，完成时回执）**：推迟；过渡期串行与现有语义等价，流水线在 raft 接入轮次演进，切换不改变外部语义。
 - **dashmap 分片锁**：不采用；Region 数量级不需要，std RwLock 足够。
 - **Service 边界直接构造 Proposal 一路透传**：不采用；Service 被迫创建 oneshot 并感知邮箱机制，泄漏 actor 实现，违反 ADR-014 的 Service 边界。
+- **逐个能力作为构造参数注入 Peer**：不采用；共享设施增多会导致 Peer 构造签名反复变动，GlobalCtx 聚合后 Peer 的获取方式稳定。
 
 ## 后果
 
 - 现有同步 Peer（Mutex + 直接调用）到 actor 模型的迁移按本 ADR 执行；迁移期间 Router/NodeStorage 的过渡形态允许与设计暂不一致，差异记录于 Stage。
-- `PeerError::Unavailable` 的触发面扩大为「peer 死亡 / 已摘除 / 提案等待超时」，错误语义对外保持一致。
+- `PeerError::Unavailable` 的触发面为「查表 miss / 通道关闭（peer 死亡或 Router 拆除）/ 锁中毒」，错误语义对外保持一致；提案等待超时随 raft 轮次引入。
 - 命令邮箱容量、提案等待超时为实现期参数，以具体规格为准，不在本 ADR 固定数值。
 - Watch 承接 apply 已应用变更的路径（ADR-014）在 actor 模型下由 apply 回调经出站管道上送，具体接口在 Watch 实现轮次确定。

@@ -9,9 +9,39 @@ use proto::etcdserverpb::{
 use tonic::Status;
 
 use crate::command::{
-    CompactCommand, Compare, DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand,
-    TxnFailure, TxnSuccess,
+    CommandMeta, CompactCommand, Compare, DeleteCommand, PutCommand, RangeCommand, RangeOption,
+    TxnCommand, TxnFailure, TxnSuccess,
 };
+
+pub(crate) fn txn_command_meta(request: &TxnRequest) -> Result<CommandMeta, Status> {
+    let root_meta = crate::service::command_meta(request.header.as_ref())?;
+    let mut pending = Vec::new();
+    let mut current = request;
+    loop {
+        for operation in current.success.iter().chain(&current.failure) {
+            match operation.request.as_ref() {
+                Some(RequestUnion::RequestRange(request)) => {
+                    crate::service::command_meta(request.header.as_ref())?;
+                }
+                Some(RequestUnion::RequestPut(request)) => {
+                    crate::service::command_meta(request.header.as_ref())?;
+                }
+                Some(RequestUnion::RequestDeleteRange(request)) => {
+                    crate::service::command_meta(request.header.as_ref())?;
+                }
+                Some(RequestUnion::RequestTxn(request)) => pending.push(request),
+                None => {}
+            }
+        }
+        match pending.pop() {
+            Some(nested) => {
+                crate::service::command_meta(nested.header.as_ref())?;
+                current = nested;
+            }
+            None => return Ok(root_meta),
+        }
+    }
+}
 
 impl TryFrom<RangeRequest> for RangeCommand {
     type Error = Status;

@@ -25,18 +25,19 @@ fn load_config() -> Result<Config, Box<dyn Error>> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() {
     // 命令行配置已被固定路径配置文件替换，任意额外参数都必须显式失败而不是被忽略。
     if let Some(argument) = env::args_os().nth(1) {
         let message = format!("unexpected argument {argument:?}: use {}", CONFIG_FILE);
-        return Err(message.into());
+        panic!("{}", message);
     }
 
-    let config = load_config()?;
+    let config = load_config().unwrap_or_else(|error| panic!("{error}"));
     let server = Server::bind(ServerConfig {
         listen_address: config.listen_address,
     })
-    .await?;
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
     eprintln!("listening on {}", server.local_addr());
     server
         .serve(async {
@@ -44,6 +45,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 eprintln!("listen for Ctrl-C: {error}");
             }
         })
-        .await?;
-    Ok(())
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }

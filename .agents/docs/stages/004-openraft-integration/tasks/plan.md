@@ -41,3 +41,14 @@
 - request-header-consumer 执行者仅在既有 server 实际 RPC 测试中加入固定 field-1 输入场景。
 - 两者文件互斥，可并行编辑；禁止自行验证（包括工作区外），Main 最后统一审阅、编译与测试。
 - 原请求 wire 编号不再兼容，必须使用本版生成客户端。响应、RequestHeader 内部字段和辅助消息编号不变。
+
+## Peer actor 化与 Router 邮箱管道（2026-09-14）
+
+用户指示按分工规范执行 actor 迁移；以 [peer-actor-pipeline 规格](../spec/peer-actor-pipeline.md) 为准。两份契约文件互斥，并行执行，禁止构建/测试/格式化，Main 统一验收：
+
+| Task | 结果 | 独占文件 | 依赖 |
+|---|---|---|---|
+| command-meta | CommandMeta/PeerCommand/PeerOutcome 与转换函数 | command.rs、service/kv/convert.rs | spec 冻结接口 |
+| actor-pipeline | Peer actor 化、Router 邮箱与生命周期、NodeStorage 收敛、Service async 接入 | peer.rs、router.rs、node.rs、server.rs、service/kv.rs | command-meta 冻结签名（允许依签名编写，禁止编译验证） |
+
+验收后本轮不提交，等用户人工验收。

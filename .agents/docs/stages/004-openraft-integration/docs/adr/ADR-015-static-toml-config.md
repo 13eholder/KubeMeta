@@ -53,3 +53,5 @@ listen_address = "127.0.0.1:2379"
 - 配置示例位于 `server/config/config.toml`，仅含 listen_address；未扩展其他配置项。公开 ServerConfig 和库调用接口保持不变。
 - 10 个真实二进制配置测试（9 个拒绝场景 + 1 个真实监听正向用例）及 Main 实际监听/关闭 smoke 通过；完整工作区测试、严格 Clippy 和构建通过。
 - 2026-09-14 按用户验收要求完成路径迁移（config.toml → server/config/config.toml）与测试行为化（9 个拒绝场景断言退出码/诊断/未监听，新增真实监听正向用例），证据见 [三次修订验收](../../verify/third-revision-acceptance.md)。
+- 2026-09-14 用户指示：启动阶段错误（参数、配置、bind、serve）不向上返回，直接 panic 终止；诊断文本逐字保留，config 测试的非零退出与诊断断言不受影响。
+- 2026-09-14 用户指示整体删除 `server/tests/config.rs` 配置测试；配置行为此后由真实进程 smoke（启动监听、TCP、SIGINT、panic 诊断）保证。

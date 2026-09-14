@@ -1,7 +1,10 @@
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 
-use crate::command::{RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::command::{CommandMeta, PeerCommand, PeerOutcome};
 use crate::mvcc::{MvccReader, MvccStateMachine};
+use crate::node::GlobalCtx;
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum PeerError {
@@ -9,76 +12,88 @@ pub enum PeerError {
     Unavailable,
     #[error("etcdserver: mvcc: required revision is a future revision")]
     FutureRevision,
+    #[error("peer region does not match route")]
+    RegionMismatch,
 }
 
-/// Peer 是状态机的唯一 owner：txn 在锁内直接 apply，关闭即 take，
-/// owner panic 由锁中毒 fail-closed。锁内不得出现 await 点。
+pub(crate) struct Proposal {
+    pub(crate) route: CommandMeta,
+    pub(crate) command: PeerCommand,
+    pub(crate) reply: oneshot::Sender<Result<PeerOutcome, PeerError>>,
+}
+
+/// Peer 是单线程 actor：状态机只在 `run` 循环中被串行执行。
 pub(crate) struct Peer {
-    state: Mutex<Option<MvccStateMachine>>,
+    region_id: u64,
+    state: MvccStateMachine,
     reader: MvccReader,
+    ctx: Arc<GlobalCtx>,
 }
 
 impl Peer {
-    pub(crate) fn new() -> Self {
-        let (state_machine, reader) = MvccStateMachine::new();
+    pub(crate) fn new(region_id: u64, ctx: Arc<GlobalCtx>) -> Self {
+        let (state, reader) = MvccStateMachine::new();
         Self {
-            state: Mutex::new(Some(state_machine)),
+            region_id,
+            state,
             reader,
+            ctx,
         }
     }
 
-    pub(crate) fn txn(&self, command: TxnCommand) -> Result<TxnOutcome, PeerError> {
-        let mut state = self.lock()?;
-        let machine = state.as_mut().ok_or(PeerError::Unavailable)?;
-        Ok(machine.apply_txn(command))
-    }
-
-    pub(crate) fn range(&self, command: RangeCommand) -> Result<RangeOutcome, PeerError> {
-        if !self.accepting_requests()? {
-            return Err(PeerError::Unavailable);
+    pub(crate) async fn run(self, mut cmd_rx: mpsc::Receiver<Proposal>) {
+        let mut peer = self;
+        while let Some(proposal) = cmd_rx.recv().await {
+            let Proposal {
+                route,
+                command,
+                reply,
+            } = proposal;
+            let result = peer.execute(route, command);
+            let _ = reply.send(result);
         }
-        let snapshot = self.reader.load();
-        if command.option().at_revision > snapshot.revision() {
-            return Err(PeerError::FutureRevision);
+
+        drop(peer.ctx);
+    }
+
+    fn execute(
+        &mut self,
+        route: CommandMeta,
+        command: PeerCommand,
+    ) -> Result<PeerOutcome, PeerError> {
+        if route.region_id != self.region_id {
+            return Err(PeerError::RegionMismatch);
         }
-        Ok(snapshot.range(&command))
-    }
 
-    pub(crate) fn begin_shutdown(&self) {
-        match self.state.lock() {
-            Ok(mut state) => state.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
-    }
-
-    /// 关闭即 drain：lock 等待在途 txn 释放，take 后新请求被拒绝。
-    pub(crate) fn shutdown(&self) -> Result<(), PeerError> {
-        self.lock()?.take();
-        Ok(())
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Option<MvccStateMachine>>, PeerError> {
-        self.state.lock().map_err(|_| PeerError::Unavailable)
-    }
-
-    fn accepting_requests(&self) -> Result<bool, PeerError> {
-        Ok(self.lock()?.is_some())
+        match command {
+            PeerCommand::Txn(command) => Ok(PeerOutcome::Txn(self.state.apply_txn(command))),
+            PeerCommand::Range(command) => {
+                let snapshot = self.reader.load();
+                if command.option().at_revision > snapshot.revision() {
+                    return Err(PeerError::FutureRevision);
+                }
+                Ok(PeerOutcome::Range(snapshot.range(&command)))
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::sync::{Arc, Barrier, mpsc};
-    use std::time::Duration;
+    use std::sync::Arc;
 
     use bytes::Bytes;
+    use tokio::sync::{mpsc, oneshot};
 
     use super::*;
     use crate::command::{
-        Compare, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnResult,
-        TxnSuccess,
+        Compare, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOutcome,
+        TxnResult, TxnSuccess,
     };
+    fn peer(region_id: u64) -> Peer {
+        let (router_sender, _router_rx) = mpsc::channel(1);
+        Peer::new(region_id, Arc::new(GlobalCtx { router_sender }))
+    }
 
     fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
         TxnCommand {
@@ -93,195 +108,90 @@ mod tests {
         RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap()
     }
 
-    #[test]
-    fn test_peer_concurrent_writes() {
-        let peer = Arc::new(Peer::new());
-        let results = std::thread::scope(|scope| {
-            let tasks: Vec<_> = (0..16)
-                .map(|index| {
-                    let peer = Arc::clone(&peer);
-                    scope.spawn(move || {
-                        let key = Bytes::from(format!("/registry/pods/default/pod-{index}"));
-                        let revision = peer
-                            .txn(create_txn(key.clone(), Bytes::from_static(b"value")))
-                            .unwrap()
-                            .revision;
-                        (key, revision)
-                    })
-                })
-                .collect();
-            tasks
-                .into_iter()
-                .map(|task| task.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-
-        let mut revisions = HashSet::new();
-        let mut keys = Vec::new();
-        for (key, revision) in results {
-            assert!(revision > 0);
-            assert!(revisions.insert(revision));
-            keys.push(key);
-        }
-        assert_eq!(revisions.len(), 16);
-        for key in keys {
-            let range = peer.range(point(key)).unwrap();
-            assert_eq!(range.result.kvs.len(), 1);
-        }
-        peer.shutdown().unwrap();
+    fn txn(peer: &mut Peer, command: TxnCommand) -> TxnOutcome {
+        let PeerOutcome::Txn(outcome) = peer
+            .execute(CommandMeta::default(), PeerCommand::Txn(command))
+            .unwrap()
+        else {
+            panic!("transaction command must produce a transaction outcome");
+        };
+        outcome
     }
 
     #[test]
-    fn test_peer_cas_conflict() {
-        let peer = Peer::new();
+    fn test_txn_range_roundtrip() {
+        let mut peer = peer(0);
         let key = Bytes::from_static(b"/registry/pods/default/pod-a");
-        let created = peer
-            .txn(create_txn(key.clone(), Bytes::from_static(b"initial")))
-            .unwrap();
-        let barrier = Barrier::new(2);
-        let outcomes = std::thread::scope(|scope| {
-            let tasks = [b"first".as_slice(), b"second".as_slice()].map(|value| {
-                let peer = &peer;
-                let barrier = &barrier;
-                let command = TxnCommand {
-                    key: key.clone(),
-                    compare: Compare::ModRevision(created.revision),
-                    success: TxnSuccess::Put(PutCommand {
-                        value: Bytes::from_static(value),
-                        lease_id: 0,
-                    }),
-                    failure: TxnFailure::ReadCurrent,
-                };
-                scope.spawn(move || {
-                    barrier.wait();
-                    (value, peer.txn(command).unwrap())
-                })
-            });
-            tasks.map(|task| task.join().unwrap())
-        });
-        let [(first_value, first), (second_value, second)] = outcomes;
-        let (winning_value, winner, loser) = match (&first.result, &second.result) {
-            (TxnResult::Applied(_), TxnResult::CompareFailed(_)) => (first_value, &first, &second),
-            (TxnResult::CompareFailed(_), TxnResult::Applied(_)) => (second_value, &second, &first),
-            results => panic!("same-revision CAS must have exactly one winner: {results:?}"),
-        };
-        let TxnResult::Applied(Some(written)) = &winner.result else {
-            panic!("winning put must return its record");
-        };
-        assert!(winner.revision > created.revision);
-        assert_eq!(written.value.as_deref(), Some(winning_value));
-        assert_eq!(written.create_revision, created.revision);
-        assert_eq!(written.mod_revision, winner.revision);
-        assert_eq!(written.version, 2);
-        assert_eq!(loser.revision, winner.revision);
-        assert_eq!(
-            loser.result,
-            TxnResult::CompareFailed(Some(written.clone()))
+        let created = txn(
+            &mut peer,
+            create_txn(key.clone(), Bytes::from_static(b"value")),
         );
-        let range = peer.range(point(key)).unwrap();
-        assert_eq!(range.revision, winner.revision);
-        assert_eq!(range.result.kvs, vec![written.clone()]);
-        peer.shutdown().unwrap();
-    }
-
-    #[test]
-    fn test_peer_shutdown_unavailable() {
-        let peer = Peer::new();
-        let created = peer
-            .txn(create_txn(
-                Bytes::from_static(b"/registry/pods/default/pod-a"),
-                Bytes::from_static(b"value"),
-            ))
-            .unwrap();
         assert!(created.revision > 0);
 
-        peer.shutdown().unwrap();
-
-        let txn_error = peer
-            .txn(create_txn(
-                Bytes::from_static(b"/registry/pods/default/rejected"),
-                Bytes::from_static(b"value"),
-            ))
-            .unwrap_err();
-        assert_eq!(txn_error, PeerError::Unavailable);
-        let range_error = peer
-            .range(point(Bytes::from_static(b"/registry/pods/default/pod-a")))
-            .unwrap_err();
-        assert_eq!(range_error, PeerError::Unavailable);
-    }
-
-    #[test]
-    fn test_peer_shutdown_drains() {
-        let peer = Peer::new();
-        let key = Bytes::from_static(b"/registry/pods/default/in-flight");
-        let (started, starting) = mpsc::sync_channel(0);
-        let (completed, completion) = mpsc::channel();
-
-        let applied = std::thread::scope(|scope| {
-            // 持有真实 apply 临界区，不向生产路径添加测试钩子。
-            let mut in_flight = peer.state.lock().unwrap();
-            let peer = &peer;
-            let task = scope.spawn(move || {
-                started.send(()).unwrap();
-                completed.send(peer.shutdown()).unwrap();
-            });
-            starting.recv_timeout(Duration::from_secs(5)).unwrap();
-            // 握手后给 shutdown 一个受限观察窗口；不得提前返回成功或失败。
-            let early = completion.recv_timeout(Duration::from_millis(100));
-            let applied = in_flight
-                .as_mut()
-                .unwrap()
-                .apply_txn(create_txn(key.clone(), Bytes::from_static(b"value")));
-            drop(in_flight);
-            task.join().unwrap();
-            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
-            completion
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
-            applied
-        });
-        assert!(matches!(applied.result, TxnResult::Applied(Some(_))));
-        let published = peer.reader.load().range(&point(key));
-        assert_eq!(published.revision, applied.revision);
-        assert_eq!(published.result.kvs.len(), 1);
+        let PeerOutcome::Range(range) = peer
+            .execute(CommandMeta::default(), PeerCommand::Range(point(key)))
+            .unwrap()
+        else {
+            panic!("range command must produce a range outcome");
+        };
+        assert_eq!(range.revision, created.revision);
+        assert_eq!(range.result.kvs.len(), 1);
         assert_eq!(
-            published.result.kvs[0].value.as_deref(),
+            range.result.kvs[0].value.as_deref(),
             Some(b"value".as_slice())
         );
-
-        let txn_error = peer
-            .txn(create_txn(
-                Bytes::from_static(b"/registry/pods/default/rejected"),
-                Bytes::from_static(b"value"),
-            ))
-            .unwrap_err();
-        assert_eq!(txn_error, PeerError::Unavailable);
     }
 
     #[test]
-    fn test_peer_owner_failure() {
-        let peer = Arc::new(Peer::new());
-        let poisoner = {
-            let peer = Arc::clone(&peer);
-            std::thread::spawn(move || {
-                let _guard = peer.state.lock().unwrap();
-                panic!("owner failed");
-            })
+    fn test_txn_cas_conflict() {
+        let mut peer = peer(0);
+        let key = Bytes::from_static(b"/registry/pods/default/pod-a");
+        let created = txn(
+            &mut peer,
+            create_txn(key.clone(), Bytes::from_static(b"initial")),
+        );
+        let command = TxnCommand {
+            key: key.clone(),
+            compare: Compare::ModRevision(created.revision),
+            success: TxnSuccess::Put(PutCommand {
+                value: Bytes::from_static(b"updated"),
+                lease_id: 0,
+            }),
+            failure: TxnFailure::ReadCurrent,
         };
-        assert!(poisoner.join().is_err());
 
-        let range_error = peer
-            .range(point(Bytes::from_static(b"/registry/pods/default/pod-a")))
-            .unwrap_err();
-        assert_eq!(range_error, PeerError::Unavailable);
-        let txn_error = peer
-            .txn(create_txn(
-                Bytes::from_static(b"/registry/pods/default/pod-a"),
-                Bytes::from_static(b"value"),
-            ))
-            .unwrap_err();
-        assert_eq!(txn_error, PeerError::Unavailable);
-        assert_eq!(peer.shutdown(), Err(PeerError::Unavailable));
+        let winner = txn(&mut peer, command.clone());
+        let loser = txn(&mut peer, command);
+        assert!(matches!(winner.result, TxnResult::Applied(Some(_))));
+        assert!(matches!(loser.result, TxnResult::CompareFailed(Some(_))));
+        assert_eq!(loser.revision, winner.revision);
+    }
+
+    #[tokio::test]
+    async fn test_region_mismatch_rejected() {
+        let peer = peer(0);
+        let (cmd_sender, cmd_rx) = mpsc::channel(1);
+        let task = tokio::spawn(peer.run(cmd_rx));
+        let (reply, response) = oneshot::channel();
+        cmd_sender
+            .send(Proposal {
+                route: CommandMeta {
+                    region_id: 1,
+                    ..Default::default()
+                },
+                command: PeerCommand::Txn(create_txn(
+                    Bytes::from_static(b"/registry/pods/default/pod-a"),
+                    Bytes::from_static(b"value"),
+                )),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response.await.unwrap().unwrap_err(),
+            PeerError::RegionMismatch
+        );
+        drop(cmd_sender);
+        task.await.unwrap();
     }
 }
