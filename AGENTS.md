@@ -19,3 +19,9 @@
 - 场景和行为使用业务语义；行为不得写成“动词 + 名词”的冗长形式，不重复测试场景已经隐含的前置条件。例如 `test_txn_create` 已隐含 `Compare(ModRevision == 0) + Success(Put) + NoFailure`。
 - trivial的场景不做测试,如getter/setter/unimplement等
 - 测试的是模块的可观测行为而非内部实现
+
+## 分工规范
+- 主模型负责代码阅读、调研、任务编排调度、文档编写、调试、工作验收与代码审阅
+- 主模型使用sub agent执行时必须要指定spec和contract
+- 主模型必须维护系统设计的概念一致性
+- task sub agent负责代码编写

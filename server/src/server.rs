@@ -10,8 +10,8 @@ use tokio::net::TcpListener;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
-use crate::peer::{Peer, PeerError};
-use crate::router::Router;
+use crate::node::NodeStorage;
+use crate::peer::PeerError;
 use crate::service::{KvStore, LeaseStore, MaintenanceStore, WatchStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,16 +34,16 @@ pub enum ServerError {
 pub struct Server {
     listener: TcpListener,
     local_addr: SocketAddr,
-    router: Arc<Router>,
+    node: Arc<NodeStorage>,
 }
 
 struct ServeShutdownGuard {
-    router: Arc<Router>,
+    node: Arc<NodeStorage>,
 }
 
 impl Drop for ServeShutdownGuard {
     fn drop(&mut self) {
-        self.router.begin_shutdown();
+        self.node.begin_shutdown();
     }
 }
 
@@ -53,11 +53,11 @@ impl Server {
             .await
             .map_err(ServerError::Bind)?;
         let local_addr = listener.local_addr().map_err(ServerError::LocalAddress)?;
-        let router = Arc::new(Router::new(Peer::new()));
+        let node = Arc::new(NodeStorage::new());
         Ok(Self {
             listener,
             local_addr,
-            router,
+            node,
         })
     }
 
@@ -69,23 +69,21 @@ impl Server {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let Self {
-            listener, router, ..
-        } = self;
+        let Self { listener, node, .. } = self;
         let shutdown_guard = ServeShutdownGuard {
-            router: Arc::clone(&router),
+            node: Arc::clone(&node),
         };
         let incoming = TcpIncoming::from(listener);
 
         let result = TonicServer::builder()
-            .add_service(KvServer::new(KvStore::new(Arc::clone(&router))))
+            .add_service(KvServer::new(KvStore::new(Arc::clone(&node))))
             .add_service(WatchServer::new(WatchStore {}))
             .add_service(LeaseServer::new(LeaseStore {}))
             .add_service(MaintenanceServer::new(MaintenanceStore {}))
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await
             .map_err(ServerError::Transport);
-        let shutdown_result = router.shutdown().map_err(ServerError::PeerUnavailable);
+        let shutdown_result = node.shutdown().map_err(ServerError::PeerUnavailable);
         drop(shutdown_guard);
 
         result?;
@@ -112,7 +110,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let router = Arc::clone(&server.router);
+        let node = Arc::clone(&server.node);
         let mut serve = Box::pin(server.serve(pending()));
 
         poll_fn(|context| match serve.as_mut().poll(context) {
@@ -122,7 +120,7 @@ mod tests {
         .await;
         drop(serve);
 
-        let error = router
+        let error = node
             .range(
                 RangeCommand::new(
                     Bytes::from_static(b"/registry/pods/default/pod-a"),
@@ -133,6 +131,6 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error, PeerError::Unavailable);
-        router.shutdown().unwrap();
+        node.shutdown().unwrap();
     }
 }

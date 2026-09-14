@@ -19,19 +19,24 @@
 
 ## 应然文档（我们计划怎么做）
 
-> TODO：后续规格与设计阶段补充。
+> 以下设计仍为待审阅提案；本轮只完成理论推导，不代表规格已批准或实现已完成。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
+| [astra-design](./astra-design.md) | documentation-and-adrs、api-and-interface-design、source-driven-development | OpenRaft v0.9.25 单节点完整流程、rust-rocksdb 日志存储、状态机与快照恢复、面向 multi-raft 的元数据及验收设计 |
+| [kimi-design](./kimi-design.md) | api-and-interface-design、documentation-and-adrs | OpenRaft v0.9.25 接入设计：类型配置与全量命令信封、RocksDB 单实例多 CF 布局、状态机与快照、单节点全流程、multi-raft 元数据规划、风险与验证矩阵 |
+| [ADR 接口与装配规格](./spec/adr-interface-integration.md) | spec-driven-development、api-and-interface-design | 用户选定的本轮实施范围；主代理冻结协议、NodeStorage 与静态配置接口，不扩展分布式能力 |
 
 ---
 
 ## 实现计划
 
-> TODO：规格批准后生成 `tasks/plan.md` 与 `tasks/todo.md`。
+> 当前仅实施 ADR-013～015 的接口与装配范围，不代表整个 OpenRaft 设计进入实现。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
+| [实施计划](./tasks/plan.md) | planning-and-task-breakdown | 三个互斥所有权切片并行，主代理统一审阅与验证 |
+| [任务清单](./tasks/todo.md) | planning-and-task-breakdown | 实现与验收进度 |
 
 ---
 
@@ -41,40 +46,70 @@
 
 | Task | Contract | 状态 | Deviation / Evidence |
 |------|----------|------|----------------------|
+| protocol | [协议元数据](./task-contract/protocol.md) | COMPLETED | 越权运行格式化/协议校验已记录；Main 修订审阅后独立验收，6 个 wire 测试通过 |
+| node-storage | [节点存储集成](./task-contract/node-storage.md) | COMPLETED | Main 审阅确认 Router 保留；38 个单元回归及 2 个真实 gRPC 测试通过 |
+| static-config | [静态配置](./task-contract/static-config.md) | COMPLETED | 越权临时探针已记录且不采信；Main 9 个真实配置测试及进程 smoke 通过 |
+| request-header-first | [请求头首字段修正](./task-contract/request-header-first.md) | COMPLETED | Main核对41个请求首字段/编号及proto测试删除；额外路径检查偏离见验收 |
+| request-header-consumer | [服务端首字段消费回归](./task-contract/request-header-consumer.md) | COMPLETED | 固定field-1输入真实RPC回归通过，Main统一编译测试 |
+| response-header-order | [响应头身份字段顺序](./task-contract/response-header-order.md) | COMPLETED | region_id=5 移至 member_id 下一行；Main 核对 diff 并统一验收通过，无 deviation |
+| routing-nonzero | [身份元数据非可选化适配](./task-contract/routing-nonzero.md) | COMPLETED | 非零身份拒绝语义与测试适配完成；Main 统一验收通过，无 deviation |
+| node-module-rename | [node_storage 模块改名](./task-contract/node-module-rename.md) | COMPLETED | node.rs 与原文件逐字节一致（md5 相同）；Main 统一验收通过，无 deviation |
+| config-path-behavior | [配置路径迁移与行为化测试](./task-contract/config-path-behavior.md) | COMPLETED | 9 拒绝场景+真实监听正向用例；Main 统一验收与 smoke 通过，无 deviation |
 
 ---
 
 ## 实然文档（我们实际做成了什么样）
 
-> TODO：实现完成后填充。
+> 本轮已完成用户选定的接口与装配范围；尚未实现整个 OpenRaft 设计，不封版。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
+| [接口与装配历史验收](./verify/adr-interface-integration.md) | documentation-and-adrs | 首次header=100实现与55项测试的历史记录、真实进程smoke及执行偏离 |
+| [首字段修正验收](./verify/request-header-first.md) | documentation-and-adrs | 最新header=1、proto测试删除、全targets构建、49项测试与严格Clippy |
+| [响应头顺序验收](./verify/response-header-order.md) | documentation-and-adrs | 用户验收修订：ResponseHeader 身份三元组连续声明，49项测试与严格Clippy |
+| [三次修订验收](./verify/third-revision-acceptance.md) | documentation-and-adrs | 用户 proto 定稿适配、配置路径迁移、模块改名；50项测试、严格Clippy与真实进程smoke |
 
 ### ADR（必填）
 
-> TODO：本 Stage 封版前至少产出一篇 ADR。
+> 以下 ADR 记录已确定的决策；是否已实现以各 ADR 状态为准，不代表本 Stage 已完成。
 
 | ADR | 决策内容 | 替代方案 |
 |-----|---------|---------|
+| [ADR-013](./docs/adr/ADR-013-proto-routing-metadata.md) | 协议元数据与当前调用点已实现；真实身份、RegionMeta 转发和 Go 客户端未实现 | 原生 etcd 客户端直接兼容；转发时固定原始 member_id；以 member_id 表示 Region |
+| [ADR-014](./docs/adr/ADR-014-node-storage-boundary.md) | NodeStorage 入口与内部 Router 装配已实现；用户矫正后所有 Peer 生命周期由 Router 承载；共享设施及 Region 管道能力未实现 | 以 Router 充当完整存储边界；删除或重命名 Router；每个 Peer 重复建设共享设施 |
+| [ADR-015](./docs/adr/ADR-015-static-toml-config.md) | 已实现固定 config.toml 替换命令行配置，仅包含本机监听地址，新增 TOML/Serde 依赖 | 继续扩充命令行参数；文件与命令行覆盖并存；通用配置框架及预建配置树 |
+| [ADR-016](./docs/adr/ADR-016-peer-mailbox-model.md) | Peer 邮箱模型与 Router 并发结构已定稿（讨论结论，未实现）：Proposal 信封（CommandMeta+命令+oneshot）、raft 消息入 loop 校验、PeerState 持 sender+JoinHandle、出站汇聚管道 | PeerState 同时持 Arc<Peer>；Peer 持 Weak<Router>；raft 消息直达不进 loop；流水线派发；dashmap |
 
 ---
 
 ## 应然 vs 实然差异
 
-> TODO：实现过程中持续记录有意义的偏离及是否回溯更新应然文档。
+> 当前实现范围由用户明确选择；执行纪律偏离不等同于架构授权，不予隐去。
 
 | 差异 | 应然（计划） | 实然（结果） | 原因 | 是否回溯更新应然文档 |
 |------|------------|------------|------|-------------------|
+| 本轮实施范围 | ADR 长期描述包含分布式路由、Go 客户端及共享设施 | 用户选择当前接口与装配，未来能力仍未实现 | 实际代码尚无这些设施，不以占位实现冒充完成 | 已在 spec 与 ADR 状态明确限定 |
+| protocol 执行纪律 | 并行阶段禁止 formatter/build/test | 执行者擅自运行 rustfmt/protoc 校验 | 执行者误认为独占文件可豁免；Main 已制止并独立验收 | 不放宽契约；记录于 Contract 与 verify |
+| static-config 执行纪律 | 并行阶段禁止 build/test | 执行者在 /tmp 构建并测试替代探针 | 执行者误认为工作区外可豁免；Main 不采信并用真实程序验收 | 不放宽契约；记录于 Contract 与 verify |
+| 请求字段与测试归属 | 首次方案header=100并保留proto独立测试 | 按用户要求切换header首字段1、业务tag顺延并删除proto测试 | 用户后续明确修订 | 已更新spec、ADR、计划及执行契约 |
+| 响应头身份字段顺序 | 首次实现 region_id=5 位于 ResponseHeader 块尾 | 按用户验收要求移至 member_id 下一行，编号保持 5 | 用户验收反馈要求系统设计统一 | 已更新 spec 与 ADR-013 |
+| proto 身份字段 presence 与响应编号 | 此前为 optional 标量、ResponseHeader region_id=5 | 用户人工定稿为非可选标量，region_id=3、revision=4、raft_term=5，0 即未指定 | 用户直接修订 proto 定稿 | 已更新 spec 与 ADR-013 |
+| 配置文件位置 | 进程工作目录 config.toml | 进程工作目录 server/config/config.toml，测试改为可观测行为断言 | 用户验收要求 | 已更新 spec 与 ADR-015 |
+| 节点存储模块名 | node_storage.rs | node.rs，类型名 NodeStorage 不变 | 用户验收要求 | 已更新 spec |
+| Peer 生命周期承载方 | 原实现 NodeStorage 持有 Arc<Peer> 并直接执行关闭 | 用户矫正为 Router 承载所有 Peer 生命周期，Node 仅持有全局共享数据；结构体注释已由用户同步 | 用户矫正设计 | 已更新 spec 与 ADR-014；当前代码关闭路径仍经 NodeStorage 直接作用于 Peer，对齐待后续实现 |
 
 ---
 
 ## 验证结果
 
-> TODO：实现完成后填写并链接验证证据。
+> 以下仅覆盖本轮接口与装配规格；完整记录见实然验收文档。
 
 | 检查项 | 状态 | 证据 |
 |--------|------|------|
+| 最新首字段修正：fmt / build全部targets / workspace test / Clippy | 通过；49项测试；Clippy -D warnings；stable rustfmt仍有原有nightly-only配置警告 | [首字段验收](./verify/request-header-first.md) |
+| 真实二进制静态配置 smoke | 配置端口 0 → 实际监听 34803；TCP 成功；SIGINT 后退出 0，临时目录已清理 | [进程证据](./verify/adr-interface-integration.md) |
+| 响应头身份字段顺序：fmt / build全部targets / workspace test / Clippy | 通过；49项测试；Clippy -D warnings；wire 格式不变 | [响应头顺序验收](./verify/response-header-order.md) |
+| proto定稿适配/配置迁移/模块改名：fmt / build全部targets / workspace test / Clippy / 真实二进制smoke | 通过；50项测试；监听127.0.0.1:2379 TCP成功、SIGINT退出0 | [三次修订验收](./verify/third-revision-acceptance.md) |
 
 ---
 

@@ -94,6 +94,7 @@ mod tests {
         mutate(&mut create);
         let error = WatchCommand::try_from(WatchRequest {
             request_union: Some(RequestUnion::CreateRequest(create)),
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
@@ -110,6 +111,7 @@ mod tests {
                 prev_kv: true,
                 ..Default::default()
             })),
+            ..Default::default()
         })
         .unwrap();
 
@@ -130,6 +132,7 @@ mod tests {
                 request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
                     watch_id: 0,
                 })),
+                ..Default::default()
             })
             .unwrap(),
             WatchCommand::Cancel { watch_id: 0 }
@@ -137,6 +140,7 @@ mod tests {
         assert_eq!(
             WatchCommand::try_from(WatchRequest {
                 request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+                ..Default::default()
             })
             .unwrap(),
             WatchCommand::Progress
@@ -155,12 +159,14 @@ mod tests {
             request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
                 watch_id: -1,
             })),
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
 
         let error = WatchCommand::try_from(WatchRequest {
             request_union: None,
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);

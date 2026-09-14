@@ -27,4 +27,5 @@ imbl = "7"
 arc-swap = "1"
 proto = { path = "proto" }
 bytes = "1"
-clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9.8"

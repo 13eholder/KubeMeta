@@ -417,18 +417,39 @@ message ResponseHeader {
   uint64 cluster_id = 1;
   // member_id is the ID of the member which sent the response.
   uint64 member_id = 2;
+  // region_id is the ID of the logical Raft group which processed the request.
+  // It is unset for responses whose execution context has no logical Raft group.
+  uint64 region_id = 3;
   // revision is the key-value store revision when the request was applied, and it's
   // unset (so 0) in case of calls not interacting with key-value store.
   // For watch progress responses, the header.revision indicates progress. All future events
   // received in this stream are guaranteed to have a higher revision number than the
   // header.revision number.
-  int64 revision = 3;
+  int64 revision = 4;
   // raft_term is the raft term when the request was applied.
-  uint64 raft_term = 4;
+  uint64 raft_term = 5;
+}
+
+// RequestHeader carries the identity metadata of a single request hop.
+// It is the first field, number 1, of every RPC input message of this file,
+// declared ahead of the business fields, including stream inputs and the
+// request messages reused inside TxnRequest; business fields therefore start
+// at number 2. Auxiliary messages that are never an RPC input do not carry it.
+// An absent header, or a header whose fields are all zero, means that the
+// request carries no routing constraint; the fields are plain scalars, so
+// a zero value means unspecified and is indistinguishable from an unset field.
+message RequestHeader {
+  // cluster_id is the ID of the cluster which should serve the request.
+  uint64 cluster_id = 1;
+  // member_id is the ID of the member which should receive this hop of the request.
+  uint64 member_id = 2;
+  // region_id is the ID of the logical Raft group which should serve the request.
+  uint64 region_id = 3;
 }
 
 message RangeRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   enum SortOrder {
     option (versionpb.etcd_version_enum) = "3.0";
@@ -446,26 +467,26 @@ message RangeRequest {
   }
 
   // key is the first key for the range. If range_end is not given, the request only looks up key.
-  bytes key = 1;
+  bytes key = 2;
   // range_end is the upper bound on the requested range [key, range_end).
   // If range_end is '\0', the range is all keys >= key.
   // If range_end is key plus one (e.g., "aa"+1 == "ab", "a\xff"+1 == "b"),
   // then the range request gets all keys prefixed with key.
   // If both key and range_end are '\0', then the range request returns all keys.
-  bytes range_end = 2;
+  bytes range_end = 3;
   // limit is a limit on the number of keys returned for the request. When limit is set to 0,
   // it is treated as no limit.
-  int64 limit = 3;
+  int64 limit = 4;
   // revision is the point-in-time of the key-value store to use for the range.
   // If revision is less or equal to zero, the range is over the newest key-value store.
   // If the revision has been compacted, ErrCompacted is returned as a response.
-  int64 revision = 4;
+  int64 revision = 5;
 
   // sort_order is the order for returned sorted results.
-  SortOrder sort_order = 5;
+  SortOrder sort_order = 6;
 
   // sort_target is the key-value field to use for sorting.
-  SortTarget sort_target = 6;
+  SortTarget sort_target = 7;
 
   // serializable sets the range request to use serializable member-local reads.
   // Range requests are linearizable by default; linearizable requests have higher
@@ -473,29 +494,29 @@ message RangeRequest {
   // consensus of the cluster. For better performance, in exchange for possible stale reads,
   // a serializable range request is served locally without needing to reach consensus
   // with other nodes in the cluster.
-  bool serializable = 7;
+  bool serializable = 8;
 
   // keys_only when set returns only the keys and not the values.
-  bool keys_only = 8;
+  bool keys_only = 9;
 
   // count_only when set returns only the count of the keys in the range.
-  bool count_only = 9;
+  bool count_only = 10;
 
   // min_mod_revision is the lower bound for returned key mod revisions; all keys with
   // lesser mod revisions will be filtered away.
-  int64 min_mod_revision = 10 [(versionpb.etcd_version_field)="3.1"];
+  int64 min_mod_revision = 11 [(versionpb.etcd_version_field)="3.1"];
 
   // max_mod_revision is the upper bound for returned key mod revisions; all keys with
   // greater mod revisions will be filtered away.
-  int64 max_mod_revision = 11 [(versionpb.etcd_version_field)="3.1"];
+  int64 max_mod_revision = 12 [(versionpb.etcd_version_field)="3.1"];
 
   // min_create_revision is the lower bound for returned key create revisions; all keys with
   // lesser create revisions will be filtered away.
-  int64 min_create_revision = 12 [(versionpb.etcd_version_field)="3.1"];
+  int64 min_create_revision = 13 [(versionpb.etcd_version_field)="3.1"];
 
   // max_create_revision is the upper bound for returned key create revisions; all keys with
   // greater create revisions will be filtered away.
-  int64 max_create_revision = 13 [(versionpb.etcd_version_field)="3.1"];
+  int64 max_create_revision = 14 [(versionpb.etcd_version_field)="3.1"];
 }
 
 message RangeResponse {
@@ -515,26 +536,27 @@ message RangeResponse {
 
 message PutRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // key is the key, in bytes, to put into the key-value store.
-  bytes key = 1;
+  bytes key = 2;
   // value is the value, in bytes, to associate with the key in the key-value store.
-  bytes value = 2;
+  bytes value = 3;
   // lease is the lease ID to associate with the key in the key-value store. A lease
   // value of 0 indicates no lease.
-  int64 lease = 3;
+  int64 lease = 4;
 
   // If prev_kv is set, etcd gets the previous key-value pair before changing it.
   // The previous key-value pair will be returned in the put response.
-  bool prev_kv = 4 [(versionpb.etcd_version_field)="3.1"];
+  bool prev_kv = 5 [(versionpb.etcd_version_field)="3.1"];
 
   // If ignore_value is set, etcd updates the key using its current value.
   // Returns an error if the key does not exist.
-  bool ignore_value = 5 [(versionpb.etcd_version_field)="3.2"];
+  bool ignore_value = 6 [(versionpb.etcd_version_field)="3.2"];
 
   // If ignore_lease is set, etcd updates the key using its current lease.
   // Returns an error if the key does not exist.
-  bool ignore_lease = 6 [(versionpb.etcd_version_field)="3.2"];
+  bool ignore_lease = 7 [(versionpb.etcd_version_field)="3.2"];
 }
 
 message PutResponse {
@@ -547,19 +569,20 @@ message PutResponse {
 
 message DeleteRangeRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // key is the first key to delete in the range.
-  bytes key = 1;
+  bytes key = 2;
   // range_end is the key following the last key to delete for the range [key, range_end).
   // If range_end is not given, the range is defined to contain only the key argument.
   // If range_end is one bit larger than the given key, then the range is all the keys
   // with the prefix (the given key).
   // If range_end is '\0', the range is all keys greater than or equal to the key argument.
-  bytes range_end = 2;
+  bytes range_end = 3;
 
   // If prev_kv is set, etcd gets the previous key-value pairs before deleting it.
   // The previous key-value pairs will be returned in the delete response.
-  bool prev_kv = 3 [(versionpb.etcd_version_field)="3.1"];
+  bool prev_kv = 4 [(versionpb.etcd_version_field)="3.1"];
 }
 
 message DeleteRangeResponse {
@@ -658,17 +681,18 @@ message Compare {
 // 3. A list of database operations called f op. Like t op, but executed if guard evaluates to false.
 message TxnRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // compare is a list of predicates representing a conjunction of terms.
   // If the comparisons succeed, then the success requests will be processed in order,
   // and the response will contain their respective responses in order.
   // If the comparisons fail, then the failure requests will be processed in order,
   // and the response will contain their respective responses in order.
-  repeated Compare compare = 1;
+  repeated Compare compare = 2;
   // success is a list of requests which will be applied when compare evaluates to true.
-  repeated RequestOp success = 2;
+  repeated RequestOp success = 3;
   // failure is a list of requests which will be applied when compare evaluates to false.
-  repeated RequestOp failure = 3;
+  repeated RequestOp failure = 4;
 }
 
 message TxnResponse {
@@ -686,13 +710,14 @@ message TxnResponse {
 // with a revision less than the compaction revision will be removed.
 message CompactionRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // revision is the key-value store revision for the compaction operation.
-  int64 revision = 1;
+  int64 revision = 2;
   // physical is set so the RPC will wait until the compaction is physically
   // applied to the local database such that compacted entries are totally
   // removed from the backend database.
-  bool physical = 2;
+  bool physical = 3;
 }
 
 message CompactionResponse {
@@ -703,12 +728,15 @@ message CompactionResponse {
 
 message HashRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 }
 
 message HashKVRequest {
   option (versionpb.etcd_version_msg) = "3.3";
+  RequestHeader header = 1;
+
   // revision is the key-value store revision for the hash operation.
-  int64 revision = 1;
+  int64 revision = 2;
 }
 
 message HashKVResponse {
@@ -733,6 +761,7 @@ message HashResponse {
 
 message SnapshotRequest {
   option (versionpb.etcd_version_msg) = "3.3";
+  RequestHeader header = 1;
 }
 
 message SnapshotResponse {
@@ -756,11 +785,13 @@ message SnapshotResponse {
 
 message WatchRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
+
   // request_union is a request to either create a new watcher or cancel an existing watcher.
   oneof request_union {
-    WatchCreateRequest create_request = 1;
-    WatchCancelRequest cancel_request = 2;
-    WatchProgressRequest progress_request = 3 [(versionpb.etcd_version_field)="3.4"];
+    WatchCreateRequest create_request = 2;
+    WatchCancelRequest cancel_request = 3;
+    WatchProgressRequest progress_request = 4 [(versionpb.etcd_version_field)="3.4"];
   }
 }
 
@@ -864,11 +895,12 @@ message WatchResponse {
 
 message LeaseGrantRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // TTL is the advisory time-to-live in seconds. Expired lease will return -1.
-  int64 TTL = 1;
+  int64 TTL = 2;
   // ID is the requested ID for the lease. If ID is set to 0, the lessor chooses an ID.
-  int64 ID = 2;
+  int64 ID = 3;
 }
 
 message LeaseGrantResponse {
@@ -884,9 +916,10 @@ message LeaseGrantResponse {
 
 message LeaseRevokeRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // ID is the lease ID to revoke. When the ID is revoked, all associated keys will be deleted.
-  int64 ID = 1;
+  int64 ID = 2;
 }
 
 message LeaseRevokeResponse {
@@ -919,8 +952,10 @@ message LeaseCheckpointResponse {
 
 message LeaseKeepAliveRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
+
   // ID is the lease ID for the lease to keep alive.
-  int64 ID = 1;
+  int64 ID = 2;
 }
 
 message LeaseKeepAliveResponse {
@@ -935,10 +970,12 @@ message LeaseKeepAliveResponse {
 
 message LeaseTimeToLiveRequest {
   option (versionpb.etcd_version_msg) = "3.1";
+  RequestHeader header = 1;
+
   // ID is the lease ID for the lease.
-  int64 ID = 1;
+  int64 ID = 2;
   // keys is true to query all the keys attached to this lease.
-  bool keys = 2;
+  bool keys = 3;
 }
 
 message LeaseTimeToLiveResponse {
@@ -957,6 +994,7 @@ message LeaseTimeToLiveResponse {
 
 message LeaseLeasesRequest {
   option (versionpb.etcd_version_msg) = "3.3";
+  RequestHeader header = 1;
 }
 
 message LeaseStatus {
@@ -990,11 +1028,12 @@ message Member {
 
 message MemberAddRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // peerURLs is the list of URLs the added member will use to communicate with the cluster.
-  repeated string peerURLs = 1;
+  repeated string peerURLs = 2;
   // isLearner indicates if the added member is raft learner.
-  bool isLearner = 2 [(versionpb.etcd_version_field)="3.4"];
+  bool isLearner = 3 [(versionpb.etcd_version_field)="3.4"];
 }
 
 message MemberAddResponse {
@@ -1009,8 +1048,10 @@ message MemberAddResponse {
 
 message MemberRemoveRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
+
   // ID is the member ID of the member to remove.
-  uint64 ID = 1;
+  uint64 ID = 2;
 }
 
 message MemberRemoveResponse {
@@ -1023,11 +1064,12 @@ message MemberRemoveResponse {
 
 message MemberUpdateRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // ID is the member ID of the member to update.
-  uint64 ID = 1;
+  uint64 ID = 2;
   // peerURLs is the new list of URLs the member will use to communicate with the cluster.
-  repeated string peerURLs = 2;
+  repeated string peerURLs = 3;
 }
 
 message MemberUpdateResponse{
@@ -1040,8 +1082,9 @@ message MemberUpdateResponse{
 
 message MemberListRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  bool linearizable = 1 [(versionpb.etcd_version_field)="3.5"];
+  bool linearizable = 2 [(versionpb.etcd_version_field)="3.5"];
 }
 
 message MemberListResponse {
@@ -1054,8 +1097,10 @@ message MemberListResponse {
 
 message MemberPromoteRequest {
   option (versionpb.etcd_version_msg) = "3.4";
+  RequestHeader header = 1;
+
   // ID is the member ID of the member to promote.
-  uint64 ID = 1;
+  uint64 ID = 2;
 }
 
 message MemberPromoteResponse {
@@ -1068,6 +1113,7 @@ message MemberPromoteResponse {
 
 message DefragmentRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 }
 
 message DefragmentResponse {
@@ -1078,8 +1124,10 @@ message DefragmentResponse {
 
 message MoveLeaderRequest {
   option (versionpb.etcd_version_msg) = "3.3";
+  RequestHeader header = 1;
+
   // targetID is the node ID for the new leader.
-  uint64 targetID = 1;
+  uint64 targetID = 2;
 }
 
 message MoveLeaderResponse {
@@ -1098,6 +1146,7 @@ enum AlarmType {
 
 message AlarmRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   enum AlarmAction {
     option (versionpb.etcd_version_enum) = "3.0";
@@ -1109,12 +1158,12 @@ message AlarmRequest {
   // action is the kind of alarm request to issue. The action
   // may GET alarm statuses, ACTIVATE an alarm, or DEACTIVATE a
   // raised alarm.
-  AlarmAction action = 1;
+  AlarmAction action = 2;
   // memberID is the ID of the member associated with the alarm. If memberID is 0, the
   // alarm request covers all members.
-  uint64 memberID = 2;
+  uint64 memberID = 3;
   // alarm is the type of alarm to consider for this request.
-  AlarmType alarm = 3;
+  AlarmType alarm = 4;
 }
 
 message AlarmMember {
@@ -1135,6 +1184,7 @@ message AlarmResponse {
 
 message DowngradeRequest {
   option (versionpb.etcd_version_msg) = "3.5";
+  RequestHeader header = 1;
 
   enum DowngradeAction {
     option (versionpb.etcd_version_enum) = "3.5";
@@ -1147,9 +1197,9 @@ message DowngradeRequest {
   // action is the kind of downgrade request to issue. The action may
   // VALIDATE the target version, DOWNGRADE the cluster version,
   // or CANCEL the current downgrading job.
-  DowngradeAction action = 1;
+  DowngradeAction action = 2;
   // version is the target version to downgrade.
-  string version = 2;
+  string version = 3;
 }
 
 message DowngradeResponse {
@@ -1172,6 +1222,7 @@ message DowngradeVersionTestRequest {
 
 message StatusRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 }
 
 message StatusResponse {
@@ -1213,113 +1264,131 @@ message DowngradeInfo {
 
 message AuthEnableRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 }
 
 message AuthDisableRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 }
 
 message AuthStatusRequest {
   option (versionpb.etcd_version_msg) = "3.5";
+  RequestHeader header = 1;
 }
 
 message AuthenticateRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  string name = 1;
-  string password = 2;
+  string name = 2;
+  string password = 3;
 }
 
 message AuthUserAddRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  string name = 1;
-  string password = 2;
-  authpb.UserAddOptions options = 3 [(versionpb.etcd_version_field)="3.4"];
-  string hashedPassword = 4 [(versionpb.etcd_version_field)="3.5"];
+  string name = 2;
+  string password = 3;
+  authpb.UserAddOptions options = 4 [(versionpb.etcd_version_field)="3.4"];
+  string hashedPassword = 5 [(versionpb.etcd_version_field)="3.5"];
 }
 
 message AuthUserGetRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  string name = 1;
+  string name = 2;
 }
 
 message AuthUserDeleteRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
+
   // name is the name of the user to delete.
-  string name = 1;
+  string name = 2;
 }
 
 message AuthUserChangePasswordRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // name is the name of the user whose password is being changed.
-  string name = 1;
+  string name = 2;
   // password is the new password for the user. Note that this field will be removed in the API layer.
-  string password = 2;
+  string password = 3;
   // hashedPassword is the new password for the user. Note that this field will be initialized in the API layer.
-  string hashedPassword = 3 [(versionpb.etcd_version_field)="3.5"];
+  string hashedPassword = 4 [(versionpb.etcd_version_field)="3.5"];
 }
 
 message AuthUserGrantRoleRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // user is the name of the user which should be granted a given role.
-  string user = 1;
+  string user = 2;
   // role is the name of the role to grant to the user.
-  string role = 2;
+  string role = 3;
 }
 
 message AuthUserRevokeRoleRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  string name = 1;
-  string role = 2;
+  string name = 2;
+  string role = 3;
 }
 
 message AuthRoleAddRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // name is the name of the role to add to the authentication system.
-  string name = 1;
+  string name = 2;
 }
 
 message AuthRoleGetRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  string role = 1;
+  string role = 2;
 }
 
 message AuthUserListRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 }
 
 message AuthRoleListRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 }
 
 message AuthRoleDeleteRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  string role = 1;
+  string role = 2;
 }
 
 message AuthRoleGrantPermissionRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
   // name is the name of the role which will be granted the permission.
-  string name = 1;
+  string name = 2;
   // perm is the permission to grant to the role.
-  authpb.Permission perm = 2;
+  authpb.Permission perm = 3;
 }
 
 message AuthRoleRevokePermissionRequest {
   option (versionpb.etcd_version_msg) = "3.0";
+  RequestHeader header = 1;
 
-  string role = 1;
-  bytes key = 2;
-  bytes range_end = 3;
+  string role = 2;
+  bytes key = 3;
+  bytes range_end = 4;
 }
 
 message AuthEnableResponse {

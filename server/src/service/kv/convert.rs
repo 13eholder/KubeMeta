@@ -299,6 +299,7 @@ mod tests {
             compare: vec![compare(b"k", CompareTarget::Mod, 9)],
             success: vec![put(b"k", b"next", 0)],
             failure: vec![get(b"k")],
+            header: None,
         }
     }
 
@@ -489,6 +490,7 @@ mod tests {
                     compare: vec![compare(b"k", CompareTarget::Mod, 0)],
                     success: vec![put(b"k", b"value", 0)],
                     failure: vec![],
+                    header: None,
                 },
                 Compare::ModRevision(0),
                 TxnFailure::Nothing,
@@ -504,6 +506,7 @@ mod tests {
                     compare: vec![compare(b"k", CompareTarget::Mod, 0)],
                     success: vec![put(b"k", b"next", 0)],
                     failure: vec![get(b"k")],
+                    header: None,
                 },
                 Compare::ModRevision(0),
                 TxnFailure::ReadCurrent,
@@ -519,6 +522,7 @@ mod tests {
                     compare: vec![compare(b"k", CompareTarget::Mod, 9)],
                     success: vec![put(b"k", b"next", 0)],
                     failure: vec![get(b"k")],
+                    header: None,
                 },
                 Compare::ModRevision(9),
                 TxnFailure::ReadCurrent,
@@ -534,6 +538,7 @@ mod tests {
                     compare: vec![compare(b"k", CompareTarget::Version, 3)],
                     success: vec![put(b"k", b"next", 0)],
                     failure: vec![get(b"k")],
+                    header: None,
                 },
                 Compare::Version(3),
                 TxnFailure::ReadCurrent,
@@ -554,6 +559,7 @@ mod tests {
                         })),
                     }],
                     failure: vec![get(b"k")],
+                    header: None,
                 },
                 Compare::ModRevision(9),
                 TxnFailure::ReadCurrent,
@@ -724,6 +730,7 @@ mod tests {
             CompactCommand::try_from(CompactionRequest {
                 revision: 42,
                 physical: false,
+                ..Default::default()
             })
             .unwrap()
             .revision,
@@ -736,18 +743,20 @@ mod tests {
         let physical_error = CompactCommand::try_from(CompactionRequest {
             revision: 42,
             physical: true,
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(physical_error.code(), tonic::Code::InvalidArgument);
         let zero_revision_error = CompactCommand::try_from(CompactionRequest {
             revision: 0,
-            physical: false,
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(zero_revision_error.code(), tonic::Code::InvalidArgument);
         let negative_revision_error = CompactCommand::try_from(CompactionRequest {
             revision: -1,
             physical: false,
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(negative_revision_error.code(), tonic::Code::InvalidArgument);
