@@ -4,6 +4,8 @@
 **状态**：设计已收敛，待随 Raft 接入实现
 **所属 Stage**：[002-project-skeleton-data-model](./STAGE.md)
 
+> **决策更新（2026-09-12）**：本文保留 Raft 接入前的设计推导；§9 的“State 无独立 get”和 §9.1 的 Backend 范围正规化方案已被 [ADR-011：在 RangeRequest 到 RangeCommand 边界完成范围正则化](../003-fake-raft-facade/docs/adr/ADR-011-validate-range-at-command-boundary.md) 取代，不再作为实现要求。现行路径由 Request→Command 完成无状态标量校验与 owned `ValidatedRange` 正规化，State/Backend 消费已验证范围；事务 compare 使用独立 point-get。FutureRev 仍由掌握同一快照水位的 Peer 判定。此调整将不可信输入校验集中在唯一边界，避免下层重复校验或用断言处理客户端输入。
+
 ## 1. 背景
 
 KV Service 最终会接入 Raft。Raft committed log 由唯一 apply 协程按顺序应用到内存状态机；与此同时，RPC 读请求可能并发读取当前已应用状态。
@@ -273,6 +275,8 @@ pub(crate) struct ReadOperation {
 
 ## 9. KvStore 最终边界
 
+> 本节下述原始 Range 调用形状及“State 不提供独立 get”是历史方案，已被 ADR-011 取代，见文首决策更新；响应与数据来自同一快照的约束继续有效。
+
 `KvStore` 只保留 Raft handle 和只读快照句柄：
 
 ```rust
@@ -317,6 +321,8 @@ proto request
 State 不提供独立的公共 `get`。单点读取统一使用空 `range_end` 的 Range；Backend 可以保留私有 `get` 作为实现优化，但不得形成另一套读取契约。具体查询逻辑属于 `State` 或 query service，不应堆积在 tonic handler 中。
 
 ### 9.1 Range 正规化边界
+
+> **已被 ADR-011 取代**：以下为历史方案。现行正规化发生在 Request→Command 边界，结果以 owned `ValidatedRange` 跨层传递；State/Backend 不再接收原始范围参数进行正规化，也不以断言拒绝客户端非法范围。
 
 `State::range(key, range_end, cur_revision, option)` 保持简单的原始借用参数接口。`Backend::range` 是 trait 默认方法，在每次调用开始时统一：
 
