@@ -18,31 +18,18 @@ pub(crate) enum RangeError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TxnCommand {
     pub(crate) key: Bytes,
-    pub(crate) compare: Compare,
+    pub(crate) option: TxnOption,
     pub(crate) success: TxnSuccess,
     pub(crate) failure: TxnFailure,
 }
 
+/// 单点写的条件守卫：apply 前校验最新记录的 ModRevision/Version 等值，
+/// key 不存在时按 0 匹配。Kubernetes 只使用等值比较，其余 proto Compare
+/// 形态在 Service 转换边界拒绝；后端与状态机直接消费本类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TxnResponseKind {
-    Put,
-    Delete,
-}
-
-impl TxnCommand {
-    pub(crate) fn response_kind(&self) -> TxnResponseKind {
-        match &self.success {
-            TxnSuccess::Put(_) => TxnResponseKind::Put,
-            TxnSuccess::Delete(_) => TxnResponseKind::Delete,
-        }
-    }
-}
-
-/// Kubernetes 只使用 ModRevision/Version 等值比较。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Compare {
-    ModRevision(i64),
-    Version(i64),
+pub(crate) enum TxnOption {
+    IfModRevision(i64),
+    IfVersion(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,23 +38,25 @@ pub(crate) enum TxnSuccess {
     Delete(DeleteCommand),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxnFailure {
+    Nothing,
+    ReadCurrent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PutCommand {
     pub(crate) value: Bytes,
     pub(crate) lease_id: i64,
 }
 
-/// 单点删除标记：key 由外层 `TxnCommand` 携带，本命令不重复持有。
-///
-/// `DeleteRangeRequest → DeleteCommand` 边界负责校验并保证只接受单个 key，
-/// 成功分支执行时直接对 `TxnCommand::key` 生效。
+/// 只在TxnCommand::Success::Delete分支使用,Key由TxnCommand::key提供。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeleteCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TxnFailure {
-    Nothing,
-    ReadCurrent,
+pub(crate) struct CompactCommand {
+    pub(crate) revision: i64,
 }
 
 /// Kubernetes 读取不使用 sort、min/max mod revision、min/max create revision 和 serializable。
@@ -79,6 +68,20 @@ pub(crate) struct RangeOption {
     pub(crate) limit: usize,
     pub(crate) count_only: bool,
     pub(crate) keys_only: bool,
+}
+
+/// Range定义半开区间[key, range_end)，range_end为空表示单点查询。
+/// Kubernetes key range构造规则：
+/// 1. 只存在资源类型或namespace内的范围读取；
+/// 2. [/registry/pods, /registry/podt)表示无尾`/`的资源类型范围；
+/// 3. [/registry/pods/, /registry/pods0)表示带尾`/`的资源类型范围；
+/// 4. 分页读取保持range_end不变，并使用lastKey + `\0`作为下一页起点。
+///
+/// 转换时进行参数校验和KeyRange正规化
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RangeCommand {
+    range: ValidatedRange,
+    option: RangeOption,
 }
 
 /// 单个key或半开区间[start, end)的owned视图。
@@ -186,20 +189,6 @@ impl ValidatedRange {
     pub(crate) fn local(&self) -> &KeyRange {
         &self.local
     }
-}
-
-/// 已完成原始标量与Kubernetes单资源范围校验的读取命令。
-///
-/// Range定义半开区间[key, range_end)，range_end为空表示单点查询。
-/// Kubernetes key range构造规则：
-/// 1. 只存在资源类型或namespace内的范围读取；
-/// 2. [/registry/pods, /registry/podt)表示无尾`/`的资源类型范围；
-/// 3. [/registry/pods/, /registry/pods0)表示带尾`/`的资源类型范围；
-/// 4. 分页读取保持range_end不变，并使用lastKey + `\0`作为下一页起点。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RangeCommand {
-    range: ValidatedRange,
-    option: RangeOption,
 }
 
 impl RangeCommand {
@@ -331,9 +320,4 @@ pub(crate) fn split_key(key: &[u8]) -> (&[u8], &[u8]) {
     );
     let prefix_end = segments[split_offset].as_ptr() as usize - key.as_ptr() as usize;
     (&key[..prefix_end], &key[prefix_end..])
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CompactCommand {
-    pub(crate) revision: i64,
 }

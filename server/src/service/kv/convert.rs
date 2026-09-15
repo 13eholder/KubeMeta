@@ -9,38 +9,29 @@ use proto::etcdserverpb::{
 use tonic::Status;
 
 use crate::command::{
-    CommandMeta, CompactCommand, Compare, DeleteCommand, PutCommand, RangeCommand, RangeOption,
-    TxnCommand, TxnFailure, TxnSuccess,
+    CommandMeta, CompactCommand, DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand,
+    TxnFailure, TxnOption, TxnSuccess,
 };
 
 pub(crate) fn txn_command_meta(request: &TxnRequest) -> Result<CommandMeta, Status> {
     let root_meta = crate::service::command_meta(request.header.as_ref())?;
-    let mut pending = Vec::new();
-    let mut current = request;
-    loop {
-        for operation in current.success.iter().chain(&current.failure) {
-            match operation.request.as_ref() {
-                Some(RequestUnion::RequestRange(request)) => {
-                    crate::service::command_meta(request.header.as_ref())?;
-                }
-                Some(RequestUnion::RequestPut(request)) => {
-                    crate::service::command_meta(request.header.as_ref())?;
-                }
-                Some(RequestUnion::RequestDeleteRange(request)) => {
-                    crate::service::command_meta(request.header.as_ref())?;
-                }
-                Some(RequestUnion::RequestTxn(request)) => pending.push(request),
-                None => {}
+    for operation in request.success.iter().chain(&request.failure) {
+        match operation.request.as_ref() {
+            Some(RequestUnion::RequestRange(request)) => {
+                crate::service::command_meta(request.header.as_ref())?;
             }
-        }
-        match pending.pop() {
-            Some(nested) => {
-                crate::service::command_meta(nested.header.as_ref())?;
-                current = nested;
+            Some(RequestUnion::RequestPut(request)) => {
+                crate::service::command_meta(request.header.as_ref())?;
             }
-            None => return Ok(root_meta),
+            Some(RequestUnion::RequestDeleteRange(request)) => {
+                crate::service::command_meta(request.header.as_ref())?;
+            }
+            // 嵌套 Txn 由 TxnCommand::try_from 的形状校验无条件拒绝，
+            // 元数据校验只覆盖第一层操作。
+            _ => {}
         }
     }
+    Ok(root_meta)
 }
 
 impl TryFrom<RangeRequest> for RangeCommand {
@@ -119,17 +110,19 @@ impl TryFrom<TxnRequest> for TxnCommand {
             ));
         }
 
-        let (key, compare) = convert_compare(request.compare.into_iter().next().unwrap())?;
+        let (key, option) = convert_compare(request.compare.into_iter().next().unwrap())?;
         let success = convert_success(request.success.into_iter().next().unwrap(), key.as_ref())?;
         let failure = convert_failure(request.failure, key.as_ref())?;
 
-        let supported_shape = match (&compare, &success, failure) {
-            (Compare::ModRevision(0), TxnSuccess::Put(_), TxnFailure::Nothing) => true,
-            (Compare::ModRevision(_), TxnSuccess::Put(_), TxnFailure::ReadCurrent) => true,
-            (Compare::ModRevision(revision), TxnSuccess::Delete(_), TxnFailure::ReadCurrent) => {
-                *revision > 0
-            }
-            (Compare::Version(_), TxnSuccess::Put(_), TxnFailure::ReadCurrent) => true,
+        let supported_shape = match (&option, &success, failure) {
+            (TxnOption::IfModRevision(0), TxnSuccess::Put(_), TxnFailure::Nothing) => true,
+            (TxnOption::IfModRevision(_), TxnSuccess::Put(_), TxnFailure::ReadCurrent) => true,
+            (
+                TxnOption::IfModRevision(revision),
+                TxnSuccess::Delete(_),
+                TxnFailure::ReadCurrent,
+            ) => *revision > 0,
+            (TxnOption::IfVersion(_), TxnSuccess::Put(_), TxnFailure::ReadCurrent) => true,
             _ => false,
         };
         if !supported_shape {
@@ -140,7 +133,7 @@ impl TryFrom<TxnRequest> for TxnCommand {
 
         Ok(Self {
             key,
-            compare,
+            option,
             success,
             failure,
         })
@@ -168,7 +161,7 @@ impl TryFrom<CompactionRequest> for CompactCommand {
     }
 }
 
-fn convert_compare(compare: ProtoCompare) -> Result<(Bytes, Compare), Status> {
+fn convert_compare(compare: ProtoCompare) -> Result<(Bytes, TxnOption), Status> {
     if compare.result != CompareResult::Equal as i32 {
         return Err(Status::invalid_argument(
             "txn only supports equality compare",
@@ -189,12 +182,12 @@ fn convert_compare(compare: ProtoCompare) -> Result<(Bytes, Compare), Status> {
         (target, Some(TargetUnion::ModRevision(revision)))
             if target == CompareTarget::Mod as i32 && revision >= 0 =>
         {
-            Compare::ModRevision(revision)
+            TxnOption::IfModRevision(revision)
         }
         (target, Some(TargetUnion::Version(version)))
             if target == CompareTarget::Version as i32 && version >= 0 =>
         {
-            Compare::Version(version)
+            TxnOption::IfVersion(version)
         }
         _ => {
             return Err(Status::invalid_argument(
@@ -284,7 +277,7 @@ mod tests {
 
     use super::*;
     use crate::command::{
-        Compare, DeleteCommand, KeyRange, RangeCommand, TxnFailure, TxnResponseKind, TxnSuccess,
+        DeleteCommand, KeyRange, RangeCommand, TxnFailure, TxnOption, TxnSuccess,
     };
 
     fn compare(key: &[u8], target: CompareTarget, value: i64) -> ProtoCompare {
@@ -522,9 +515,8 @@ mod tests {
                     failure: vec![],
                     header: None,
                 },
-                Compare::ModRevision(0),
+                TxnOption::IfModRevision(0),
                 TxnFailure::Nothing,
-                TxnResponseKind::Put,
                 TxnSuccess::Put(crate::command::PutCommand {
                     value: b"value".to_vec().into(),
                     lease_id: 0,
@@ -538,9 +530,8 @@ mod tests {
                     failure: vec![get(b"k")],
                     header: None,
                 },
-                Compare::ModRevision(0),
+                TxnOption::IfModRevision(0),
                 TxnFailure::ReadCurrent,
-                TxnResponseKind::Put,
                 TxnSuccess::Put(crate::command::PutCommand {
                     value: b"next".to_vec().into(),
                     lease_id: 0,
@@ -554,9 +545,8 @@ mod tests {
                     failure: vec![get(b"k")],
                     header: None,
                 },
-                Compare::ModRevision(9),
+                TxnOption::IfModRevision(9),
                 TxnFailure::ReadCurrent,
-                TxnResponseKind::Put,
                 TxnSuccess::Put(crate::command::PutCommand {
                     value: b"next".to_vec().into(),
                     lease_id: 0,
@@ -570,9 +560,8 @@ mod tests {
                     failure: vec![get(b"k")],
                     header: None,
                 },
-                Compare::Version(3),
+                TxnOption::IfVersion(3),
                 TxnFailure::ReadCurrent,
-                TxnResponseKind::Put,
                 TxnSuccess::Put(crate::command::PutCommand {
                     value: b"next".to_vec().into(),
                     lease_id: 0,
@@ -591,19 +580,17 @@ mod tests {
                     failure: vec![get(b"k")],
                     header: None,
                 },
-                Compare::ModRevision(9),
+                TxnOption::IfModRevision(9),
                 TxnFailure::ReadCurrent,
-                TxnResponseKind::Delete,
                 TxnSuccess::Delete(DeleteCommand),
             ),
         ];
 
-        for (name, request, compare, failure, response_kind, success) in cases {
+        for (name, request, option, failure, success) in cases {
             let command = TxnCommand::try_from(request).unwrap();
             assert_eq!(command.key.as_ref(), b"k", "{name}");
-            assert_eq!(command.compare, compare, "{name}");
+            assert_eq!(command.option, option, "{name}");
             assert_eq!(command.failure, failure, "{name}");
-            assert_eq!(command.response_kind(), response_kind, "{name}");
             assert_eq!(command.success, success, "{name}");
         }
     }

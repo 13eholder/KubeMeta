@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
-use super::backend::{Backend, PrefixBackend, PutOption, PutResult};
-use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange};
+use super::backend::{Backend, PrefixBackend, PutResult};
+use crate::command::{RangeOption, RangeResult, TxnOption, ValidatedRange};
 
 /// K8S中的事务操作不会重叠,一次只修改一个Key,因此唯一对应一个Rev,不需要考虑(Main,Sub)布局,
 /// 使用i64表示revision足够
@@ -26,13 +26,9 @@ impl<B: Backend> State<B> {
         key: Bytes,
         value: Option<Bytes>,
         write_revision: i64,
-        option: PutOption,
+        option: TxnOption,
     ) -> PutResult {
         self.backend.put(key, value, write_revision, option)
-    }
-
-    pub(crate) fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
-        self.backend.get(key, at_revision)
     }
 
     pub(crate) fn range(
@@ -50,7 +46,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::command::RangeCommand;
+    use crate::command::{KeyValue, RangeCommand};
     use crate::mvcc::backend::{EtcdBackend, PrefixBackend, TripleMapBackend};
 
     fn put<B: Backend>(
@@ -58,7 +54,7 @@ mod tests {
         key: &[u8],
         value: &[u8],
         revision: i64,
-        option: PutOption,
+        option: TxnOption,
     ) -> PutResult {
         state.put(
             Bytes::copy_from_slice(key),
@@ -72,7 +68,7 @@ mod tests {
         state: &mut State<B>,
         key: &[u8],
         revision: i64,
-        option: PutOption,
+        option: TxnOption,
     ) -> PutResult {
         state.put(Bytes::copy_from_slice(key), None, revision, option)
     }
@@ -136,18 +132,17 @@ mod tests {
 
         let missing = b"/registry/example.com/widgets/default/missing";
         assert_eq!(
-            put(&mut state, missing, b"value", 1, PutOption::IfVersion(1)),
+            put(&mut state, missing, b"value", 1, TxnOption::IfVersion(1)),
             PutResult::CompareFailed(None)
         );
         assert_eq!(
-            delete(&mut state, missing, 2, PutOption::IfModRevision(0)),
-            PutResult::Applied(None)
+            delete(&mut state, missing, 2, TxnOption::IfModRevision(0)),
+            PutResult::Noop
         );
         assert_eq!(range_one(&state, missing, 2, RangeOption::default()), None);
-        assert_eq!(range_one(&state, key, 1, RangeOption::default()), None);
         assert!(matches!(
-            put(&mut state, key, b"v1", 1, PutOption::IfModRevision(0)),
-            PutResult::Applied(Some(_))
+            put(&mut state, key, b"v1", 1, TxnOption::IfModRevision(0)),
+            PutResult::Put(_)
         ));
         assert_kv(
             range_one(&state, key, 1, RangeOption::default()),
@@ -159,7 +154,7 @@ mod tests {
         );
 
         assert!(matches!(
-            put(&mut state, key, b"rejected", 2, PutOption::IfModRevision(9)),
+            put(&mut state, key, b"rejected", 2, TxnOption::IfModRevision(9)),
             PutResult::CompareFailed(Some(_))
         ));
         assert_kv(
@@ -170,10 +165,9 @@ mod tests {
             1,
             1,
         );
-
         assert!(matches!(
-            put(&mut state, key, b"v2", 3, PutOption::IfVersion(1)),
-            PutResult::Applied(Some(_))
+            put(&mut state, key, b"v2", 3, TxnOption::IfVersion(1)),
+            PutResult::Put(_)
         ));
         assert_kv(
             range_one(&state, key, 3, RangeOption::default()),
@@ -199,11 +193,12 @@ mod tests {
             1,
             1,
         );
-
-        assert_eq!(
-            delete(&mut state, key, 4, PutOption::IfModRevision(3)),
-            PutResult::Applied(None)
-        );
+        let PutResult::Delete { prev } = delete(&mut state, key, 4, TxnOption::IfModRevision(3))
+        else {
+            panic!("applied delete must carry the removed record");
+        };
+        assert_eq!(prev.value.as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(prev.mod_revision, 3);
         assert_eq!(range_one(&state, key, 4, RangeOption::default()), None);
         assert_eq!(range_one(&state, key, 7, RangeOption::default()), None);
         assert_kv(
@@ -222,10 +217,9 @@ mod tests {
             3,
             2,
         );
-
         assert!(matches!(
-            put(&mut state, key, b"rebuilt", 8, PutOption::IfVersion(0)),
-            PutResult::Applied(Some(_))
+            put(&mut state, key, b"rebuilt", 8, TxnOption::IfVersion(0)),
+            PutResult::Put(_)
         ));
         assert_kv(
             range_one(&state, key, 8, RangeOption::default()),
@@ -254,7 +248,6 @@ mod tests {
                 }
                 None => assert_eq!(point, None),
             }
-            assert_eq!(state.get(key, revision), point);
             let listed = range(&state, b"/registry/pods/", b"/registry/pods0", 8, option);
             assert_eq!(listed.count, i64::from(point.is_some()));
             assert!(!listed.more);
@@ -274,36 +267,44 @@ mod tests {
         }
     }
 
-    fn assert_get_contract<B: Backend>() {
+    fn assert_special_key_contract<B: Backend>() {
         let mut state = State::<B>::new();
         let key = b"compact_rev_key";
         let missing = b"missing_special_key";
         assert!(matches!(
-            put(&mut state, key, b"v1", 1, PutOption::IfModRevision(0)),
-            PutResult::Applied(Some(_))
+            put(&mut state, key, b"v1", 1, TxnOption::IfModRevision(0)),
+            PutResult::Put(_)
         ));
         assert!(matches!(
-            put(&mut state, key, b"v2", 3, PutOption::IfModRevision(1)),
-            PutResult::Applied(Some(_))
+            put(&mut state, key, b"v2", 3, TxnOption::IfModRevision(1)),
+            PutResult::Put(_)
         ));
-        assert_eq!(
-            delete(&mut state, key, 4, PutOption::IfModRevision(3)),
-            PutResult::Applied(None)
-        );
+        assert!(matches!(
+            delete(&mut state, key, 4, TxnOption::IfModRevision(3)),
+            PutResult::Delete { .. }
+        ));
 
-        for revision in [0, 1, 2, 3, 4] {
+        // 无 /registry 前缀的特殊 key 与普通 key 走同一 range 点读路径。
+        for (revision, expected) in [
+            (0, None),
+            (1, Some((b"v1".as_slice(), 1, 1, 1))),
+            (2, Some((b"v1".as_slice(), 1, 1, 1))),
+            (3, Some((b"v2".as_slice(), 1, 3, 2))),
+            (4, None),
+        ] {
             let option = RangeOption {
                 at_revision: revision,
                 ..RangeOption::default()
             };
-            assert_eq!(
-                state.get(key, revision),
-                range_one(&state, key, 4, option),
-                "revision {revision}"
-            );
+            let point = range_one(&state, key, 4, option);
+            match expected {
+                Some((value, created, modified, version)) => {
+                    assert_kv(point, key, value, created, modified, version);
+                }
+                None => assert_eq!(point, None),
+            }
         }
-        assert_eq!(state.get(missing, 0), None);
-        assert_eq!(state.get(missing, 2), None);
+        assert_eq!(range_one(&state, missing, 0, RangeOption::default()), None);
     }
 
     fn populated_state<B: Backend>() -> State<B> {
@@ -324,9 +325,9 @@ mod tests {
                     key,
                     value,
                     revision,
-                    PutOption::IfModRevision(0)
+                    TxnOption::IfModRevision(0)
                 ),
-                PutResult::Applied(Some(_))
+                PutResult::Put(_)
             ));
         }
         state
@@ -484,9 +485,9 @@ mod tests {
                 grouped_key,
                 b"widget",
                 1,
-                PutOption::IfModRevision(0)
+                TxnOption::IfModRevision(0)
             ),
-            PutResult::Applied(Some(_))
+            PutResult::Put(_)
         ));
         assert_kv(
             range_one(&grouped, grouped_key, 1, RangeOption::default()),
@@ -525,28 +526,28 @@ mod tests {
             (5, b"/registry/pods/default/e".as_slice()),
         ] {
             assert!(matches!(
-                put(&mut state, key, key, revision, PutOption::IfModRevision(0)),
-                PutResult::Applied(Some(_))
+                put(&mut state, key, key, revision, TxnOption::IfModRevision(0)),
+                PutResult::Put(_)
             ));
         }
-        assert_eq!(
+        assert!(matches!(
             delete(
                 &mut state,
                 b"/registry/pods/default/b",
                 6,
-                PutOption::IfModRevision(2)
+                TxnOption::IfModRevision(2)
             ),
-            PutResult::Applied(None)
-        );
-        assert_eq!(
+            PutResult::Delete { .. }
+        ));
+        assert!(matches!(
             delete(
                 &mut state,
                 b"/registry/pods/default/d",
                 7,
-                PutOption::IfModRevision(4)
+                TxnOption::IfModRevision(4)
             ),
-            PutResult::Applied(None)
-        );
+            PutResult::Delete { .. }
+        ));
 
         let latest = range(
             &state,
@@ -636,21 +637,21 @@ mod tests {
     #[test]
     fn test_etcd_backend_contract() {
         assert_state_contract::<EtcdBackend>();
-        assert_get_contract::<EtcdBackend>();
+        assert_special_key_contract::<EtcdBackend>();
         assert_range_contract::<EtcdBackend>();
     }
 
     #[test]
     fn test_prefix_backend_contract() {
         assert_state_contract::<PrefixBackend>();
-        assert_get_contract::<PrefixBackend>();
+        assert_special_key_contract::<PrefixBackend>();
         assert_range_contract::<PrefixBackend>();
     }
 
     #[test]
     fn test_triple_map_backend_contract() {
         assert_state_contract::<TripleMapBackend>();
-        assert_get_contract::<TripleMapBackend>();
+        assert_special_key_contract::<TripleMapBackend>();
         assert_range_contract::<TripleMapBackend>();
     }
 }

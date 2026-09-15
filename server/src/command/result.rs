@@ -9,13 +9,17 @@ pub(crate) struct KeyValue {
     pub(crate) version: i64,
 }
 
-/// 单点写事务的 apply 结果。
+/// 单点写事务的 apply 结果，自包含响应编码所需的全部分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TxnResult {
-    /// compare 成立，success 分支已应用：Put 携带写入后的新记录，Delete 为 None。
-    Applied(Option<KeyValue>),
-    /// compare 不成立：failure 为 ReadCurrent 时携带当前值，Nothing 时为 None。
-    CompareFailed(Option<KeyValue>),
+    /// compare 成立，Put 已应用：携带写入后的新记录。
+    AppliedPut(Option<KeyValue>),
+    /// compare 成立，Delete 已应用：携带被删除的原记录，未命中删除为 None。
+    AppliedDelete(Option<KeyValue>),
+    /// compare 不成立，failure 分支为空操作。
+    FailedNothing,
+    /// compare 不成立，failure 分支回读当前值：key 不存在时为 None。
+    FailedReadCurrent(Option<KeyValue>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

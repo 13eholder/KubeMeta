@@ -37,7 +37,7 @@ impl NodeStorage {
         self.router
             .txn(meta, command)
             .await
-            .map_err(ServerError::PeerUnavailable)
+            .map_err(ServerError::Peer)
     }
 
     pub(crate) async fn range(
@@ -48,6 +48,6 @@ impl NodeStorage {
         self.router
             .range(meta, command)
             .await
-            .map_err(ServerError::PeerUnavailable)
+            .map_err(ServerError::Peer)
     }
 }

@@ -12,22 +12,21 @@ pub(crate) use triple_map::TripleMapBackend;
 
 use super::key_index::{KeyIndex, LATEST_REVISION};
 use super::revision_value::RevisionValueStore;
-use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, ValidatedRange};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PutOption {
-    IfModRevision(i64),
-    IfVersion(i64),
-}
+use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, TxnOption, ValidatedRange};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PutResult {
-    Applied(Option<KeyValue>),
+    /// 条件成立，新记录已写入。
+    Put(KeyValue),
+    /// 条件成立，墓碑已写入；prev 为删除前最新记录。
+    Delete { prev: KeyValue },
+    /// 条件成立但 key 不存在且为删除：无 keyspace change。
+    Noop,
+    /// 条件不成立，携带判定时的当前值。
     CompareFailed(Option<KeyValue>),
 }
 
 pub(crate) trait Backend: Clone + Default {
-    fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue>;
     fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult;
 
     fn put(
@@ -35,7 +34,7 @@ pub(crate) trait Backend: Clone + Default {
         key: Bytes,
         value: Option<Bytes>,
         write_revision: i64,
-        option: PutOption,
+        option: TxnOption,
     ) -> PutResult;
 }
 
@@ -53,7 +52,8 @@ impl DualTree {
             .clone()
     }
 
-    pub(super) fn get(&self, index_key: &[u8], at_revision: i64) -> Option<KeyValue> {
+    /// 点读实现：range 的 Point 分支与 put 的条件判定共用。
+    fn get(&self, index_key: &[u8], at_revision: i64) -> Option<KeyValue> {
         let index = self.key_index.lookup(index_key, at_revision)?;
         Some(self.value_at(index.mod_revision))
     }
@@ -100,7 +100,7 @@ impl DualTree {
         key: Bytes,
         value: Option<Bytes>,
         write_revision: i64,
-        option: PutOption,
+        option: TxnOption,
     ) -> PutResult {
         assert!(write_revision > 0, "write revision must be positive");
         let current = self.get(index_key.as_ref(), LATEST_REVISION);
@@ -108,33 +108,38 @@ impl DualTree {
             return PutResult::CompareFailed(current);
         }
 
-        let (create_revision, version) = match current {
-            Some(current) => {
-                // 追加Key的新版本
-                (current.create_revision, current.version + 1)
+        let Some(current) = current else {
+            // key 不存在：put 创建新记录；delete 无 keyspace change。
+            if value.is_none() {
+                return PutResult::Noop;
             }
-            None if value.is_none() => return PutResult::Applied(None),
-            None => {
-                // 创建Key
-                (write_revision, 1)
-            }
+            let stored = KeyValue {
+                key,
+                value,
+                create_revision: write_revision,
+                mod_revision: write_revision,
+                version: 1,
+            };
+            self.revision_values.insert(stored.clone());
+            self.key_index.put(index_key, write_revision);
+            return PutResult::Put(stored);
         };
+
         let stored = KeyValue {
             key,
             value,
-            create_revision,
+            create_revision: current.create_revision,
             mod_revision: write_revision,
-            version,
+            version: current.version + 1,
         };
         self.revision_values.insert(stored.clone());
 
-        // 区分写入和删除
         if stored.value.is_some() {
             self.key_index.put(index_key, write_revision);
-            PutResult::Applied(Some(stored))
+            PutResult::Put(stored)
         } else {
             self.key_index.tombstone(&index_key, write_revision);
-            PutResult::Applied(None)
+            PutResult::Delete { prev: current }
         }
     }
 
@@ -148,13 +153,13 @@ impl DualTree {
     }
 }
 
-/// 验证最新的KeyValue是否满足PutOption,不存在为0是正确语义
-pub(super) fn condition_matches(current: Option<&KeyValue>, option: PutOption) -> bool {
+/// 验证最新的KeyValue是否满足TxnOption,不存在为0是正确语义
+pub(super) fn condition_matches(current: Option<&KeyValue>, option: TxnOption) -> bool {
     match option {
-        PutOption::IfModRevision(expected) => {
+        TxnOption::IfModRevision(expected) => {
             current.map_or(0, |value| value.mod_revision) == expected
         }
-        PutOption::IfVersion(expected) => current.map_or(0, |value| value.version) == expected,
+        TxnOption::IfVersion(expected) => current.map_or(0, |value| value.version) == expected,
     }
 }
 
@@ -174,11 +179,4 @@ pub(super) fn finish_range(
         count: count.try_into().expect("range count must fit i64"),
         more,
     }
-}
-
-/// 仅TripleMapBackend（ADR-002保留候选）消费，生产默认后端不经过该编码。
-#[allow(dead_code)]
-pub(super) fn revision_bytes(revision: i64) -> [u8; 8] {
-    assert!(revision > 0, "stored revision must be positive");
-    revision.to_be_bytes()
 }

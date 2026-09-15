@@ -98,7 +98,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::command::{Compare, PutCommand, RangeOption, TxnFailure, TxnSuccess};
+    use crate::command::{PutCommand, RangeOption, TxnFailure, TxnOption, TxnSuccess};
 
     fn router() -> Router {
         let (router_sender, outbound_rx) = mpsc::channel(PROPOSAL_MAILBOX_CAPACITY);
@@ -108,7 +108,7 @@ mod tests {
     fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
         TxnCommand {
             key,
-            compare: Compare::ModRevision(0),
+            option: TxnOption::IfModRevision(0),
             success: TxnSuccess::Put(PutCommand { value, lease_id: 0 }),
             failure: TxnFailure::Nothing,
         }

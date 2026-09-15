@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use convert::txn_command_meta;
 use proto::etcdserverpb::kv_server::Kv;
 use proto::etcdserverpb::response_op::Response as ResponseUnion;
 use proto::etcdserverpb::{
@@ -9,13 +10,9 @@ use proto::etcdserverpb::{
 use proto::mvccpb::KeyValue as ProtoKeyValue;
 use tonic::{Request, Response, Status};
 
-use crate::command::{
-    KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome, TxnResponseKind,
-    TxnResult,
-};
+use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};
 use crate::node::NodeStorage;
 use crate::service::{command_meta, response_header, server_status};
-use convert::txn_command_meta;
 
 mod convert;
 
@@ -61,10 +58,8 @@ impl Kv for KvStore {
         let request = request.into_inner();
         let meta = txn_command_meta(&request)?;
         let command = TxnCommand::try_from(request)?;
-        let response_kind = command.response_kind();
-        let failure = command.failure;
         let outcome = self.node.txn(meta, command).await.map_err(server_status)?;
-        Ok(Response::new(txn_response(outcome, response_kind, failure)))
+        Ok(Response::new(txn_response(outcome)))
     }
 
     async fn compact(
@@ -100,51 +95,43 @@ fn range_response(outcome: RangeOutcome) -> RangeResponse {
     }
 }
 
-fn txn_response(
-    outcome: TxnOutcome,
-    response_kind: TxnResponseKind,
-    failure: TxnFailure,
-) -> TxnResponse {
+fn txn_response(outcome: TxnOutcome) -> TxnResponse {
     let revision = outcome.revision;
     let header = response_header(revision);
     let (succeeded, responses) = match outcome.result {
-        TxnResult::Applied(_) => {
-            let response = match response_kind {
-                TxnResponseKind::Put => ResponseUnion::ResponsePut(PutResponse {
+        TxnResult::AppliedPut(_) => (
+            true,
+            vec![ResponseOp {
+                response: Some(ResponseUnion::ResponsePut(PutResponse {
                     header: Some(header),
                     prev_kv: None,
-                }),
-                TxnResponseKind::Delete => {
-                    ResponseUnion::ResponseDeleteRange(DeleteRangeResponse {
-                        header: Some(header),
-                        deleted: 1,
-                        prev_kvs: Vec::new(),
-                    })
-                }
-            };
+                })),
+            }],
+        ),
+        TxnResult::AppliedDelete(_) => (
+            true,
+            vec![ResponseOp {
+                response: Some(ResponseUnion::ResponseDeleteRange(DeleteRangeResponse {
+                    header: Some(header),
+                    deleted: 1,
+                    prev_kvs: Vec::new(),
+                })),
+            }],
+        ),
+        TxnResult::FailedNothing => (false, Vec::new()),
+        TxnResult::FailedReadCurrent(current) => {
+            let count = i64::from(current.is_some());
             (
-                true,
+                false,
                 vec![ResponseOp {
-                    response: Some(response),
+                    response: Some(ResponseUnion::ResponseRange(RangeResponse {
+                        header: Some(header),
+                        kvs: current.into_iter().map(proto_key_value).collect(),
+                        more: false,
+                        count,
+                    })),
                 }],
             )
-        }
-        TxnResult::CompareFailed(current) => {
-            let responses = match failure {
-                TxnFailure::Nothing => Vec::new(),
-                TxnFailure::ReadCurrent => {
-                    let count = i64::from(current.is_some());
-                    vec![ResponseOp {
-                        response: Some(ResponseUnion::ResponseRange(RangeResponse {
-                            header: Some(header),
-                            kvs: current.into_iter().map(proto_key_value).collect(),
-                            more: false,
-                            count,
-                        })),
-                    }]
-                }
-            };
-            (false, responses)
         }
     };
     TxnResponse {

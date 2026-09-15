@@ -9,8 +9,8 @@ mod result;
 mod watch;
 
 pub(crate) use kv::{
-    CompactCommand, Compare, DeleteCommand, KeyRange, PutCommand, RangeCommand, RangeOption,
-    TxnCommand, TxnFailure, TxnResponseKind, TxnSuccess, ValidatedRange, split_key,
+    CompactCommand, DeleteCommand, KeyRange, PutCommand, RangeCommand, RangeOption, TxnCommand,
+    TxnFailure, TxnOption, TxnSuccess, ValidatedRange, split_key,
 };
 pub(crate) use lease::{LeaseCommand, LeaseGrantCommand};
 pub(crate) use maintenance::MaintenanceCommand;

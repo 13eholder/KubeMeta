@@ -321,7 +321,8 @@ async fn test_server_rejects_explicit_routing_metadata() {
     assert_routing_rejected(kv.txn(failure_branch).await.unwrap_err());
     assert!(!key_exists(&mut kv, KEY).await);
 
-    // 嵌套 Txn 的 success 与 failure 分支都在同一请求树内被检查。
+    // 嵌套 Txn 由形状校验无条件拒绝（InvalidArgument）；
+    // 分支内携带的显式路由目标随请求一并被拒绝，不产生写入。
     for nested_in_success in [true, false] {
         let nested = TxnRequest {
             compare: vec![compare(0)],
@@ -343,7 +344,8 @@ async fn test_server_rejects_explicit_routing_metadata() {
             failure,
             header: None,
         };
-        assert_routing_rejected(kv.txn(outer).await.unwrap_err());
+        let error = kv.txn(outer).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
         assert!(!key_exists(&mut kv, KEY).await);
     }
 

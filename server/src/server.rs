@@ -27,8 +27,8 @@ pub enum ServerError {
     LocalAddress(#[source] std::io::Error),
     #[error("serve gRPC endpoint: {0}")]
     Transport(#[source] tonic::transport::Error),
-    #[error("shut down peer: {0}")]
-    PeerUnavailable(#[source] PeerError),
+    #[error("peer command failed: {0}")]
+    Peer(#[source] PeerError),
 }
 
 pub struct Server {

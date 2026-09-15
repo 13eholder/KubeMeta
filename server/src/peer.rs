@@ -87,7 +87,7 @@ mod tests {
 
     use super::*;
     use crate::command::{
-        Compare, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOutcome,
+        PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption, TxnOutcome,
         TxnResult, TxnSuccess,
     };
     fn peer(region_id: u64) -> Peer {
@@ -98,7 +98,7 @@ mod tests {
     fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
         TxnCommand {
             key,
-            compare: Compare::ModRevision(0),
+            option: TxnOption::IfModRevision(0),
             success: TxnSuccess::Put(PutCommand { value, lease_id: 0 }),
             failure: TxnFailure::Nothing,
         }
@@ -152,7 +152,7 @@ mod tests {
         );
         let command = TxnCommand {
             key: key.clone(),
-            compare: Compare::ModRevision(created.revision),
+            option: TxnOption::IfModRevision(created.revision),
             success: TxnSuccess::Put(PutCommand {
                 value: Bytes::from_static(b"updated"),
                 lease_id: 0,
@@ -162,8 +162,11 @@ mod tests {
 
         let winner = txn(&mut peer, command.clone());
         let loser = txn(&mut peer, command);
-        assert!(matches!(winner.result, TxnResult::Applied(Some(_))));
-        assert!(matches!(loser.result, TxnResult::CompareFailed(Some(_))));
+        assert!(matches!(winner.result, TxnResult::AppliedPut(Some(_))));
+        assert!(matches!(
+            loser.result,
+            TxnResult::FailedReadCurrent(Some(_))
+        ));
         assert_eq!(loser.revision, winner.revision);
     }
 

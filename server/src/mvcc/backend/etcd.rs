@@ -3,8 +3,8 @@
 
 use bytes::Bytes;
 
-use super::{Backend, DualTree, PutOption, PutResult, finish_range};
-use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange};
+use super::{Backend, DualTree, PutResult, finish_range};
+use crate::command::{RangeOption, RangeResult, TxnOption, ValidatedRange};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EtcdBackend {
@@ -12,10 +12,6 @@ pub(crate) struct EtcdBackend {
 }
 
 impl Backend for EtcdBackend {
-    fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
-        self.tree.get(key, at_revision)
-    }
-
     fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult {
         if option.count_only {
             let count = self.tree.count(range.full(), at_revision);
@@ -34,7 +30,7 @@ impl Backend for EtcdBackend {
         key: Bytes,
         value: Option<Bytes>,
         write_revision: i64,
-        option: PutOption,
+        option: TxnOption,
     ) -> PutResult {
         self.tree
             .put(key.clone(), key, value, write_revision, option)

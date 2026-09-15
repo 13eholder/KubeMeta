@@ -101,3 +101,4 @@ Member 1 根据缓存将 Region 10 的请求转发给 Member 3；Member 3 不能
 - 当前字段编号与缺省处理以实施规格为准（身份字段为非可选标量，0 即未指定）；epoch、实际身份、转发循环防护、重试策略和跨 Region 响应仍不属于本轮实现。
 - 2026-09-14 按用户验收反馈完成 ResponseHeader 身份字段顺序修正，证据见 [响应头顺序验收](../../verify/response-header-order.md)。
 - 2026-09-14 完成用户 proto 定稿的代码适配（任一身份字段非零即拒绝、响应 region_id=0），证据见 [三次修订验收](../../verify/third-revision-acceptance.md)。
+- 2026-09-15：`txn_command_meta` 拍平为单层校验（root header + 第一层操作 header）。嵌套 Txn 由 `TxnCommand` 形状校验无条件拒绝，「整棵请求树全零」不变量由两层校验共同保持；可观察差异仅为「带非零路由元数据的嵌套 Txn」从 Unimplemented（路由错误）变为 InvalidArgument（形状错误），集成测试已按新契约更新。

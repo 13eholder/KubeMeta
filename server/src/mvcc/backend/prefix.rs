@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
-use super::{Backend, DualTree, PutOption, PutResult, finish_range};
-use crate::command::{KeyValue, RangeOption, RangeResult, ValidatedRange, split_key};
+use super::{Backend, DualTree, PutResult, finish_range};
+use crate::command::{RangeOption, RangeResult, TxnOption, ValidatedRange, split_key};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrefixBackend {
@@ -9,11 +9,6 @@ pub(crate) struct PrefixBackend {
 }
 
 impl Backend for PrefixBackend {
-    fn get(&self, key: &[u8], at_revision: i64) -> Option<KeyValue> {
-        let (resource, suffix) = split_key(key);
-        self.resources.get(resource)?.get(suffix, at_revision)
-    }
-
     fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult {
         let resource = self.resources.get(range.resource());
         if option.count_only {
@@ -36,7 +31,7 @@ impl Backend for PrefixBackend {
         key: Bytes,
         value: Option<Bytes>,
         write_revision: i64,
-        option: PutOption,
+        option: TxnOption,
     ) -> PutResult {
         let (prefix, _) = split_key(&key);
         let prefix_len = prefix.len();

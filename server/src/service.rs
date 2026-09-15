@@ -1,14 +1,13 @@
+pub(crate) use kv::KvStore;
+pub(crate) use lease::LeaseStore;
+pub(crate) use maintenance::MaintenanceStore;
 use proto::etcdserverpb::{RequestHeader, ResponseHeader};
 use tonic::Status;
+pub(crate) use watch::WatchStore;
 
 use crate::command::CommandMeta;
 use crate::peer::PeerError;
 use crate::server::ServerError;
-
-pub(crate) use kv::KvStore;
-pub(crate) use lease::LeaseStore;
-pub(crate) use maintenance::MaintenanceStore;
-pub(crate) use watch::WatchStore;
 
 mod kv;
 mod lease;
@@ -33,7 +32,7 @@ pub(crate) fn command_meta(header: Option<&RequestHeader>) -> Result<CommandMeta
 
 pub(crate) fn server_status(error: ServerError) -> Status {
     match error {
-        ServerError::PeerUnavailable(peer) => match peer {
+        ServerError::Peer(peer) => match peer {
             PeerError::Unavailable => Status::unavailable(peer.to_string()),
             PeerError::FutureRevision => Status::out_of_range(peer.to_string()),
             PeerError::RegionMismatch => Status::internal(peer.to_string()),

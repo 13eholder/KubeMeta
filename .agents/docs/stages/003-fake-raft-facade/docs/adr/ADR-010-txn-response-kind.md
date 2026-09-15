@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受并实现，独立代码评审通过。本 ADR 只收敛TxnCommand移交所有权前需要保留的响应分类，不修改Txn请求校验、MVCC执行或wire协议。
+已被 [ADR-018](../../004-openraft-integration/docs/adr/ADR-018-txn-result-response-classification.md) 取代（2026-09-15）：响应分类折叠进 `TxnResult` 四变体。以下为当时的决策记录。
 
 ## 日期
 
