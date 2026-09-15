@@ -26,12 +26,13 @@
 | [astra-design](./astra-design.md) | documentation-and-adrs、api-and-interface-design、source-driven-development | OpenRaft v0.9.25 单节点完整流程、rust-rocksdb 日志存储、状态机与快照恢复、面向 multi-raft 的元数据及验收设计 |
 | [kimi-design](./kimi-design.md) | api-and-interface-design、documentation-and-adrs | OpenRaft v0.9.25 接入设计：类型配置与全量命令信封、RocksDB 单实例多 CF 布局、状态机与快照、单节点全流程、multi-raft 元数据规划、风险与验证矩阵 |
 | [ADR 接口与装配规格](./spec/adr-interface-integration.md) | spec-driven-development、api-and-interface-design | 用户选定的本轮实施范围；主代理冻结协议、NodeStorage 与静态配置接口，不扩展分布式能力 |
+| [OpenRaft 骨架规格](./spec/openraft-skeleton.md) | spec-driven-development | 用户授权的空结构体与真实 trait 签名；仅编译接入，不改变运行路径 |
 
 ---
 
 ## 实现计划
 
-> 当前仅实施 ADR-013～015 的接口与装配范围，不代表整个 OpenRaft 设计进入实现。
+> 已完成接口与装配范围；新增 ADR-017 OpenRaft 编译骨架，不代表真实共识进入运行路径。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
@@ -60,6 +61,8 @@
 | service-error-boundary | [Service 错误边界统一为 ServerError](./task-contract/service-error-boundary.md) | COMPLETED | kv.rs 只处理 ServerError；Main 统一验收通过，无 deviation |
 | shutdown-removal | [关闭协议移除与启动 panic](./task-contract/shutdown-removal.md) | COMPLETED | 关闭协议全链移除、启动 panic；Main 统一验收与双路径 smoke 通过，无 deviation |
 | service-shared-helpers | [Service 共享辅助函数上移](./task-contract/service-shared-helpers.md) | COMPLETED | 四个共享项上移 service.rs，纯移动；Main 统一验收通过，无 deviation |
+| skeleton-types-network | [类型与网络骨架](./task-contract/skeleton-types-network.md) | COMPLETED | Main 审阅修订后 check、39 项测试、严格 Clippy 与 fmt check 通过；无 deviation |
+| skeleton-storage | [存储骨架](./task-contract/skeleton-storage.md) | COMPLETED | 六 trait 中四个存储 trait 完整；Main 统一验收通过；无 deviation |
 
 ---
 
@@ -77,6 +80,7 @@
 | [错误边界验收](./verify/service-error-boundary.md) | documentation-and-adrs | Node 返回 ServerError、kv.rs server_status 映射；52项测试与严格Clippy |
 | [关闭移除验收](./verify/shutdown-removal.md) | documentation-and-adrs | 关闭协议移除、启动 panic；49项测试、严格Clippy与双路径 smoke |
 | [共享辅助函数验收](./verify/service-shared-helpers.md) | documentation-and-adrs | server_status/response_header/command_meta 上移 service.rs；49项测试与严格Clippy |
+| [OpenRaft 骨架验收](./verify/openraft-skeleton.md) | documentation-and-adrs | 六 trait、21 个显式占位方法；check、39 项测试、严格 Clippy 与 fmt check 通过；未提交，待用户审阅 |
 
 ### ADR（必填）
 
@@ -88,6 +92,7 @@
 | [ADR-014](./docs/adr/ADR-014-node-storage-boundary.md) | NodeStorage 入口与内部 Router 装配已实现；用户矫正后所有 Peer 生命周期由 Router 承载；共享设施及 Region 管道能力未实现 | 以 Router 充当完整存储边界；删除或重命名 Router；每个 Peer 重复建设共享设施 |
 | [ADR-015](./docs/adr/ADR-015-static-toml-config.md) | 已实现固定 config.toml 替换命令行配置，仅包含本机监听地址，新增 TOML/Serde 依赖 | 继续扩充命令行参数；文件与命令行覆盖并存；通用配置框架及预建配置树 |
 | [ADR-016](./docs/adr/ADR-016-peer-mailbox-model.md) | Peer 邮箱模型与 Router 并发结构：Proposal 信封（CommandMeta+命令+oneshot）、PeerState 持 sender+JoinHandle、GlobalCtx 注入；命令路径已实现，raft 消息/dispatch/多 Region 未实现 | PeerState 同时持 Arc<Peer>；Peer 持 Weak<Router>；raft 消息直达不进 loop；流水线派发；dashmap |
+| [ADR-017](./docs/adr/ADR-017-openraft-skeleton.md) | 先建立六个 OpenRaft trait 的可编译骨架，空结构体与 unimplemented!；运行路径不接入 | 立即完整接入；空载荷；假成功；旧 RaftStorage |
 
 ---
 
@@ -116,7 +121,7 @@
 
 ## 验证结果
 
-> 以下仅覆盖本轮接口与装配规格；完整记录见实然验收文档。
+> 以下覆盖历次接口装配及 OpenRaft 编译骨架；不表示真实共识和持久恢复验收完成。完整记录见实然验收文档。
 
 | 检查项 | 状态 | 证据 |
 |--------|------|------|
@@ -129,6 +134,7 @@
 | 关闭协议移除与启动 panic：fmt / build全部targets / workspace test / Clippy / 双路径 smoke | 通过；49项测试；正常路径 SIGINT 退出 0、缺配置 panic 退出 101 诊断完整 | [关闭移除验收](./verify/shutdown-removal.md) |
 | Service 共享辅助函数上移：fmt / build全部targets / workspace test / Clippy | 通过；49项测试；纯移动零行为变化 | [共享辅助函数验收](./verify/service-shared-helpers.md) |
 | config 测试删除与 command_meta 修复：fmt / build全部targets / workspace test / Clippy | 通过；39项测试（37单元+2真实RPC） | [共享辅助函数验收补记](./verify/service-shared-helpers.md) |
+| OpenRaft 编译骨架：check 全部 targets / workspace test / Clippy / fmt check | 通过；39 项测试；仅编译接入，无运行接入 | [骨架验收](./verify/openraft-skeleton.md) |
 
 ---
 

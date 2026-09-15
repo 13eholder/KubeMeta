@@ -52,3 +52,12 @@
 | actor-pipeline | Peer actor 化、Router 邮箱与生命周期、NodeStorage 收敛、Service async 接入 | peer.rs、router.rs、node.rs、server.rs、service/kv.rs | command-meta 冻结签名（允许依签名编写，禁止编译验证） |
 
 验收后本轮不提交，等用户人工验收。
+
+## OpenRaft 编译骨架（2026-09-15）
+
+以 [ADR-017](../docs/adr/ADR-017-openraft-skeleton.md) 和 [详细规格](../spec/openraft-skeleton.md) 为准。
+
+1. Main 核对 OpenRaft 0.9.25 本地源码，冻结类型配置、必需方法与不接入运行路径的边界。
+2. skeleton-types-network 独占依赖配置、lib 模块声明、raft 入口、rocksdb/net 骨架；skeleton-storage 独占 wal/snapshot/state_machine，按冻结 TypeConfig 并行实现，均跳过验证。
+3. Main 在两个执行者最终交付后审阅并统一运行 fmt/check/test/clippy；不得根据进度消息提前验收。
+4. Main 记录 verify、同步契约与 Stage；不新增占位测试、不提交，留待用户审阅。

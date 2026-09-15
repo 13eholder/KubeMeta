@@ -59,3 +59,10 @@
 
 - [x] 按用户指示删除 server/tests/config.rs。
 - [x] Main 修复 command_meta 丢失的拒绝检查与常量（验收竞态缺陷），复验 39 项测试全绿。
+
+## OpenRaft 编译骨架
+
+- [x] Main 核对上游真实 trait，新增 ADR-017 与详细 spec，冻结执行契约。
+- [x] skeleton-types-network：类型配置、模块入口、rocksdb/net 空骨架与依赖 feature。
+- [x] skeleton-storage：日志、快照和状态机 trait 空骨架。
+- [x] Main 统一审阅、编译回归与严格 Clippy，记录证据；不提交，待用户审阅。

@@ -17,3 +17,5 @@ arc-swap.workspace = true
 serde.workspace = true
 toml.workspace = true
 thiserror.workspace = true
+openraft.workspace = true
+rust-rocksdb.workspace = true
