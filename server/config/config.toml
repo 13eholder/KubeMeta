@@ -1,6 +1,11 @@
+[network]
 listen_address = "127.0.0.1:2379"
-data_dir = "data"
-snap_dir = "snapshots"
+
+[node]
 cluster_id = 1
 member_id = 1
 region_id = 1
+
+[storage]
+data_dir = "/tmp/kube-meta/data"
+snap_dir = "/tmp/kube-meta/snapshots"

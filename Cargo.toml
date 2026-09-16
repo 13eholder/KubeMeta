@@ -6,6 +6,9 @@ members = ["scheduler", "server", "proto"]
 opt-level = 3
 debug = true
 
+[profile.release]
+panic = "abort"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

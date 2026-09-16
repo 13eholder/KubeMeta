@@ -15,7 +15,7 @@ use proto::etcdserverpb::{
     Compare, LeaseGrantRequest, PutRequest, RangeRequest, RequestHeader, RequestOp, StatusRequest,
     TxnRequest, WatchRequest,
 };
-use server::{ConfigError, Server, ServerConfig, ServerError};
+use server::{Config, Server};
 use tokio::sync::oneshot;
 use tonic::Code;
 use tonic::codegen::tokio_stream;
@@ -24,7 +24,7 @@ use tonic::transport::{Channel, Endpoint};
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
 const EXPLICIT_ROUTING_METADATA: &str = "explicit routing metadata is not supported";
 
-/// ADR-025：fresh-start 需要 data_dir/snap_dir 与非零身份；目录按进程与计数唯一。
+/// 测试使用唯一目录，满足当前可信配置与 pristine data_dir 前置条件。
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn unique_dir(tag: &str) -> PathBuf {
@@ -78,28 +78,30 @@ fn request_header(cluster_id: u64, member_id: u64, region_id: u64) -> RequestHea
     }
 }
 
-fn server_config(listen_address: SocketAddr) -> ServerConfig {
-    ServerConfig {
-        listen_address,
-        data_dir: unique_dir("data"),
-        snap_dir: unique_dir("snap"),
-        cluster_id: 1,
-        member_id: 1,
-        region_id: 1,
+struct TestConfig {
+    config: Config,
+    data_dir: PathBuf,
+    snap_dir: PathBuf,
+}
+
+fn server_config(listen_address: SocketAddr) -> TestConfig {
+    let data_dir = unique_dir("data");
+    let snap_dir = unique_dir("snap");
+    let config = Config::new(listen_address, data_dir.clone(), snap_dir.clone(), 1, 1, 1);
+    TestConfig {
+        config,
+        data_dir,
+        snap_dir,
     }
 }
 
 async fn start_server() -> (
     Channel,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<(), ServerError>>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
-    let server = Server::bind(server_config(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
-    )))
-    .await
-    .unwrap();
+    let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let server = Server::bind(config.config).await.unwrap();
     let address = server.local_addr();
     assert_ne!(address.port(), 0);
 
@@ -123,63 +125,27 @@ async fn test_bind_conflict_preserves_fresh_directories() {
             .await
             .unwrap();
     let address = blocker.local_addr().unwrap();
-    let config = server_config(address);
-    let data_dir = config.data_dir.clone();
-    let snap_dir = config.snap_dir.clone();
+    let TestConfig {
+        config,
+        data_dir,
+        snap_dir,
+    } = server_config(address);
 
     let error = match Server::bind(config.clone()).await {
         Ok(_) => panic!("occupied listener address must be rejected"),
         Err(error) => error,
     };
-    assert!(matches!(
-        error,
-        ServerError::Io(ref chain)
-            if chain
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|source| source.kind() == std::io::ErrorKind::AddrInUse)
-    ));
+    assert!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|source| source.kind() == std::io::ErrorKind::AddrInUse)
+    );
     assert!(!data_dir.exists());
     assert!(!snap_dir.exists());
 
     drop(blocker);
     let server = Server::bind(config).await.unwrap();
     assert_eq!(server.local_addr(), address);
-}
-
-#[tokio::test]
-async fn test_max_region_id_rejected_before_side_effects() {
-    let mut config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    config.region_id = u64::MAX;
-    let data_dir = config.data_dir.clone();
-    let snap_dir = config.snap_dir.clone();
-
-    let error = match Server::bind(config).await {
-        Ok(_) => panic!("region id without a key-space successor must be rejected"),
-        Err(error) => error,
-    };
-    assert!(matches!(
-        error,
-        ServerError::InvalidArgument(ConfigError::MaxRegion)
-    ));
-    assert!(!data_dir.exists());
-    assert!(!snap_dir.exists());
-}
-
-#[tokio::test]
-async fn test_overlapping_directories_rejected_before_side_effects() {
-    let mut config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    config.snap_dir = config.data_dir.clone();
-    let data_dir = config.data_dir.clone();
-
-    let error = match Server::bind(config).await {
-        Ok(_) => panic!("overlapping data/snap directories must be rejected"),
-        Err(error) => error,
-    };
-    assert!(matches!(
-        error,
-        ServerError::InvalidArgument(ConfigError::OverlappingPaths { .. })
-    ));
-    assert!(!data_dir.exists());
 }
 
 fn assert_routing_rejected(status: tonic::Status) {

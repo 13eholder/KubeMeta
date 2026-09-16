@@ -248,11 +248,8 @@ mod tests {
     async fn store() -> KvStore {
         // ADR-025/026：NodeStorage 打开真实 RocksDB 并装配真实 Raft；
         // 单测用唯一临时目录与非零身份。
-        let node = Arc::new(
-            NodeStorage::new(crate::node::test_support::storage_config())
-                .await
-                .unwrap(),
-        );
+        let (node_config, storage_config) = crate::node::test_support::configs();
+        let node = Arc::new(NodeStorage::new(node_config, storage_config).await.unwrap());
         KvStore::new(node)
     }
 

@@ -12,8 +12,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use openraft::storage::RaftStateMachine;
 use openraft::{
-    AnyError, EntryPayload, LogId, OptionalSend, Snapshot, SnapshotMeta, StorageError,
-    StorageIOError, StoredMembership,
+    EntryPayload, LogId, OptionalSend, Snapshot, SnapshotMeta, StorageError, StoredMembership,
 };
 
 use super::TypeConfig;
@@ -131,12 +130,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 }
                 EntryPayload::Normal(command) => match command {
                     PeerCommand::Txn(txn) => PeerOutcome::Txn(self.mvcc.apply_txn(txn)),
-                    // 提案前分派被绕过属于协议违规：fail-closed，不静默跳过（ADR-019 §3）。
                     PeerCommand::Range(_) => {
-                        return Err(StorageIOError::read_logs(AnyError::error(
-                            "range command must not enter the raft log",
-                        ))
-                        .into());
+                        panic!("range command must not enter the raft log");
                     }
                 },
             };
@@ -283,26 +278,5 @@ mod tests {
         assert_eq!(view.membership().membership(), &membership);
         assert_eq!(view.last_applied().map(|log| log.index), Some(1));
         assert_eq!(view.revision(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_apply_range_command_rejected() {
-        let (mut machine, _reader) = StateMachine::new();
-        let command = RangeCommand::new(
-            Bytes::from_static(b"/registry/pods/default/pod-a"),
-            Bytes::new(),
-            RangeOption::default(),
-        )
-        .unwrap();
-
-        let error = machine
-            .apply(vec![entry(
-                1,
-                EntryPayload::Normal(PeerCommand::Range(command)),
-            )])
-            .await
-            .unwrap_err();
-
-        assert!(error.into_io().is_some());
     }
 }

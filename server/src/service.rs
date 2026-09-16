@@ -31,8 +31,7 @@ pub(crate) fn command_meta(header: Option<&RequestHeader>) -> Result<CommandMeta
     })
 }
 
-/// 请求错误面：PeerError 穷举映射 gRPC 状态（ADR-027 §2/§4）。
-/// 生命周期 ServerError 不在请求路径出现。
+/// 请求错误面：只穷举客户端可处置的 PeerError；内部不变量直接 fail-fast。
 pub(crate) fn peer_status(error: PeerError) -> Status {
     match error {
         PeerError::Unavailable => Status::unavailable(error.to_string()),
@@ -40,9 +39,7 @@ pub(crate) fn peer_status(error: PeerError) -> Status {
         // 用它表达 admission 后超时/回执丢失的结果未知语义。
         PeerError::OutcomeUnknown => Status::deadline_exceeded(error.to_string()),
         PeerError::FutureRevision => Status::out_of_range(error.to_string()),
-        PeerError::RegionMismatch | PeerError::InvariantViolation(_) => {
-            Status::internal(error.to_string())
-        }
+        PeerError::RegionMismatch => Status::internal(error.to_string()),
     }
 }
 
@@ -81,13 +78,5 @@ mod tests {
 
         let mismatch = peer_status(PeerError::RegionMismatch);
         assert_eq!(mismatch.code(), Code::Internal);
-
-        // 内部不变量失败映射 Internal，不映射可重试的 Unavailable。
-        let invariant = peer_status(PeerError::InvariantViolation("broken pairing"));
-        assert_eq!(invariant.code(), Code::Internal);
-        assert_eq!(
-            invariant.message(),
-            "peer invariant violation: broken pairing"
-        );
     }
 }

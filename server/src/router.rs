@@ -45,10 +45,7 @@ impl Router {
     ) -> Result<Served<TxnOutcome>, PeerError> {
         let served = self.submit(meta, PeerCommand::Txn(command)).await?;
         let PeerOutcome::Txn(outcome) = served.outcome else {
-            // Txn 请求只能得到 Txn 结果；其他配对属于协议不变量破坏。
-            return Err(PeerError::InvariantViolation(
-                "txn request must produce a txn outcome",
-            ));
+            panic!("txn request must produce a txn outcome");
         };
         Ok(Served {
             outcome,
@@ -63,9 +60,7 @@ impl Router {
     ) -> Result<Served<RangeOutcome>, PeerError> {
         let served = self.submit(meta, PeerCommand::Range(command)).await?;
         let PeerOutcome::Range(outcome) = served.outcome else {
-            return Err(PeerError::InvariantViolation(
-                "range request must produce a range outcome",
-            ));
+            panic!("range request must produce a range outcome");
         };
         Ok(Served {
             outcome,
@@ -86,7 +81,7 @@ impl Router {
         };
         let (reply, response) = oneshot::channel();
         let (region_id, cmd_sender) = {
-            let peers = self.peers.read().map_err(|_| PeerError::Unavailable)?;
+            let peers = self.peers.read().expect("peer registry lock poisoned");
             // region_id=0 表示未指定（ADR-013），解析为唯一已注册 Region 并填充实际值，
             // Peer 侧校验因此保持单一语义：精确匹配（ADR-025 §5）。
             let (resolved, state) = if route.region_id == 0 {
@@ -148,21 +143,15 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::command::{
-        PutCommand, RangeOption, RangeResult, TxnFailure, TxnOption, TxnResult, TxnSuccess,
-    };
-    use crate::peer::{ResponseContext, Served};
+    use crate::command::{PutCommand, RangeOption, TxnFailure, TxnOption, TxnSuccess};
 
     use crate::node::NodeStorage;
     use crate::node::test_support;
 
     // 经 NodeStorage 完整装配（真实 Raft）覆盖 proposal 往返与并发语义。
     async fn node() -> Arc<NodeStorage> {
-        Arc::new(
-            NodeStorage::new(test_support::storage_config())
-                .await
-                .unwrap(),
-        )
+        let (node_config, storage_config) = test_support::configs();
+        Arc::new(NodeStorage::new(node_config, storage_config).await.unwrap())
     }
 
     fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
@@ -232,20 +221,6 @@ mod tests {
         assert_eq!(revisions.len(), 16);
     }
 
-    /// 回执确定性与配对不变量（ADR-027 §4）：以可控 actor 注入故障形态，
-    /// 不伪造共识成功。
-    fn served_outcome(outcome: PeerOutcome) -> Served<PeerOutcome> {
-        Served {
-            outcome,
-            context: ResponseContext {
-                cluster_id: 1,
-                member_id: 1,
-                region_id: 1,
-                raft_term: 1,
-            },
-        }
-    }
-
     #[tokio::test]
     async fn test_txn_receipt_closed_reports_outcome_unknown() {
         let router = Router::new_with_actor(1, |proposal| drop(proposal.reply));
@@ -273,54 +248,5 @@ mod tests {
             .unwrap_err();
         // Range 无状态变更，回执丢失可直接重试。
         assert_eq!(error, PeerError::Unavailable);
-    }
-
-    #[tokio::test]
-    async fn test_txn_wrong_outcome_invariant_violation() {
-        let router = Router::new_with_actor(1, |proposal| {
-            let wrong = RangeOutcome {
-                revision: 0,
-                result: RangeResult::default(),
-            };
-            let _ = proposal
-                .reply
-                .send(Ok(served_outcome(PeerOutcome::Range(wrong))));
-        });
-        let error = router
-            .txn(
-                CommandMeta::default(),
-                create_txn(
-                    Bytes::from_static(b"/registry/pods/default/pod-a"),
-                    Bytes::from_static(b"value"),
-                ),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            PeerError::InvariantViolation("txn request must produce a txn outcome")
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_range_wrong_outcome_invariant_violation() {
-        let router = Router::new_with_actor(1, |proposal| {
-            let wrong = TxnOutcome {
-                revision: 0,
-                result: TxnResult::FailedNothing,
-            };
-            let _ = proposal
-                .reply
-                .send(Ok(served_outcome(PeerOutcome::Txn(wrong))));
-        });
-        let command = point(Bytes::from_static(b"/registry/pods/default/pod-a"));
-        let error = router
-            .range(CommandMeta::default(), command)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            PeerError::InvariantViolation("range request must produce a range outcome")
-        ));
     }
 }

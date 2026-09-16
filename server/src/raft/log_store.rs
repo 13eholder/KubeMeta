@@ -4,9 +4,8 @@
 //! 落盘；value 用 bincode 编码（ADR-024）。openraft 对同一存储实例的调用在内部
 //! 单协程定序，本实现直接同步调用 RocksDB，不加执行环境（ADR-025 §6）。
 //!
-//! 错误分层（ADR-027 §1）：key-space、编解码与底层 DB 失败先收敛为局部
-//! [`LogStoreError`]，在 OpenRaft trait 方法边界按 read_vote/write_vote/
-//! read_logs/write_logs 操作转换为 `StorageError`。
+//! 错误分层：编解码与底层 DB 失败在 OpenRaft trait 边界按
+//! read_vote/write_vote/read_logs/write_logs 操作转换为 `StorageError`。
 
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
@@ -20,7 +19,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::TypeConfig;
-use super::rocksdb::{DbError, LOG_CF, META_CF, RocksDb};
+use super::rocksdb::{LOG_CF, META_CF, RocksDb};
 
 /// key 根命名空间（ADR-021 §2，冻结）。
 const RAFT_NS: u8 = 0x01;
@@ -32,20 +31,17 @@ const META_LAST_PURGED: u8 = 0x04;
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
 
-/// log-store 局部错误（ADR-027 §1）：不依赖 ServerError、anyhow 或 OpenRaft
-/// 操作上下文；具体操作语义在 trait 边界补齐。
+/// log-store 局部错误：只保留 OpenRaft 需要传播的引擎与 codec 失败。
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LogStoreError {
     #[error(transparent)]
-    Db(#[from] DbError),
+    Db(#[from] rust_rocksdb::Error),
     #[error("encode raft record: {0}")]
     Encode(#[source] bincode::error::EncodeError),
     #[error("decode raft record: {0}")]
     Decode(#[source] bincode::error::DecodeError),
     #[error("decoded raft record has trailing bytes")]
     TrailingBytes,
-    #[error("region id must have a key-space successor")]
-    NoRegionSuccessor,
 }
 
 /// 仅承担 RaftLogStorage/RaftLogReader 适配的角色（ADR-023 §6）。
@@ -86,29 +82,29 @@ impl RaftLogStore {
         prefix
     }
 
-    /// 本 Region 前缀的后继（下一 Region 首前缀），作为范围操作的统一开上界。
-    fn region_upper_bound(&self) -> Result<[u8; 9], LogStoreError> {
+    /// 本 Region 前缀的后继；region_id 已在 Config/SharedStorage 边界保证有后继。
+    fn region_upper_bound(&self) -> [u8; 9] {
         let next = self
             .region_id
             .checked_add(1)
-            .ok_or(LogStoreError::NoRegionSuccessor)?;
+            .expect("region id must have a key-space successor");
         let mut prefix = [0u8; 9];
         prefix[0] = RAFT_NS;
         prefix[1..].copy_from_slice(&next.to_be_bytes());
-        Ok(prefix)
+        prefix
     }
 
-    /// log_index 的后继 key：`index+1`；溢出时用 region 后继（等价删到本 Region 末尾）。
-    fn index_upper_bound(&self, index: u64) -> Result<[u8; 17], LogStoreError> {
+    /// log_index 的后继 key；溢出时用 Region 后继表示本 Region 末尾。
+    fn index_upper_bound(&self, index: u64) -> [u8; 17] {
         let mut key = [0u8; 17];
         match index.checked_add(1) {
             Some(next) => {
                 key[..9].copy_from_slice(&self.region_prefix());
                 key[9..].copy_from_slice(&next.to_be_bytes());
             }
-            None => key[..9].copy_from_slice(&self.region_upper_bound()?),
+            None => key[..9].copy_from_slice(&self.region_upper_bound()),
         }
-        Ok(key)
+        key
     }
 
     /// 点查一个 meta CF 元数据并解码；不存在返回 None（ADR-021 §5）。
@@ -132,10 +128,10 @@ impl RaftLogStore {
         match value {
             Some(value) => {
                 let encoded = encode_value(value)?;
-                batch.put_cf(self.db.cf(META_CF)?, key, encoded);
+                batch.put_cf(self.db.cf(META_CF), key, encoded);
             }
             None => {
-                batch.delete_cf(self.db.cf(META_CF)?, key);
+                batch.delete_cf(self.db.cf(META_CF), key);
             }
         }
         self.db.write(batch)?;
@@ -151,7 +147,7 @@ impl RaftLogStore {
             LOG_CF,
             ReadOptions::default(),
             IteratorMode::From(&seek, Direction::Reverse),
-        )?;
+        );
         match iterator.next() {
             Some(Ok((key, value))) => {
                 if key[..9] != self.region_prefix() {
@@ -170,7 +166,7 @@ impl RaftLogStore {
         for entry in entries {
             let encoded = encode_value(entry)?;
             batch.put_cf(
-                self.db.cf(LOG_CF)?,
+                self.db.cf(LOG_CF),
                 log_key(self.region_id, entry.log_id.index),
                 encoded,
             );
@@ -187,15 +183,15 @@ impl RaftLogReader<TypeConfig> for RaftLogStore {
     ) -> Result<Vec<Entry>, StorageError<NodeId>> {
         let lower: [u8; 17] = match range.start_bound() {
             Bound::Included(&index) => log_key(self.region_id, index),
-            Bound::Excluded(&index) => self.index_upper_bound(index).map_err(read_logs_ctx)?,
+            Bound::Excluded(&index) => self.index_upper_bound(index),
             Bound::Unbounded => log_key(self.region_id, 0),
         };
         let upper: [u8; 17] = match range.end_bound() {
-            Bound::Included(&index) => self.index_upper_bound(index).map_err(read_logs_ctx)?,
+            Bound::Included(&index) => self.index_upper_bound(index),
             Bound::Excluded(&index) => log_key(self.region_id, index),
             Bound::Unbounded => {
                 let mut bound = [0u8; 17];
-                bound[..9].copy_from_slice(&self.region_upper_bound().map_err(read_logs_ctx)?);
+                bound[..9].copy_from_slice(&self.region_upper_bound());
                 bound
             }
         };
@@ -203,11 +199,7 @@ impl RaftLogReader<TypeConfig> for RaftLogStore {
         let mut read = ReadOptions::default();
         read.set_iterate_lower_bound(lower);
         read.set_iterate_upper_bound(upper);
-        let iterator = self
-            .db
-            .iterator_cf(LOG_CF, read, IteratorMode::Start)
-            .map_err(LogStoreError::from)
-            .map_err(read_logs_ctx)?;
+        let iterator = self.db.iterator_cf(LOG_CF, read, IteratorMode::Start);
         let mut entries = Vec::new();
         for item in iterator {
             let (_key, value) = item.map_err(LogStoreError::from).map_err(read_logs_ctx)?;
@@ -292,10 +284,10 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
         // 删除冲突后缀 [index, +∞)，上界用 region 后继回避 u64::MAX 哨兵问题。
         (|| -> Result<(), LogStoreError> {
-            let upper = self.region_upper_bound()?;
+            let upper = self.region_upper_bound();
             let mut batch = WriteBatch::default();
             batch.delete_range_cf(
-                self.db.cf(LOG_CF)?,
+                self.db.cf(LOG_CF),
                 log_key(self.region_id, log_id.index).as_slice(),
                 upper.as_slice(),
             );
@@ -309,11 +301,11 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // 前缀删除与 LastPurged 更新放同一 batch 原子提交（ADR-021 §6）。
         (|| -> Result<(), LogStoreError> {
             let encoded = encode_value(&log_id)?;
-            let upper = self.index_upper_bound(log_id.index)?;
+            let upper = self.index_upper_bound(log_id.index);
             let mut batch = WriteBatch::default();
-            batch.delete_range_cf(self.db.cf(LOG_CF)?, log_key(self.region_id, 0), upper);
+            batch.delete_range_cf(self.db.cf(LOG_CF), log_key(self.region_id, 0), upper);
             batch.put_cf(
-                self.db.cf(META_CF)?,
+                self.db.cf(META_CF),
                 meta_key(self.region_id, META_LAST_PURGED),
                 encoded,
             );
@@ -379,23 +371,6 @@ mod tests {
             log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
             payload: EntryPayload::Blank,
         }
-    }
-
-    #[tokio::test]
-    async fn test_max_region_range_operations_return_storage_error() {
-        let path = unique_dir("max-region");
-        let storage = SharedStorage::open(&path).unwrap();
-        let mut store = storage.log_store(u64::MAX);
-
-        let read_error = store.try_get_log_entries(..).await.unwrap_err();
-        assert!(read_error.into_io().is_some());
-
-        let truncate_error = store.truncate(entry(1).log_id).await.unwrap_err();
-        assert!(truncate_error.into_io().is_some());
-
-        drop(store);
-        drop(storage);
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     /// 同一 SharedStorage 句柄构造两个 Region store：共享同一 DB 且 key-space 隔离；

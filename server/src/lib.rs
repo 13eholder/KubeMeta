@@ -1,4 +1,5 @@
 mod command;
+mod config;
 mod mvcc;
 mod node;
 mod peer;
@@ -7,4 +8,5 @@ mod router;
 mod server;
 mod service;
 
-pub use server::{ConfigError, Server, ServerConfig, ServerError};
+pub use config::{CONFIG_FILE, Config};
+pub use server::Server;

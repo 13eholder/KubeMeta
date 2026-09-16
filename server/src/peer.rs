@@ -23,10 +23,6 @@ pub enum PeerError {
     FutureRevision,
     #[error("peer region does not match route")]
     RegionMismatch,
-    /// 内部不变量破坏（command/outcome 配对、读屏障后视图落后等）：
-    /// 服务端缺陷，映射 Internal，不得以可重试的 Unavailable 掩盖（ADR-027 §4）。
-    #[error("peer invariant violation: {0}")]
-    InvariantViolation(&'static str),
 }
 
 pub(crate) struct Proposal {
@@ -129,9 +125,7 @@ impl Peer {
                     .map_err(|_| PeerError::OutcomeUnknown)?
                     .map_err(|_| PeerError::Unavailable)?;
                 let PeerOutcome::Txn(outcome) = response.data else {
-                    return Err(PeerError::InvariantViolation(
-                        "txn entry must produce a txn outcome",
-                    ));
+                    panic!("txn entry must produce a txn outcome");
                 };
                 Ok(Served {
                     outcome: PeerOutcome::Txn(outcome),
@@ -147,12 +141,10 @@ impl Peer {
                     .map_err(|_| PeerError::Unavailable)?;
                 let view = self.view_reader.load();
                 let applied_index = view.last_applied().map_or(0, |log| log.index);
-                if read_log_id.is_some_and(|log| log.index > applied_index) {
-                    // 屏障之后视图仍未追上属于内部一致性问题，fail-closed。
-                    return Err(PeerError::InvariantViolation(
-                        "published view lags behind the linearizable read barrier",
-                    ));
-                }
+                assert!(
+                    read_log_id.is_none_or(|log| log.index <= applied_index),
+                    "published view must not lag behind the linearizable read barrier"
+                );
                 if command.option().at_revision > view.revision() {
                     return Err(PeerError::FutureRevision);
                 }
@@ -230,41 +222,5 @@ mod tests {
         );
         drop(cmd_sender);
         task.await.unwrap();
-    }
-
-    /// 读屏障通过但发布视图落后：真实 Raft + 与其无关联的陈旧读视图构造该
-    /// 不变量破坏路径（不伪造共识结果，共识与屏障均为真实执行）。
-    #[tokio::test]
-    async fn test_barrier_view_lag_invariant_violation() {
-        let (router_sender, _router_rx) = mpsc::channel(1);
-        let (raft, _reader) = crate::node::test_support::raft_and_reader().await;
-        let (_stale, stale_reader) = crate::raft::StateMachine::new();
-        let mut peer = Peer::new(PeerParams {
-            region_id: 1,
-            ctx: Arc::new(GlobalCtx {
-                cluster_id: 1,
-                member_id: 1,
-                router_sender,
-            }),
-            raft,
-            view_reader: stale_reader,
-        });
-        let command = crate::command::RangeCommand::new(
-            Bytes::from_static(b"/registry/pods/default/pod-a"),
-            Bytes::new(),
-            crate::command::RangeOption::default(),
-        )
-        .unwrap();
-        let error = peer
-            .execute(
-                CommandMeta {
-                    region_id: 1,
-                    ..Default::default()
-                },
-                PeerCommand::Range(command),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, PeerError::InvariantViolation(_)));
     }
 }

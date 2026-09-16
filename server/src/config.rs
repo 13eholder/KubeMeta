@@ -1,0 +1,105 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde::Deserialize;
+
+/// 配置固定取自进程工作目录；不提供命令行或环境变量覆盖。
+pub const CONFIG_FILE: &str = "server/config/config.toml";
+
+/// 当前阶段的配置由唯一维护者保证正确；本类型只定义分层 TOML schema。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub(crate) network: NetworkConfig,
+    pub(crate) node: NodeConfig,
+    pub(crate) storage: StorageConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NetworkConfig {
+    pub(crate) listen_address: SocketAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeConfig {
+    pub(crate) cluster_id: u64,
+    pub(crate) member_id: u64,
+    pub(crate) region_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StorageConfig {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) snap_dir: PathBuf,
+}
+
+impl Config {
+    /// 读取固定 TOML 文件。字段值及启动前 data_dir 状态由当前唯一维护者保证。
+    pub fn load() -> anyhow::Result<Self> {
+        let contents = fs::read_to_string(CONFIG_FILE)
+            .with_context(|| format!("read config {CONFIG_FILE}"))?;
+        Self::from_toml(&contents).with_context(|| format!("parse config {CONFIG_FILE}"))
+    }
+
+    /// 供库调用方和集成测试构造与配置文件同形的可信配置。
+    pub fn new(
+        listen_address: SocketAddr,
+        data_dir: PathBuf,
+        snap_dir: PathBuf,
+        cluster_id: u64,
+        member_id: u64,
+        region_id: u64,
+    ) -> Self {
+        Self {
+            network: NetworkConfig { listen_address },
+            node: NodeConfig {
+                cluster_id,
+                member_id,
+                region_id,
+            },
+            storage: StorageConfig { data_dir, snap_dir },
+        }
+    }
+
+    fn from_toml(contents: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str(contents)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_layered_toml_rejects_unknown_fields() {
+        let valid = r#"
+            [network]
+            listen_address = "127.0.0.1:2379"
+            [node]
+            cluster_id = 1
+            member_id = 1
+            region_id = 1
+            [storage]
+            data_dir = "/tmp/kube-meta/data"
+            snap_dir = "/tmp/kube-meta/snapshots"
+        "#;
+        Config::from_toml(valid).unwrap();
+
+        let unknown_table = format!("{valid}\n[extra]\nvalue = 1\n");
+        assert!(Config::from_toml(&unknown_table).is_err());
+
+        for table in ["network", "node", "storage"] {
+            let unknown = valid.replacen(
+                &format!("[{table}]"),
+                &format!("[{table}]\nunknown = true"),
+                1,
+            );
+            assert!(Config::from_toml(&unknown).is_err());
+        }
+    }
+}
