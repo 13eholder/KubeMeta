@@ -69,7 +69,7 @@ NodeStorage 组织公共处理流程，具体 Region 级操作由对应 Peer 注
 
 Peer 使用上层提供的存储、快照和消息传输等能力完成本组工作。例如，发送 Raft 消息时使用共享网络能力，而不是自行维护连接池。
 
-这里的“借用”表示资源所有权与使用权分离，不限定为 Rust 的 `&`：具体实现可以使用共享句柄，但节点级设施的管理责任仍属于 NodeStorage。Peer 仅获得自身需要的能力，不要求把整个 NodeStorage 暴露给它。共享能力的注入载体是 NodeStorage 持有的 `GlobalCtx`：它聚合 Peer 所需的窄句柄（当前为 Router 出站 sender），Peer 构造时整体获得；新增共享设施加入 GlobalCtx，Peer 的获取方式不变，且 GlobalCtx 不持有子系统所有权。
+这里的“借用”表示资源所有权与使用权分离，不限定为 Rust 的 `&`：具体实现可以使用共享句柄，但节点级设施的管理责任仍属于 NodeStorage。Peer 仅获得自身需要的能力，不要求把整个 NodeStorage 暴露给它。共享能力的注入载体是 NodeStorage 持有的 `GlobalCtx`：它保存权威的节点级 `cluster_id/member_id` 与 Peer 所需的窄句柄（当前还有 Router 出站 sender），Peer 只保留本组 `region_id` 并共享 `GlobalCtx`；新增共享设施加入 GlobalCtx，Peer 的获取方式不变，且 GlobalCtx 不持有子系统本体。
 
 ### 5. 路由遵循已确定的逐跳元数据语义
 
@@ -92,4 +92,5 @@ NodeStorage 内部的 Router 根据 RegionMeta 缓存选择目标；转发时将
 - 本 ADR 在上述边界上收敛此前设计提案，不追改已封版 Stage 的历史记录。
 - 初次记录本 ADR 时只保存讨论；2026-09-14 完成当前装配范围。当前只有 KvStore 消费存储入口，其余未实现 Service 保持原有行为，不加入无用的共享句柄或资源占位类型。
 - 2026-09-14 用户矫正设计：所有 Peer 的生命周期由 Router 承载，Node 不承载；NodeStorage 收敛为节点级入口与全局共享数据持有者。代码对齐已于 actor 迁移轮完成（NodeStorage 仅持 GlobalCtx 与 Router）；显式关闭协议随后按用户指示整体移除，actor 随 channel 关闭退出，证据见 [actor 迁移验收](../../verify/peer-actor-pipeline.md) 与后续验收。
-- 2026-09-14 用户核实后矫正错误边界：Node 对 Service 统一返回 `ServerError`（执行错误经 `ServerError::PeerUnavailable` 包裹），Service 不再直接消费 PeerError；Router/Peer 内部保留 PeerError，证据见 [错误边界验收](../../verify/service-error-boundary.md)。
+- 2026-09-14 用户核实后矫正错误边界：Node 对 Service 统一返回 `ServerError`（执行错误经 `ServerError::Peer` 包裹），Service 不再直接消费 PeerError；Router/Peer 内部保留 PeerError，证据见 [错误边界验收](../../verify/service-error-boundary.md)。
+- 2026-09-16：NodeStorage 实际持有 `Arc<GlobalCtx>`，节点身份只在 GlobalCtx 保存一份；Peer 不再复制 `cluster_id/member_id`，响应上下文由共享节点身份、本组 Region 身份和对应日志 term 组合。共享 RocksDB、快照与网络设施的最终所有权仍待后续轮次完成。

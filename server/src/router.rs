@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::command::{
     CommandMeta, PeerCommand, PeerOutcome, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome,
 };
-use crate::node::GlobalCtx;
-use crate::peer::{Peer, PeerError, Proposal};
+use crate::peer::PeerParams;
+use crate::peer::{Peer, PeerError, Proposal, Served};
 
 pub(crate) const PROPOSAL_MAILBOX_CAPACITY: usize = 128;
 
@@ -26,11 +26,12 @@ pub(crate) struct Router {
 }
 
 impl Router {
-    pub(crate) fn new(outbound_rx: mpsc::Receiver<PeerMessage>, ctx: Arc<GlobalCtx>) -> Self {
+    pub(crate) fn new(outbound_rx: mpsc::Receiver<PeerMessage>, params: PeerParams) -> Self {
+        let region_id = params.region_id;
         let (cmd_sender, cmd_rx) = mpsc::channel(PROPOSAL_MAILBOX_CAPACITY);
-        tokio::spawn(Peer::new(0, ctx).run(cmd_rx));
+        tokio::spawn(Peer::new(params).run(cmd_rx));
         let mut peers = HashMap::new();
-        peers.insert(0, PeerState { cmd_sender });
+        peers.insert(region_id, PeerState { cmd_sender });
         Self {
             peers: RwLock::new(peers),
             outbound_rx,
@@ -41,43 +42,61 @@ impl Router {
         &self,
         meta: CommandMeta,
         command: TxnCommand,
-    ) -> Result<TxnOutcome, PeerError> {
-        let outcome = self.submit(meta, PeerCommand::Txn(command)).await?;
-        let PeerOutcome::Txn(outcome) = outcome else {
+    ) -> Result<Served<TxnOutcome>, PeerError> {
+        let served = self.submit(meta, PeerCommand::Txn(command)).await?;
+        let PeerOutcome::Txn(outcome) = served.outcome else {
             return Err(PeerError::Unavailable);
         };
-        Ok(outcome)
+        Ok(Served {
+            outcome,
+            context: served.context,
+        })
     }
 
     pub(crate) async fn range(
         &self,
         meta: CommandMeta,
         command: RangeCommand,
-    ) -> Result<RangeOutcome, PeerError> {
-        let outcome = self.submit(meta, PeerCommand::Range(command)).await?;
-        let PeerOutcome::Range(outcome) = outcome else {
+    ) -> Result<Served<RangeOutcome>, PeerError> {
+        let served = self.submit(meta, PeerCommand::Range(command)).await?;
+        let PeerOutcome::Range(outcome) = served.outcome else {
             return Err(PeerError::Unavailable);
         };
-        Ok(outcome)
+        Ok(Served {
+            outcome,
+            context: served.context,
+        })
     }
 
     pub(crate) async fn submit(
         &self,
         route: CommandMeta,
         command: PeerCommand,
-    ) -> Result<PeerOutcome, PeerError> {
+    ) -> Result<Served<PeerOutcome>, PeerError> {
         let (reply, response) = oneshot::channel();
-        let cmd_sender = {
+        let (region_id, cmd_sender) = {
             let peers = self.peers.read().map_err(|_| PeerError::Unavailable)?;
-            peers
-                .get(&route.region_id)
-                .map(|state| state.cmd_sender.clone())
-                .ok_or(PeerError::Unavailable)?
+            // region_id=0 表示未指定（ADR-013），解析为唯一已注册 Region 并填充实际值，
+            // Peer 侧校验因此保持单一语义：精确匹配（ADR-025 §5）。
+            let (resolved, state) = if route.region_id == 0 {
+                let mut entries = peers.iter();
+                let (region_id, state) = entries.next().ok_or(PeerError::Unavailable)?;
+                if entries.next().is_some() {
+                    return Err(PeerError::Unavailable);
+                }
+                (*region_id, state)
+            } else {
+                let (region_id, state) = peers
+                    .get_key_value(&route.region_id)
+                    .ok_or(PeerError::Unavailable)?;
+                (*region_id, state)
+            };
+            (resolved, state.cmd_sender.clone())
         };
 
         cmd_sender
             .send(Proposal {
-                route,
+                route: CommandMeta { region_id, ..route },
                 command,
                 reply,
             })
@@ -95,14 +114,20 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use tokio::sync::mpsc;
 
     use super::*;
     use crate::command::{PutCommand, RangeOption, TxnFailure, TxnOption, TxnSuccess};
 
-    fn router() -> Router {
-        let (router_sender, outbound_rx) = mpsc::channel(PROPOSAL_MAILBOX_CAPACITY);
-        Router::new(outbound_rx, Arc::new(GlobalCtx { router_sender }))
+    use crate::node::NodeStorage;
+    use crate::node::test_support;
+
+    // 经 NodeStorage 完整装配（真实 Raft）覆盖 proposal 往返与并发语义。
+    async fn node() -> Arc<NodeStorage> {
+        Arc::new(
+            NodeStorage::new(test_support::storage_config())
+                .await
+                .unwrap(),
+        )
     }
 
     fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
@@ -120,51 +145,53 @@ mod tests {
 
     #[tokio::test]
     async fn test_proposal_roundtrip() {
-        let router = router();
+        let node = node().await;
         let key = Bytes::from_static(b"/registry/pods/default/pod-a");
-        let created = router
+        let created = node
             .txn(
                 CommandMeta::default(),
                 create_txn(key.clone(), Bytes::from_static(b"value")),
             )
             .await
             .unwrap();
-        let range = router
+        let served = node
             .range(CommandMeta::default(), point(key))
             .await
             .unwrap();
 
-        assert!(created.revision > 0);
-        assert_eq!(range.revision, created.revision);
-        assert_eq!(range.result.kvs.len(), 1);
+        assert!(created.outcome.revision > 0);
+        assert_eq!(served.outcome.revision, created.outcome.revision);
+        assert_eq!(served.outcome.result.kvs.len(), 1);
         assert_eq!(
-            range.result.kvs[0].value.as_deref(),
+            served.outcome.result.kvs[0].value.as_deref(),
             Some(b"value".as_slice())
         );
+        // 响应上下文携带真实身份与共识 term（ADR-026 §4）。
+        assert_eq!(served.context.region_id, 1);
+        assert!(served.context.raft_term >= 1);
     }
 
     #[tokio::test]
     async fn test_concurrent_proposals_apply() {
-        let router = Arc::new(router());
+        let node = node().await;
         let tasks = (0..16)
             .map(|index| {
-                let router = Arc::clone(&router);
+                let node = Arc::clone(&node);
                 tokio::spawn(async move {
                     let key = Bytes::from(format!("/registry/pods/default/pod-{index}"));
-                    router
-                        .txn(
-                            CommandMeta::default(),
-                            create_txn(key, Bytes::from_static(b"value")),
-                        )
-                        .await
+                    node.txn(
+                        CommandMeta::default(),
+                        create_txn(key, Bytes::from_static(b"value")),
+                    )
+                    .await
                 })
             })
             .collect::<Vec<_>>();
 
         let mut revisions = HashSet::new();
         for task in tasks {
-            let outcome = task.await.unwrap().unwrap();
-            assert!(revisions.insert(outcome.revision));
+            let served = task.await.unwrap().unwrap();
+            assert!(revisions.insert(served.outcome.revision));
         }
         assert_eq!(revisions.len(), 16);
     }

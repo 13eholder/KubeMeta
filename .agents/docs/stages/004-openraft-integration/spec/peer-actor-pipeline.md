@@ -8,7 +8,7 @@
 
 不实现：raft、Router dispatch 循环、多 Region、Watch、流水线派发、命令超时（loop 内无 raft await 点，活性规则随 raft 提案接入生效）。`PeerMessage` 为无变体枚举——当前不存在任何 Peer 间消息，变体随 raft 轮次定义。
 
-修订（2026-09-14）：Node 对 Service 的错误边界统一为 `ServerError`——执行错误经 `ServerError::PeerUnavailable` 包裹，Service 不再直接消费 PeerError；kv.rs 的 `peer_status(PeerError)` 改为 `server_status(ServerError)`，变体到 Status 的映射规则不变（Unavailable→unavailable、FutureRevision→out_of_range、RegionMismatch→internal），非执行类变体兜底 internal。
+修订（2026-09-14，2026-09-16 收敛）：Node 对 Service 统一返回 `ServerError`，执行错误经 `ServerError::Peer` 包裹；Service 不直接消费裸 PeerError。ServerError 现按 `InvalidArgument/Peer/Io/Network/Internal` 五类处置语义稳定，PeerError 继续穷举映射（Unavailable→unavailable、OutcomeUnknown→deadline_exceeded、FutureRevision→out_of_range、RegionMismatch→internal）。
 
 修订二（2026-09-14）：按用户指示移除全部显式关闭功能——不存在 begin_shutdown/shutdown/drain/join；Router 持有 cmd_sender 即生命周期锚点，Router 被 drop 或进程退出时发送端释放，actor 排空邮箱后退出；不持有 JoinHandle（spawn 即 detach）。bin 启动阶段（参数、配置、bind、serve）遇错直接 panic，诊断文本不变，`main` 不再返回 Result。
 
@@ -39,7 +39,7 @@ impl NodeStorage {
 }
 
 // peer.rs（actor-pipeline 任务）
-pub enum PeerError { Unavailable, FutureRevision, RegionMismatch }  // RegionMismatch 新增；可见性保持 Stage 003 确立的 pub（公开 ServerError::PeerUnavailable 的 #[source] 需要）
+pub enum PeerError { Unavailable, OutcomeUnknown, FutureRevision, RegionMismatch }
 impl Peer {
     pub(crate) fn new(region_id: u64, ctx: Arc<GlobalCtx>) -> Self;
     pub(crate) async fn run(self, cmd_rx: mpsc::Receiver<Proposal>);

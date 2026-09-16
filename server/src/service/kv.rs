@@ -12,6 +12,7 @@ use tonic::{Request, Response, Status};
 
 use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};
 use crate::node::NodeStorage;
+use crate::peer::Served;
 use crate::service::{command_meta, response_header, server_status};
 
 mod convert;
@@ -35,12 +36,12 @@ impl Kv for KvStore {
         let request = request.into_inner();
         let meta = command_meta(request.header.as_ref())?;
         let command = RangeCommand::try_from(request)?;
-        let outcome = self
+        let served = self
             .node
             .range(meta, command)
             .await
             .map_err(server_status)?;
-        Ok(Response::new(range_response(outcome)))
+        Ok(Response::new(range_response(served)))
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
@@ -58,8 +59,8 @@ impl Kv for KvStore {
         let request = request.into_inner();
         let meta = txn_command_meta(&request)?;
         let command = TxnCommand::try_from(request)?;
-        let outcome = self.node.txn(meta, command).await.map_err(server_status)?;
-        Ok(Response::new(txn_response(outcome)))
+        let served = self.node.txn(meta, command).await.map_err(server_status)?;
+        Ok(Response::new(txn_response(served)))
     }
 
     async fn compact(
@@ -81,9 +82,10 @@ fn proto_key_value(value: KeyValue) -> ProtoKeyValue {
     }
 }
 
-fn range_response(outcome: RangeOutcome) -> RangeResponse {
+fn range_response(served: Served<RangeOutcome>) -> RangeResponse {
+    let outcome = served.outcome;
     RangeResponse {
-        header: Some(response_header(outcome.revision)),
+        header: Some(response_header(&served.context, outcome.revision)),
         kvs: outcome
             .result
             .kvs
@@ -95,10 +97,10 @@ fn range_response(outcome: RangeOutcome) -> RangeResponse {
     }
 }
 
-fn txn_response(outcome: TxnOutcome) -> TxnResponse {
-    let revision = outcome.revision;
-    let header = response_header(revision);
-    let (succeeded, responses) = match outcome.result {
+fn txn_response(served: Served<TxnOutcome>) -> TxnResponse {
+    let revision = served.outcome.revision;
+    let header = response_header(&served.context, revision);
+    let (succeeded, responses) = match served.outcome.result {
         TxnResult::AppliedPut(_) => (
             true,
             vec![ResponseOp {
@@ -247,14 +249,20 @@ mod tests {
         }
     }
 
-    fn store() -> KvStore {
-        let node = Arc::new(NodeStorage::new());
+    async fn store() -> KvStore {
+        // ADR-025/026：NodeStorage 打开真实 RocksDB 并装配真实 Raft；
+        // 单测用唯一临时目录与非零身份。
+        let node = Arc::new(
+            NodeStorage::new(crate::node::test_support::storage_config())
+                .await
+                .unwrap(),
+        );
         KvStore::new(node)
     }
 
     #[tokio::test]
     async fn test_kv_txn_range() {
-        let store = store();
+        let store = store().await;
 
         let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
             .await
@@ -325,7 +333,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_kv_range_options() {
-        let store = store();
+        let store = store().await;
         let first = Kv::txn(&store, Request::new(create(KEY, b"v1")))
             .await
             .unwrap()
@@ -389,7 +397,7 @@ mod tests {
     }
     #[tokio::test]
     async fn test_kv_compare_failed_revision() {
-        let store = store();
+        let store = store().await;
         let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), Vec::new())))
             .await
             .unwrap()
@@ -416,7 +424,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_kv_txn_upsert() {
-        let store = store();
+        let store = store().await;
 
         let created = Kv::txn(&store, Request::new(txn(0, put(b"v1"), vec![get()])))
             .await
@@ -446,7 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_kv_txn_version() {
-        let store = store();
+        let store = store().await;
         Kv::txn(&store, Request::new(create(KEY, b"v1")))
             .await
             .unwrap();
@@ -480,7 +488,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_kv_range_errors() {
-        let store = store();
+        let store = store().await;
 
         let future = Kv::range(
             &store,

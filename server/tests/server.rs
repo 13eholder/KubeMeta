@@ -1,4 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 
 use prost::Message;
 use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
@@ -20,6 +23,14 @@ use tonic::transport::{Channel, Endpoint};
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
 const EXPLICIT_ROUTING_METADATA: &str = "explicit routing metadata is not supported";
+
+/// ADR-025：fresh-start 需要 data_dir/snap_dir 与非零身份；目录按进程与计数唯一。
+static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let id = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("kubemeta-it-{}-{id}-{tag}", std::process::id()))
+}
 
 fn compare(mod_revision: i64) -> Compare {
     Compare {
@@ -67,14 +78,26 @@ fn request_header(cluster_id: u64, member_id: u64, region_id: u64) -> RequestHea
     }
 }
 
+fn server_config(listen_address: SocketAddr) -> ServerConfig {
+    ServerConfig {
+        listen_address,
+        data_dir: unique_dir("data"),
+        snap_dir: unique_dir("snap"),
+        cluster_id: 1,
+        member_id: 1,
+        region_id: 1,
+    }
+}
+
 async fn start_server() -> (
     Channel,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), ServerError>>,
 ) {
-    let server = Server::bind(ServerConfig {
-        listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-    })
+    let server = Server::bind(server_config(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        0,
+    )))
     .await
     .unwrap();
     let address = server.local_addr();
@@ -91,6 +114,54 @@ async fn start_server() -> (
         .await
         .unwrap();
     (channel, shutdown, server_task)
+}
+
+#[tokio::test]
+async fn test_bind_conflict_preserves_fresh_directories() {
+    let blocker =
+        tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+    let address = blocker.local_addr().unwrap();
+    let config = server_config(address);
+    let data_dir = config.data_dir.clone();
+    let snap_dir = config.snap_dir.clone();
+
+    let error = match Server::bind(config.clone()).await {
+        Ok(_) => panic!("occupied listener address must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        ServerError::Io { ref source, .. }
+            if source.kind() == std::io::ErrorKind::AddrInUse
+    ));
+    assert!(!data_dir.exists());
+    assert!(!snap_dir.exists());
+
+    drop(blocker);
+    let server = Server::bind(config).await.unwrap();
+    assert_eq!(server.local_addr(), address);
+}
+
+#[tokio::test]
+async fn test_max_region_id_rejected_before_side_effects() {
+    let mut config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    config.region_id = u64::MAX;
+    let data_dir = config.data_dir.clone();
+    let snap_dir = config.snap_dir.clone();
+
+    let error = match Server::bind(config).await {
+        Ok(_) => panic!("region id without a key-space successor must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        ServerError::InvalidArgument(ref message)
+            if message == "region_id must be less than u64::MAX"
+    ));
+    assert!(!data_dir.exists());
+    assert!(!snap_dir.exists());
 }
 
 fn assert_routing_rejected(status: tonic::Status) {
@@ -138,7 +209,7 @@ async fn test_server_txn_range() {
         .unwrap()
         .into_inner();
     assert_eq!(range.header.as_ref().unwrap().revision, created_revision);
-    assert_eq!(range.header.as_ref().unwrap().region_id, 0);
+    assert_eq!(range.header.as_ref().unwrap().region_id, 1);
     assert_eq!(range.kvs.len(), 1);
     assert_eq!(range.kvs[0].value, b"v1");
 
@@ -369,7 +440,7 @@ async fn test_server_rejects_explicit_routing_metadata() {
         .into_inner();
     assert!(created.succeeded);
     let created_header = created.header.as_ref().unwrap();
-    assert_eq!(created_header.region_id, 0);
+    assert_eq!(created_header.region_id, 1);
     // 空状态的第一次成功写入是 revision 1：此前被拒绝的请求都没有推进 MVCC。
     assert_eq!(created_header.revision, 1);
 
@@ -384,7 +455,7 @@ async fn test_server_rejects_explicit_routing_metadata() {
     assert_eq!(read.kvs.len(), 1);
     assert_eq!(read.kvs[0].value, b"v1");
     let read_header = read.header.as_ref().unwrap();
-    assert_eq!(read_header.region_id, 0);
+    assert_eq!(read_header.region_id, 1);
     assert_eq!(read_header.revision, created_header.revision);
 
     // 空 header（三字段均为零）保持现有请求行为。

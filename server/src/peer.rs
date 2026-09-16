@@ -1,15 +1,24 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::command::{CommandMeta, PeerCommand, PeerOutcome};
-use crate::mvcc::{MvccReader, MvccStateMachine};
 use crate::node::GlobalCtx;
+use crate::raft::Raft;
+use crate::raft::ViewReader;
+
+/// 命令等待上限（ADR-016 活性规则）：写 admission+回执与读屏障的等待有界。
+/// admission 后超时不代表未执行，必须映射为 OutcomeUnknown。
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum PeerError {
     #[error("peer is unavailable")]
     Unavailable,
+    #[error("raft proposal result is unknown")]
+    OutcomeUnknown,
     #[error("etcdserver: mvcc: required revision is a future revision")]
     FutureRevision,
     #[error("peer region does not match route")]
@@ -19,25 +28,50 @@ pub enum PeerError {
 pub(crate) struct Proposal {
     pub(crate) route: CommandMeta,
     pub(crate) command: PeerCommand,
-    pub(crate) reply: oneshot::Sender<Result<PeerOutcome, PeerError>>,
+    pub(crate) reply: oneshot::Sender<Result<Served<PeerOutcome>, PeerError>>,
 }
 
-/// Peer 是单线程 actor：状态机只在 `run` 循环中被串行执行。
+/// 响应执行上下文：只在 Peer 构造，Service 原样消费（ADR-026 §4）。
+/// raft_term 与业务结果同源，不事后重读。
+#[derive(Debug)]
+pub(crate) struct ResponseContext {
+    pub(crate) cluster_id: u64,
+    pub(crate) member_id: u64,
+    pub(crate) region_id: u64,
+    pub(crate) raft_term: u64,
+}
+
+/// Peer 命令结果与其执行上下文的整体返回。
+#[derive(Debug)]
+pub(crate) struct Served<T> {
+    pub(crate) outcome: T,
+    pub(crate) context: ResponseContext,
+}
+
+/// Peer 构造参数：Region 身份、节点共享上下文与本组 Raft 句柄/读视图。
+pub(crate) struct PeerParams {
+    pub(crate) region_id: u64,
+    pub(crate) ctx: Arc<GlobalCtx>,
+    pub(crate) raft: Raft,
+    pub(crate) view_reader: ViewReader,
+}
+
+/// Peer 是单线程 actor：命令在 `run` 循环中串行执行（ADR-026 §3）。
+/// Txn 经 Raft 共识后 apply；Range 走读屏障读取已发布视图，不进日志。
 pub(crate) struct Peer {
     region_id: u64,
-    state: MvccStateMachine,
-    reader: MvccReader,
     ctx: Arc<GlobalCtx>,
+    raft: Raft,
+    view_reader: ViewReader,
 }
 
 impl Peer {
-    pub(crate) fn new(region_id: u64, ctx: Arc<GlobalCtx>) -> Self {
-        let (state, reader) = MvccStateMachine::new();
+    pub(crate) fn new(params: PeerParams) -> Self {
         Self {
-            region_id,
-            state,
-            reader,
-            ctx,
+            region_id: params.region_id,
+            ctx: params.ctx,
+            raft: params.raft,
+            view_reader: params.view_reader,
         }
     }
 
@@ -49,30 +83,77 @@ impl Peer {
                 command,
                 reply,
             } = proposal;
-            let result = peer.execute(route, command);
+            let result = peer.execute(route, command).await;
             let _ = reply.send(result);
         }
 
         drop(peer.ctx);
     }
 
-    fn execute(
+    fn context(&self, raft_term: u64) -> ResponseContext {
+        ResponseContext {
+            cluster_id: self.ctx.cluster_id,
+            member_id: self.ctx.member_id,
+            region_id: self.region_id,
+            raft_term,
+        }
+    }
+
+    async fn execute(
         &mut self,
         route: CommandMeta,
         command: PeerCommand,
-    ) -> Result<PeerOutcome, PeerError> {
+    ) -> Result<Served<PeerOutcome>, PeerError> {
         if route.region_id != self.region_id {
             return Err(PeerError::RegionMismatch);
         }
 
         match command {
-            PeerCommand::Txn(command) => Ok(PeerOutcome::Txn(self.state.apply_txn(command))),
+            // 写路径分两段，共享同一个 3 秒期限：
+            // 1. client_write_ff 返回前只完成 admission；失败/超时可确定未进入 Raft。
+            // 2. admission 后等待回执；超时或回执通道关闭时结果未知，操作可能已提交。
+            PeerCommand::Txn(txn) => {
+                let deadline = Instant::now() + COMMAND_TIMEOUT;
+                let receiver =
+                    timeout_at(deadline, self.raft.client_write_ff(PeerCommand::Txn(txn)))
+                        .await
+                        .map_err(|_| PeerError::Unavailable)?
+                        .map_err(|_| PeerError::Unavailable)?;
+                let response = timeout_at(deadline, receiver)
+                    .await
+                    .map_err(|_| PeerError::OutcomeUnknown)?
+                    .map_err(|_| PeerError::OutcomeUnknown)?
+                    .map_err(|_| PeerError::Unavailable)?;
+                let PeerOutcome::Txn(outcome) = response.data else {
+                    return Err(PeerError::Unavailable);
+                };
+                Ok(Served {
+                    outcome: PeerOutcome::Txn(outcome),
+                    context: self.context(response.log_id.leader_id.term),
+                })
+            }
+            // 读路径（ADR-019 §3）：读屏障一步完成 leader 确认与 apply 等待，
+            // 随后加载同一发布视图读取；Range 不进日志。
             PeerCommand::Range(command) => {
-                let snapshot = self.reader.load();
-                if command.option().at_revision > snapshot.revision() {
+                let read_log_id = timeout(COMMAND_TIMEOUT, self.raft.ensure_linearizable())
+                    .await
+                    .map_err(|_| PeerError::Unavailable)?
+                    .map_err(|_| PeerError::Unavailable)?;
+                let view = self.view_reader.load();
+                let applied_index = view.last_applied().map_or(0, |log| log.index);
+                if read_log_id.is_some_and(|log| log.index > applied_index) {
+                    // 屏障之后视图仍未追上属于内部一致性问题，fail-closed。
+                    return Err(PeerError::Unavailable);
+                }
+                if command.option().at_revision > view.revision() {
                     return Err(PeerError::FutureRevision);
                 }
-                Ok(PeerOutcome::Range(snapshot.range(&command)))
+                let outcome = view.range(&command);
+                let raft_term = view.last_applied().map_or(0, |log| log.leader_id.term);
+                Ok(Served {
+                    outcome: PeerOutcome::Range(outcome),
+                    context: self.context(raft_term),
+                })
             }
         }
     }
@@ -80,114 +161,59 @@ impl Peer {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use bytes::Bytes;
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
-    use crate::command::{
-        PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption, TxnOutcome,
-        TxnResult, TxnSuccess,
-    };
-    fn peer(region_id: u64) -> Peer {
-        let (router_sender, _router_rx) = mpsc::channel(1);
-        Peer::new(region_id, Arc::new(GlobalCtx { router_sender }))
-    }
+    use crate::command::{PutCommand, TxnCommand, TxnFailure, TxnOption, TxnSuccess};
+    use crate::node::GlobalCtx;
 
-    fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
-        TxnCommand {
-            key,
-            option: TxnOption::IfModRevision(0),
-            success: TxnSuccess::Put(PutCommand { value, lease_id: 0 }),
-            failure: TxnFailure::Nothing,
+    fn proposal(
+        route: CommandMeta,
+        reply: oneshot::Sender<Result<Served<PeerOutcome>, PeerError>>,
+    ) -> Proposal {
+        Proposal {
+            route,
+            command: PeerCommand::Txn(TxnCommand {
+                key: Bytes::from_static(b"/registry/pods/default/pod-a"),
+                option: TxnOption::IfModRevision(0),
+                success: TxnSuccess::Put(PutCommand {
+                    value: Bytes::from_static(b"value"),
+                    lease_id: 0,
+                }),
+                failure: TxnFailure::Nothing,
+            }),
+            reply,
         }
     }
 
-    fn point(key: Bytes) -> RangeCommand {
-        RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap()
-    }
-
-    fn txn(peer: &mut Peer, command: TxnCommand) -> TxnOutcome {
-        let PeerOutcome::Txn(outcome) = peer
-            .execute(CommandMeta::default(), PeerCommand::Txn(command))
-            .unwrap()
-        else {
-            panic!("transaction command must produce a transaction outcome");
-        };
-        outcome
-    }
-
-    #[test]
-    fn test_txn_range_roundtrip() {
-        let mut peer = peer(0);
-        let key = Bytes::from_static(b"/registry/pods/default/pod-a");
-        let created = txn(
-            &mut peer,
-            create_txn(key.clone(), Bytes::from_static(b"value")),
-        );
-        assert!(created.revision > 0);
-
-        let PeerOutcome::Range(range) = peer
-            .execute(CommandMeta::default(), PeerCommand::Range(point(key)))
-            .unwrap()
-        else {
-            panic!("range command must produce a range outcome");
-        };
-        assert_eq!(range.revision, created.revision);
-        assert_eq!(range.result.kvs.len(), 1);
-        assert_eq!(
-            range.result.kvs[0].value.as_deref(),
-            Some(b"value".as_slice())
-        );
-    }
-
-    #[test]
-    fn test_txn_cas_conflict() {
-        let mut peer = peer(0);
-        let key = Bytes::from_static(b"/registry/pods/default/pod-a");
-        let created = txn(
-            &mut peer,
-            create_txn(key.clone(), Bytes::from_static(b"initial")),
-        );
-        let command = TxnCommand {
-            key: key.clone(),
-            option: TxnOption::IfModRevision(created.revision),
-            success: TxnSuccess::Put(PutCommand {
-                value: Bytes::from_static(b"updated"),
-                lease_id: 0,
-            }),
-            failure: TxnFailure::ReadCurrent,
-        };
-
-        let winner = txn(&mut peer, command.clone());
-        let loser = txn(&mut peer, command);
-        assert!(matches!(winner.result, TxnResult::AppliedPut(Some(_))));
-        assert!(matches!(
-            loser.result,
-            TxnResult::FailedReadCurrent(Some(_))
-        ));
-        assert_eq!(loser.revision, winner.revision);
-    }
-
+    // Region 校验发生在任何 Raft 调用之前；经真实 Raft 装配断言（txn/range 往返与
+    // CAS 语义由 router/service/集成测试经同一装配覆盖，属迁移重组）。
     #[tokio::test]
     async fn test_region_mismatch_rejected() {
-        let peer = peer(0);
+        let (router_sender, _router_rx) = mpsc::channel(1);
+        let (raft, view_reader) = crate::node::test_support::raft_and_reader().await;
+        let peer = Peer::new(PeerParams {
+            region_id: 1,
+            ctx: Arc::new(GlobalCtx {
+                cluster_id: 1,
+                member_id: 1,
+                router_sender,
+            }),
+            raft,
+            view_reader,
+        });
         let (cmd_sender, cmd_rx) = mpsc::channel(1);
         let task = tokio::spawn(peer.run(cmd_rx));
         let (reply, response) = oneshot::channel();
         cmd_sender
-            .send(Proposal {
-                route: CommandMeta {
-                    region_id: 1,
+            .send(proposal(
+                CommandMeta {
+                    region_id: 2,
                     ..Default::default()
                 },
-                command: PeerCommand::Txn(create_txn(
-                    Bytes::from_static(b"/registry/pods/default/pod-a"),
-                    Bytes::from_static(b"value"),
-                )),
                 reply,
-            })
+            ))
             .await
             .unwrap();
         assert_eq!(

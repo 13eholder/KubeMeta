@@ -26,7 +26,7 @@
 
 - 入站 raft 消息（vote/append/snapshot）经 Router 路由到目标 Peer 的 raft 邮箱，在 select loop 内完成校验后交给 raft handle。
 - 校验范围仅限身份与归属：是否发给本 Region、本副本、本集群。term、日志一致性等共识逻辑由 openraft 负责，loop 不重复校验，不产生第二个语义来源。
-- 活性规则：loop 内任何 await 必须有界。串行 loop 等待无法提交的提案时，积压的 vote/append 消息会延误选举；命令等待必须带超时上限，超时回执 `Unavailable`。
+- 活性规则：loop 内任何业务等待必须有界。串行 loop 等待无法提交的提案时，积压的 vote/append 消息会延误选举；读屏障超时返回 `Unavailable`。写请求进入 OpenRaft admission 后的超时或回执通道关闭返回 `OutcomeUnknown`，由 Service 映射为 gRPC `DeadlineExceeded`，明确表示操作可能已提交。
 - 响应在 apply 时刻产生，随共识 response 通道回到等待者；业务校验失败在 loop 内直接回执，不占用日志条目。
 
 ### 3. Router 并发结构
@@ -44,8 +44,8 @@
 ### 5. Peer 不持 Router：共享能力经 GlobalCtx 注入
 
 - 共享能力不逐个注入 Peer，而是聚合为 NodeStorage 持有的 `GlobalCtx`，Peer 构造时整体获得；后续新增共享设施（存储句柄、快照、网络、Watch 等）加入 GlobalCtx，Peer 的获取方式不变。
-- 当前 GlobalCtx 仅含 `router_sender: mpsc::Sender<PeerMessage>`：Peer 把发往其他 Peer 的消息推给 Router 的 dispatch 循环；dispatch 按 `(region_id, member_id)` 查表转发：本地 Peer 进其 raft 邮箱（try_send），远端 member 走网络连接（未来实现）。
-- GlobalCtx 只持有窄句柄（sender 与共享句柄），不持 `Arc<Router>` 或 `Arc<NodeStorage>`：不存在 Router→Peer→Router 的所有权环，Peer 也无法经 GlobalCtx 触达子系统本体。
+- 当前 GlobalCtx 保存权威的节点级 `cluster_id/member_id` 与 `router_sender: mpsc::Sender<PeerMessage>`。Peer 只保存本组 `region_id`，构造响应时从 GlobalCtx 读取节点身份；出站消息经 sender 进入未来的 Router dispatch 循环。
+- GlobalCtx 只持有不可变节点数据与窄句柄，不持 `Arc<Router>` 或 `Arc<NodeStorage>`：不存在 Router→Peer→Router 的所有权环，Peer 也无法经 GlobalCtx 触达子系统本体。
 
 ### 6. 生命周期归 Router：无显式关闭协议
 
@@ -66,6 +66,6 @@
 ## 后果
 
 - 现有同步 Peer（Mutex + 直接调用）到 actor 模型的迁移按本 ADR 执行；迁移期间 Router/NodeStorage 的过渡形态允许与设计暂不一致，差异记录于 Stage。
-- `PeerError::Unavailable` 的触发面为「查表 miss / 通道关闭（peer 死亡或 Router 拆除）/ 锁中毒」，错误语义对外保持一致；提案等待超时随 raft 轮次引入。
+- `PeerError::Unavailable` 表示可确定未进入 Raft admission 的拒绝或读路径不可用；`PeerError::OutcomeUnknown` 表示写请求已进入 admission 后等待超时或回执丢失。两者分别映射 gRPC `Unavailable` 与 `DeadlineExceeded`，落实 ADR-013 的结果确定性区分。
 - 命令邮箱容量、提案等待超时为实现期参数，以具体规格为准，不在本 ADR 固定数值。
 - Watch 承接 apply 已应用变更的路径（ADR-014）在 actor 模型下由 apply 回调经出站管道上送，具体接口在 Watch 实现轮次确定。

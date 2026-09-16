@@ -19,7 +19,7 @@
 
 ## 应然文档（我们计划怎么做）
 
-> 以下设计仍为待审阅提案；本轮只完成理论推导，不代表规格已批准或实现已完成。
+> 表中既含历史子轮次规格，也含当前已批准待实现的 ADR-027 规格；各文档状态和取代关系以正文为准。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
@@ -27,23 +27,26 @@
 | [kimi-design](./kimi-design.md) | api-and-interface-design、documentation-and-adrs | OpenRaft v0.9.25 接入设计：类型配置与全量命令信封、RocksDB 单实例多 CF 布局、状态机与快照、单节点全流程、multi-raft 元数据规划、风险与验证矩阵 |
 | [ADR 接口与装配规格](./spec/adr-interface-integration.md) | spec-driven-development、api-and-interface-design | 用户选定的本轮实施范围；主代理冻结协议、NodeStorage 与静态配置接口，不扩展分布式能力 |
 | [OpenRaft 骨架规格](./spec/openraft-skeleton.md) | spec-driven-development | 用户授权的空结构体与真实 trait 签名；仅编译接入，不改变运行路径 |
+| [log 存储轮规格](./spec/log-store-fresh-start.md) | spec-driven-development | RaftLogStore/RocksDb 真实实现、serde+bincode 编码、fresh-start 配置五字段与装配；不接 Raft::new，不写新测试 |
+| [StateMachine 轮规格](./spec/state-machine-assembly.md) | spec-driven-development | Raft 装配、AppliedView 批次发布、Peer 演进 client_write/ReadIndex、响应头真实化 |
+| [ADR-027 边界收敛规格](./spec/error-mvcc-boundary-convergence.md) | spec-driven-development、api-and-interface-design | opaque MvccView、共享存储错误边界、请求/生命周期错误分面、路径与 bootstrap 语义 |
 
 ---
 
 ## 实现计划
 
-> 已完成接口与装配范围；新增 ADR-017 OpenRaft 编译骨架，不代表真实共识进入运行路径。
+> 当前新增 ADR-027 串行实施计划；历史切片与执行证据保留在同一计划/清单中。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
-| [实施计划](./tasks/plan.md) | planning-and-task-breakdown | 三个互斥所有权切片并行，主代理统一审阅与验证 |
-| [任务清单](./tasks/todo.md) | planning-and-task-breakdown | 实现与验收进度 |
+| [实施计划](./tasks/plan.md) | planning-and-task-breakdown | 历史任务及 ADR-027 六个顺序 Task、检查点和风险控制 |
+| [任务清单](./tasks/todo.md) | planning-and-task-breakdown | 实现、验收与用户确认进度 |
 
 ---
 
 ## Task Contracts（委派执行边界）
 
-> 仅索引需要 `delegated-task-contract` 门禁的可写委派。Contract 正文、状态和 Required Evidence 以对应文件为准；本表只保存前向链接与摘要，不把 Stage 回链写入 Contract。
+> Contract 正文、状态和 Required Evidence 以对应文件为准；本表只保存前向链接与摘要，不把 Stage 回链写入 Contract。ADR-027 六份 Contract 按用户要求作为 Main 亲自执行的范围门禁，不授权委派，符合本项目分工规范。
 
 | Task | Contract | 状态 | Deviation / Evidence |
 |------|----------|------|----------------------|
@@ -63,6 +66,12 @@
 | service-shared-helpers | [Service 共享辅助函数上移](./task-contract/service-shared-helpers.md) | COMPLETED | 四个共享项上移 service.rs，纯移动；Main 统一验收通过，无 deviation |
 | skeleton-types-network | [类型与网络骨架](./task-contract/skeleton-types-network.md) | COMPLETED | Main 审阅修订后 check、39 项测试、严格 Clippy 与 fmt check 通过；无 deviation |
 | skeleton-storage | [存储骨架](./task-contract/skeleton-storage.md) | COMPLETED | 六 trait 中四个存储 trait 完整；Main 统一验收通过；无 deviation |
+| mvcc-view-boundary | [MVCC 可读视图边界](./task-contract/mvcc-view-boundary.md) | READY | 待 Main 执行；opaque MvccView 与唯一发布点 |
+| shared-storage-boundary | [共享存储与局部错误](./task-contract/shared-storage-boundary.md) | READY | 依赖 mvcc-view-boundary；待 Main 执行 |
+| peer-error-semantics | [请求结果确定性与不变量](./task-contract/peer-error-semantics.md) | READY | 依赖 shared-storage-boundary；待 Main 执行 |
+| server-lifecycle-errors | [生命周期错误与 anyhow](./task-contract/server-lifecycle-errors.md) | READY | 依赖 peer-error-semantics；待 Main 执行 |
+| storage-path-bootstrap | [路径与 bootstrap 语义](./task-contract/storage-path-bootstrap.md) | READY | 依赖 server-lifecycle-errors；待 Main 执行 |
+| adr027-integration | [ADR-027 集成验收](./task-contract/adr027-integration.md) | READY | 依赖前五项；统一验证、文档与清理 |
 
 ---
 
@@ -80,6 +89,8 @@
 | [错误边界验收](./verify/service-error-boundary.md) | documentation-and-adrs | Node 返回 ServerError、kv.rs server_status 映射；52项测试与严格Clippy |
 | [关闭移除验收](./verify/shutdown-removal.md) | documentation-and-adrs | 关闭协议移除、启动 panic；49项测试、严格Clippy与双路径 smoke |
 | [共享辅助函数验收](./verify/service-shared-helpers.md) | documentation-and-adrs | server_status/response_header/command_meta 上移 service.rs；49项测试与严格Clippy |
+| [log 存储轮验收](./verify/log-store-fresh-start.md) | documentation-and-adrs | RaftLogStore/RocksDb 实现、配置五字段与装配；39 项测试、严格 Clippy 与三路径真实二进制 smoke（空启动建库/TCP/SIGINT、非空拒绝、零身份拒绝） |
+| [StateMachine 轮验收](./verify/state-machine-assembly.md) | documentation-and-adrs | Raft 装配、AppliedView 批次发布、Peer 演进与 header 真实化；40 项测试、严格 Clippy 与真实二进制 smoke（选举/写读共识路径/关闭） |
 | [OpenRaft 骨架验收](./verify/openraft-skeleton.md) | documentation-and-adrs | 六 trait、21 个显式占位方法；check、39 项测试、严格 Clippy 与 fmt check 通过；未提交，待用户审阅 |
 
 ### ADR（必填）
@@ -88,11 +99,18 @@
 
 | ADR | 决策内容 | 替代方案 |
 |-----|---------|---------|
-| [ADR-013](./docs/adr/ADR-013-proto-routing-metadata.md) | 协议元数据与当前调用点已实现；真实身份、RegionMeta 转发和 Go 客户端未实现 | 原生 etcd 客户端直接兼容；转发时固定原始 member_id；以 member_id 表示 Region |
-| [ADR-014](./docs/adr/ADR-014-node-storage-boundary.md) | NodeStorage 入口与内部 Router 装配已实现；用户矫正后所有 Peer 生命周期由 Router 承载；共享设施及 Region 管道能力未实现 | 以 Router 充当完整存储边界；删除或重命名 Router；每个 Peer 重复建设共享设施 |
-| [ADR-015](./docs/adr/ADR-015-static-toml-config.md) | 已实现固定 config.toml 替换命令行配置，仅包含本机监听地址，新增 TOML/Serde 依赖 | 继续扩充命令行参数；文件与命令行覆盖并存；通用配置框架及预建配置树 |
-| [ADR-016](./docs/adr/ADR-016-peer-mailbox-model.md) | Peer 邮箱模型与 Router 并发结构：Proposal 信封（CommandMeta+命令+oneshot）、PeerState 持 sender+JoinHandle、GlobalCtx 注入；命令路径已实现，raft 消息/dispatch/多 Region 未实现 | PeerState 同时持 Arc<Peer>；Peer 持 Weak<Router>；raft 消息直达不进 loop；流水线派发；dashmap |
-| [ADR-017](./docs/adr/ADR-017-openraft-skeleton.md) | 先建立六个 OpenRaft trait 的可编译骨架，空结构体与 unimplemented!；运行路径不接入 | 立即完整接入；空载荷；假成功；旧 RaftStorage |
+| [ADR-013](./docs/adr/ADR-013-proto-routing-metadata.md) | 协议元数据、真实响应身份与写入结果确定性区分已实现；RegionMeta 转发和 Go 客户端未实现 | 原生 etcd 客户端直接兼容；转发时固定原始 member_id；以 member_id 表示 Region |
+| [ADR-014](./docs/adr/ADR-014-node-storage-boundary.md) | NodeStorage 持 GlobalCtx 权威节点身份与内部 Router；Peer 生命周期归 Router；共享 RocksDB/快照/网络及 Region 管道未完整实现 | 以 Router 充当完整存储边界；删除或重命名 Router；每个 Peer 重复建设共享设施 |
+| [ADR-015](./docs/adr/ADR-015-static-toml-config.md) | 固定 TOML 配置入口已实现；当前为监听地址、data/snap 路径和身份七字段 | 继续扩充命令行参数；文件与命令行覆盖并存；通用配置框架及预建配置树 |
+| [ADR-016](./docs/adr/ADR-016-peer-mailbox-model.md) | Proposal 邮箱、sender 生命周期锚点、GlobalCtx 与 3s 有界等待已实现；提交前 Unavailable/提交后 OutcomeUnknown 已区分；raft 消息/dispatch/多 Region 未实现 | PeerState 同时持 Arc<Peer>；Peer 持 Weak<Router>；raft 消息直达不进 loop；流水线派发；dashmap |
+| [ADR-017](./docs/adr/ADR-017-openraft-skeleton.md) | 历史骨架已被后续 log/StateMachine 实现取代；snapshot builder/接收/安装仍保留明确未实现边界 | 立即完整接入；空载荷；假成功；旧 RaftStorage |
+| [ADR-019](./docs/adr/ADR-019-openraft-identity-command-reuse.md) | NodeId/D/R/Range 读屏障已实现；NetworkFactory Region 上下文与成员管理未实现 | 组合 NodeId；两套命令枚举；Range 追加日志；自定义配置日志 |
+| [ADR-022](./docs/adr/ADR-022-file-snapshot-implementation-order.md) | 一致 AppliedView 与网络诚实错误已实现；文件快照构建、发布、传输和恢复未实现 | 内存视图直接发送；全量内存编码；先实现 snapshot；发送成功即清理日志 |
+| [ADR-023](./docs/adr/ADR-023-state-machine-batch-publication.md) | 批次顺序执行、四元组统一发布、revision/applied 分离已实现；持久快照和恢复元数据未实现 | 按 append 发布；失败增加 revision；重复维护共识状态；RegionMeta 代替 membership |
+| [ADR-024](./docs/adr/ADR-024-serde-bincode-log-encoding.md) | 已实现 openraft serde + bincode 2 standard（LittleEndian + Varint），无版本前缀与应用 checksum | 显式 protobuf DTO；手写二进制；serde_json；版本前缀预留 |
+| [ADR-025](./docs/adr/ADR-025-fresh-start-config-assembly.md) | fresh-start、同步 RocksDB、Region 上界校验与 `TcpSocket bind→装配→listen` 已实现；端口冲突不消费目录 | 自动清空目录；身份默认值；只实现不装配；spawn_blocking 包装；提前 listen |
+| [ADR-026](./docs/adr/ADR-026-state-machine-assembly.md) | 真实 Raft、AppliedView、Txn admission/回执分段、Range 读屏障、真实响应头与 OutcomeUnknown 已实现；ServerError 收敛为五类处置语义；多节点与恢复未实现 | AppliedView 留 mvcc；双发布点；流水化派发；等 leader；header 推迟真实化；操作点一错误变体 |
+| [ADR-027](./docs/adr/ADR-027-error-mvcc-boundary-convergence.md) | 已接受待实现：DbError 与节点共享存储隔离具体引擎；请求 PeerError/生命周期 ServerError 分面；thiserror + anyhow 装配上下文；opaque MvccView；结果未知/不变量错误分类；data/snapshot 路径与 bootstrap 失败语义 | 原生 RocksDB 错误跨层；所有层 anyhow；宽泛 ServerError；所有异常 Unavailable；AppliedView 直接持 State；MVCC 独立发布；路径重叠；自动清理失败目录 |
 
 ---
 
@@ -113,9 +131,11 @@
 | config 测试存废 | 三轮验收均含真实二进制配置测试 | 按用户指示整体删除 server/tests/config.rs | 用户验收判断 | 已更新 spec 与 ADR-015 |
 | shared-helpers 验收竞态 | Main 应在执行者最终交付后验收 | Main 据进度消息提前验收，执行者最终态丢失常量与拒绝检查；集成测试捕获，Main 修复 | 验收时序失误 + 执行者未保持函数体逐字 | 已记录于契约与验收文档 |
 | Peer 生命周期承载方 | 原实现 NodeStorage 持有 Arc<Peer> 并直接执行关闭 | 用户矫正为 Router 承载所有 Peer 生命周期，Node 仅持有全局共享数据 | 用户矫正设计 | 已更新 spec 与 ADR-014；actor 迁移轮已在代码层对齐 |
-| PeerError 可见性 | spec 冻结片段写 pub(crate) | 保持 Stage 003 确立的 pub | 公开 ServerError::PeerUnavailable 的 #[source] 需要类型可达 | 已更新 spec |
-| Service 错误边界 | Service 直接消费 PeerError，仅 serve 末尾包装 | Node 统一返回 ServerError，Service 只处理 ServerError | 用户核实后指出不一致 | 已更新 spec 与代码 |
+| PeerError 可见性 | spec 冻结片段写 pub(crate) | 保持 Stage 003 确立的 pub，作为公开 `ServerError::Peer` 的 source | 公共错误链需要类型可达 | 已更新 spec |
+| Service 错误边界 | Service 直接消费 PeerError，仅 serve 末尾包装 | Node 统一返回 ServerError，Service 穷举五类 ServerError，并在 Peer 分支穷举 PeerError | 用户核实后指出不一致，后续再按处置语义收敛 | 已更新 spec、ADR-026 与代码 |
 | 关闭协议与启动错误处理 | actor 迁移轮实现 begin_shutdown/drain/join，启动错误经 main 返回 Err | 按用户指示整体移除关闭协议（actor 随 channel 关闭退出），启动阶段错误直接 panic | 用户验收修订 | 已更新 spec、ADR-014/015/016 |
+| 正确性审查修订 | Region 上界 panic、端口冲突消耗 fresh 目录、写入结果确定性混叠、节点身份重复持有 | 配置与存储双层闭合上界；预留端口后装配；OutcomeUnknown→DeadlineExceeded；NodeStorage/GlobalCtx 权威身份 | 2026-09-16 正确性审查与用户裁定 | 已更新 ADR-013/014/016/021/025/026、两份当前 Spec 与代码 |
+| ServerError 分类 | 每个失败操作新增 Bind/LocalAddress/OpenStorage/RaftInit 等变体 | 固定为 InvalidArgument、Peer、Io、Network、Internal；操作差异进入 context，source 保留原始错误链 | 用户裁定按处置语义统一，Raft 错误不得伪装为 IO | 已更新 ADR-026、当前 Spec、代码与回归 |
 
 ---
 
@@ -131,10 +151,13 @@
 | proto定稿适配/配置迁移/模块改名：fmt / build全部targets / workspace test / Clippy / 真实二进制smoke | 通过；50项测试；监听127.0.0.1:2379 TCP成功、SIGINT退出0 | [三次修订验收](./verify/third-revision-acceptance.md) |
 | Peer actor 化与邮箱管道：fmt / build全部targets / workspace test / Clippy / 真实二进制smoke | 通过；52项测试（40单元+10配置+2真实RPC）；监听127.0.0.1:2379 TCP成功、SIGINT退出0；tests/server.rs与config.rs零改动 | [actor迁移验收](./verify/peer-actor-pipeline.md) |
 | Service 错误边界统一：fmt / build全部targets / workspace test / Clippy | 通过；52项测试 | [错误边界验收](./verify/service-error-boundary.md) |
+| StateMachine 轮：fmt / check 全部 targets / workspace test / Clippy / 真实二进制 smoke | 通过；40 项测试；集成测试与 16 并发提案全程走真实共识路径；header 携带 region_id=1/raft_term≥1；WAL 202 字节持久化；SIGINT 退出 0 | [StateMachine 轮验收](./verify/state-machine-assembly.md) |
+| log 存储轮：fmt / check 全部 targets / workspace test / Clippy / 三路径真实二进制 smoke | 通过；39 项测试；空目录启动真实建库（CURRENT/MANIFEST/IDENTITY）+ TCP 连接 + SIGINT 退出 0；非空 data_dir 与零 cluster_id 均 panic 退出 101 且诊断含路径/字段名 | [log 存储轮验收](./verify/log-store-fresh-start.md) |
 | 关闭协议移除与启动 panic：fmt / build全部targets / workspace test / Clippy / 双路径 smoke | 通过；49项测试；正常路径 SIGINT 退出 0、缺配置 panic 退出 101 诊断完整 | [关闭移除验收](./verify/shutdown-removal.md) |
 | Service 共享辅助函数上移：fmt / build全部targets / workspace test / Clippy | 通过；49项测试；纯移动零行为变化 | [共享辅助函数验收](./verify/service-shared-helpers.md) |
 | config 测试删除与 command_meta 修复：fmt / build全部targets / workspace test / Clippy | 通过；39项测试（37单元+2真实RPC） | [共享辅助函数验收补记](./verify/service-shared-helpers.md) |
 | OpenRaft 编译骨架：check 全部 targets / workspace test / Clippy / fmt check | 通过；39 项测试；仅编译接入，无运行接入 | [骨架验收](./verify/openraft-skeleton.md) |
+| 正确性审查修订：Region/Fresh/结果确定性/身份所有权 | 通过；server 45 项测试；workspace all-targets check、server all-targets Clippy `-D warnings`、fmt check；真实进程监听 127.0.0.1:44727、TCP 成功、SIGINT 退出 0、WAL 202B | [正确性审查修订状态](./verify/server-correctness-concept-review.md#后续修订状态2026-09-16) |
 
 ---
 

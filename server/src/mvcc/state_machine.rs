@@ -1,68 +1,45 @@
-//! Raft apply 单写与快照并发读的发布边界。
+//! MVCC 事务执行器：确定性、无发布职责（ADR-023）。
 //!
-//! `MvccStateMachine` 是唯一 writer：独占可变 `State`，按顺序应用单点写事务，
-//! 完成 compare 判定、success/failure 分支选择、revision 分配和状态修改后，
-//! 通过 ArcSwap 原子发布完整不可变快照。`MvccReader` 只持有发布点，
-//! `MvccSnapshot` 是单次读请求持有的已应用点快照。三者都不包含锁，读路径不互斥。
-//!
-//! applied index 与 proposal/read waiter 的关联随 Raft 接入再设计。
+//! `MvccStateMachine` 是唯一业务 writer：按顺序应用单点写事务，完成 compare 判定、
+//! success/failure 分支选择与 revision 分配。发布（可见性边界）由 raft 层的
+//! `RaftStateMachine` 在 apply 批次末统一执行——发布对象是包含 MVCC 状态、revision、
+//! last-applied 与 membership 的完整视图，不在此处拆分维护。
 
-use std::sync::Arc;
-
-use arc_swap::ArcSwap;
-
-use super::backend::{Backend, PrefixBackend, PutResult};
-use super::key_index::LATEST_REVISION;
+use super::backend::{Backend, PrefixBackend};
 use super::state::State;
-use crate::command::{
-    RangeCommand, RangeOutcome, TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess,
-};
+use crate::command::{TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess};
 
-/// 一次完整发布的已应用状态。
-///
-/// state 和 revision 必须在同一个 Arc 中原子发布，
-/// 读者不会观察到新 revision 配旧状态这类跨版本组合。
-#[derive(Debug, Clone)]
-struct AppliedState<B: Backend> {
+/// 唯一业务 writer，独占可变 `State`，不提供绕过 apply 的修改入口。
+pub(crate) struct MvccStateMachine<B: Backend = PrefixBackend> {
     state: State<B>,
     revision: i64,
 }
 
-/// 唯一 Raft apply writer，独占可变 `State`，不提供绕过 apply 的修改入口。
-pub(crate) struct MvccStateMachine<B: Backend = PrefixBackend> {
-    current: AppliedState<B>,
-    published: Arc<ArcSwap<AppliedState<B>>>,
-}
-
 impl<B: Backend> MvccStateMachine<B> {
-    /// 创建空状态机与对应的 reader；revision 从 0 开始。
-    pub(crate) fn new() -> (Self, MvccReader<B>) {
-        let current = AppliedState {
+    /// 创建空状态机；revision 从 0 开始。
+    pub(crate) fn new() -> Self {
+        Self {
             state: State::new(),
             revision: 0,
-        };
-        let published = Arc::new(ArcSwap::from_pointee(current.clone()));
-        let reader = MvccReader {
-            published: Arc::clone(&published),
-        };
-        (Self { current, published }, reader)
+        }
     }
 
     /// 应用一条 Kubernetes 单点写事务。
     ///
     /// 成功的 Put 或实际删除推进一次 revision；compare 失败和对不存在 key 的
-    /// 删除不产生 keyspace change，不推进 revision。仅在 keyspace 变化时
-    /// 发布新快照，快照内容不变时不重新发布。
+    /// 删除不产生 keyspace change，不推进 revision。
     pub(crate) fn apply_txn(&mut self, txn: TxnCommand) -> TxnOutcome {
-        let revision_before = self.current.revision;
         let result = self.apply_txn_inner(txn);
-        if self.current.revision != revision_before {
-            self.published.store(Arc::new(self.current.clone()));
-        }
         TxnOutcome {
-            revision: self.current.revision,
+            revision: self.revision,
             result,
         }
+    }
+
+    /// 当前执行进度：不可变状态引用与 revision，供外层批次末发布。
+    /// imbl 状态的 clone 是 O(1) 结构共享，发布不复制数据。
+    pub(crate) fn current(&self) -> (&State<B>, i64) {
+        (&self.state, self.revision)
     }
 
     fn apply_txn_inner(&mut self, txn: TxnCommand) -> TxnResult {
@@ -73,76 +50,26 @@ impl<B: Backend> MvccStateMachine<B> {
             failure,
         } = txn;
         // 单写串行 apply：write_revision 乐观分配，仅 keyspace 变化时消费。
-        let write_revision = self.current.revision + 1;
+        let write_revision = self.revision + 1;
         let result = match success {
             // lease_id 随 Lease 支持落地，当前不写入 MVCC 记录。
-            TxnSuccess::Put(put) => {
-                self.current
-                    .state
-                    .put(key, Some(put.value), write_revision, option)
-            }
-            TxnSuccess::Delete(_) => self.current.state.put(key, None, write_revision, option),
+            TxnSuccess::Put(put) => self.state.put(key, Some(put.value), write_revision, option),
+            TxnSuccess::Delete(_) => self.state.put(key, None, write_revision, option),
         };
         match result {
-            PutResult::Put(record) => {
-                self.current.revision = write_revision;
+            super::backend::PutResult::Put(record) => {
+                self.revision = write_revision;
                 TxnResult::AppliedPut(Some(record))
             }
-            PutResult::Delete { prev } => {
-                self.current.revision = write_revision;
+            super::backend::PutResult::Delete { prev } => {
+                self.revision = write_revision;
                 TxnResult::AppliedDelete(Some(prev))
             }
-            PutResult::Noop => TxnResult::AppliedDelete(None),
-            PutResult::CompareFailed(current) => match failure {
+            super::backend::PutResult::Noop => TxnResult::AppliedDelete(None),
+            super::backend::PutResult::CompareFailed(current) => match failure {
                 TxnFailure::Nothing => TxnResult::FailedNothing,
                 TxnFailure::ReadCurrent => TxnResult::FailedReadCurrent(current),
             },
-        }
-    }
-}
-
-/// 并发 reader，只持有 ArcSwap 发布点，加载最近一次完整发布的不可变快照。
-#[derive(Clone)]
-pub(crate) struct MvccReader<B: Backend = PrefixBackend> {
-    published: Arc<ArcSwap<AppliedState<B>>>,
-}
-
-impl<B: Backend> MvccReader<B> {
-    /// 加载当前已发布快照。新快照发布后，已开始读取的旧快照继续有效，
-    /// 在最后一个读者释放后回收。
-    pub(crate) fn load(&self) -> MvccSnapshot<B> {
-        MvccSnapshot {
-            applied: self.published.load_full(),
-        }
-    }
-}
-
-/// 单次读请求持有的不可变快照：revision 与状态来自同一次发布。
-///
-/// 快照的 `revision` 即本次读取的 `cur_revision`。调用方必须在读取前拒绝
-/// 负 revision 和大于 `revision()` 的 FutureRev。
-pub(crate) struct MvccSnapshot<B: Backend = PrefixBackend> {
-    applied: Arc<AppliedState<B>>,
-}
-
-impl<B: Backend> MvccSnapshot<B> {
-    pub(crate) fn revision(&self) -> i64 {
-        self.applied.revision
-    }
-
-    pub(crate) fn range(&self, command: &RangeCommand) -> RangeOutcome {
-        let option = command.option();
-        let at_revision = if option.at_revision == LATEST_REVISION {
-            self.applied.revision
-        } else {
-            option.at_revision
-        };
-        RangeOutcome {
-            revision: self.applied.revision,
-            result: self
-                .applied
-                .state
-                .range(command.range(), at_revision, option),
         }
     }
 }
@@ -153,8 +80,7 @@ mod tests {
 
     use super::*;
     use crate::command::{
-        DeleteCommand, KeyValue, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnOption,
-        TxnResult,
+        DeleteCommand, KeyValue, PutCommand, RangeCommand, RangeOption, TxnOption, TxnResult,
     };
     use crate::mvcc::backend::PrefixBackend;
 
@@ -191,22 +117,28 @@ mod tests {
         }
     }
 
-    fn point(snapshot: &MvccSnapshot, key: &'static [u8], at_revision: i64) -> Option<KeyValue> {
+    /// 纯执行器读取出口：直接在当前状态上执行点读。
+    fn point(machine: &MvccStateMachine<PrefixBackend>, key: &'static [u8]) -> Option<KeyValue> {
+        let (state, revision) = machine.current();
         let command = RangeCommand::new(
             Bytes::from_static(key),
             Bytes::new(),
             RangeOption {
-                at_revision,
+                at_revision: revision,
                 ..RangeOption::default()
             },
         )
         .unwrap();
-        snapshot.range(&command).result.kvs.into_iter().next()
+        state
+            .range(command.range(), revision, command.option())
+            .kvs
+            .into_iter()
+            .next()
     }
 
     #[test]
     fn test_state_machine_create() {
-        let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
+        let mut machine = MvccStateMachine::<PrefixBackend>::new();
         let key = b"/registry/pods/default/pod-a";
 
         let outcome = machine.apply_txn(create_txn(key, b"v1"));
@@ -214,23 +146,18 @@ mod tests {
 
         assert!(revision > 0);
         assert!(matches!(outcome.result, TxnResult::AppliedPut(Some(_))));
-        let snapshot = reader.load();
-        assert_eq!(snapshot.revision(), revision);
-        assert_eq!(
-            point(&snapshot, key, 0),
-            Some(KeyValue {
-                key: Bytes::from_static(key),
-                value: Some(Bytes::from_static(b"v1")),
-                create_revision: revision,
-                mod_revision: revision,
-                version: 1,
-            })
-        );
+        let (_, current_revision) = machine.current();
+        assert_eq!(current_revision, revision);
+        let stored = point(&machine, key).unwrap();
+        assert_eq!(stored.value.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(stored.create_revision, revision);
+        assert_eq!(stored.mod_revision, revision);
+        assert_eq!(stored.version, 1);
     }
 
     #[test]
     fn test_state_machine_compare_failed() {
-        let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
+        let mut machine = MvccStateMachine::<PrefixBackend>::new();
         let key = b"/registry/pods/default/pod-a";
         let created = machine.apply_txn(create_txn(key, b"v1"));
         assert!(matches!(created.result, TxnResult::AppliedPut(Some(_))));
@@ -243,14 +170,13 @@ mod tests {
         };
         assert_eq!(current.value.as_deref(), Some(b"v1".as_slice()));
         assert_eq!(current.mod_revision, created.revision);
-        // compare 失败不推进当前水位,也不发布新快照
-        let snapshot = reader.load();
-        assert_eq!(snapshot.revision(), created.revision);
+        // compare 失败不推进 revision。
+        assert_eq!(machine.current().1, created.revision);
     }
 
     #[test]
     fn test_state_machine_delete() {
-        let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
+        let mut machine = MvccStateMachine::<PrefixBackend>::new();
         let key = b"/registry/pods/default/pod-a";
         let created = machine.apply_txn(create_txn(key, b"v1"));
         assert!(matches!(created.result, TxnResult::AppliedPut(Some(_))));
@@ -263,54 +189,36 @@ mod tests {
         };
         assert_eq!(deleted.value.as_deref(), Some(b"v1".as_slice()));
         assert_eq!(deleted.mod_revision, created.revision);
-        let snapshot = reader.load();
-        assert_eq!(snapshot.revision(), outcome.revision);
-        assert_eq!(point(&snapshot, key, 0), None);
-        assert_eq!(
-            point(&snapshot, key, created.revision)
-                .unwrap()
-                .value
-                .as_deref(),
-            Some(b"v1".as_slice())
-        );
+        assert_eq!(point(&machine, key), None);
+        // 历史读仍可见删除前的值。
+        let (state, _) = machine.current();
+        let command = RangeCommand::new(
+            Bytes::from_static(key),
+            Bytes::new(),
+            RangeOption {
+                at_revision: created.revision,
+                ..RangeOption::default()
+            },
+        )
+        .unwrap();
+        let historical = state
+            .range(command.range(), created.revision, command.option())
+            .kvs
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(historical.value.as_deref(), Some(b"v1".as_slice()));
     }
 
     #[test]
     fn test_state_machine_empty_delete() {
-        let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
+        let mut machine = MvccStateMachine::<PrefixBackend>::new();
         let key = b"/registry/pods/default/missing";
 
         let outcome = machine.apply_txn(delete_txn(key, 0));
 
         assert_eq!(outcome.revision, 0);
         assert_eq!(outcome.result, TxnResult::AppliedDelete(None));
-        assert_eq!(reader.load().revision(), 0);
-    }
-
-    #[test]
-    fn test_state_machine_snapshot() {
-        let (mut machine, reader) = MvccStateMachine::<PrefixBackend>::new();
-        let key = b"/registry/pods/default/pod-a";
-        let created = machine.apply_txn(create_txn(key, b"v1"));
-        assert!(matches!(created.result, TxnResult::AppliedPut(Some(_))));
-        let stale = reader.load();
-
-        assert!(matches!(
-            machine
-                .apply_txn(update_txn(key, b"v2", created.revision))
-                .result,
-            TxnResult::AppliedPut(Some(_))
-        ));
-
-        // 旧快照继续读取发布时的状态,新快照看到新值
-        assert_eq!(
-            point(&stale, key, 0).unwrap().value.as_deref(),
-            Some(b"v1".as_slice())
-        );
-        let latest = reader.load();
-        assert_eq!(
-            point(&latest, key, 0).unwrap().value.as_deref(),
-            Some(b"v2".as_slice())
-        );
+        assert_eq!(machine.current().1, 0);
     }
 }

@@ -61,3 +61,60 @@
 2. skeleton-types-network 独占依赖配置、lib 模块声明、raft 入口、rocksdb/net 骨架；skeleton-storage 独占 wal/snapshot/state_machine，按冻结 TypeConfig 并行实现，均跳过验证。
 3. Main 在两个执行者最终交付后审阅并统一运行 fmt/check/test/clippy；不得根据进度消息提前验收。
 4. Main 记录 verify、同步契约与 Stage；不新增占位测试、不提交，留待用户审阅。
+
+
+## log 存储轮（2026-09-15）
+
+用户四项裁定（openraft serde feature、配置五字段 fresh-start、openraft 单协程串行故同步直调、本轮不写测试）加三项分叉裁决（非空目录拒绝、身份必填非零、真实装配到 NodeStorage）。以 [ADR-024](../docs/adr/ADR-024-serde-bincode-log-encoding.md)、[ADR-025](../docs/adr/ADR-025-fresh-start-config-assembly.md) 和 [log 存储轮规格](../spec/log-store-fresh-start.md) 为准。
+
+- 按分工规范由 Main 亲自实现，不设 Task Contract、不委派：依赖与 command serde derive、RocksDb 薄封装、RaftLogStore（wal 改名）、配置与 NodeStorage/Router 装配、测试与 config.toml 适配。
+- Main 统一验收：check/test/clippy/fmt 与三路径真实二进制 smoke；记录 [verify](../verify/log-store-fresh-start.md)；不提交，待用户人工验收。
+
+## ADR-027 错误与 MVCC 边界收敛（2026-09-16）
+
+以 [ADR-027](../docs/adr/ADR-027-error-mvcc-boundary-convergence.md) 和
+[实施规格](../spec/error-mvcc-boundary-convergence.md) 为权威来源。按仓库分工规范由 Main
+亲自串行执行；Contract 作为范围门禁，不用于委派。
+
+### 依赖图
+
+```text
+mvcc-view-boundary
+  → shared-storage-boundary
+      → peer-error-semantics
+          → server-lifecycle-errors
+              → storage-path-bootstrap
+                  → adr027-integration
+```
+
+串行原因：`node.rs` 在 storage/peer/lifecycle/path 四个 Task 中按先后消费已冻结接口；
+`service.rs` 在 peer Task 后不再消费 ServerError；错误聚合必须等 DbError/PeerError 形状稳定。
+
+### Task
+
+| Task | 结果 | 主要所有权 | 依赖 |
+|---|---|---|---|
+| mvcc-view-boundary | opaque MvccView；raft 不见 State/Backend/LATEST | mvcc 导出、MVCC view、raft AppliedView | ADR/Spec |
+| shared-storage-boundary | SharedStorage、DbError/LogStoreError、一节点一 DB | raft rocksdb/log_store/exports、Node 存储装配 | mvcc-view-boundary |
+| peer-error-semantics | OutcomeUnknown/Invariance 分类；请求面只返回 PeerError | peer/router/node 请求签名/service 映射 | shared-storage-boundary |
+| server-lifecycle-errors | 生命周期 ServerError + anyhow 配置/装配错误链 | server/node/bin/Cargo | peer-error-semantics |
+| storage-path-bootstrap | ConfigError、路径不重叠、bootstrap-consumed 诊断 | node/server/server 集成测试 | server-lifecycle-errors |
+| adr027-integration | 文档状态、统一门禁、真实 smoke、清理和验收证据 | Stage 当前文档与统一验证 | 前五项完成 |
+
+### 检查点
+
+1. **MVCC 检查点**：State/LATEST 不再跨模块导出；旧视图隔离与历史读聚焦回归通过。
+2. **存储检查点**：Node 不导入 RocksDb/rust_rocksdb；NodeStorage 持 SharedStorage；两个 Region store 共享 DB。
+3. **请求错误检查点**：Router Txn 回执关闭为 OutcomeUnknown；内部不变量为 Internal；Node 请求签名无 ServerError。
+4. **生命周期检查点**：ServerError 只含生命周期类别；bin/Node/Server 使用 anyhow context；领域层无 anyhow。
+5. **配置检查点**：data/snap 重叠在副作用前拒绝；StorageOpened 后失败文案明确 consumed 且不清理。
+6. **最终检查点**：fmt/check/server tests/strict clippy/真实进程 smoke 全通过；文档和 Contract 状态同步。
+
+### 风险与控制
+
+- MvccView 若自建发布点会破坏四元组同源：Contract 禁止 MVCC ArcSwap，Main 检查唯一发布点。
+- SharedStorage 若每 Region open 会破坏节点级共享：行为回归必须由同一句柄构造相邻 Region store。
+- Router 回执关闭阶段不可精确恢复：Txn 保守 OutcomeUnknown，禁止声称未执行。
+- anyhow 扩散会消灭领域错误：依赖与签名检查限定 anyhow 只在 bin/Node/Server。
+- 路径正规化可能误判不存在路径：使用最近存在祖先 canonicalize，不要求目标目录预先存在。
+- bootstrap 自动回滚可能误删：固定 fail-closed 保留现场，仅文案标注 consumed。

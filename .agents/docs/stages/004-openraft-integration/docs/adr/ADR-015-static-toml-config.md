@@ -1,8 +1,7 @@
 # ADR-015：以静态 config.toml 替换命令行配置解析
 
 ## 状态
-
-已接受并实现（2026-09-14）。固定 `server/config/config.toml` 的单字段配置、命令行入口替换与依赖迁移已完成；用户验收后配置路径迁移与测试行为化亦完成，主代理已完成真实二进制及工作区验收，见 [实施规格](../../spec/adr-interface-integration.md) 与 [三次修订验收](../../verify/third-revision-acceptance.md)。
+已接受并实现（2026-09-14）。固定 `server/config/config.toml` 的单字段配置、命令行入口替换与依赖迁移已完成；用户验收后配置路径迁移与测试行为化亦完成，主代理已完成真实二进制及工作区验收，见 [实施规格](../../spec/adr-interface-integration.md) 与 [三次修订验收](../../verify/third-revision-acceptance.md)。2026-09-15 log 存储轮按 [ADR-025](./ADR-025-fresh-start-config-assembly.md) 扩展 data_dir/snap_dir/cluster_id/member_id/region_id 五个字段。
 
 ## 日期
 

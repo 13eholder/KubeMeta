@@ -2,6 +2,8 @@
 
 ## 状态
 已接受。用户授权先形成可编译骨架，再逐结构讨论实现；完成后不提交，待用户审阅。本决策不表示真实 Raft 已接入。
+2026-09-15 补记：本文 D/R 类型选择已被 [ADR-019](./ADR-019-openraft-identity-command-reuse.md) 取代，目标改为 PeerCommand/PeerOutcome，Range 仍不追加日志；"不开启 serde"条款已被 [ADR-024](./ADR-024-serde-bincode-log-encoding.md) 取代（log 存储轮开启 serde 并以 bincode 编码 value）；其余骨架约束保持。下文保留原始骨架决策，不表示后续切换已随骨架实现。
+
 
 ## 日期
 2026-09-15

@@ -3,7 +3,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use bytes::Bytes;
 
 /// 读取接口的at_revision约定：0读取最新可见revision，正数选择指定历史快照。
-pub(super) const LATEST_REVISION: i64 = 0;
+pub(crate) const LATEST_REVISION: i64 = 0;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct KeyIndex(imbl::OrdMap<Bytes, KeyHistory>);

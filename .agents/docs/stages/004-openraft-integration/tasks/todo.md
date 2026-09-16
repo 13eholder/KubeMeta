@@ -66,3 +66,33 @@
 - [x] skeleton-types-network：类型配置、模块入口、rocksdb/net 空骨架与依赖 feature。
 - [x] skeleton-storage：日志、快照和状态机 trait 空骨架。
 - [x] Main 统一审阅、编译回归与严格 Clippy，记录证据；不提交，待用户审阅。
+
+
+## log 存储轮（RaftLogStore / RocksDb / fresh-start 装配）
+
+- [x] Main 核实 openraft serde bound 与 rust-rocksdb 0.25 API（本地 registry 源码）。
+- [x] ADR-024 serde+bincode 编码；ADR-025 fresh-start 配置与装配；ADR-017/015/021 补记。
+- [x] Main 亲自实现（不委派）：RocksDb 封装、RaftLogStore（wal 改名）、command serde derive、配置五字段、NodeStorage/Router 装配、测试适配。
+- [x] Main 验收：39 项测试、严格 Clippy、fmt，真实二进制三路径 smoke（空启动建库/TCP/SIGINT、非空拒绝、零身份拒绝）。
+- [ ] 用户人工验收后提交。
+
+## StateMachine 轮（Raft 装配、批次发布与 Peer 演进）
+
+- [x] Main 核实 openraft API 事实（Raft::new/client_write/ensure_linearizable/initialize/RPCError/CommittedLeaderId/get_initial_state 的 get_current_snapshot 调用）。
+- [x] ADR-026 与 spec 冻结（用户裁定：header 本轮真实化；测试=回归+迁移）。
+- [x] Main 亲自实现（不委派）：PeerOutcome::None、MvccStateMachine 纯执行器、raft::StateMachine/AppliedView/ViewReader、网络诚实错误、Peer 演进、装配与 header 真实化、测试适配。
+- [x] 修复 `get_initial_state` 无条件调用 `get_current_snapshot`（返回 Ok(None)）与 `snapshot_policy=Never` 防护。
+- [x] Main 验收：40 项测试、严格 Clippy、fmt、真实二进制 smoke（选举/TCP/WAL 持久化/SIGINT）。
+- [ ] 用户人工验收后提交。
+
+## ADR-027 错误与 MVCC 边界收敛
+
+- [x] Main：冻结 ADR-027。
+- [x] Main：冻结实施 Spec、Plan、Todo 与六份 READY Contract。
+- [ ] mvcc-view-boundary：引入 opaque MvccView，删除 State/Backend/LATEST_REVISION 跨层依赖。
+- [ ] shared-storage-boundary：引入 SharedStorage、DbError/LogStoreError，Node 持节点级共享 DB。
+- [ ] peer-error-semantics：修正 Txn 回执丢失、InvariantViolation 与请求 PeerError 分面。
+- [ ] server-lifecycle-errors：引入 anyhow，收敛生命周期 ServerError 与配置加载错误链。
+- [ ] storage-path-bootstrap：类型化 ConfigError，拒绝 data/snap 重叠，冻结 bootstrap-consumed 诊断。
+- [ ] adr027-integration：统一 fmt/check/test/clippy、真实进程 smoke、文档状态和验收证据。
+- [ ] 用户人工验收后提交。

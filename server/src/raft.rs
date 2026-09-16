@@ -1,27 +1,28 @@
-//! OpenRaft 集成骨架。
+//! OpenRaft 单 voter 运行集成。
 //!
-//! 本模块中的类型和 trait 实现仅用于编译期接口。它们尚未接入服务运行路径，在存储和网络
-//! 行为完成规格并实现之前不得调用。
-#![allow(dead_code, unused_imports)]
+//! RaftLogStore/RocksDb、StateMachine、读写路径与诚实失败的网络适配已接入运行路径；
+//! 文件快照的构建、接收与安装仍未实现，当前由 fresh-start + SnapshotPolicy::Never
+//! 保证不可达。
 
+mod log_store;
 mod net;
 mod rocksdb;
 mod snapshot;
 mod state_machine;
-mod wal;
+
+pub(crate) use log_store::RaftLogStore;
+pub(crate) use net::NetworkFactory;
+pub(crate) use rocksdb::RocksDb;
+pub(crate) use state_machine::{StateMachine, ViewReader};
 
 pub(crate) type Raft = openraft::Raft<TypeConfig>;
 
-pub(crate) use net::{Network, NetworkFactory};
-pub(crate) use rocksdb::RocksDb;
-pub(crate) use snapshot::SnapshotBuilder;
-pub(crate) use state_machine::StateMachine;
-pub(crate) use wal::Wal;
+use crate::command::{PeerCommand, PeerOutcome};
 
 openraft::declare_raft_types!(
     pub(crate) TypeConfig:
-        D = crate::command::TxnCommand,
-        R = Option<crate::command::TxnOutcome>,
+        D = PeerCommand,
+        R = PeerOutcome,
         NodeId = u64,
         Node = openraft::BasicNode,
         Entry = openraft::Entry<TypeConfig>,

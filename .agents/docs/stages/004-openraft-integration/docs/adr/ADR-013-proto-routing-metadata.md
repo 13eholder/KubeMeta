@@ -71,6 +71,11 @@ Member 1 根据缓存将 Region 10 的请求转发给 Member 3；Member 3 不能
 
 提交前明确拒绝与提交后结果未知必须区分；转发超时或断连不能被解释成“请求一定没有执行”。
 
+2026-09-16 落地该区分：请求成功进入 OpenRaft admission 之前的拒绝使用
+`PeerError::Unavailable`（gRPC `Unavailable`）；admission 之后等待 apply 回执超时或回执通道关闭，
+使用 `PeerError::OutcomeUnknown`（gRPC `DeadlineExceeded`）。后者明确表示操作可能已提交，
+调用方不得将其解释为“保证未执行”。
+
 ### 4. 响应保持逐跳节点身份
 
 `ResponseHeader.member_id` 保持表示向本跳调用方发送响应的节点：
@@ -102,3 +107,4 @@ Member 1 根据缓存将 Region 10 的请求转发给 Member 3；Member 3 不能
 - 2026-09-14 按用户验收反馈完成 ResponseHeader 身份字段顺序修正，证据见 [响应头顺序验收](../../verify/response-header-order.md)。
 - 2026-09-14 完成用户 proto 定稿的代码适配（任一身份字段非零即拒绝、响应 region_id=0），证据见 [三次修订验收](../../verify/third-revision-acceptance.md)。
 - 2026-09-15：`txn_command_meta` 拍平为单层校验（root header + 第一层操作 header）。嵌套 Txn 由 `TxnCommand` 形状校验无条件拒绝，「整棵请求树全零」不变量由两层校验共同保持；可观察差异仅为「带非零路由元数据的嵌套 Txn」从 Unimplemented（路由错误）变为 InvalidArgument（形状错误），集成测试已按新契约更新。
+- 2026-09-16：写路径改用 `client_write_ff` 划分 admission 边界；提交前拒绝与提交后结果未知已有不同内部类型和 gRPC 状态码，闭合本 ADR 第 3 节。

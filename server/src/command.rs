@@ -2,6 +2,8 @@
 // 及其转换在对应 RPC 实现落地前没有生产消费者，dead_code 属预期。
 #![allow(dead_code)]
 
+use serde::{Deserialize, Serialize};
+
 mod kv;
 mod lease;
 mod maintenance;
@@ -24,14 +26,20 @@ pub(crate) struct CommandMeta {
     pub region_id: u64,
 }
 
-#[derive(Debug)]
+/// Raft 日志载荷（ADR-019：D=PeerCommand）。serde derive 是磁盘编码需要（ADR-024），
+/// Range 变体在提案前被 Peer 分派消费，不进入日志。
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum PeerCommand {
     Txn(TxnCommand),
     Range(RangeCommand),
 }
 
-#[derive(Debug)]
+/// apply 结果（ADR-019：R=PeerOutcome）；`None` 为控制日志结果变体。
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum PeerOutcome {
     Txn(TxnOutcome),
     Range(RangeOutcome),
+    /// Blank/Membership 控制日志的 apply 结果：无业务载荷（ADR-019 §2）。
+    /// 业务日志不得用它代替应有结果。
+    None,
 }

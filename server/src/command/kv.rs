@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -15,7 +16,7 @@ pub(crate) enum RangeError {
 
 /// Kubernetes 不使用嵌套事务，成功分支只执行单点 put/delete，
 /// 失败分支只允许无操作或回读同一个 key 的最新数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TxnCommand {
     pub(crate) key: Bytes,
     pub(crate) option: TxnOption,
@@ -26,32 +27,32 @@ pub(crate) struct TxnCommand {
 /// 单点写的条件守卫：apply 前校验最新记录的 ModRevision/Version 等值，
 /// key 不存在时按 0 匹配。Kubernetes 只使用等值比较，其余 proto Compare
 /// 形态在 Service 转换边界拒绝；后端与状态机直接消费本类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TxnOption {
     IfModRevision(i64),
     IfVersion(i64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TxnSuccess {
     Put(PutCommand),
     Delete(DeleteCommand),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TxnFailure {
     Nothing,
     ReadCurrent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PutCommand {
     pub(crate) value: Bytes,
     pub(crate) lease_id: i64,
 }
 
 /// 只在TxnCommand::Success::Delete分支使用,Key由TxnCommand::key提供。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeleteCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +62,7 @@ pub(crate) struct CompactCommand {
 
 /// Kubernetes 读取不使用 sort、min/max mod revision、min/max create revision 和 serializable。
 /// 当前只保留单点/前缀读取、limit、revision、count_only 和 keys_only。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RangeOption {
     /// 0使用本次MvccSnapshot的当前水位，非0选择指定历史revision。
     pub(crate) at_revision: i64,
@@ -78,7 +79,7 @@ pub(crate) struct RangeOption {
 /// 4. 分页读取保持range_end不变，并使用lastKey + `\0`作为下一页起点。
 ///
 /// 转换时进行参数校验和KeyRange正规化
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RangeCommand {
     range: ValidatedRange,
     option: RangeOption,
@@ -88,7 +89,7 @@ pub(crate) struct RangeCommand {
 ///
 /// `Point`明确表示单点读取；`Interval`的`end = None`表示资源内无上界。
 /// 不使用空Bytes同时表达单点和无界范围。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum KeyRange {
     Point(Bytes),
     Interval { start: Bytes, end: Option<Bytes> },
@@ -98,7 +99,7 @@ pub(crate) enum KeyRange {
 /// - `full`: 完整key视图，EtcdBackend使用；
 /// - `resource` + `local`: 资源前缀与资源内suffix视图，
 ///   Prefix/TripleMapBackend定位唯一资源树后在suffix空间读取。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ValidatedRange {
     /// EtcdBackend使用的完整keyspace视图。
     full: KeyRange,

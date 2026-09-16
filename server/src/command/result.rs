@@ -1,6 +1,7 @@
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct KeyValue {
     pub(crate) key: Bytes,
     pub(crate) value: Option<Bytes>,
@@ -10,7 +11,7 @@ pub(crate) struct KeyValue {
 }
 
 /// 单点写事务的 apply 结果，自包含响应编码所需的全部分类。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TxnResult {
     /// compare 成立，Put 已应用：携带写入后的新记录。
     AppliedPut(Option<KeyValue>),
@@ -22,20 +23,20 @@ pub(crate) enum TxnResult {
     FailedReadCurrent(Option<KeyValue>),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RangeResult {
     pub(crate) kvs: Vec<KeyValue>,
     pub(crate) count: i64,
     pub(crate) more: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TxnOutcome {
     pub(crate) revision: i64,
     pub(crate) result: TxnResult,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RangeOutcome {
     pub(crate) revision: i64,
     pub(crate) result: RangeResult,

@@ -9,11 +9,16 @@ use tokio::signal;
 /// ADR-015：配置固定取自进程工作目录下的 server/config/config.toml，不提供路径参数或环境变量覆盖。
 const CONFIG_FILE: &str = "server/config/config.toml";
 
-/// 当前只有本机监听地址；未知字段直接拒绝，避免拼写错误被静默忽略。
+/// ADR-025：新增存储目录与身份字段；身份必填非零由 Server::bind 校验。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     listen_address: SocketAddr,
+    data_dir: std::path::PathBuf,
+    snap_dir: std::path::PathBuf,
+    cluster_id: u64,
+    member_id: u64,
+    region_id: u64,
 }
 
 fn load_config() -> Result<Config, Box<dyn Error>> {
@@ -35,6 +40,11 @@ async fn main() {
     let config = load_config().unwrap_or_else(|error| panic!("{error}"));
     let server = Server::bind(ServerConfig {
         listen_address: config.listen_address,
+        data_dir: config.data_dir,
+        snap_dir: config.snap_dir,
+        cluster_id: config.cluster_id,
+        member_id: config.member_id,
+        region_id: config.region_id,
     })
     .await
     .unwrap_or_else(|error| panic!("{error}"));

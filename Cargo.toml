@@ -23,14 +23,16 @@ tokio = { version = "1", features = [
     "rt-multi-thread",
     "signal",
     "sync",
+    "time",
 ] }
 thiserror = "2"
 anyhow = "1"
 imbl = "7"
 arc-swap = "1"
 proto = { path = "proto" }
-bytes = "1"
+bytes = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9.8"
-openraft = { version = "=0.9.25", features = ["storage-v2"] }
+openraft = { version = "=0.9.25", features = ["storage-v2", "serde"] }
+bincode = { version = "2", features = ["serde"] }
 rust-rocksdb = { version = "0.25" }
