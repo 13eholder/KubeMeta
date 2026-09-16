@@ -12,7 +12,6 @@ use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
 use crate::node::{NodeStorage, StorageConfig};
-use crate::peer::PeerError;
 use crate::service::{KvStore, LeaseStore, MaintenanceStore, WatchStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,62 +26,46 @@ pub struct ServerConfig {
     pub region_id: u64,
 }
 
+/// 启动配置校验错误（ADR-027 §5）：类型化表达身份、Region 上界、目录 fresh
+/// 与路径重叠，类别不靠字符串解析。作为公开 `ServerError::InvalidArgument`
+/// 的载荷必须公开可达。
 #[derive(Debug, thiserror::Error)]
-pub enum ServerError {
-    #[error("{0}")]
-    InvalidArgument(String),
-    #[error(transparent)]
-    Peer(#[from] PeerError),
-    #[error("{context}: {source}")]
-    Io {
-        context: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("{context}: {source}")]
-    Network {
-        context: String,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-    #[error("{context}: {source}")]
-    Internal {
-        context: String,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+pub enum ConfigError {
+    #[error("identity must be non-zero: {field}")]
+    ZeroIdentity { field: &'static str },
+    #[error("region_id must be less than u64::MAX")]
+    MaxRegion,
+    #[error("directory is not empty, fresh start requires an empty one: {path}")]
+    NotFreshDirectory { path: std::path::PathBuf },
+    #[error("data directory and snapshot directory must not overlap: data={data}, snap={snap}")]
+    OverlappingPaths {
+        data: std::path::PathBuf,
+        snap: std::path::PathBuf,
     },
 }
 
+/// 生命周期错误（ADR-027 §2）：只服务 `Server::bind/serve`，请求错误归 PeerError。
+/// Io/Network/Internal 的操作 context 与原始 cause chain 由 anyhow 载荷承载，
+/// 可 downcast 诊断；不在本类型重复手写 context/boxing 字段。
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    /// 启动配置或参数失败；调用方修正后可重试。
+    #[error("invalid argument: {0}")]
+    InvalidArgument(ConfigError),
+    /// 本机 socket、目录或存储 IO。
+    #[error("io failure: {0:#}")]
+    Io(anyhow::Error),
+    /// gRPC transport 失败。
+    #[error("network failure: {0:#}")]
+    Network(anyhow::Error),
+    /// 存储装配、Raft 初始化或内部不变量失败。
+    #[error("internal failure: {0:#}")]
+    Internal(anyhow::Error),
+}
+
 impl ServerError {
-    pub(crate) fn invalid_argument(message: impl Into<String>) -> Self {
-        Self::InvalidArgument(message.into())
-    }
-
-    pub(crate) fn io(context: impl Into<String>, source: std::io::Error) -> Self {
-        Self::Io {
-            context: context.into(),
-            source,
-        }
-    }
-
-    pub(crate) fn network(
-        context: impl Into<String>,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
-        Self::Network {
-            context: context.into(),
-            source: Box::new(source),
-        }
-    }
-
-    pub(crate) fn internal(
-        context: impl Into<String>,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
-        Self::Internal {
-            context: context.into(),
-            source: Box::new(source),
-        }
+    pub(crate) fn invalid_argument(error: ConfigError) -> Self {
+        Self::InvalidArgument(error)
     }
 }
 
@@ -102,19 +85,25 @@ impl Server {
         } else {
             TcpSocket::new_v6()
         }
-        .map_err(|error| ServerError::io("create server socket", error))?;
-        socket
-            .bind(config.listen_address)
-            .map_err(|error| ServerError::io("bind server listener", error))?;
-        let local_addr = socket
-            .local_addr()
-            .map_err(|error| ServerError::io("read server listener address", error))?;
+        .map_err(|error| {
+            ServerError::Io(anyhow::Error::new(error).context("create server socket"))
+        })?;
+        socket.bind(config.listen_address).map_err(|error| {
+            ServerError::Io(anyhow::Error::new(error).context("bind server listener"))
+        })?;
+        let local_addr = socket.local_addr().map_err(|error| {
+            ServerError::Io(anyhow::Error::new(error).context("read server listener address"))
+        })?;
 
         let node = Arc::new(NodeStorage::new(storage_config).await?);
         // 延后 listen，避免存储尚未完成装配时 TCP 探针观察到假就绪。
-        let listener = socket
-            .listen(1024)
-            .map_err(|error| ServerError::io("listen on server socket", error))?;
+        let listener = socket.listen(1024).map_err(|error| {
+            let chain = anyhow::Error::new(error).context(format!(
+                "listen on server socket; fresh directory consumed: {}",
+                config.data_dir.display()
+            ));
+            ServerError::Io(chain)
+        })?;
         Ok(Self {
             listener,
             local_addr,
@@ -140,6 +129,8 @@ impl Server {
             .add_service(MaintenanceServer::new(MaintenanceStore {}))
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await
-            .map_err(|error| ServerError::network("serve gRPC endpoint", error))
+            .map_err(|error| {
+                ServerError::Network(anyhow::Error::new(error).context("serve gRPC endpoint"))
+            })
     }
 }

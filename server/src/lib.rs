@@ -7,4 +7,4 @@ mod router;
 mod server;
 mod service;
 
-pub use server::{Server, ServerConfig, ServerError};
+pub use server::{ConfigError, Server, ServerConfig, ServerError};

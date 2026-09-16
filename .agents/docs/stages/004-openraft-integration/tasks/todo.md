@@ -89,10 +89,10 @@
 
 - [x] Main：冻结 ADR-027。
 - [x] Main：冻结实施 Spec、Plan、Todo 与六份 READY Contract。
-- [ ] mvcc-view-boundary：引入 opaque MvccView，删除 State/Backend/LATEST_REVISION 跨层依赖。
-- [ ] shared-storage-boundary：引入 SharedStorage、DbError/LogStoreError，Node 持节点级共享 DB。
-- [ ] peer-error-semantics：修正 Txn 回执丢失、InvariantViolation 与请求 PeerError 分面。
-- [ ] server-lifecycle-errors：引入 anyhow，收敛生命周期 ServerError 与配置加载错误链。
-- [ ] storage-path-bootstrap：类型化 ConfigError，拒绝 data/snap 重叠，冻结 bootstrap-consumed 诊断。
-- [ ] adr027-integration：统一 fmt/check/test/clippy、真实进程 smoke、文档状态和验收证据。
+- [x] mvcc-view-boundary：引入 opaque MvccView，删除 State/Backend/LATEST_REVISION 跨层依赖。
+- [x] shared-storage-boundary：引入 SharedStorage、DbError/LogStoreError，Node 持节点级共享 DB。
+- [x] peer-error-semantics：修正 Txn 回执丢失、InvariantViolation 与请求 PeerError 分面。
+- [x] server-lifecycle-errors：引入 anyhow，收敛生命周期 ServerError 与配置加载错误链。
+- [x] storage-path-bootstrap：类型化 ConfigError，拒绝 data/snap 重叠，冻结 bootstrap-consumed 诊断。
+- [x] adr027-integration：统一 fmt/check/test/clippy、真实进程 smoke、文档状态和验收证据。
 - [ ] 用户人工验收后提交。

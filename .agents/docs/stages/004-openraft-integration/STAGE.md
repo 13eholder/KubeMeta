@@ -66,18 +66,18 @@
 | service-shared-helpers | [Service 共享辅助函数上移](./task-contract/service-shared-helpers.md) | COMPLETED | 四个共享项上移 service.rs，纯移动；Main 统一验收通过，无 deviation |
 | skeleton-types-network | [类型与网络骨架](./task-contract/skeleton-types-network.md) | COMPLETED | Main 审阅修订后 check、39 项测试、严格 Clippy 与 fmt check 通过；无 deviation |
 | skeleton-storage | [存储骨架](./task-contract/skeleton-storage.md) | COMPLETED | 六 trait 中四个存储 trait 完整；Main 统一验收通过；无 deviation |
-| mvcc-view-boundary | [MVCC 可读视图边界](./task-contract/mvcc-view-boundary.md) | READY | 待 Main 执行；opaque MvccView 与唯一发布点 |
-| shared-storage-boundary | [共享存储与局部错误](./task-contract/shared-storage-boundary.md) | READY | 依赖 mvcc-view-boundary；待 Main 执行 |
-| peer-error-semantics | [请求结果确定性与不变量](./task-contract/peer-error-semantics.md) | READY | 依赖 shared-storage-boundary；待 Main 执行 |
-| server-lifecycle-errors | [生命周期错误与 anyhow](./task-contract/server-lifecycle-errors.md) | READY | 依赖 peer-error-semantics；待 Main 执行 |
-| storage-path-bootstrap | [路径与 bootstrap 语义](./task-contract/storage-path-bootstrap.md) | READY | 依赖 server-lifecycle-errors；待 Main 执行 |
-| adr027-integration | [ADR-027 集成验收](./task-contract/adr027-integration.md) | READY | 依赖前五项；统一验证、文档与清理 |
+| mvcc-view-boundary | [MVCC 可读视图边界](./task-contract/mvcc-view-boundary.md) | COMPLETED | opaque MvccView 落地；MvccStateMachine/MvccView 保留默认泛型参数（deviation 已记录）；41 项聚焦测试通过 |
+| shared-storage-boundary | [共享存储与局部错误](./task-contract/shared-storage-boundary.md) | COMPLETED | SharedStorage/DbError/LogStoreError 落地；write_entries 抽出为测试可达性 deviation；新增共享 DB 双 Region 隔离回归 |
+| peer-error-semantics | [请求结果确定性与不变量](./task-contract/peer-error-semantics.md) | COMPLETED | 五变体 PeerError、回 Receipt 关闭按命令区分、配对/屏障不变量转 Internal；RwLock 中毒保持 Unavailable（deviation 已记录） |
+| server-lifecycle-errors | [生命周期错误与 anyhow](./task-contract/server-lifecycle-errors.md) | COMPLETED | ServerError 四类 + anyhow 链、bin 配置链保留；无 deviation |
+| storage-path-bootstrap | [路径与 bootstrap 语义](./task-contract/storage-path-bootstrap.md) | COMPLETED | ConfigError/路径重叠矩阵/consumed 诊断；ConfigError pub 化 deviation 已记录 |
+| adr027-integration | [ADR-027 集成验收](./task-contract/adr027-integration.md) | COMPLETED | 全门禁 + 真实二进制 smoke + 架构检查 + 文档同步；[验收记录](./verify/error-boundary-convergence.md) |
 
 ---
 
 ## 实然文档（我们实际做成了什么样）
 
-> 本轮已完成用户选定的接口与装配范围；尚未实现整个 OpenRaft 设计，不封版。
+> 本轮已完成用户选定的接口与装配范围及 ADR-027 边界收敛；尚未实现整个 OpenRaft 设计，不封版。
 
 | 文档 | 来源技能 | 说明 |
 |------|---------|------|
@@ -92,6 +92,7 @@
 | [log 存储轮验收](./verify/log-store-fresh-start.md) | documentation-and-adrs | RaftLogStore/RocksDb 实现、配置五字段与装配；39 项测试、严格 Clippy 与三路径真实二进制 smoke（空启动建库/TCP/SIGINT、非空拒绝、零身份拒绝） |
 | [StateMachine 轮验收](./verify/state-machine-assembly.md) | documentation-and-adrs | Raft 装配、AppliedView 批次发布、Peer 演进与 header 真实化；40 项测试、严格 Clippy 与真实二进制 smoke（选举/写读共识路径/关闭） |
 | [OpenRaft 骨架验收](./verify/openraft-skeleton.md) | documentation-and-adrs | 六 trait、21 个显式占位方法；check、39 项测试、严格 Clippy 与 fmt check 通过；未提交，待用户审阅 |
+| [ADR-027 边界收敛验收](./verify/error-boundary-convergence.md) | documentation-and-adrs | opaque MvccView、SharedStorage/DbError、PeerError 五变体、ServerError 四类 + anyhow、ConfigError/路径重叠/consumed 诊断；58 项测试、全门禁与四场景真实二进制 smoke；不提交待用户验收 |
 
 ### ADR（必填）
 
@@ -100,7 +101,7 @@
 | ADR | 决策内容 | 替代方案 |
 |-----|---------|---------|
 | [ADR-013](./docs/adr/ADR-013-proto-routing-metadata.md) | 协议元数据、真实响应身份与写入结果确定性区分已实现；RegionMeta 转发和 Go 客户端未实现 | 原生 etcd 客户端直接兼容；转发时固定原始 member_id；以 member_id 表示 Region |
-| [ADR-014](./docs/adr/ADR-014-node-storage-boundary.md) | NodeStorage 持 GlobalCtx 权威节点身份与内部 Router；Peer 生命周期归 Router；共享 RocksDB/快照/网络及 Region 管道未完整实现 | 以 Router 充当完整存储边界；删除或重命名 Router；每个 Peer 重复建设共享设施 |
+| [ADR-014](./docs/adr/ADR-014-node-storage-boundary.md) | NodeStorage 持 GlobalCtx 权威节点身份与内部 Router；Peer 生命周期归 Router；节点级 SharedStorage（一节点一 DB）已随 ADR-027 实现；快照/网络及 Region 管道未完整实现 | 以 Router 充当完整存储边界；删除或重命名 Router；每个 Peer 重复建设共享设施 |
 | [ADR-015](./docs/adr/ADR-015-static-toml-config.md) | 固定 TOML 配置入口已实现；当前为监听地址、data/snap 路径和身份七字段 | 继续扩充命令行参数；文件与命令行覆盖并存；通用配置框架及预建配置树 |
 | [ADR-016](./docs/adr/ADR-016-peer-mailbox-model.md) | Proposal 邮箱、sender 生命周期锚点、GlobalCtx 与 3s 有界等待已实现；提交前 Unavailable/提交后 OutcomeUnknown 已区分；raft 消息/dispatch/多 Region 未实现 | PeerState 同时持 Arc<Peer>；Peer 持 Weak<Router>；raft 消息直达不进 loop；流水线派发；dashmap |
 | [ADR-017](./docs/adr/ADR-017-openraft-skeleton.md) | 历史骨架已被后续 log/StateMachine 实现取代；snapshot builder/接收/安装仍保留明确未实现边界 | 立即完整接入；空载荷；假成功；旧 RaftStorage |
@@ -109,8 +110,8 @@
 | [ADR-023](./docs/adr/ADR-023-state-machine-batch-publication.md) | 批次顺序执行、四元组统一发布、revision/applied 分离已实现；持久快照和恢复元数据未实现 | 按 append 发布；失败增加 revision；重复维护共识状态；RegionMeta 代替 membership |
 | [ADR-024](./docs/adr/ADR-024-serde-bincode-log-encoding.md) | 已实现 openraft serde + bincode 2 standard（LittleEndian + Varint），无版本前缀与应用 checksum | 显式 protobuf DTO；手写二进制；serde_json；版本前缀预留 |
 | [ADR-025](./docs/adr/ADR-025-fresh-start-config-assembly.md) | fresh-start、同步 RocksDB、Region 上界校验与 `TcpSocket bind→装配→listen` 已实现；端口冲突不消费目录 | 自动清空目录；身份默认值；只实现不装配；spawn_blocking 包装；提前 listen |
-| [ADR-026](./docs/adr/ADR-026-state-machine-assembly.md) | 真实 Raft、AppliedView、Txn admission/回执分段、Range 读屏障、真实响应头与 OutcomeUnknown 已实现；ServerError 收敛为五类处置语义；多节点与恢复未实现 | AppliedView 留 mvcc；双发布点；流水化派发；等 leader；header 推迟真实化；操作点一错误变体 |
-| [ADR-027](./docs/adr/ADR-027-error-mvcc-boundary-convergence.md) | 已接受待实现：DbError 与节点共享存储隔离具体引擎；请求 PeerError/生命周期 ServerError 分面；thiserror + anyhow 装配上下文；opaque MvccView；结果未知/不变量错误分类；data/snapshot 路径与 bootstrap 失败语义 | 原生 RocksDB 错误跨层；所有层 anyhow；宽泛 ServerError；所有异常 Unavailable；AppliedView 直接持 State；MVCC 独立发布；路径重叠；自动清理失败目录 |
+| [ADR-026](./docs/adr/ADR-026-state-machine-assembly.md) | 真实 Raft、AppliedView、Txn admission/回执分段、Range 读屏障、真实响应头与 OutcomeUnknown 已实现；ServerError 五类载荷中的手写 boxing 与 Peer 变体已由 ADR-027 取代；多节点与恢复未实现 | AppliedView 留 mvcc；双发布点；流水化派发；等 leader；header 推迟真实化；操作点一错误变体 |
+| [ADR-027](./docs/adr/ADR-027-error-mvcc-boundary-convergence.md) | 已实现（2026-09-16）：DbError 与节点共享存储隔离具体引擎；请求 PeerError/生命周期 ServerError 分面；thiserror + anyhow 装配上下文；opaque MvccView；结果未知/不变量错误分类；data/snapshot 路径与 bootstrap 失败语义 | 原生 RocksDB 错误跨层；所有层 anyhow；宽泛 ServerError；所有异常 Unavailable；AppliedView 直接持 State；MVCC 独立发布；路径重叠；自动清理失败目录 |
 
 ---
 
@@ -136,6 +137,8 @@
 | 关闭协议与启动错误处理 | actor 迁移轮实现 begin_shutdown/drain/join，启动错误经 main 返回 Err | 按用户指示整体移除关闭协议（actor 随 channel 关闭退出），启动阶段错误直接 panic | 用户验收修订 | 已更新 spec、ADR-014/015/016 |
 | 正确性审查修订 | Region 上界 panic、端口冲突消耗 fresh 目录、写入结果确定性混叠、节点身份重复持有 | 配置与存储双层闭合上界；预留端口后装配；OutcomeUnknown→DeadlineExceeded；NodeStorage/GlobalCtx 权威身份 | 2026-09-16 正确性审查与用户裁定 | 已更新 ADR-013/014/016/021/025/026、两份当前 Spec 与代码 |
 | ServerError 分类 | 每个失败操作新增 Bind/LocalAddress/OpenStorage/RaftInit 等变体 | 固定为 InvalidArgument、Peer、Io、Network、Internal；操作差异进入 context，source 保留原始错误链 | 用户裁定按处置语义统一，Raft 错误不得伪装为 IO | 已更新 ADR-026、当前 Spec、代码与回归 |
+| ADR-027 冻结片段泛型 | spec 冻结代码速写为非泛型 MvccStateMachine/MvccView | 实现保留 `<B: Backend = PrefixBackend>` 默认参数，raft 只观察冻结接口 | 维持 ADR-002 三后端契约测试，避免为速写删除泛型 | 已记录于 Contract deviation；接口签名与冻结一致 |
+| ADR-027 执行注记 | spec 未规定测试播种与错误注入方式 | 抽出无回调私有 `write_entries`、cfg(test) `new_with_actor` 注入回执丢失；RwLock 中毒保持 Unavailable；ConfigError 公开导出 | openraft `LogFlushed::new` 为 pub(crate) 无法测试构造；中毒不在冻结不变量清单；公开 ServerError 载荷需类型可达（与 PeerError pub 先例一致） | 已记录于各 Contract Required Evidence |
 
 ---
 
@@ -158,6 +161,7 @@
 | config 测试删除与 command_meta 修复：fmt / build全部targets / workspace test / Clippy | 通过；39项测试（37单元+2真实RPC） | [共享辅助函数验收补记](./verify/service-shared-helpers.md) |
 | OpenRaft 编译骨架：check 全部 targets / workspace test / Clippy / fmt check | 通过；39 项测试；仅编译接入，无运行接入 | [骨架验收](./verify/openraft-skeleton.md) |
 | 正确性审查修订：Region/Fresh/结果确定性/身份所有权 | 通过；server 45 项测试；workspace all-targets check、server all-targets Clippy `-D warnings`、fmt check；真实进程监听 127.0.0.1:44727、TCP 成功、SIGINT 退出 0、WAL 202B | [正确性审查修订状态](./verify/server-correctness-concept-review.md#后续修订状态2026-09-16) |
+| ADR-027 边界收敛：fmt / check 全 targets / server test / Clippy / 四场景真实 smoke / 架构检查 | 通过；58 项测试（53 单元 + 5 集成）；监听 127.0.0.1:59253、TCP 成功、SIGINT 退出 0、RocksDB 产物齐、snapshot 空；端口冲突/路径重叠/缺配置均 exit 101 且无目录副作用或链完整；raft 无 mvcc 内部、node 无 RocksDb、anyhow 限装配边界、请求面无 ServerError | [ADR-027 验收](./verify/error-boundary-convergence.md) |
 
 ---
 

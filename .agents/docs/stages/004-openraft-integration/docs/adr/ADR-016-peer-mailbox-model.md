@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受。2026-09-14 设计讨论定稿；命令邮箱、Peer actor、Router 生命周期承载与 GlobalCtx 注入已实现并验收（证据见 [actor 迁移验收](../../verify/peer-actor-pipeline.md)）；raft 消息邮箱、dispatch 循环、多 Region、流水线派发与命令超时随 raft 轮次实现；显式关闭协议已按用户指示整体移除。
+已接受。2026-09-14 设计讨论定稿；命令邮箱、Peer actor、Router 生命周期承载与 GlobalCtx 注入已实现并验收（证据见 [actor 迁移验收](../../verify/peer-actor-pipeline.md)）；2026-09-16 ADR-027 收敛回执关闭的结果确定性——send 失败为 Unavailable，send 成功后 Txn 回执关闭为 OutcomeUnknown、Range 回执关闭为 Unavailable，并新增 InvariantViolation 承载配对破坏等内部不变量。raft 消息邮箱、dispatch 循环、多 Region、流水线派发与命令超时随 raft 轮次实现；显式关闭协议已按用户指示整体移除。
 
 ## 日期
 

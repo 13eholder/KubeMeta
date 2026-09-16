@@ -7,6 +7,7 @@
 
 use super::backend::{Backend, PrefixBackend};
 use super::state::State;
+use super::view::MvccView;
 use crate::command::{TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess};
 
 /// 唯一业务 writer，独占可变 `State`，不提供绕过 apply 的修改入口。
@@ -36,10 +37,10 @@ impl<B: Backend> MvccStateMachine<B> {
         }
     }
 
-    /// 当前执行进度：不可变状态引用与 revision，供外层批次末发布。
-    /// imbl 状态的 clone 是 O(1) 结构共享，发布不复制数据。
-    pub(crate) fn current(&self) -> (&State<B>, i64) {
-        (&self.state, self.revision)
+    /// 当前不可变视图：imbl 状态 clone 是 O(1) 结构共享，latest/历史读语义
+    /// 全部收敛在 [`MvccView`]，发布方不接触 State 本体（ADR-027 §3）。
+    pub(crate) fn view(&self) -> MvccView<B> {
+        MvccView::new(self.state.clone(), self.revision)
     }
 
     fn apply_txn_inner(&mut self, txn: TxnCommand) -> TxnResult {
@@ -117,23 +118,15 @@ mod tests {
         }
     }
 
-    /// 纯执行器读取出口：直接在当前状态上执行点读。
+    /// 纯执行器读取出口：经 MvccView 点读（不接触 State 字段）。
     fn point(machine: &MvccStateMachine<PrefixBackend>, key: &'static [u8]) -> Option<KeyValue> {
-        let (state, revision) = machine.current();
         let command = RangeCommand::new(
             Bytes::from_static(key),
             Bytes::new(),
-            RangeOption {
-                at_revision: revision,
-                ..RangeOption::default()
-            },
+            RangeOption::default(),
         )
         .unwrap();
-        state
-            .range(command.range(), revision, command.option())
-            .kvs
-            .into_iter()
-            .next()
+        machine.view().range(&command).result.kvs.into_iter().next()
     }
 
     #[test]
@@ -146,8 +139,7 @@ mod tests {
 
         assert!(revision > 0);
         assert!(matches!(outcome.result, TxnResult::AppliedPut(Some(_))));
-        let (_, current_revision) = machine.current();
-        assert_eq!(current_revision, revision);
+        assert_eq!(machine.view().revision(), revision);
         let stored = point(&machine, key).unwrap();
         assert_eq!(stored.value.as_deref(), Some(b"v1".as_slice()));
         assert_eq!(stored.create_revision, revision);
@@ -171,7 +163,7 @@ mod tests {
         assert_eq!(current.value.as_deref(), Some(b"v1".as_slice()));
         assert_eq!(current.mod_revision, created.revision);
         // compare 失败不推进 revision。
-        assert_eq!(machine.current().1, created.revision);
+        assert_eq!(machine.view().revision(), created.revision);
     }
 
     #[test]
@@ -191,7 +183,6 @@ mod tests {
         assert_eq!(deleted.mod_revision, created.revision);
         assert_eq!(point(&machine, key), None);
         // 历史读仍可见删除前的值。
-        let (state, _) = machine.current();
         let command = RangeCommand::new(
             Bytes::from_static(key),
             Bytes::new(),
@@ -201,8 +192,10 @@ mod tests {
             },
         )
         .unwrap();
-        let historical = state
-            .range(command.range(), created.revision, command.option())
+        let historical = machine
+            .view()
+            .range(&command)
+            .result
             .kvs
             .into_iter()
             .next()
@@ -219,6 +212,6 @@ mod tests {
 
         assert_eq!(outcome.revision, 0);
         assert_eq!(outcome.result, TxnResult::AppliedDelete(None));
-        assert_eq!(machine.current().1, 0);
+        assert_eq!(machine.view().revision(), 0);
     }
 }

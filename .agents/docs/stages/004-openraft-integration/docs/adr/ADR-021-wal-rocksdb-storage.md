@@ -1,7 +1,7 @@
 # ADR-021：Region 优先的 WAL 编码与 RocksDB 存储边界
 
 ## 状态
-已接受。本文整理 WAL、RocksDB 编码、Column Family 与批量提交讨论；仅记录目标设计，不修改代码，不表示持久化、恢复或快照路径已实现。2026-09-15 log 存储轮实现 meta/log CF 与 key 布局；§7 的"blocking 执行环境调度方式"经 [ADR-025](./ADR-025-fresh-start-config-assembly.md) §6 关闭为同步直调（openraft 单协程定序），Wal 命名落地为 RaftLogStore（ADR-023 §6）。
+已接受。本文整理 WAL、RocksDB 编码、Column Family 与批量提交讨论；仅记录目标设计，不修改代码，不表示持久化、恢复或快照路径已实现。2026-09-15 log 存储轮实现 meta/log CF 与 key 布局；§7 的"blocking 执行环境调度方式"经 [ADR-025](./ADR-025-fresh-start-config-assembly.md) §6 关闭为同步直调（openraft 单协程定序），Wal 命名落地为 RaftLogStore（ADR-023 §6）。2026-09-16 [ADR-027](./ADR-027-error-mvcc-boundary-convergence.md) 收敛 §8 错误边界：RocksDb 只暴露 DbError、经 SharedStorage 由 NodeStorage 持有；"返回底层错误"的跨模块解释由 ADR-027 取代。
 
 ## 日期
 

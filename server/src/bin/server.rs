@@ -1,7 +1,7 @@
-use std::error::Error;
 use std::net::SocketAddr;
 use std::{env, fs};
 
+use anyhow::Context;
 use serde::Deserialize;
 use server::{Server, ServerConfig};
 use tokio::signal;
@@ -21,11 +21,12 @@ struct Config {
     region_id: u64,
 }
 
-fn load_config() -> Result<Config, Box<dyn Error>> {
-    let contents = fs::read_to_string(CONFIG_FILE)
-        .map_err(|error| format!("read config {}: {error}", CONFIG_FILE))?;
-    let config: Config = toml::from_str(&contents)
-        .map_err(|error| format!("parse config {}: {error}", CONFIG_FILE))?;
+/// ADR-027 §5：anyhow Context 保留 io/toml 原始错误链，不再先格式化成 String。
+fn load_config() -> anyhow::Result<Config> {
+    let contents =
+        fs::read_to_string(CONFIG_FILE).with_context(|| format!("read config {CONFIG_FILE}"))?;
+    let config: Config =
+        toml::from_str(&contents).with_context(|| format!("parse config {CONFIG_FILE}"))?;
     Ok(config)
 }
 
@@ -37,7 +38,7 @@ async fn main() {
         panic!("{}", message);
     }
 
-    let config = load_config().unwrap_or_else(|error| panic!("{error}"));
+    let config = load_config().unwrap_or_else(|error| panic!("{error:#}"));
     let server = Server::bind(ServerConfig {
         listen_address: config.listen_address,
         data_dir: config.data_dir,

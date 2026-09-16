@@ -1,8 +1,8 @@
 //! OpenRaft 单 voter 运行集成。
 //!
-//! RaftLogStore/RocksDb、StateMachine、读写路径与诚实失败的网络适配已接入运行路径；
-//! 文件快照的构建、接收与安装仍未实现，当前由 fresh-start + SnapshotPolicy::Never
-//! 保证不可达。
+//! RaftLogStore（经节点级 SharedStorage 构造）、StateMachine、读写路径与诚实失败的
+//! 网络适配已接入运行路径；文件快照的构建、接收与安装仍未实现，当前由
+//! fresh-start + SnapshotPolicy::Never 保证不可达。
 
 mod log_store;
 mod net;
@@ -12,7 +12,7 @@ mod state_machine;
 
 pub(crate) use log_store::RaftLogStore;
 pub(crate) use net::NetworkFactory;
-pub(crate) use rocksdb::RocksDb;
+pub(crate) use rocksdb::SharedStorage;
 pub(crate) use state_machine::{StateMachine, ViewReader};
 
 pub(crate) type Raft = openraft::Raft<TypeConfig>;

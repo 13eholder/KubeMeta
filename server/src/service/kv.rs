@@ -13,7 +13,7 @@ use tonic::{Request, Response, Status};
 use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};
 use crate::node::NodeStorage;
 use crate::peer::Served;
-use crate::service::{command_meta, response_header, server_status};
+use crate::service::{command_meta, peer_status, response_header};
 
 mod convert;
 
@@ -36,11 +36,7 @@ impl Kv for KvStore {
         let request = request.into_inner();
         let meta = command_meta(request.header.as_ref())?;
         let command = RangeCommand::try_from(request)?;
-        let served = self
-            .node
-            .range(meta, command)
-            .await
-            .map_err(server_status)?;
+        let served = self.node.range(meta, command).await.map_err(peer_status)?;
         Ok(Response::new(range_response(served)))
     }
 
@@ -59,7 +55,7 @@ impl Kv for KvStore {
         let request = request.into_inner();
         let meta = txn_command_meta(&request)?;
         let command = TxnCommand::try_from(request)?;
-        let served = self.node.txn(meta, command).await.map_err(server_status)?;
+        let served = self.node.txn(meta, command).await.map_err(peer_status)?;
         Ok(Response::new(txn_response(served)))
     }
 

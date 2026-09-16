@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受。仅记录讨论结论，不修改源码，不表示 Raft 状态机、元数据恢复或快照已经实现。
+已接受。仅记录讨论结论，不修改源码，不表示 Raft 状态机、元数据恢复或快照已经实现。2026-09-16 补记：批次发布与四元组同源已随 StateMachine 轮实现；raft 层直接持有 MVCC `State` 的实现选择由 [ADR-027](./ADR-027-error-mvcc-boundary-convergence.md) §3 取代为 opaque `MvccView`。
 
 ## 日期
 

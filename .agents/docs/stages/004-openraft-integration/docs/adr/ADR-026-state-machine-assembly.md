@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受。落实 ADR-019（D/R 与 ReadIndex）、ADR-023（批次发布）、ADR-022 补记（网络并入本轮）；本轮随 StateMachine 轮实现。
+已接受。落实 ADR-019（D/R 与 ReadIndex）、ADR-023（批次发布）、ADR-022 补记（网络并入本轮）；本轮随 StateMachine 轮实现。2026-09-16 [ADR-027](./ADR-027-error-mvcc-boundary-convergence.md) 取代本文两处：§6 手写 `context + Box<dyn Error>` 的 ServerError 载荷改为 anyhow 链并删除 Peer 变体；§1 AppliedView 的 `state: State<PrefixBackend>` 改为 opaque `MvccView`。
 
 ## 日期
 

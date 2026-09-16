@@ -15,7 +15,7 @@ use proto::etcdserverpb::{
     Compare, LeaseGrantRequest, PutRequest, RangeRequest, RequestHeader, RequestOp, StatusRequest,
     TxnRequest, WatchRequest,
 };
-use server::{Server, ServerConfig, ServerError};
+use server::{ConfigError, Server, ServerConfig, ServerError};
 use tokio::sync::oneshot;
 use tonic::Code;
 use tonic::codegen::tokio_stream;
@@ -133,8 +133,10 @@ async fn test_bind_conflict_preserves_fresh_directories() {
     };
     assert!(matches!(
         error,
-        ServerError::Io { ref source, .. }
-            if source.kind() == std::io::ErrorKind::AddrInUse
+        ServerError::Io(ref chain)
+            if chain
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|source| source.kind() == std::io::ErrorKind::AddrInUse)
     ));
     assert!(!data_dir.exists());
     assert!(!snap_dir.exists());
@@ -157,11 +159,27 @@ async fn test_max_region_id_rejected_before_side_effects() {
     };
     assert!(matches!(
         error,
-        ServerError::InvalidArgument(ref message)
-            if message == "region_id must be less than u64::MAX"
+        ServerError::InvalidArgument(ConfigError::MaxRegion)
     ));
     assert!(!data_dir.exists());
     assert!(!snap_dir.exists());
+}
+
+#[tokio::test]
+async fn test_overlapping_directories_rejected_before_side_effects() {
+    let mut config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    config.snap_dir = config.data_dir.clone();
+    let data_dir = config.data_dir.clone();
+
+    let error = match Server::bind(config).await {
+        Ok(_) => panic!("overlapping data/snap directories must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        ServerError::InvalidArgument(ConfigError::OverlappingPaths { .. })
+    ));
+    assert!(!data_dir.exists());
 }
 
 fn assert_routing_rejected(status: tonic::Status) {

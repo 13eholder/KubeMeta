@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受。本轮 NodeStorage 入口、内部 Router 与 Peer 生命周期装配已实现并验收；共享 RocksDB、快照、网络、Watch 和 Region 管道扩展尚未实现。范围见 [实施规格](../../spec/adr-interface-integration.md)，证据见 [主代理验收](../../verify/adr-interface-integration.md)。不代表整个 OpenRaft 设计完成。2026-09-14 用户矫正设计：所有 Peer 的生命周期由 Router 承载，Node 不承载；本文已按矫正后设计更新。
+已接受。本轮 NodeStorage 入口、内部 Router 与 Peer 生命周期装配已实现并验收；2026-09-16 ADR-027 实现节点级 `SharedStorage`（一节点一个 RocksDB，各 Region 的 RaftLogStore 从同一句柄创建），快照、网络、Watch 和 Region 管道扩展尚未实现。范围见 [实施规格](../../spec/adr-interface-integration.md)，证据见 [主代理验收](../../verify/adr-interface-integration.md)。不代表整个 OpenRaft 设计完成。2026-09-14 用户矫正设计：所有 Peer 的生命周期由 Router 承载，Node 不承载；本文已按矫正后设计更新。
 
 ## 日期
 

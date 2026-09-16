@@ -9,7 +9,6 @@ pub(crate) use watch::WatchStore;
 use crate::command::CommandMeta;
 use crate::peer::PeerError;
 use crate::peer::ResponseContext;
-use crate::server::ServerError;
 
 mod kv;
 mod lease;
@@ -32,21 +31,18 @@ pub(crate) fn command_meta(header: Option<&RequestHeader>) -> Result<CommandMeta
     })
 }
 
-pub(crate) fn server_status(error: ServerError) -> Status {
+/// 请求错误面：PeerError 穷举映射 gRPC 状态（ADR-027 §2/§4）。
+/// 生命周期 ServerError 不在请求路径出现。
+pub(crate) fn peer_status(error: PeerError) -> Status {
     match error {
-        ServerError::InvalidArgument(message) => Status::invalid_argument(message),
-        ServerError::Peer(peer) => match peer {
-            PeerError::Unavailable => Status::unavailable(peer.to_string()),
-            // gRPC 明确允许状态变更操作已成功后返回 DeadlineExceeded；
-            // 用它表达 admission 后超时/回执丢失的结果未知语义。
-            PeerError::OutcomeUnknown => Status::deadline_exceeded(peer.to_string()),
-            PeerError::FutureRevision => Status::out_of_range(peer.to_string()),
-            PeerError::RegionMismatch => Status::internal(peer.to_string()),
-        },
-        error @ ServerError::Io { .. } | error @ ServerError::Internal { .. } => {
+        PeerError::Unavailable => Status::unavailable(error.to_string()),
+        // gRPC 明确允许状态变更操作已成功后返回 DeadlineExceeded；
+        // 用它表达 admission 后超时/回执丢失的结果未知语义。
+        PeerError::OutcomeUnknown => Status::deadline_exceeded(error.to_string()),
+        PeerError::FutureRevision => Status::out_of_range(error.to_string()),
+        PeerError::RegionMismatch | PeerError::InvariantViolation(_) => {
             Status::internal(error.to_string())
         }
-        error @ ServerError::Network { .. } => Status::unavailable(error.to_string()),
     }
 }
 
@@ -68,21 +64,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_server_error_categories_map_to_grpc_status() {
-        let invalid = server_status(ServerError::invalid_argument("invalid configuration"));
-        assert_eq!(invalid.code(), Code::InvalidArgument);
+    fn test_peer_errors_map_to_grpc_status() {
+        let unavailable = peer_status(PeerError::Unavailable);
+        assert_eq!(unavailable.code(), Code::Unavailable);
 
-        let rejected = server_status(ServerError::Peer(PeerError::Unavailable));
-        assert_eq!(rejected.code(), Code::Unavailable);
-
-        let unknown = server_status(ServerError::Peer(PeerError::OutcomeUnknown));
+        let unknown = peer_status(PeerError::OutcomeUnknown);
         assert_eq!(unknown.code(), Code::DeadlineExceeded);
         assert_eq!(unknown.message(), "raft proposal result is unknown");
 
-        let internal = server_status(ServerError::internal(
-            "initialize raft",
-            std::io::Error::other("stopped"),
-        ));
-        assert_eq!(internal.code(), Code::Internal);
+        let future = peer_status(PeerError::FutureRevision);
+        assert_eq!(future.code(), Code::OutOfRange);
+        assert_eq!(
+            future.message(),
+            "etcdserver: mvcc: required revision is a future revision"
+        );
+
+        let mismatch = peer_status(PeerError::RegionMismatch);
+        assert_eq!(mismatch.code(), Code::Internal);
+
+        // 内部不变量失败映射 Internal，不映射可重试的 Unavailable。
+        let invariant = peer_status(PeerError::InvariantViolation("broken pairing"));
+        assert_eq!(invariant.code(), Code::Internal);
+        assert_eq!(
+            invariant.message(),
+            "peer invariant violation: broken pairing"
+        );
     }
 }

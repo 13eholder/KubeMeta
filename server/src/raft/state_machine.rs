@@ -20,16 +20,16 @@ use super::TypeConfig;
 use super::snapshot::SnapshotBuilder;
 use crate::command::{PeerCommand, PeerOutcome, RangeCommand, RangeOutcome};
 use crate::mvcc::MvccStateMachine;
-use crate::mvcc::State;
+use crate::mvcc::MvccView;
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
 type Node = <TypeConfig as openraft::RaftTypeConfig>::Node;
 
 /// 一次完整发布的已应用视图：四元组同源，读者不会观察到跨版本组合（ADR-023 §3）。
+/// 业务读取经 opaque [`MvccView`]，raft 层不解释 MVCC 内部表示（ADR-027 §3）。
 pub(crate) struct AppliedView {
-    state: State,
-    revision: i64,
+    mvcc: MvccView,
     last_applied: Option<LogId<NodeId>>,
     #[allow(dead_code)] // Snapshot 轮将从同一 AppliedView 编码已应用 membership。
     membership: StoredMembership<NodeId, Node>,
@@ -37,7 +37,7 @@ pub(crate) struct AppliedView {
 
 impl AppliedView {
     pub(crate) fn revision(&self) -> i64 {
-        self.revision
+        self.mvcc.revision()
     }
 
     pub(crate) fn last_applied(&self) -> Option<LogId<NodeId>> {
@@ -49,18 +49,9 @@ impl AppliedView {
         &self.membership
     }
 
-    /// 在该视图上执行一次读取；at_revision 语义与快照读取一致。
+    /// 在该视图上执行一次读取；latest/历史 revision 语义归 MvccView。
     pub(crate) fn range(&self, command: &RangeCommand) -> RangeOutcome {
-        let option = command.option();
-        let at_revision = if option.at_revision == crate::mvcc::LATEST_REVISION {
-            self.revision
-        } else {
-            option.at_revision
-        };
-        RangeOutcome {
-            revision: self.revision,
-            result: self.state.range(command.range(), at_revision, option),
-        }
+        self.mvcc.range(command)
     }
 }
 
@@ -88,8 +79,7 @@ impl StateMachine {
     /// 创建空状态机与对应的 reader；发布点从空视图开始。
     pub(crate) fn new() -> (Self, ViewReader) {
         let published = Arc::new(ArcSwap::from_pointee(AppliedView {
-            state: State::new(),
-            revision: 0,
+            mvcc: MvccStateMachine::new().view(),
             last_applied: None,
             membership: StoredMembership::default(),
         }));
@@ -109,10 +99,8 @@ impl StateMachine {
 
     /// 批次末一次发布完整视图（ADR-023 §1）。
     fn publish(&mut self) {
-        let (state, revision) = self.mvcc.current();
         self.published.store(Arc::new(AppliedView {
-            state: state.clone(),
-            revision,
+            mvcc: self.mvcc.view(),
             last_applied: self.applied,
             membership: self.membership.clone(),
         }));

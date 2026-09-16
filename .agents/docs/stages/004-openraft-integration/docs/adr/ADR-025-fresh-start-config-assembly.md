@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受。本轮随 log 存储轮实现；不表示快照、恢复或 Raft 运行路径已接入。
+已接受。本轮随 log 存储轮实现；不表示快照、恢复或 Raft 运行路径已接入。2026-09-16 [ADR-027](./ADR-027-error-mvcc-boundary-convergence.md) §5 补充：data/snap 路径重叠校验（类型化 ConfigError）与 StorageOpened 后失败的 "fresh directory consumed" 诊断。
 
 ## 日期
 
