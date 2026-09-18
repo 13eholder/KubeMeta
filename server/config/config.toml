@@ -4,7 +4,8 @@ listen_address = "127.0.0.1:2379"
 [node]
 cluster_id = 1
 member_id = 1
-region_id = 1
+command_timeout_ms = 3000
+admission_permits = 128
 
 [storage]
 data_dir = "/tmp/kube-meta/data"

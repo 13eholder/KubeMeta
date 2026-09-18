@@ -1,8 +1,8 @@
 //! RaftLogStore：Region 命名空间内的 Raft 日志与元数据存储。
 //!
-//! 持 region_id 与共享 [`RocksDb`]，按 ADR-021 的 meta/log CF 与 Region 优先 key 布局
-//! 落盘；value 用 bincode 编码（ADR-024）。openraft 对同一存储实例的调用在内部
-//! 单协程定序，本实现直接同步调用 RocksDB，不加执行环境（ADR-025 §6）。
+//! 持 region_id 与共享 [`RocksDb`]，meta/log CF 与 Region 优先 key 布局
+//! 落盘；value 用 bincode 编码。openraft 对同一存储实例的调用在内部
+//! 单协程定序，本实现直接同步调用 RocksDB，不加执行环境。
 //!
 //! 错误分层：编解码与底层 DB 失败在 OpenRaft trait 边界按
 //! read_vote/write_vote/read_logs/write_logs 操作转换为 `StorageError`。
@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use super::TypeConfig;
 use super::rocksdb::{LOG_CF, META_CF, RocksDb};
 
-/// key 根命名空间（ADR-021 §2，冻结）。
+/// key 根命名空间。
 const RAFT_NS: u8 = 0x01;
 /// meta_type 编号；RegionMeta 排在其他元数据之前，本轮预留不写。
 const META_VOTE: u8 = 0x02;
@@ -44,7 +44,7 @@ pub(crate) enum LogStoreError {
     TrailingBytes,
 }
 
-/// 仅承担 RaftLogStorage/RaftLogReader 适配的角色（ADR-023 §6）。
+/// 仅承担 RaftLogStorage/RaftLogReader 适配的角色。
 /// 由 [`SharedStorage::log_store`](super::rocksdb::SharedStorage::log_store)
 /// 从节点共享 DB 创建，不独立打开数据库。
 #[derive(Clone)]
@@ -107,7 +107,7 @@ impl RaftLogStore {
         key
     }
 
-    /// 点查一个 meta CF 元数据并解码；不存在返回 None（ADR-021 §5）。
+    /// 点查一个 meta CF 元数据并解码；不存在返回 None。
     fn read_meta<T: DeserializeOwned>(&self, meta_type: u8) -> Result<Option<T>, LogStoreError> {
         let key = meta_key(self.region_id, meta_type);
         let value = self.db.get_pinned_cf(META_CF, &key)?;
@@ -117,7 +117,7 @@ impl RaftLogStore {
         }
     }
 
-    /// 同步写一个 meta CF 元数据；None 表示删除，不是跳过（ADR-021 §5）。
+    /// 同步写一个 meta CF 元数据；None 表示删除，不是跳过。
     fn write_meta<T: Serialize + ?Sized>(
         &self,
         meta_type: u8,
@@ -266,7 +266,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
             return Ok(());
         }
 
-        // callback 时已落盘；成功/失败都恰好完成一次（ADR-021 §7）。
+        // callback 时已落盘；成功/失败都恰好完成一次。
         match self.write_entries(&entries) {
             Ok(()) => {
                 callback.log_io_completed(Ok(()));
@@ -298,7 +298,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        // 前缀删除与 LastPurged 更新放同一 batch 原子提交（ADR-021 §6）。
+        // 前缀删除与 LastPurged 更新放同一 batch 原子提交。
         (|| -> Result<(), LogStoreError> {
             let encoded = encode_value(&log_id)?;
             let upper = self.index_upper_bound(log_id.index);
@@ -374,7 +374,7 @@ mod tests {
     }
 
     /// 同一 SharedStorage 句柄构造两个 Region store：共享同一 DB 且 key-space 隔离；
-    /// 一侧 purge 不影响另一侧（ADR-027 检查点 2）。
+    /// 一侧 purge 不影响另一侧。
     #[tokio::test]
     async fn test_shared_storage_regions_isolated() {
         let path = unique_dir("shared");

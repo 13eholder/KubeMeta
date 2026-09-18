@@ -1,4 +1,4 @@
-//! 节点级共享 RocksDB 薄封装与共享句柄（ADR-021 §8、ADR-028 §7）。
+//! 节点级共享 RocksDB 薄封装与共享句柄。
 //!
 //! [`RocksDb`] 只负责打开数据库、持有固定 CF 与统一持久写策略；不解释 Vote、
 //! Committed、Region 或日志边界，key 编码与 Raft 语义归 RaftLogStore。
@@ -59,7 +59,7 @@ impl RocksDb {
             .unwrap_or_else(|| panic!("fixed column family must exist: {name}"))
     }
 
-    /// 统一持久批量写入：WriteBatch 原子提交且同步落盘（ADR-021 §7）。
+    /// 统一持久批量写入：WriteBatch 原子提交且同步落盘。
     pub(super) fn write(&self, batch: WriteBatch) -> Result<(), rust_rocksdb::Error> {
         self.db.write_opt(batch, &self.sync_write)
     }

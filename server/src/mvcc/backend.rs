@@ -2,7 +2,7 @@ mod etcd;
 mod prefix;
 mod triple_map;
 
-// ADR-002保留三候选后端：生产默认仅PrefixBackend，Etcd/TripleMap由契约测试与未来benchmark消费。
+// 保留三候选后端：生产默认仅PrefixBackend，Etcd/TripleMap由契约测试与未来benchmark消费。
 use bytes::Bytes;
 #[allow(unused_imports)]
 pub(crate) use etcd::EtcdBackend;

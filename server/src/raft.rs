@@ -17,12 +17,12 @@ pub(crate) use state_machine::{StateMachine, ViewReader};
 
 pub(crate) type Raft = openraft::Raft<TypeConfig>;
 
-use crate::command::{PeerCommand, PeerOutcome};
+use crate::command::{RaftCommand, RaftOutcome};
 
 openraft::declare_raft_types!(
     pub(crate) TypeConfig:
-        D = PeerCommand,
-        R = PeerOutcome,
+        D = RaftCommand,
+        R = RaftOutcome,
         NodeId = u64,
         Node = openraft::BasicNode,
         Entry = openraft::Entry<TypeConfig>,

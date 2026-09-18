@@ -1,4 +1,4 @@
-// ADR-009 保留的预留协议边界：Compact/Lease/Maintenance/Watch 等 Command
+// 保留的预留协议边界：Compact/Lease/Maintenance/Watch 等 Command
 // 及其转换在对应 RPC 实现落地前没有生产消费者，dead_code 属预期。
 #![allow(dead_code)]
 
@@ -26,20 +26,16 @@ pub(crate) struct CommandMeta {
     pub region_id: u64,
 }
 
-/// Raft 日志载荷（ADR-019：D=PeerCommand）。serde derive 是磁盘编码需要（ADR-024），
-/// Range 变体在提案前被 Peer 分派消费，不进入日志。
+/// Raft 日志载荷：仅写命令；Range 不进日志，类型上不可表示。
+/// serde derive 是磁盘编码需要。
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum PeerCommand {
+pub(crate) enum RaftCommand {
     Txn(TxnCommand),
-    Range(RangeCommand),
 }
 
-/// apply 结果（ADR-019：R=PeerOutcome）；`None` 为控制日志结果变体。
+/// apply 结果（R 类型）；`None` 为控制日志结果变体，业务日志不得用它代替应有结果。
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum PeerOutcome {
+pub(crate) enum RaftOutcome {
     Txn(TxnOutcome),
-    Range(RangeOutcome),
-    /// Blank/Membership 控制日志的 apply 结果：无业务载荷（ADR-019 §2）。
-    /// 业务日志不得用它代替应有结果。
     None,
 }

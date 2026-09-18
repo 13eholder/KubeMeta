@@ -1,252 +1,138 @@
+//! Router：Region 注册表 + 直接派发。
+//!
+//! dispatch 在读锁内校验 closed 后 clone Peer、锁外调用；Peer 由节点装配层
+//! 构造后经 register 登记，生命周期归 Router（登记与移除）。raft 侧定序归
+//! openraft，Router 不转发任何 raft 消息。本阶段无关闭调用方，单 Region
+//! 存活至进程退出。
+
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
-use crate::command::{
-    CommandMeta, PeerCommand, PeerOutcome, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome,
-};
-use crate::peer::PeerParams;
-use crate::peer::{Peer, PeerError, Proposal, Served};
+use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use crate::peer::{Peer, PeerError};
 
-pub(crate) const PROPOSAL_MAILBOX_CAPACITY: usize = 128;
-
-pub(crate) enum PeerMessage {}
-
-pub(crate) struct PeerState {
-    cmd_sender: mpsc::Sender<Proposal>,
+/// Router 派发参数：命令等待期限；permit 容量随 Peer 构造归节点装配层。
+pub(crate) struct RouterConfig {
+    pub(crate) command_timeout: Duration,
 }
 
-/// Router 负责通过邮箱投递命令；Peer actor 随命令发送端释放退出。
+struct PeerState {
+    peer: Peer,
+    /// 逻辑关闭：不再接受新派发，在途命令允许完成；本阶段无置位调用方。
+    closed: bool,
+}
+
 pub(crate) struct Router {
     peers: RwLock<HashMap<u64, PeerState>>,
-    /// dispatch 循环随 raft 轮次接入。
-    #[allow(dead_code)]
-    outbound_rx: mpsc::Receiver<PeerMessage>,
+    command_timeout: Duration,
+}
+
+/// 纯函数：入参为读锁内预过滤后的 open（未 closed）Region 列表；
+/// `0` 对唯一 open Region 解析，非 `0` 精确匹配。
+fn resolve_region(open_registered: &[u64], requested: u64) -> Option<u64> {
+    match requested {
+        0 => match open_registered {
+            [only] => Some(*only),
+            _ => None,
+        },
+        id => open_registered.contains(&id).then_some(id),
+    }
 }
 
 impl Router {
-    pub(crate) fn new(outbound_rx: mpsc::Receiver<PeerMessage>, params: PeerParams) -> Self {
-        let region_id = params.region_id;
-        let (cmd_sender, cmd_rx) = mpsc::channel(PROPOSAL_MAILBOX_CAPACITY);
-        tokio::spawn(Peer::new(params).run(cmd_rx));
-        let mut peers = HashMap::new();
-        peers.insert(region_id, PeerState { cmd_sender });
+    pub(crate) fn new(config: RouterConfig) -> Self {
         Self {
-            peers: RwLock::new(peers),
-            outbound_rx,
+            peers: RwLock::new(HashMap::new()),
+            command_timeout: config.command_timeout,
         }
+    }
+
+    /// 登记一个 Region 执行句柄；重复登记同一 Region 以后登记者为准。
+    pub(crate) fn register(&self, region_id: u64, peer: Peer) {
+        self.peers
+            .write()
+            .expect("peer registry lock poisoned")
+            .insert(
+                region_id,
+                PeerState {
+                    peer,
+                    closed: false,
+                },
+            );
     }
 
     pub(crate) async fn txn(
         &self,
         meta: CommandMeta,
         command: TxnCommand,
-    ) -> Result<Served<TxnOutcome>, PeerError> {
-        let served = self.submit(meta, PeerCommand::Txn(command)).await?;
-        let PeerOutcome::Txn(outcome) = served.outcome else {
-            panic!("txn request must produce a txn outcome");
-        };
-        Ok(Served {
-            outcome,
-            context: served.context,
-        })
+    ) -> Result<TxnOutcome, PeerError> {
+        let (region_id, peer) = self.resolve(&meta)?;
+        let deadline = Instant::now() + self.command_timeout;
+        peer.txn(CommandMeta { region_id, ..meta }, deadline, command)
+            .await
     }
 
     pub(crate) async fn range(
         &self,
         meta: CommandMeta,
         command: RangeCommand,
-    ) -> Result<Served<RangeOutcome>, PeerError> {
-        let served = self.submit(meta, PeerCommand::Range(command)).await?;
-        let PeerOutcome::Range(outcome) = served.outcome else {
-            panic!("range request must produce a range outcome");
-        };
-        Ok(Served {
-            outcome,
-            context: served.context,
-        })
-    }
-
-    pub(crate) async fn submit(
-        &self,
-        route: CommandMeta,
-        command: PeerCommand,
-    ) -> Result<Served<PeerOutcome>, PeerError> {
-        // 回执通道关闭的语义按命令类型区分（ADR-027 §4）：
-        // Txn 可能已进入 admission，结果未知；Range 无状态变更，可重试。
-        let receipt_lost = match &command {
-            PeerCommand::Txn(_) => PeerError::OutcomeUnknown,
-            PeerCommand::Range(_) => PeerError::Unavailable,
-        };
-        let (reply, response) = oneshot::channel();
-        let (region_id, cmd_sender) = {
-            let peers = self.peers.read().expect("peer registry lock poisoned");
-            // region_id=0 表示未指定（ADR-013），解析为唯一已注册 Region 并填充实际值，
-            // Peer 侧校验因此保持单一语义：精确匹配（ADR-025 §5）。
-            let (resolved, state) = if route.region_id == 0 {
-                let mut entries = peers.iter();
-                let (region_id, state) = entries.next().ok_or(PeerError::Unavailable)?;
-                if entries.next().is_some() {
-                    return Err(PeerError::Unavailable);
-                }
-                (*region_id, state)
-            } else {
-                let (region_id, state) = peers
-                    .get_key_value(&route.region_id)
-                    .ok_or(PeerError::Unavailable)?;
-                (*region_id, state)
-            };
-            (resolved, state.cmd_sender.clone())
-        };
-
-        cmd_sender
-            .send(Proposal {
-                route: CommandMeta { region_id, ..route },
-                command,
-                reply,
-            })
+    ) -> Result<RangeOutcome, PeerError> {
+        let (region_id, peer) = self.resolve(&meta)?;
+        let deadline = Instant::now() + self.command_timeout;
+        peer.range(CommandMeta { region_id, ..meta }, deadline, command)
             .await
-            .map_err(|_| PeerError::Unavailable)?;
-        drop(cmd_sender);
-
-        response.await.map_err(|_| receipt_lost)?
     }
-}
 
-#[cfg(test)]
-impl Router {
-    /// 测试专用：以可控 actor 替代真实 Peer，注入回执丢失与配对破坏形态；
-    /// 不伪造共识成功（ADR-027 peer-error-semantics Allowed）。
-    fn new_with_actor(region_id: u64, mut actor: impl FnMut(Proposal) + Send + 'static) -> Self {
-        let (cmd_sender, mut cmd_rx) = mpsc::channel(PROPOSAL_MAILBOX_CAPACITY);
-        tokio::spawn(async move {
-            while let Some(proposal) = cmd_rx.recv().await {
-                actor(proposal);
-            }
-        });
-        let mut peers = HashMap::new();
-        peers.insert(region_id, PeerState { cmd_sender });
-        let (_outbound_tx, outbound_rx) = mpsc::channel(PROPOSAL_MAILBOX_CAPACITY);
-        Self {
-            peers: RwLock::new(peers),
-            outbound_rx,
-        }
+    /// 锁内解析：过滤 closed → 纯函数解析 → clone 句柄锁外调用。
+    fn resolve(&self, meta: &CommandMeta) -> Result<(u64, Peer), PeerError> {
+        let peers = self.peers.read().expect("peer registry lock poisoned");
+        let open = peers
+            .iter()
+            .filter(|(_, state)| !state.closed)
+            .map(|(region_id, _)| *region_id)
+            .collect::<Vec<_>>();
+        let Some(region_id) = resolve_region(&open, meta.region_id) else {
+            return Err(PeerError::Unavailable);
+        };
+        let peer = peers
+            .get(&region_id)
+            .expect("resolved region must be registered")
+            .peer
+            .clone();
+        Ok((region_id, peer))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::sync::Arc;
-
-    use bytes::Bytes;
-
     use super::*;
-    use crate::command::{PutCommand, RangeOption, TxnFailure, TxnOption, TxnSuccess};
 
-    use crate::node::NodeStorage;
-    use crate::node::test_support;
-
-    // 经 NodeStorage 完整装配（真实 Raft）覆盖 proposal 往返与并发语义。
-    async fn node() -> Arc<NodeStorage> {
-        let (node_config, storage_config) = test_support::configs();
-        Arc::new(NodeStorage::new(node_config, storage_config).await.unwrap())
+    fn ids(values: &[u64]) -> Vec<u64> {
+        values.to_vec()
     }
 
-    fn create_txn(key: Bytes, value: Bytes) -> TxnCommand {
-        TxnCommand {
-            key,
-            option: TxnOption::IfModRevision(0),
-            success: TxnSuccess::Put(PutCommand { value, lease_id: 0 }),
-            failure: TxnFailure::Nothing,
-        }
+    #[test]
+    fn test_resolve_region_exact_match() {
+        assert_eq!(resolve_region(&ids(&[1, 2, 3]), 2), Some(2));
+        assert_eq!(resolve_region(&ids(&[1, 2, 3]), 4), None);
+        assert_eq!(resolve_region(&[], 1), None);
     }
 
-    fn point(key: Bytes) -> RangeCommand {
-        RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap()
+    #[test]
+    fn test_resolve_region_zero_unique_open() {
+        assert_eq!(resolve_region(&ids(&[7]), 0), Some(7));
+        assert_eq!(resolve_region(&ids(&[1, 2]), 0), None);
+        assert_eq!(resolve_region(&[], 0), None);
     }
 
-    #[tokio::test]
-    async fn test_proposal_roundtrip() {
-        let node = node().await;
-        let key = Bytes::from_static(b"/registry/pods/default/pod-a");
-        let created = node
-            .txn(
-                CommandMeta::default(),
-                create_txn(key.clone(), Bytes::from_static(b"value")),
-            )
-            .await
-            .unwrap();
-
-        let served = node
-            .range(CommandMeta::default(), point(key))
-            .await
-            .unwrap();
-
-        assert!(created.outcome.revision > 0);
-        assert_eq!(served.outcome.revision, created.outcome.revision);
-        assert_eq!(served.outcome.result.kvs.len(), 1);
-        assert_eq!(
-            served.outcome.result.kvs[0].value.as_deref(),
-            Some(b"value".as_slice())
-        );
-        // 响应上下文携带真实身份与共识 term（ADR-026 §4）。
-        assert_eq!(served.context.region_id, 1);
-        assert!(served.context.raft_term >= 1);
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_proposals_apply() {
-        let node = node().await;
-        let tasks = (0..16)
-            .map(|index| {
-                let node = Arc::clone(&node);
-                tokio::spawn(async move {
-                    let key = Bytes::from(format!("/registry/pods/default/pod-{index}"));
-                    node.txn(
-                        CommandMeta::default(),
-                        create_txn(key, Bytes::from_static(b"value")),
-                    )
-                    .await
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let mut revisions = HashSet::new();
-        for task in tasks {
-            let served = task.await.unwrap().unwrap();
-            assert!(revisions.insert(served.outcome.revision));
-        }
-        assert_eq!(revisions.len(), 16);
-    }
-
-    #[tokio::test]
-    async fn test_txn_receipt_closed_reports_outcome_unknown() {
-        let router = Router::new_with_actor(1, |proposal| drop(proposal.reply));
-        let error = router
-            .txn(
-                CommandMeta::default(),
-                create_txn(
-                    Bytes::from_static(b"/registry/pods/default/pod-a"),
-                    Bytes::from_static(b"value"),
-                ),
-            )
-            .await
-            .unwrap_err();
-        // 无法证明未完成 admission：保守结果未知，不能声称未执行。
-        assert_eq!(error, PeerError::OutcomeUnknown);
-    }
-
-    #[tokio::test]
-    async fn test_range_receipt_closed_reports_unavailable() {
-        let router = Router::new_with_actor(1, |proposal| drop(proposal.reply));
-        let command = point(Bytes::from_static(b"/registry/pods/default/pod-a"));
-        let error = router
-            .range(CommandMeta::default(), command)
-            .await
-            .unwrap_err();
-        // Range 无状态变更，回执丢失可直接重试。
-        assert_eq!(error, PeerError::Unavailable);
+    #[test]
+    fn test_resolve_region_prefiltered_open() {
+        // closed 过滤在调用侧锁内完成：注册 A(open)+B(closed) 时入参只含 A，
+        // 0 解析到 A 而非拒绝。
+        assert_eq!(resolve_region(&ids(&[1]), 0), Some(1));
+        assert_eq!(resolve_region(&ids(&[1]), 2), None);
     }
 }

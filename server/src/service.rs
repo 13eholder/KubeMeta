@@ -3,12 +3,11 @@ pub(crate) use lease::LeaseStore;
 pub(crate) use maintenance::MaintenanceStore;
 use proto::etcdserverpb::{RequestHeader, ResponseHeader};
 use tonic::Status;
-
 pub(crate) use watch::WatchStore;
 
 use crate::command::CommandMeta;
+use crate::node::StoreIdentity;
 use crate::peer::PeerError;
-use crate::peer::ResponseContext;
 
 mod kv;
 mod lease;
@@ -43,14 +42,19 @@ pub(crate) fn peer_status(error: PeerError) -> Status {
     }
 }
 
-/// 响应头：身份四字段与 revision 同源（ADR-026 §4），context 只在 Peer 构造。
-pub(crate) fn response_header(context: &ResponseContext, revision: i64) -> ResponseHeader {
+/// 响应头：身份来自 StoreIdentity（静态，Service 构造时缓存），
+/// revision 与 raft_term 来自本次 outcome。
+pub(crate) fn response_header(
+    identity: &StoreIdentity,
+    revision: i64,
+    raft_term: u64,
+) -> ResponseHeader {
     ResponseHeader {
-        cluster_id: context.cluster_id,
-        member_id: context.member_id,
-        region_id: context.region_id,
+        cluster_id: identity.cluster_id,
+        member_id: identity.member_id,
+        region_id: identity.region_id,
         revision,
-        raft_term: context.raft_term,
+        raft_term,
     }
 }
 

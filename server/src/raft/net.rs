@@ -1,4 +1,4 @@
-//! OpenRaft 网络最小实现：诚实失败（ADR-022 补记 / ADR-026 §5）。
+//! OpenRaft 网络最小实现：诚实失败。
 //!
 //! 单 voter 下 openraft 对 vote 与复制流均排除 self，本实现不会被调用
 //! （v0.9.25 `spawn_parallel_vote_requests` 与 `rebuild_replication_streams`

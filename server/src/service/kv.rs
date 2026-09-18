@@ -11,19 +11,21 @@ use proto::mvccpb::KeyValue as ProtoKeyValue;
 use tonic::{Request, Response, Status};
 
 use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};
-use crate::node::NodeStorage;
-use crate::peer::Served;
+use crate::node::{NodeStorage, StoreIdentity};
 use crate::service::{command_meta, peer_status, response_header};
 
 mod convert;
 
 pub struct KvStore {
     node: Arc<NodeStorage>,
+    /// 节点身份为静态分配记录，构造时缓存一次。
+    identity: StoreIdentity,
 }
 
 impl KvStore {
     pub(crate) fn new(node: Arc<NodeStorage>) -> Self {
-        Self { node }
+        let identity = node.identity();
+        Self { node, identity }
     }
 }
 
@@ -36,8 +38,8 @@ impl Kv for KvStore {
         let request = request.into_inner();
         let meta = command_meta(request.header.as_ref())?;
         let command = RangeCommand::try_from(request)?;
-        let served = self.node.range(meta, command).await.map_err(peer_status)?;
-        Ok(Response::new(range_response(served)))
+        let outcome = self.node.range(meta, command).await.map_err(peer_status)?;
+        Ok(Response::new(range_response(&self.identity, outcome)))
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
@@ -55,8 +57,8 @@ impl Kv for KvStore {
         let request = request.into_inner();
         let meta = txn_command_meta(&request)?;
         let command = TxnCommand::try_from(request)?;
-        let served = self.node.txn(meta, command).await.map_err(peer_status)?;
-        Ok(Response::new(txn_response(served)))
+        let outcome = self.node.txn(meta, command).await.map_err(peer_status)?;
+        Ok(Response::new(txn_response(&self.identity, outcome)))
     }
 
     async fn compact(
@@ -78,10 +80,13 @@ fn proto_key_value(value: KeyValue) -> ProtoKeyValue {
     }
 }
 
-fn range_response(served: Served<RangeOutcome>) -> RangeResponse {
-    let outcome = served.outcome;
+fn range_response(identity: &StoreIdentity, outcome: RangeOutcome) -> RangeResponse {
     RangeResponse {
-        header: Some(response_header(&served.context, outcome.revision)),
+        header: Some(response_header(
+            identity,
+            outcome.revision,
+            outcome.raft_term,
+        )),
         kvs: outcome
             .result
             .kvs
@@ -93,10 +98,9 @@ fn range_response(served: Served<RangeOutcome>) -> RangeResponse {
     }
 }
 
-fn txn_response(served: Served<TxnOutcome>) -> TxnResponse {
-    let revision = served.outcome.revision;
-    let header = response_header(&served.context, revision);
-    let (succeeded, responses) = match served.outcome.result {
+fn txn_response(identity: &StoreIdentity, outcome: TxnOutcome) -> TxnResponse {
+    let header = response_header(identity, outcome.revision, outcome.raft_term);
+    let (succeeded, responses) = match outcome.result {
         TxnResult::AppliedPut(_) => (
             true,
             vec![ResponseOp {
@@ -246,7 +250,7 @@ mod tests {
     }
 
     async fn store() -> KvStore {
-        // ADR-025/026：NodeStorage 打开真实 RocksDB 并装配真实 Raft；
+        // NodeStorage 打开真实 RocksDB 并装配真实 Raft；
         // 单测用唯一临时目录与非零身份。
         let (node_config, storage_config) = crate::node::test_support::configs();
         let node = Arc::new(NodeStorage::new(node_config, storage_config).await.unwrap());

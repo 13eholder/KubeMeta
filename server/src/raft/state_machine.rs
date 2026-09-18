@@ -1,11 +1,11 @@
-//! RaftStateMachine：apply 批次执行与统一发布（ADR-023/026）。
+//! RaftStateMachine：apply 批次执行与统一发布。
 //!
 //! 持 MvccStateMachine 作为唯一业务 writer（openraft SM worker 独占 `&mut` 驱动），
 //! 每个 apply 批次末把 `{MVCC 状态, revision, last_applied, membership}` 四元组
 //! 一次 `ArcSwap` 发布为 [`AppliedView`]；发布先于 apply 返回。`ViewReader` 只持
 //! 发布点，供 Peer 读路径加载同源视图。
 //!
-//! 快照相关方法仍为骨架：Snapshot 轮实现（ADR-022 次序）。
+//! 快照相关方法仍为骨架：Snapshot 轮实现。
 
 use std::sync::Arc;
 
@@ -17,16 +17,15 @@ use openraft::{
 
 use super::TypeConfig;
 use super::snapshot::SnapshotBuilder;
-use crate::command::{PeerCommand, PeerOutcome, RangeCommand, RangeOutcome};
-use crate::mvcc::MvccStateMachine;
-use crate::mvcc::MvccView;
+use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnOutcome};
+use crate::mvcc::{MvccStateMachine, MvccView};
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
 type Node = <TypeConfig as openraft::RaftTypeConfig>::Node;
 
-/// 一次完整发布的已应用视图：四元组同源，读者不会观察到跨版本组合（ADR-023 §3）。
-/// 业务读取经 opaque [`MvccView`]，raft 层不解释 MVCC 内部表示（ADR-027 §3）。
+/// 一次完整发布的已应用视图：四元组同源，读者不会观察到跨版本组合。
+/// 业务读取经 opaque [`MvccView`]，raft 层不解释 MVCC 内部表示。
 pub(crate) struct AppliedView {
     mvcc: MvccView,
     last_applied: Option<LogId<NodeId>>,
@@ -48,9 +47,14 @@ impl AppliedView {
         &self.membership
     }
 
-    /// 在该视图上执行一次读取；latest/历史 revision 语义归 MvccView。
+    /// 在该视图上执行一次读取；term 以本视图 last_applied 同源补填。
     pub(crate) fn range(&self, command: &RangeCommand) -> RangeOutcome {
-        self.mvcc.range(command)
+        let read = self.mvcc.range(command);
+        RangeOutcome {
+            revision: read.revision,
+            raft_term: self.last_applied.map_or(0, |log| log.leader_id.term),
+            result: read.result,
+        }
     }
 }
 
@@ -96,7 +100,7 @@ impl StateMachine {
         )
     }
 
-    /// 批次末一次发布完整视图（ADR-023 §1）。
+    /// 批次末一次发布完整视图。
     fn publish(&mut self) {
         self.published.store(Arc::new(AppliedView {
             mvcc: self.mvcc.view(),
@@ -115,7 +119,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         Ok((self.applied, self.membership.clone()))
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<PeerOutcome>, StorageError<NodeId>>
+    async fn apply<I>(&mut self, entries: I) -> Result<Vec<RaftOutcome>, StorageError<NodeId>>
     where
         I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
@@ -123,17 +127,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let mut results = Vec::new();
         for entry in entries {
             let result = match entry.payload {
-                EntryPayload::Blank => PeerOutcome::None,
+                EntryPayload::Blank => RaftOutcome::None,
                 EntryPayload::Membership(membership) => {
                     self.membership = StoredMembership::new(Some(entry.log_id), membership);
-                    PeerOutcome::None
+                    RaftOutcome::None
                 }
-                EntryPayload::Normal(command) => match command {
-                    PeerCommand::Txn(txn) => PeerOutcome::Txn(self.mvcc.apply_txn(txn)),
-                    PeerCommand::Range(_) => {
-                        panic!("range command must not enter the raft log");
-                    }
-                },
+                // term 与业务结果同源：apply 该 entry 时即确定，由本层组装 outcome。
+                EntryPayload::Normal(RaftCommand::Txn(txn)) => {
+                    let applied = self.mvcc.apply_txn(txn);
+                    RaftOutcome::Txn(TxnOutcome {
+                        revision: applied.revision,
+                        raft_term: entry.log_id.leader_id.term,
+                        result: applied.result,
+                    })
+                }
             };
             self.applied = Some(entry.log_id);
             results.push(result);
@@ -174,13 +181,13 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use openraft::Membership;
 
     use super::*;
     use crate::command::{PutCommand, RangeOption, TxnCommand, TxnFailure, TxnOption, TxnSuccess};
-    use openraft::Membership;
 
-    fn txn(key: &'static [u8], value: &'static [u8], mod_revision: i64) -> PeerCommand {
-        PeerCommand::Txn(TxnCommand {
+    fn txn(key: &'static [u8], value: &'static [u8], mod_revision: i64) -> RaftCommand {
+        RaftCommand::Txn(TxnCommand {
             key: Bytes::from_static(key),
             option: TxnOption::IfModRevision(mod_revision),
             success: TxnSuccess::Put(PutCommand {
@@ -222,11 +229,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(results.len(), 2);
-        assert!(matches!(results[0], PeerOutcome::None));
-        let PeerOutcome::Txn(outcome) = &results[1] else {
+        assert!(matches!(results[0], RaftOutcome::None));
+        let RaftOutcome::Txn(outcome) = &results[1] else {
             panic!("txn entry must produce a txn outcome");
         };
         assert!(outcome.revision > 0);
+        assert_eq!(outcome.raft_term, 1);
         // 批次末一次发布：视图已含数据、applied 与 membership 同源。
         let view = reader.load();
         assert_eq!(view.revision(), outcome.revision);
@@ -273,7 +281,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(results.len(), 1);
-        assert!(matches!(results[0], PeerOutcome::None));
+        assert!(matches!(results[0], RaftOutcome::None));
         let view = reader.load();
         assert_eq!(view.membership().membership(), &membership);
         assert_eq!(view.last_applied().map(|log| log.index), Some(1));

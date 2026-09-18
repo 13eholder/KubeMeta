@@ -28,7 +28,20 @@ pub(crate) struct NetworkConfig {
 pub(crate) struct NodeConfig {
     pub(crate) cluster_id: u64,
     pub(crate) member_id: u64,
-    pub(crate) region_id: u64,
+    /// 命令等待期限（毫秒）：permit 等待、admission、回执等待三段共享。
+    #[serde(default = "default_command_timeout_ms")]
+    pub(crate) command_timeout_ms: u64,
+    /// per-Region admission permit 容量。
+    #[serde(default = "default_admission_permits")]
+    pub(crate) admission_permits: usize,
+}
+
+fn default_command_timeout_ms() -> u64 {
+    3000
+}
+
+fn default_admission_permits() -> usize {
+    128
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -46,21 +59,21 @@ impl Config {
         Self::from_toml(&contents).with_context(|| format!("parse config {CONFIG_FILE}"))
     }
 
-    /// 供库调用方和集成测试构造与配置文件同形的可信配置。
+    /// 供库调用方和集成测试构造与配置文件同形的可信配置；等待期限与容量按默认值。
     pub fn new(
         listen_address: SocketAddr,
         data_dir: PathBuf,
         snap_dir: PathBuf,
         cluster_id: u64,
         member_id: u64,
-        region_id: u64,
     ) -> Self {
         Self {
             network: NetworkConfig { listen_address },
             node: NodeConfig {
                 cluster_id,
                 member_id,
-                region_id,
+                command_timeout_ms: default_command_timeout_ms(),
+                admission_permits: default_admission_permits(),
             },
             storage: StorageConfig { data_dir, snap_dir },
         }
@@ -83,7 +96,6 @@ mod tests {
             [node]
             cluster_id = 1
             member_id = 1
-            region_id = 1
             [storage]
             data_dir = "/tmp/kube-meta/data"
             snap_dir = "/tmp/kube-meta/snapshots"
@@ -101,5 +113,22 @@ mod tests {
             );
             assert!(Config::from_toml(&unknown).is_err());
         }
+    }
+
+    #[test]
+    fn test_node_absent_fields_default() {
+        let contents = r#"
+            [network]
+            listen_address = "127.0.0.1:2379"
+            [node]
+            cluster_id = 1
+            member_id = 1
+            [storage]
+            data_dir = "/tmp/kube-meta/data"
+            snap_dir = "/tmp/kube-meta/snapshots"
+        "#;
+        let config = Config::from_toml(contents).unwrap();
+        assert_eq!(config.node.command_timeout_ms, 3000);
+        assert_eq!(config.node.admission_permits, 128);
     }
 }

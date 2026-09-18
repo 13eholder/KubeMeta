@@ -33,11 +33,15 @@ pub(crate) struct RangeResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TxnOutcome {
     pub(crate) revision: i64,
+    /// 产生该结果的 raft term：raft 层 apply 时以 entry log 同源组装。
+    pub(crate) raft_term: u64,
     pub(crate) result: TxnResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RangeOutcome {
     pub(crate) revision: i64,
+    /// 读取视图的 raft term：raft 层以发布视图的 last_applied 同源组装。
+    pub(crate) raft_term: u64,
     pub(crate) result: RangeResult,
 }

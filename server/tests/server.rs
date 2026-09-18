@@ -1,7 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use prost::Message;
 use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
@@ -87,7 +86,7 @@ struct TestConfig {
 fn server_config(listen_address: SocketAddr) -> TestConfig {
     let data_dir = unique_dir("data");
     let snap_dir = unique_dir("snap");
-    let config = Config::new(listen_address, data_dir.clone(), snap_dir.clone(), 1, 1, 1);
+    let config = Config::new(listen_address, data_dir.clone(), snap_dir.clone(), 1, 1);
     TestConfig {
         config,
         data_dir,
@@ -453,6 +452,185 @@ async fn test_server_rejects_explicit_routing_metadata() {
         .unwrap()
         .into_inner();
     assert_eq!(empty_header.kvs, read.kvs);
+
+    shutdown.send(()).unwrap();
+    server_task.await.unwrap().unwrap();
+}
+
+fn create_txn(key: &[u8], value: &[u8]) -> TxnRequest {
+    TxnRequest {
+        compare: vec![compare_on(key, 0)],
+        success: vec![RequestOp {
+            request: Some(RequestUnion::RequestPut(PutRequest {
+                key: key.to_vec(),
+                value: value.to_vec(),
+                ..Default::default()
+            })),
+        }],
+        failure: Vec::new(),
+        header: None,
+    }
+}
+
+fn compare_on(key: &[u8], mod_revision: i64) -> Compare {
+    Compare {
+        result: CompareResult::Equal as i32,
+        target: CompareTarget::Mod as i32,
+        key: key.to_vec(),
+        target_union: Some(TargetUnion::ModRevision(mod_revision)),
+        ..Default::default()
+    }
+}
+
+/// 业务回归（ADR-030 验收）：16 并发条件写全部成功、revision 唯一；
+/// 时延比例仅作观测记录，不作门禁（形状证明在 crate 内 gate 单测）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_txn_pipelined() {
+    let (channel, shutdown, server_task) = start_server().await;
+    let mut kv = KvClient::new(channel);
+
+    let keys = (0..16)
+        .map(|i| format!("/registry/pods/default/pod-{i}").into_bytes())
+        .collect::<Vec<_>>();
+
+    // 预热：建立连接并完成首次 fsync，使观测比例反映稳态而非冷启动。
+    let warmed = kv
+        .txn(create_txn(b"/registry/pods/default/pod-warm", b"warm"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(warmed.succeeded);
+
+    let concurrent_started = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let mut kv = kv.clone();
+        let key = key.clone();
+        tasks.push(tokio::spawn(async move {
+            let created = kv.txn(create_txn(&key, b"v1")).await.unwrap().into_inner();
+            assert!(created.succeeded);
+            (index, created.header.as_ref().unwrap().revision)
+        }));
+    }
+    let mut revisions = Vec::new();
+    for task in tasks {
+        revisions.push(task.await.unwrap().1);
+    }
+    let concurrent_elapsed = concurrent_started.elapsed();
+    assert_eq!(revisions.len(), 16);
+    let mut unique = revisions.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        16,
+        "concurrent writes must own unique revisions"
+    );
+
+    let serial_started = std::time::Instant::now();
+    for (index, key) in keys.iter().enumerate() {
+        // 并发创建使各 key 的 mod_revision 唯一但不恒为 1：先读回实际值再条件更新。
+        let current = kv
+            .range(RangeRequest {
+                key: key.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mod_revision = current.kvs[0].mod_revision;
+        let updated = kv
+            .txn(TxnRequest {
+                compare: vec![compare_on(key, mod_revision)],
+                success: vec![RequestOp {
+                    request: Some(RequestUnion::RequestPut(PutRequest {
+                        key: key.clone(),
+                        value: format!("v2-{index}").into_bytes(),
+                        ..Default::default()
+                    })),
+                }],
+                // k8s 更新形状：失败分支回读同一 key（convert 形状表）。
+                failure: vec![RequestOp {
+                    request: Some(RequestUnion::RequestRange(RangeRequest {
+                        key: key.clone(),
+                        ..Default::default()
+                    })),
+                }],
+                header: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(updated.succeeded);
+    }
+    let serial_elapsed = serial_started.elapsed();
+
+    // 观测数据：并发总时相对串行总时的比例（非门禁）。
+    eprintln!(
+        "concurrent={} serial={} ratio={:.2}",
+        concurrent_elapsed.as_micros(),
+        serial_elapsed.as_micros(),
+        concurrent_elapsed.as_secs_f64() / serial_elapsed.as_secs_f64()
+    );
+
+    shutdown.send(()).unwrap();
+    server_task.await.unwrap().unwrap();
+}
+
+/// 业务回归：8 写 + 8 读并发全部成功；一致性断言在写全部完成后进行
+/// （与写重叠的读允许返回旧值，ADR-030 验收）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_mixed_rw_consistent() {
+    let (channel, shutdown, server_task) = start_server().await;
+    let mut kv = KvClient::new(channel);
+
+    let keys = (0..8)
+        .map(|i| format!("/registry/pods/default/pod-{i}").into_bytes())
+        .collect::<Vec<_>>();
+
+    let mut tasks = Vec::new();
+    for key in &keys {
+        let mut kv = kv.clone();
+        let key = key.clone();
+        tasks.push(tokio::spawn(async move {
+            let created = kv
+                .txn(create_txn(&key, b"mixed"))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(created.succeeded);
+        }));
+    }
+    for key in &keys {
+        let mut kv = kv.clone();
+        let key = key.clone();
+        tasks.push(tokio::spawn(async move {
+            // 重叠读只断言成功，不断言值。
+            kv.range(RangeRequest {
+                key: key.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    // 写全部完成后读回，必须一致。
+    for key in &keys {
+        let read = kv
+            .range(RangeRequest {
+                key: key.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(read.kvs.len(), 1);
+        assert_eq!(read.kvs[0].value, b"mixed");
+    }
 
     shutdown.send(()).unwrap();
     server_task.await.unwrap().unwrap();

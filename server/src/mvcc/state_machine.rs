@@ -1,4 +1,4 @@
-//! MVCC 事务执行器：确定性、无发布职责（ADR-023）。
+//! MVCC 事务执行器：确定性、无发布职责。
 //!
 //! `MvccStateMachine` 是唯一业务 writer：按顺序应用单点写事务，完成 compare 判定、
 //! success/failure 分支选择与 revision 分配。发布（可见性边界）由 raft 层的
@@ -8,12 +8,18 @@
 use super::backend::{Backend, PrefixBackend};
 use super::state::State;
 use super::view::MvccView;
-use crate::command::{TxnCommand, TxnFailure, TxnOutcome, TxnResult, TxnSuccess};
+use crate::command::{TxnCommand, TxnFailure, TxnResult, TxnSuccess};
 
 /// 唯一业务 writer，独占可变 `State`，不提供绕过 apply 的修改入口。
 pub(crate) struct MvccStateMachine<B: Backend = PrefixBackend> {
     state: State<B>,
     revision: i64,
+}
+
+/// MVCC 自有的版本化写结果：revision 与执行分类；raft term 归 raft 层结果。
+pub(crate) struct MvccApplied {
+    pub(crate) revision: i64,
+    pub(crate) result: TxnResult,
 }
 
 impl<B: Backend> MvccStateMachine<B> {
@@ -29,16 +35,16 @@ impl<B: Backend> MvccStateMachine<B> {
     ///
     /// 成功的 Put 或实际删除推进一次 revision；compare 失败和对不存在 key 的
     /// 删除不产生 keyspace change，不推进 revision。
-    pub(crate) fn apply_txn(&mut self, txn: TxnCommand) -> TxnOutcome {
+    pub(crate) fn apply_txn(&mut self, txn: TxnCommand) -> MvccApplied {
         let result = self.apply_txn_inner(txn);
-        TxnOutcome {
+        MvccApplied {
             revision: self.revision,
             result,
         }
     }
 
     /// 当前不可变视图：imbl 状态 clone 是 O(1) 结构共享，latest/历史读语义
-    /// 全部收敛在 [`MvccView`]，发布方不接触 State 本体（ADR-027 §3）。
+    /// 全部收敛在 [`MvccView`]，发布方不接触 State 本体。
     pub(crate) fn view(&self) -> MvccView<B> {
         MvccView::new(self.state.clone(), self.revision)
     }

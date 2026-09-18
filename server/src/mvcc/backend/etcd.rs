@@ -1,4 +1,4 @@
-// ADR-002保留候选后端：非生产默认，仅由契约测试与未来benchmark消费。
+// 保留候选后端：非生产默认，仅由契约测试与未来benchmark消费。
 #![allow(dead_code)]
 
 use bytes::Bytes;
