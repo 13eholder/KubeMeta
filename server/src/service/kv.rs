@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use convert::txn_command_meta;
 use proto::etcdserverpb::kv_server::Kv;
 use proto::etcdserverpb::response_op::Response as ResponseUnion;
 use proto::etcdserverpb::{
@@ -35,8 +34,8 @@ impl Kv for KvStore {
         &self,
         request: Request<RangeRequest>,
     ) -> Result<Response<RangeResponse>, Status> {
-        let request = request.into_inner();
-        let meta = command_meta(request.header.as_ref())?;
+        let mut request = request.into_inner();
+        let meta = command_meta(request.header.take());
         let command = RangeCommand::try_from(request)?;
         let outcome = self.node.range(meta, command).await.map_err(peer_status)?;
         Ok(Response::new(range_response(&self.identity, outcome)))
@@ -54,8 +53,8 @@ impl Kv for KvStore {
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
-        let request = request.into_inner();
-        let meta = txn_command_meta(&request)?;
+        let mut request = request.into_inner();
+        let meta = command_meta(request.header.take());
         let command = TxnCommand::try_from(request)?;
         let outcome = self.node.txn(meta, command).await.map_err(peer_status)?;
         Ok(Response::new(txn_response(&self.identity, outcome)))
@@ -151,8 +150,8 @@ mod tests {
     use proto::etcdserverpb::request_op::Request as RequestUnion;
     use proto::etcdserverpb::response_op::Response as ResponseUnion;
     use proto::etcdserverpb::{
-        Compare as ProtoCompare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp,
-        TxnRequest,
+        Compare as ProtoCompare, DeleteRangeRequest, PutRequest, RangeRequest, RequestHeader,
+        RequestOp, TxnRequest,
     };
     use tonic::{Code, Request};
 
@@ -161,6 +160,14 @@ mod tests {
 
     const KEY: &[u8] = b"/registry/pods/default/pod-a";
     const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
+
+    /// 测试默认请求头：单测 store 的 Region 由装配计数器分配为 1。
+    fn header() -> RequestHeader {
+        RequestHeader {
+            region_id: 1,
+            ..Default::default()
+        }
+    }
 
     fn compare(mod_revision: i64) -> ProtoCompare {
         ProtoCompare {
@@ -215,7 +222,7 @@ mod tests {
             compare: vec![compare(compare_revision)],
             success: vec![success],
             failure,
-            header: None,
+            header: Some(header()),
         }
     }
 
@@ -224,7 +231,7 @@ mod tests {
             compare: vec![version_compare(version)],
             success: vec![put(value)],
             failure: vec![get()],
-            header: None,
+            header: Some(header()),
         }
     }
 
@@ -245,7 +252,7 @@ mod tests {
                 })),
             }],
             failure: Vec::new(),
-            header: None,
+            header: Some(header()),
         }
     }
 
@@ -299,6 +306,7 @@ mod tests {
         let range = Kv::range(
             &store,
             Request::new(RangeRequest {
+                header: Some(header()),
                 key: KEY.to_vec(),
                 ..Default::default()
             }),
@@ -345,6 +353,7 @@ mod tests {
         let limited = Kv::range(
             &store,
             Request::new(RangeRequest {
+                header: Some(header()),
                 key: b"/registry/pods/".to_vec(),
                 range_end: b"/registry/pods0".to_vec(),
                 limit: 1,
@@ -362,6 +371,7 @@ mod tests {
         let count = Kv::range(
             &store,
             Request::new(RangeRequest {
+                header: Some(header()),
                 key: b"/registry/pods/".to_vec(),
                 range_end: b"/registry/pods0".to_vec(),
                 count_only: true,
@@ -379,6 +389,7 @@ mod tests {
         let keys = Kv::range(
             &store,
             Request::new(RangeRequest {
+                header: Some(header()),
                 key: b"/registry/pods/".to_vec(),
                 range_end: b"/registry/pods0".to_vec(),
                 keys_only: true,
@@ -490,6 +501,7 @@ mod tests {
         let future = Kv::range(
             &store,
             Request::new(RangeRequest {
+                header: Some(header()),
                 key: KEY.to_vec(),
                 revision: 1,
                 ..Default::default()
@@ -506,6 +518,7 @@ mod tests {
         let invalid = Kv::range(
             &store,
             Request::new(RangeRequest {
+                header: Some(header()),
                 key: b"/registry/pods/".to_vec(),
                 range_end: b"/registry/secrets0".to_vec(),
                 ..Default::default()

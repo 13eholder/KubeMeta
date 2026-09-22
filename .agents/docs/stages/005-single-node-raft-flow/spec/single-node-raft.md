@@ -52,7 +52,7 @@ gRPC task → Service 转换（不变）→ NodeStorage.txn → Router
 
 ### 5. 路由解析规则
 
-`region_id` 精确匹配已注册 Region；`0` 解析为**唯一 open（未 closed）Region**（closed 的 Region 不参与唯一性判定也不可作为目标）；无唯一 open Region 或未命中均 `Unavailable`。解析为纯函数（可对多 Region 集合直接单测）。closed 置位与校验在注册表锁内互斥；本阶段无关闭调用方，在途命令允许完成。
+`region_id` 精确匹配已注册 Region，未命中 `Unavailable`。Region 由原生客户端经请求头显式指定；服务端对请求头零校验——`command_meta` 是 take 后纯转换，缺失或 `0` 随精确匹配自然 miss，与未注册 Region 统一 `Unavailable`；cluster/member 与嵌套操作头未读即忽略。closed 置位与校验在注册表锁内互斥；本阶段无关闭调用方，在途命令允许完成。
 
 ### 6. 错误面（场景 → PeerError → gRPC）
 
@@ -84,7 +84,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## 测试策略
 
-- 单元：路由解析纯函数（精确命中 / `0` 唯一 open 解析 / `0` 多 open Region / 未命中 / 目标 closed）；`Peer` RegionMismatch；config 新字段默认值。
+- 集成：请求头零校验（region 缺失/0/未注册统一 Unavailable / 未读字段不执法 / 业务形状仍是唯一校验点）；`Peer` RegionMismatch；config 新字段默认值。
 - 集成（`tests/server.rs` 既有 **3** 个用例：`Config::new` 调用点一行适配 region_id 参数移除，语义断言零变化）新增：
   - `test_concurrent_txn_pipelined`（业务）：16 并发条件写全部成功、revision 唯一；时延比例 `T_并发/T_串行` 作为非门禁观测数据记录。
   - `test_concurrent_mixed_rw_consistent`（业务）：8 写 + 8 读并发全部成功；**先 await 写成功再断言读回一致**（与写重叠的读允许返回旧值）。

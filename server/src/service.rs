@@ -14,20 +14,16 @@ mod lease;
 mod maintenance;
 mod watch;
 
-pub(crate) const EXPLICIT_ROUTING_METADATA: &str = "explicit routing metadata is not supported";
-
-pub(crate) fn command_meta(header: Option<&RequestHeader>) -> Result<CommandMeta, Status> {
-    let Some(header) = header else {
-        return Ok(CommandMeta::default());
-    };
-    if header.cluster_id != 0 || header.member_id != 0 || header.region_id != 0 {
-        return Err(Status::unimplemented(EXPLICIT_ROUTING_METADATA));
-    }
-    Ok(CommandMeta {
+/// 根请求头 → 路由元数据：take 后纯转换，零校验——region 缺失或 0 随 Router
+/// 精确匹配自然 miss（Unavailable）；未读字段随信封透传，身份校验语义
+/// 随多成员 Stage 启用。
+pub(crate) fn command_meta(header: Option<RequestHeader>) -> CommandMeta {
+    let header = header.unwrap_or_default();
+    CommandMeta {
         cluster_id: header.cluster_id,
         member_id: header.member_id,
         region_id: header.region_id,
-    })
+    }
 }
 
 /// 请求错误面：只穷举客户端可处置的 PeerError；内部不变量直接 fail-fast。

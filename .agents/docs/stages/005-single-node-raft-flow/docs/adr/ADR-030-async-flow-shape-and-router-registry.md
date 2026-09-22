@@ -2,11 +2,21 @@
 
 ## 状态
 
-已接受（2026-09-16 用户指令执行即批准；同日实现完成并通过全部门禁——fmt/check/test（44 单元 + 5 集成）/clippy -D warnings/release smoke 与 gate 形状单测，证据见 [VERIFY](../../verify/VERIFY.md)；AdversarialReviewer 两轮设计审查已关闭，实现终审结论待补）。正文含裁定与审查修订历史。原提议记录：基于 tinykv 异步数据流对标分析提交；同日用户裁定六项修订：① D/R 更名 `RaftCommand`/`RaftOutcome`；② 删 `PeerParams` 直接传参；③ 删 `Served`/`ResponseContext`，outcome 携带 `raft_term`、身份经 `NodeStorage` 提供；④ 删 `Arc<Peer>` 形态；⑤ `region_id` 移出配置、Node 计数器分配；⑥ `PeerState = { Peer, closed }`。经 AdversarialReviewer 两轮对抗性审查，四项阻塞发现全部采纳并经反例修正：**Txn/Range 统一由不可取消的完成任务持有 permit 至 raft 侧终结**（ff→spawn 间不得 await；屏障首次 poll 前 spawn）；**装配顺序计数器先行**；**admission 后错误保留原生拒绝层三分支**；**fresh-start/零身份改述为操作者前置条件**。非阻塞建议全部采纳：closed 解析统一为唯一 open Region、文件清单补全、tinykv 措辞与既有测试数量（3 个）修正、流水线证明改为 crate 内模块单测 + 受控完成 gate、时延比例降为非门禁观测。
+已接受。2026-09-16 用户指令执行即批准，实现完成并通过全部门禁（fmt/check/test/clippy -D warnings/release smoke 与 gate 形状单测），AdversarialReviewer 两轮设计审查与实现终审均已关闭，证据见 [VERIFY](../../verify/VERIFY.md)。
+
+原提议基于 tinykv 异步数据流对标分析提交，经用户六项裁定与两轮对抗性审查定稿。四项阻塞发现全部采纳：**Txn/Range 统一由不可取消的完成任务持有 permit 至 raft 侧终结**（ff→spawn 间不得 await；屏障首次 poll 前 spawn）；**装配顺序计数器先行**；**admission 后错误保留原生拒绝层三分支**；**fresh-start/零身份改述为操作者前置条件**。非阻塞建议全部采纳：closed 解析统一、文件清单补全、tinykv 措辞与既有测试数量（3 个）修正、流水线证明改为 crate 内模块单测 + 受控完成 gate、时延比例降为非门禁观测。
+
+2026-09-18 用户裁定三轮修订：
+
+1. **Region 显式契约**：接入客户端确定为自行实现的原生客户端（替换 k8s 内的 etcd 客户端库），region 由请求头显式指定；Router 删 `0` 号解析，收敛纯精确匹配。
+2. **CommandMeta 字段保留**：`cluster_id`/`member_id` 不删，随根头透传（请求侧当前恒为零，身份校验语义随多成员 Stage 启用）。
+3. **请求头零校验**：`command_meta` 是 `take(header)` 纯转换；region 缺失/0/未注册统一经精确匹配 miss → `Unavailable`；未读字段不执法；`InvalidArgument` 收敛为纯业务形状，`TxnCommand::try_from` 是唯一请求校验点。
+
+第 1、3 条详见 §3；三轮差异记录见 [STAGE 差异表](../../STAGE.md)。本文取代 ADR-016 邮箱模型主体、ADR-019 的 D 双变体、ADR-028 §7 出站管道保留要求、ADR-015 的 region_id 配置字段（细目见「后果」）。
 
 ## 日期
 
-2026-09-16
+2026-09-16（修订 2026-09-18）
 
 ## 上下文
 
@@ -65,7 +75,7 @@ admission 后回执错误保持**三分支**（对齐现状 `peer.rs:123-128` �
 
 - 删除 `PeerMessage`、`outbound_rx`、`GlobalCtx.router_sender`。openraft 网络是拉取式：出站 RPC 由 `RaftNetworkFactory` 主动发起，入站 RPC 由网络服务层直接调用 `Raft::append_entries/vote`，不经 Router 转发。**本条显式取代 ADR-028 §7 对 router_sender/outbound 的保留要求与 ADR-016 §2 的入站消息泵要求**（阶段间设计演进，不回改封版历史文档）。
 - Router 持 `RwLock<HashMap<u64, PeerState>>`，`PeerState = { peer: Peer, closed: bool }`：dispatch 在读锁内校验 `!closed` 后 clone peer、锁外调用；`closed` 表示逻辑关闭——不再接受新派发（`Unavailable`），在途命令允许完成。closed 检查与置位都在 map 锁内互斥，无需独立原子；本阶段无关闭调用方（单 Region 存活至进程退出），关闭写入方随多 Region 生命周期轮引入。
-- 路由解析规则：精确匹配 `region_id`；`0` 解析为**唯一 open（未 closed）Region**——closed 的 Region 不参与唯一性判定也不可作为解析目标；无唯一 open Region 或未命中均 `Unavailable`。多 Region 的 key→region 索引与 RegionMeta 缓存是后续 Stage 的路由设计，本 ADR 不预留空数据结构。
+- 路由解析规则（2026-09-18 修订，同日两轮）：精确匹配 `region_id`，未命中 `Unavailable`，无任何通配解析。接入客户端为自行实现的原生客户端（替换 k8s 内的 etcd 客户端库），Region 由请求头显式指定——服务端对请求头**零校验**：`command_meta` 是 `take(header)` 的纯转换，region 缺失或 `0` 随精确匹配自然 miss，与未注册 Region 统一为 `Unavailable`（可重试语义，原生客户端按此编排重试）；根 header 的 `cluster_id`/`member_id` 与嵌套操作头未读即忽略，身份校验语义随多成员 Stage 启用。`InvalidArgument` 语义面收敛为纯业务形状，`TxnCommand::try_from` 是唯一请求校验点。多 Region 的 key→region 索引与 RegionMeta 缓存是后续 Stage 的路由设计，本 ADR 不预留空数据结构。
 - ADR-014「Router 承载所有 Peer 生命周期」不变：生命周期即句柄的登记与移除。
 
 ### 4. 读路径两段分离
@@ -102,7 +112,7 @@ admission 后回执错误保持**三分支**（对齐现状 `peer.rs:123-128` �
 ## 后果
 
 - 后续命令不再被前一命令的等待阻塞 admission；读不再被串行 actor 阻塞（与写共享容量）；Proposal/自建 oneshot/Served/ResponseContext/PeerMessage/outbound 管道全部删除；Txn/Range 各经一个有界完成任务持有 permit 至 raft 侧终结（完成任务数 ≤ permit 容量）。
-- 需要迁移：`peer.rs`（actor → 可 Clone 句柄 + 统一完成任务 permit + 三分支错误）、`router.rs`（注册表直呼）、`node.rs`（装配顺序：计数器先行；StoreIdentity）、`command.rs` + `command/result.rs`（`RaftCommand`/`RaftOutcome`、outcome 增 `raft_term`）、`mvcc/state_machine.rs` 与 `mvcc/view.rs`（构造 outcome 的断言补 `raft_term: 0`）、`raft/state_machine.rs`（apply 与 `AppliedView::range` 补填 term）、`service.rs` + `service/kv.rs`（三参 response_header 与全部响应头组装点）、`config.rs`（超时与容量字段、删 region_id）；`router.rs` 测试支撑与相关单元测试随接口重写。
+- 需要迁移：`peer.rs`（actor → 可 Clone 句柄 + 统一完成任务 permit + 三分支错误）、`router.rs`（注册表直呼）、`node.rs`（装配顺序：计数器先行；StoreIdentity）、`command.rs` + `command/result.rs`（`RaftCommand`/`RaftOutcome`、outcome 增 `raft_term`）、`mvcc/state_machine.rs` 与 `mvcc/view.rs`（返回不含 term 的 `MvccApplied`/`MvccRead`，outcome 由 raft 层组装）、`raft/state_machine.rs`（apply 与 `AppliedView::range` 组装并补填 term）、`service.rs` + `service/kv.rs`（command_meta 纯转换、三参 response_header 与全部响应头组装点）、`config.rs`（超时与容量字段、删 region_id）；`router.rs` 测试支撑与相关单元测试随接口重写。
 - 错误面：admission 后保持三分支（超时/丢失 → `OutcomeUnknown`；原生确定拒绝 → `Unavailable`）；删除的仅是旧 Proposal/Router 层自建回执通道及其关闭语义，openraft 原生外层丢失语义保留，完成任务的结果转交通道是新机制不受此限。
 - 验收证据（经两轮审查修订）：流水线形状证明位于 **crate 内模块单测**（cfg(test) 可用、经 test_support 装配真实 Raft），用**受控完成 gate**——gate 只阻塞 A 的结果向请求任务交付（不伪造共识），A 到达 gate 通知测试、测试启动 B、观察到 B 的 admission 事件后释放 A gate，最后 await 两请求真实成功；watchdog 仅作死锁保险不作延迟门槛；gate 必须挡住 A 请求返回而非仅延迟计数，才能与串行 actor 区分。集成测试只测业务：16 并发条件写全部成功、revision 唯一；混合读写先 await 写成功再断言读回（重叠读允许旧值）；时延比例（`T_并发/T_串行`）为非门禁观测数据。既有集成测试为 3 个（`tests/server.rs:121,169,308`），`Config::new` 调用点一行适配 region_id 参数移除，语义断言零变化。
 - 启动前置条件（经审查修订）：pristine `data_dir` 与合法身份由唯一维护者保证（ADR-028）；违反时不承诺友好检测——非空目录上的启动可能以 openraft initialize 失败 panic 收场，spec 不得将其表述为既有门禁。

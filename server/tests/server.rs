@@ -21,7 +21,6 @@ use tonic::codegen::tokio_stream;
 use tonic::transport::{Channel, Endpoint};
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
-const EXPLICIT_ROUTING_METADATA: &str = "explicit routing metadata is not supported";
 
 /// 测试使用唯一目录，满足当前可信配置与 pristine data_dir 前置条件。
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -65,7 +64,7 @@ fn txn(compare_revision: i64, value: &[u8], failure: Vec<RequestOp>) -> TxnReque
         compare: vec![compare(compare_revision)],
         success: vec![put(value)],
         failure,
-        header: None,
+        header: Some(request_header(0, 0, 1)),
     }
 }
 
@@ -118,7 +117,7 @@ async fn start_server() -> (
 }
 
 #[tokio::test]
-async fn test_bind_conflict_preserves_fresh_directories() {
+async fn test_bind_conflict() {
     let blocker =
         tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
@@ -147,13 +146,9 @@ async fn test_bind_conflict_preserves_fresh_directories() {
     assert_eq!(server.local_addr(), address);
 }
 
-fn assert_routing_rejected(status: tonic::Status) {
-    assert_eq!(status.code(), Code::Unimplemented);
-    assert_eq!(status.message(), EXPLICIT_ROUTING_METADATA);
-}
-
 async fn key_exists(kv: &mut KvClient<Channel>, key: &[u8]) -> bool {
     kv.range(RangeRequest {
+        header: Some(request_header(0, 0, 1)),
         key: key.to_vec(),
         count_only: true,
         ..Default::default()
@@ -185,6 +180,7 @@ async fn test_server_txn_range() {
 
     let range = kv
         .range(RangeRequest {
+            header: Some(request_header(0, 0, 1)),
             key: KEY.to_vec(),
             ..Default::default()
         })
@@ -211,6 +207,7 @@ async fn test_server_txn_range() {
 
     let future = kv
         .range(RangeRequest {
+            header: Some(request_header(0, 0, 1)),
             key: KEY.to_vec(),
             revision: created_revision.saturating_add(1),
             ..Default::default()
@@ -242,6 +239,7 @@ async fn test_server_txn_range() {
 
     let historical = kv
         .range(RangeRequest {
+            header: Some(request_header(0, 0, 1)),
             key: KEY.to_vec(),
             revision: created_revision,
             ..Default::default()
@@ -259,6 +257,7 @@ async fn test_server_txn_range() {
 
     let current = kv
         .range(RangeRequest {
+            header: Some(request_header(0, 0, 1)),
             key: KEY.to_vec(),
             ..Default::default()
         })
@@ -305,84 +304,80 @@ async fn test_server_txn_range() {
 }
 
 #[tokio::test]
-async fn test_server_rejects_explicit_routing_metadata() {
+async fn test_server_routing_header() {
     let (channel, shutdown, server_task) = start_server().await;
     let mut kv = KvClient::new(channel);
 
     // 固定外部字段号（header=1、key=2）而不是用同一生成类型构造后自证编码：
     // 若请求头未移到首位或 key 未顺延，这里会解码出错误的字段。
+    // header 子消息内 0x18 0x01 = 字段 3（region_id）=1：合法路由，读请求照常执行。
     let mut wire = vec![0x0A, 0x02, 0x18, 0x01, 0x12];
     wire.push(u8::try_from(KEY.len()).unwrap());
     wire.extend_from_slice(KEY);
     let decoded = RangeRequest::decode(wire.as_slice()).unwrap();
     assert_eq!(decoded.key, KEY);
-    assert_routing_rejected(kv.range(decoded).await.unwrap_err());
+    kv.range(decoded).await.unwrap();
     assert!(!key_exists(&mut kv, KEY).await);
 
-    // 每个身份字段单独设置为非零值都必须被拒绝，不能静默忽略后照常执行。
-    for header in [
-        request_header(1, 0, 0),
-        request_header(0, 1, 0),
-        request_header(0, 0, 1),
-        request_header(1, 2, 3),
+    // 请求头零校验：region 缺失或 0 不做专门拒绝，随精确匹配自然 miss 为 Unavailable。
+    for request in [
+        RangeRequest {
+            key: KEY.to_vec(),
+            ..Default::default()
+        },
+        RangeRequest {
+            key: KEY.to_vec(),
+            header: Some(request_header(0, 0, 0)),
+            ..Default::default()
+        },
     ] {
-        let error = kv
-            .range(RangeRequest {
-                key: KEY.to_vec(),
-                header: Some(header),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_routing_rejected(error);
+        let error = kv.range(request).await.unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
     }
 
-    // 定向元数据优先于业务校验：serializable 本身会返回 InvalidArgument。
-    let error = kv
+    // 格式上合法但未注册的 Region 同样是精确匹配 miss。
+    let unknown_region = kv
         .range(RangeRequest {
             key: KEY.to_vec(),
-            serializable: true,
-            header: Some(request_header(0, 0, 1)),
+            header: Some(request_header(0, 0, 3)),
             ..Default::default()
         })
         .await
         .unwrap_err();
-    assert_routing_rejected(error);
+    assert_eq!(unknown_region.code(), Code::Unavailable);
 
-    let mut rooted = txn(0, b"v1", Vec::new());
-    rooted.header = Some(request_header(1, 0, 0));
-    assert_routing_rejected(kv.txn(rooted).await.unwrap_err());
-    assert!(!key_exists(&mut kv, KEY).await);
+    // 未读字段不执法：cluster/member 置位（region 合法）不影响执行。
+    let ignored = kv
+        .range(RangeRequest {
+            key: KEY.to_vec(),
+            header: Some(request_header(1, 2, 1)),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ignored.header.as_ref().unwrap().region_id, 1);
 
-    // Txn 成功分支内的显式目标
-    let mut success_branch = txn(0, b"v1", Vec::new());
-    let Some(RequestUnion::RequestPut(put_request)) = success_branch.success[0].request.as_mut()
+    // 嵌套操作头同样未读即忽略：置位后请求仍按根 header 路由执行。
+    let mut nested_header_set = txn(0, b"v1", Vec::new());
+    let Some(RequestUnion::RequestPut(put_request)) = nested_header_set.success[0].request.as_mut()
     else {
         panic!("transaction must contain put");
     };
-    put_request.header = Some(request_header(0, 1, 0));
-    assert_routing_rejected(kv.txn(success_branch).await.unwrap_err());
-    assert!(!key_exists(&mut kv, KEY).await);
+    put_request.header = Some(request_header(0, 0, 3));
+    let ignored_nested = kv.txn(nested_header_set).await.unwrap().into_inner();
+    assert!(ignored_nested.succeeded);
+    assert_eq!(ignored_nested.header.as_ref().unwrap().region_id, 1);
+    let created_revision = ignored_nested.header.as_ref().unwrap().revision;
+    assert_eq!(created_revision, 1);
 
-    // compare 命中时失败分支不会执行，但其中的显式目标仍必须被拒绝。
-    let mut failure_branch = txn(0, b"v1", vec![get()]);
-    let Some(RequestUnion::RequestRange(range_request)) =
-        failure_branch.failure[0].request.as_mut()
-    else {
-        panic!("transaction failure must contain range");
-    };
-    range_request.header = Some(request_header(0, 0, 3));
-    assert_routing_rejected(kv.txn(failure_branch).await.unwrap_err());
-    assert!(!key_exists(&mut kv, KEY).await);
-
-    // 嵌套 Txn 由形状校验无条件拒绝（InvalidArgument）；
-    // 分支内携带的显式路由目标随请求一并被拒绝，不产生写入。
+    // 业务形状仍是唯一校验点：嵌套 Txn 无条件拒绝且不产生写入。
     for nested_in_success in [true, false] {
         let nested = TxnRequest {
             compare: vec![compare(0)],
             success: vec![put(b"v1")],
             failure: Vec::new(),
-            header: Some(request_header(0, 4, 0)),
+            header: Some(request_header(0, 0, 1)),
         };
         let operations = vec![RequestOp {
             request: Some(RequestUnion::RequestTxn(nested)),
@@ -396,40 +391,17 @@ async fn test_server_rejects_explicit_routing_metadata() {
             compare: vec![compare(0)],
             success,
             failure,
-            header: None,
+            header: Some(request_header(0, 0, 1)),
         };
         let error = kv.txn(outer).await.unwrap_err();
         assert_eq!(error.code(), Code::InvalidArgument);
-        assert!(!key_exists(&mut kv, KEY).await);
     }
 
-    // 非法业务形状同样不能掩盖定向元数据：compare 数量不合法本身会返回 InvalidArgument。
-    let error = kv
-        .txn(TxnRequest {
-            compare: Vec::new(),
-            success: vec![put(b"v1")],
-            failure: Vec::new(),
-            header: Some(request_header(0, 0, 5)),
-        })
-        .await
-        .unwrap_err();
-    assert_routing_rejected(error);
-
-    // 无 header 的请求仍能读写，且响应不伪造 Region 身份。
-    let created = kv
-        .txn(txn(0, b"v1", Vec::new()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(created.succeeded);
-    let created_header = created.header.as_ref().unwrap();
-    assert_eq!(created_header.region_id, 1);
-    // 空状态的第一次成功写入是 revision 1：此前被拒绝的请求都没有推进 MVCC。
-    assert_eq!(created_header.revision, 1);
-
+    // 路由失败的请求都不产生写入：此后首次成功写入仍为 revision 1 已在上方断言。
     let read = kv
         .range(RangeRequest {
             key: KEY.to_vec(),
+            header: Some(request_header(0, 0, 1)),
             ..Default::default()
         })
         .await
@@ -439,19 +411,7 @@ async fn test_server_rejects_explicit_routing_metadata() {
     assert_eq!(read.kvs[0].value, b"v1");
     let read_header = read.header.as_ref().unwrap();
     assert_eq!(read_header.region_id, 1);
-    assert_eq!(read_header.revision, created_header.revision);
-
-    // 空 header（三字段均为零）保持现有请求行为。
-    let empty_header = kv
-        .range(RangeRequest {
-            key: KEY.to_vec(),
-            header: Some(RequestHeader::default()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(empty_header.kvs, read.kvs);
+    assert_eq!(read_header.revision, created_revision);
 
     shutdown.send(()).unwrap();
     server_task.await.unwrap().unwrap();
@@ -468,7 +428,7 @@ fn create_txn(key: &[u8], value: &[u8]) -> TxnRequest {
             })),
         }],
         failure: Vec::new(),
-        header: None,
+        header: Some(request_header(0, 0, 1)),
     }
 }
 
@@ -482,8 +442,6 @@ fn compare_on(key: &[u8], mod_revision: i64) -> Compare {
     }
 }
 
-/// 业务回归（ADR-030 验收）：16 并发条件写全部成功、revision 唯一；
-/// 时延比例仅作观测记录，不作门禁（形状证明在 crate 内 gate 单测）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_txn_pipelined() {
     let (channel, shutdown, server_task) = start_server().await;
@@ -532,6 +490,7 @@ async fn test_concurrent_txn_pipelined() {
         // 并发创建使各 key 的 mod_revision 唯一但不恒为 1：先读回实际值再条件更新。
         let current = kv
             .range(RangeRequest {
+                header: Some(request_header(0, 0, 1)),
                 key: key.clone(),
                 ..Default::default()
             })
@@ -556,7 +515,7 @@ async fn test_concurrent_txn_pipelined() {
                         ..Default::default()
                     })),
                 }],
-                header: None,
+                header: Some(request_header(0, 0, 1)),
             })
             .await
             .unwrap()
@@ -577,8 +536,6 @@ async fn test_concurrent_txn_pipelined() {
     server_task.await.unwrap().unwrap();
 }
 
-/// 业务回归：8 写 + 8 读并发全部成功；一致性断言在写全部完成后进行
-/// （与写重叠的读允许返回旧值，ADR-030 验收）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_mixed_rw_consistent() {
     let (channel, shutdown, server_task) = start_server().await;
@@ -607,6 +564,7 @@ async fn test_concurrent_mixed_rw_consistent() {
         tasks.push(tokio::spawn(async move {
             // 重叠读只断言成功，不断言值。
             kv.range(RangeRequest {
+                header: Some(request_header(0, 0, 1)),
                 key: key.clone(),
                 ..Default::default()
             })
@@ -622,6 +580,7 @@ async fn test_concurrent_mixed_rw_consistent() {
     for key in &keys {
         let read = kv
             .range(RangeRequest {
+                header: Some(request_header(0, 0, 1)),
                 key: key.clone(),
                 ..Default::default()
             })

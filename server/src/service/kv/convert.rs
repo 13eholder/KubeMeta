@@ -9,30 +9,9 @@ use proto::etcdserverpb::{
 use tonic::Status;
 
 use crate::command::{
-    CommandMeta, CompactCommand, DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand,
-    TxnFailure, TxnOption, TxnSuccess,
+    CompactCommand, DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure,
+    TxnOption, TxnSuccess,
 };
-
-pub(crate) fn txn_command_meta(request: &TxnRequest) -> Result<CommandMeta, Status> {
-    let root_meta = crate::service::command_meta(request.header.as_ref())?;
-    for operation in request.success.iter().chain(&request.failure) {
-        match operation.request.as_ref() {
-            Some(RequestUnion::RequestRange(request)) => {
-                crate::service::command_meta(request.header.as_ref())?;
-            }
-            Some(RequestUnion::RequestPut(request)) => {
-                crate::service::command_meta(request.header.as_ref())?;
-            }
-            Some(RequestUnion::RequestDeleteRange(request)) => {
-                crate::service::command_meta(request.header.as_ref())?;
-            }
-            // 嵌套 Txn 由 TxnCommand::try_from 的形状校验无条件拒绝，
-            // 元数据校验只覆盖第一层操作。
-            _ => {}
-        }
-    }
-    Ok(root_meta)
-}
 
 impl TryFrom<RangeRequest> for RangeCommand {
     type Error = Status;

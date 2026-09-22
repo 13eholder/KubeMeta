@@ -19,7 +19,9 @@ pub(crate) use maintenance::MaintenanceCommand;
 pub(crate) use result::{KeyValue, RangeOutcome, RangeResult, TxnOutcome, TxnResult};
 pub(crate) use watch::{WatchCommand, WatchCreateCommand};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// 路由元数据：Region 由请求头显式指定，0 在 service 边界即被拒绝；
+/// cluster/member 随根头透传。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandMeta {
     pub cluster_id: u64,
     pub member_id: u64,

@@ -89,7 +89,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_layered_toml_rejects_unknown_fields() {
+    fn test_config_unknown_fields() {
         let valid = r#"
             [network]
             listen_address = "127.0.0.1:2379"

@@ -1,12 +1,3 @@
-//! RaftStateMachine：apply 批次执行与统一发布。
-//!
-//! 持 MvccStateMachine 作为唯一业务 writer（openraft SM worker 独占 `&mut` 驱动），
-//! 每个 apply 批次末把 `{MVCC 状态, revision, last_applied, membership}` 四元组
-//! 一次 `ArcSwap` 发布为 [`AppliedView`]；发布先于 apply 返回。`ViewReader` 只持
-//! 发布点，供 Peer 读路径加载同源视图。
-//!
-//! 快照相关方法仍为骨架：Snapshot 轮实现。
-
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -216,7 +207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_apply_batch_publishes_view() {
+    async fn test_apply_batch() {
         let (mut machine, reader) = StateMachine::new();
         let key = b"/registry/pods/default/pod-a";
 
@@ -246,7 +237,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_apply_failed_txn_advances_applied() {
+    async fn test_apply_failed() {
         let (mut machine, reader) = StateMachine::new();
         let key = b"/registry/pods/default/pod-a";
 
@@ -271,7 +262,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_apply_membership_updates() {
+    async fn test_apply_membership() {
         let (mut machine, reader) = StateMachine::new();
         let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
 

@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_peer_mismatched_region_rejected() {
+    async fn test_peer_mismatched_region() {
         let peer = peer().await;
         let error = peer
             .txn(

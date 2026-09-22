@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_max_log_index_preserves_adjacent_region() {
+    async fn test_max_log_index_purge() {
         let path = unique_dir("max-index");
         let storage = SharedStorage::open(&path).unwrap();
         let mut first = storage.log_store(1);

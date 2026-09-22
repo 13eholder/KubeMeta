@@ -13,7 +13,7 @@
 pub(crate) enum RaftCommand { Txn(TxnCommand) }        // D 类型：仅写命令，Range 不可表示
 pub(crate) enum RaftOutcome { Txn(TxnOutcome), None }   // R 类型；Range 变体删除
 // TxnOutcome / RangeOutcome 各增 raft_term: u64；由 raft 层组装并补填，mvcc 不感知该字段
-// CommandMeta / TxnCommand / RangeCommand / TxnResult 及其余字段不变
+// CommandMeta 保留三字段：region 显式必填（0 在 service 边界拒绝），cluster/member 随根头透传；其余命令类型不变
 // PeerCommand / PeerOutcome / Served / ResponseContext 删除
 
 // raft.rs
@@ -63,9 +63,8 @@ impl Router {
     pub(crate) async fn range(&self, meta: CommandMeta, command: RangeCommand)
         -> Result<RangeOutcome, PeerError>;
 }
-/// 纯函数：入参为读锁内预过滤后的 open（未 closed）Region ID 列表；requested==0 时对唯一
-/// open Region 解析、多 open 或空返回 None；非 0 精确匹配。closed 的过滤在调用侧锁内完成。
-fn resolve_region(open_registered: &[u64], requested: u64) -> Option<u64>;
+// resolve：读锁内 get(region_id) + closed 过滤 → clone 句柄锁外调用，未命中 Unavailable。
+// Region 由原生客户端经请求头显式指定（非零必填），Router 不做任何通配解析。
 // PeerMessage / PROPOSAL_MAILBOX_CAPACITY / submit 删除；本阶段无关闭调用方
 
 // node.rs
@@ -99,13 +98,14 @@ pub(crate) struct NodeConfig {
     #[serde(default = "…128")]   pub(crate) admission_permits: usize,
 }
 // Config::new 签名去掉 region_id 参数（六参 → 五参）；新字段以默认值填充
-
 // service.rs
+pub(crate) fn command_meta(header: Option<RequestHeader>) -> CommandMeta;
+// 根请求头纯转换零校验：take 后三字段透传；region 缺失/0 随 Router 精确匹配
+// 自然 miss（Unavailable）；未读字段（cluster/member、嵌套操作头）不执法
 pub(crate) fn response_header(identity: &StoreIdentity, revision: i64, raft_term: u64)
     -> ResponseHeader;
 // KvStore 构造时缓存 identity（静态），per-request 只从 outcome 取 revision 与 raft_term
 // service/kv.rs 的 Txn 顶层与嵌套 Put/Delete/Range 响应头组装点一并迁移
-// Service 其余转换与错误映射零改动
 ```
 
 ## 调用关系
@@ -150,7 +150,7 @@ Normal 臂类型穷尽，无非法变体分支。批次末无条件 publish、�
 |---|---|
 | §1 提案流水线 + 三分支错误 | Peer::txn 转交机制与错误分支注释 |
 | §2 Peer 句柄化 + 统一完成任务 permit | Peer 字段/Clone/串参；Txn/Range 的 raft 侧工作由完成任务持 permit 至终结 |
-| §3 Router 注册表化 | Router + PeerState{peer, closed}、resolve_region（唯一 open）、GlobalCtx 收敛 |
+| §3 Router 注册表化 | Router + PeerState{peer, closed}、resolve 纯精确匹配、GlobalCtx 收敛 |
 | §4 读两段分离 | Peer::range 单方法内两段，&self 并发 |
 | §5 D/R 收敛与更名 | RaftCommand / RaftOutcome / apply 表 |
 | §6 超时进 Config | NodeConfig 两字段 + RouterConfig 转换 |
@@ -167,9 +167,9 @@ server/src/raft/state_machine.rs apply Normal 臂重写 + term 补填；AppliedV
 server/src/mvcc/state_machine.rs apply_txn 返回 MvccApplied（revision+result，无 term）
 server/src/mvcc/view.rs          range 返回 MvccRead（revision+result，无 term）
 server/src/peer.rs               可 Clone 句柄 + 统一完成任务 permit + 三分支错误；txn/range 返回裸 outcome
-server/src/router.rs             注册表 + register 登记 + resolve_region；不构造 Peer
+server/src/router.rs             注册表 + register 登记 + 纯精确匹配 resolve；不构造 Peer
 server/src/node.rs               GlobalCtx 收敛；StoreIdentity；计数器先行；Peer 构造与 permit 创建
-server/src/service.rs            response_header 三参签名；KvStore 缓存 identity
+server/src/service.rs            command_meta 纯转换 + response_header；KvStore 缓存 identity
 server/src/service/kv.rs         Txn 顶层与嵌套响应头组装点迁移
 server/src/config.rs             NodeConfig 增两字段、删 region_id；Config::new 五参
 server/config/config.toml        增补两字段（缺省可省略）；[node] 移除 region_id

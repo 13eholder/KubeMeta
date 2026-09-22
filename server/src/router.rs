@@ -30,18 +30,6 @@ pub(crate) struct Router {
     command_timeout: Duration,
 }
 
-/// 纯函数：入参为读锁内预过滤后的 open（未 closed）Region 列表；
-/// `0` 对唯一 open Region 解析，非 `0` 精确匹配。
-fn resolve_region(open_registered: &[u64], requested: u64) -> Option<u64> {
-    match requested {
-        0 => match open_registered {
-            [only] => Some(*only),
-            _ => None,
-        },
-        id => open_registered.contains(&id).then_some(id),
-    }
-}
-
 impl Router {
     pub(crate) fn new(config: RouterConfig) -> Self {
         Self {
@@ -69,10 +57,9 @@ impl Router {
         meta: CommandMeta,
         command: TxnCommand,
     ) -> Result<TxnOutcome, PeerError> {
-        let (region_id, peer) = self.resolve(&meta)?;
+        let peer = self.resolve(&meta)?;
         let deadline = Instant::now() + self.command_timeout;
-        peer.txn(CommandMeta { region_id, ..meta }, deadline, command)
-            .await
+        peer.txn(meta, deadline, command).await
     }
 
     pub(crate) async fn range(
@@ -80,59 +67,17 @@ impl Router {
         meta: CommandMeta,
         command: RangeCommand,
     ) -> Result<RangeOutcome, PeerError> {
-        let (region_id, peer) = self.resolve(&meta)?;
+        let peer = self.resolve(&meta)?;
         let deadline = Instant::now() + self.command_timeout;
-        peer.range(CommandMeta { region_id, ..meta }, deadline, command)
-            .await
+        peer.range(meta, deadline, command).await
     }
 
-    /// 锁内解析：过滤 closed → 纯函数解析 → clone 句柄锁外调用。
-    fn resolve(&self, meta: &CommandMeta) -> Result<(u64, Peer), PeerError> {
+    fn resolve(&self, meta: &CommandMeta) -> Result<Peer, PeerError> {
         let peers = self.peers.read().expect("peer registry lock poisoned");
-        let open = peers
-            .iter()
-            .filter(|(_, state)| !state.closed)
-            .map(|(region_id, _)| *region_id)
-            .collect::<Vec<_>>();
-        let Some(region_id) = resolve_region(&open, meta.region_id) else {
-            return Err(PeerError::Unavailable);
-        };
-        let peer = peers
-            .get(&region_id)
-            .expect("resolved region must be registered")
-            .peer
-            .clone();
-        Ok((region_id, peer))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ids(values: &[u64]) -> Vec<u64> {
-        values.to_vec()
-    }
-
-    #[test]
-    fn test_resolve_region_exact_match() {
-        assert_eq!(resolve_region(&ids(&[1, 2, 3]), 2), Some(2));
-        assert_eq!(resolve_region(&ids(&[1, 2, 3]), 4), None);
-        assert_eq!(resolve_region(&[], 1), None);
-    }
-
-    #[test]
-    fn test_resolve_region_zero_unique_open() {
-        assert_eq!(resolve_region(&ids(&[7]), 0), Some(7));
-        assert_eq!(resolve_region(&ids(&[1, 2]), 0), None);
-        assert_eq!(resolve_region(&[], 0), None);
-    }
-
-    #[test]
-    fn test_resolve_region_prefiltered_open() {
-        // closed 过滤在调用侧锁内完成：注册 A(open)+B(closed) 时入参只含 A，
-        // 0 解析到 A 而非拒绝。
-        assert_eq!(resolve_region(&ids(&[1]), 0), Some(1));
-        assert_eq!(resolve_region(&ids(&[1]), 2), None);
+        peers
+            .get(&meta.region_id)
+            .filter(|ps| !ps.closed)
+            .map(|ps| ps.peer.clone())
+            .ok_or(PeerError::Unavailable)
     }
 }

@@ -61,7 +61,7 @@
 
 | ADR | 决策内容 | 替代方案 |
 |-----|---------|---------|
-| [ADR-030：异步调用流程形状与 Router 注册表化重构](./docs/adr/ADR-030-async-flow-shape-and-router-registry.md) | 提案流水线化 + admission 后错误三分支（超时/丢失→OutcomeUnknown、原生确定拒绝→Unavailable）；Peer 退化为可 Clone 句柄（串参构造、删邮箱），Txn/Range 的 raft 侧工作统一由不可取消的完成任务持有 permit 至终结（ff→spawn 间无 await、屏障首次 poll 前 spawn——openraft 未完成消息 ≤ 容量）；Router 持 `HashMap<u64, PeerState{peer, closed}>`（0 解析唯一 open Region、删伪出站管道）；读两段分离；D/R 更名 `RaftCommand`/`RaftOutcome`；删 `Served`/`ResponseContext`，outcome 携带 `raft_term`、身份经 `StoreIdentity`；超时进 Config；`region_id` 移出配置、计数器先行装配；fresh-start/零身份为操作者前置条件；验收用 crate 内受控完成 gate 模块单测证明形状，时延比例为非门禁观测 | 保留 actor；PeerState 持 Arc<Peer>；permit 随请求任务（取消窗口残留）；屏障在请求任务内 await；时延比例作门禁；region_id 走配置 |
+| [ADR-030：异步调用流程形状与 Router 注册表化重构](./docs/adr/ADR-030-async-flow-shape-and-router-registry.md) | 提案流水线化 + admission 后错误三分支（超时/丢失→OutcomeUnknown、原生确定拒绝→Unavailable）；Peer 退化为可 Clone 句柄（串参构造、删邮箱），Txn/Range 的 raft 侧工作统一由不可取消的完成任务持有 permit 至终结（ff→spawn 间无 await、屏障首次 poll 前 spawn——openraft 未完成消息 ≤ 容量）；Router 持 `HashMap<u64, PeerState{peer, closed}>`（region 显式必填纯精确匹配、删伪出站管道）；读两段分离；D/R 更名 `RaftCommand`/`RaftOutcome`；删 `Served`/`ResponseContext`，outcome 携带 `raft_term`、身份经 `StoreIdentity`；超时进 Config；`region_id` 移出配置、计数器先行装配；fresh-start/零身份为操作者前置条件；验收用 crate 内受控完成 gate 模块单测证明形状，时延比例为非门禁观测 | 保留 actor；PeerState 持 Arc<Peer>；permit 随请求任务（取消窗口残留）；屏障在请求任务内 await；时延比例作门禁；region_id 走配置 |
 
 ## 应然 vs 实然差异
 
@@ -72,6 +72,7 @@
 | raft_term 类型边界 | outcome 由 mvcc 构造、raft 补填字段 | mvcc 返回 MvccApplied/MvccRead（不含 term），raft 层组装 outcome | 用户裁定：mvcc 不得感知 raft_term | 是：契约冻结符号与文件清单 |
 | Peer 构造位置 | Router::new 内部构造并登记 | NodeStorage 装配构造 Peer（含 permit），Router 仅 register 登记 | 用户裁定：Router 生命周期只含登记/移除 | 是：契约 Router 块与装配序 |
 | 代码注释 | 允许引用 ADR 出处 | 全部去除 ADR/spec 引用（62 处，含 Stage 004 遗留），保留技术内容 | AGENTS.md 注释风格原则 | 否：属编码规范非设计 |
+| Region 路由契约 | `0` 解析为唯一 open Region | 请求头零校验：command_meta 纯转换，region 缺失/0/未注册统一经精确匹配 miss → Unavailable；未读字段不执法；请求校验收敛 TryFrom 单点 | 用户裁定：接入客户端为自行实现的原生客户端，region 由客户端保证非零 | 是：ADR-030 §3、spec 路由规则与测试清单、契约 Router/service 块 |
 
 ---
 

@@ -13,7 +13,6 @@ use tokio::sync::Semaphore;
 use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
 use crate::config::{NodeConfig, StorageConfig};
 use crate::peer::Peer;
-
 use crate::raft::{NetworkFactory, Raft, RaftLogStore, SharedStorage, StateMachine, ViewReader};
 use crate::router::{Router, RouterConfig};
 
