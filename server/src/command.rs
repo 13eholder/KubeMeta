@@ -35,7 +35,7 @@ pub(crate) enum RaftCommand {
     Txn(TxnCommand),
 }
 
-/// apply 结果（R 类型）；`None` 为控制日志结果变体，业务日志不得用它代替应有结果。
+/// apply 结果；`None` 为控制日志结果变体，业务日志不得用它代替应有结果。
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum RaftOutcome {
     Txn(TxnOutcome),

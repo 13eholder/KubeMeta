@@ -6,3 +6,4 @@
 | 002 | project-skeleton-data-model | feat | done | server | 2026-08-30 — 2026-09-04 |
 | 003 | fake-raft-facade | feat | done | server | 2026-09-04 — 2026-09-08 |
 | 004 | openraft-integration | feat | abandoned | server, raft, mvcc, storage | 2026-09-08 — 2026-09-16 |
+| 005 | single-node-raft-flow | feat | done | server, raft | 2026-09-16 — 2026-09-22 |

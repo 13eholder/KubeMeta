@@ -1,8 +1,7 @@
 //! OpenRaft 网络最小实现：诚实失败。
 //!
 //! 单 voter 下 openraft 对 vote 与复制流均排除 self，本实现不会被调用
-//! （v0.9.25 `spawn_parallel_vote_requests` 与 `rebuild_replication_streams`
-//! 源码核实）。一旦出现远端成员（误配置或未来多节点），RPC 返回网络错误让
+//! 一旦出现远端成员（误配置或未来多节点），RPC 返回网络错误让
 //! 复制失败——不假成功、不 panic，与既有 fail-closed 语义同构。
 //! 多节点传输随网络轮次以真实实现替换。
 

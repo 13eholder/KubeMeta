@@ -15,8 +15,7 @@ type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
 type Node = <TypeConfig as openraft::RaftTypeConfig>::Node;
 
-/// 一次完整发布的已应用视图：四元组同源，读者不会观察到跨版本组合。
-/// 业务读取经 opaque [`MvccView`]，raft 层不解释 MVCC 内部表示。
+/// Raft状态机的发布视图,同时固定住全局Revision和Raft日志的最后应用点,以及Membership信息。
 pub(crate) struct AppliedView {
     mvcc: MvccView,
     last_applied: Option<LogId<NodeId>>,
@@ -38,7 +37,6 @@ impl AppliedView {
         &self.membership
     }
 
-    /// 在该视图上执行一次读取；term 以本视图 last_applied 同源补填。
     pub(crate) fn range(&self, command: &RangeCommand) -> RangeOutcome {
         let read = self.mvcc.range(command);
         RangeOutcome {
@@ -49,7 +47,7 @@ impl AppliedView {
     }
 }
 
-/// 并发 reader：只持发布点，加载最近一次完整发布的不可变视图。
+/// 持有发布点的并发Reader,加载最近一次完整发布的不可变视图
 #[derive(Clone)]
 pub(crate) struct ViewReader {
     published: Arc<ArcSwap<AppliedView>>,
@@ -61,7 +59,8 @@ impl ViewReader {
     }
 }
 
-/// openraft 状态机：业务执行委托 MvccStateMachine，元数据与发布归本层。
+/// OpenRaft状态机,是单个Raft组中唯一的写者
+/// 负责状态机状态更新和不可变视图发布
 pub(crate) struct StateMachine {
     mvcc: MvccStateMachine,
     applied: Option<LogId<NodeId>>,
@@ -162,9 +161,6 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        // fresh-start：快照尚不存在是正常状态（Raft::new 的 get_initial_state 无条件调用，
-        // helper.rs:128；且 last_purged 为 None 时不会触发 builder，返回 None 是合法答案）。
-        // Snapshot 轮实现真正的快照读取。
         Ok(None)
     }
 }

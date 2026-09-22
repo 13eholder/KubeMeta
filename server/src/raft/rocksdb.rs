@@ -100,7 +100,7 @@ impl Iterator for DbIterator<'_> {
 }
 
 /// 节点级不透明共享存储句柄：NodeStorage 必须持有，
-/// 近期各 Region 的 RaftLogStore 均从此句柄创建，复用同一 DB 实例。
+/// 各 Region 的 RaftLogStore 均从此句柄创建，复用同一 DB 实例。
 #[derive(Clone)]
 pub(crate) struct SharedStorage {
     db: Arc<RocksDb>,

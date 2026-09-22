@@ -2,7 +2,7 @@
 //!
 //! dispatch 在读锁内校验 closed 后 clone Peer、锁外调用；Peer 由节点装配层
 //! 构造后经 register 登记，生命周期归 Router（登记与移除）。raft 侧定序归
-//! openraft，Router 不转发任何 raft 消息。本阶段无关闭调用方，单 Region
+//! openraft，Router 不转发任何 raft 消息。无关闭调用方，单 Region
 //! 存活至进程退出。
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ pub(crate) struct RouterConfig {
 
 struct PeerState {
     peer: Peer,
-    /// 逻辑关闭：不再接受新派发，在途命令允许完成；本阶段无置位调用方。
+    /// 逻辑关闭：不再接受新派发，在途命令允许完成；尚无置位调用方。
     closed: bool,
 }
 

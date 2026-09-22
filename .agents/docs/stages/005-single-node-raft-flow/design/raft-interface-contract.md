@@ -13,7 +13,7 @@
 pub(crate) enum RaftCommand { Txn(TxnCommand) }        // D 类型：仅写命令，Range 不可表示
 pub(crate) enum RaftOutcome { Txn(TxnOutcome), None }   // R 类型；Range 变体删除
 // TxnOutcome / RangeOutcome 各增 raft_term: u64；由 raft 层组装并补填，mvcc 不感知该字段
-// CommandMeta 保留三字段：region 显式必填（0 在 service 边界拒绝），cluster/member 随根头透传；其余命令类型不变
+// CommandMeta 保留三字段：根请求头纯转换；region 缺失/0 随 Router 精确匹配 miss → Unavailable，cluster/member 随根头透传
 // PeerCommand / PeerOutcome / Served / ResponseContext 删除
 
 // raft.rs
@@ -77,7 +77,7 @@ impl NodeStorage {
     pub(crate) async fn txn(&self, meta: CommandMeta, command: TxnCommand) -> Result<TxnOutcome, PeerError>;
     pub(crate) async fn range(&self, meta: CommandMeta, command: RangeCommand) -> Result<RangeOutcome, PeerError>;
 }
-// next_region_id: AtomicU64 为 NodeStorage 私有字段（初值 1）
+// next_region_id: NodeStorage 私有 AtomicU64；装配期初值 1，取出首号后以值 2 移入
 // 装配顺序（计数器先行）：
 //   bind 后 → 目录创建 → SharedStorage::open → 局部计数器取首号 region_id（=1）
 //   → storage.log_store(region_id) → build_raft → GlobalCtx
@@ -115,7 +115,7 @@ gRPC task
   └─ Service::txn/range（转换与错误映射不变；identity 构造时缓存）
        └─ NodeStorage::txn/range ── NodeStorage::identity() ──→ StoreIdentity（静态）
             └─ Router::txn/range
-                 ├─ resolve_region（读锁内：closed 校验 + 纯函数）→ clone Peer，锁外调用
+                 ├─ resolve（读锁内：精确查找 region_id + closed 过滤）→ clone Peer，锁外调用
                  └─ Peer::txn/range(deadline, ..)          ← 可并发进入
                       ├─ permits.acquire_owned（timeout_at(deadline)）
                       ├─ txn:  client_write_ff → [permit+receiver 转交完成任务] → 等待转交结果（三分支）

@@ -16,7 +16,7 @@ use crate::peer::Peer;
 use crate::raft::{NetworkFactory, Raft, RaftLogStore, SharedStorage, StateMachine, ViewReader};
 use crate::router::{Router, RouterConfig};
 
-/// 节点级共享上下文；身份消费经 [`StoreIdentity`]，后续共享设施仍经此注入。
+/// 节点级共享上下文；身份消费经 [`StoreIdentity`]。
 pub(crate) struct GlobalCtx {
     pub(crate) cluster_id: u64,
     pub(crate) member_id: u64,
@@ -30,19 +30,19 @@ pub(crate) struct StoreIdentity {
 }
 
 pub(crate) struct NodeStorage {
-    /// 节点级共享存储；近期多 Region 从同一句柄创建日志存储。
+    /// 节点级共享存储；Region 日志存储均从该句柄创建。
     #[allow(dead_code)]
     storage: SharedStorage,
     ctx: Arc<GlobalCtx>,
     region_id: u64,
-    /// Region 计数器：装配期局部使用后移入；后续分配入口（多 Region 轮）。
+    /// Region 计数器：装配期局部使用后移入
     #[allow(dead_code)]
     next_region_id: AtomicU64,
     router: Arc<Router>,
 }
 
 impl NodeStorage {
-    /// 消费由唯一维护者保证正确的配置，直接创建目录并装配真实 Raft。
+    /// 消费部署方保证正确的配置，直接创建目录并装配真实 Raft。
     pub(crate) async fn new(
         node_config: NodeConfig,
         storage_config: StorageConfig,
@@ -99,7 +99,7 @@ impl NodeStorage {
         }
     }
 
-    /// 后续 Region 分配入口；本阶段单 Region，无调用方。
+    /// Region 分配入口；尚无调用方。
     #[allow(dead_code)]
     fn alloc_region_id(&self) -> u64 {
         self.next_region_id.fetch_add(1, Ordering::Relaxed)
@@ -126,7 +126,7 @@ impl NodeStorage {
 /// fresh-start 下无条件 initialize 单成员，pristine 目录由外部启动保证。
 async fn build_raft(member_id: u64, log_store: RaftLogStore) -> anyhow::Result<(Raft, ViewReader)> {
     let (state_machine, view_reader) = StateMachine::new();
-    // 快照构建未实现（Snapshot 轮）：关闭阈值触发，防止写满默认 5000 条后
+    // 关闭阈值触发，防止写满默认 5000 条后
     // 调用未实现的 get_snapshot_builder 带崩 Raft；Snapshot 轮恢复 LogsSinceLast。
     let config = openraft::Config {
         snapshot_policy: openraft::SnapshotPolicy::Never,

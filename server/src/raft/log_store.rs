@@ -23,7 +23,7 @@ use super::rocksdb::{LOG_CF, META_CF, RocksDb};
 
 /// key 根命名空间。
 const RAFT_NS: u8 = 0x01;
-/// meta_type 编号；RegionMeta 排在其他元数据之前，本轮预留不写。
+/// meta_type 编号；RegionMeta 排在其他元数据之前
 const META_VOTE: u8 = 0x02;
 const META_COMMITTED: u8 = 0x03;
 const META_LAST_PURGED: u8 = 0x04;

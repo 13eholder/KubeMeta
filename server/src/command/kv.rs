@@ -64,7 +64,7 @@ pub(crate) struct CompactCommand {
 /// 当前只保留单点/前缀读取、limit、revision、count_only 和 keys_only。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RangeOption {
-    /// 0使用本次MvccSnapshot的当前水位，非0选择指定历史revision。
+    /// 非零使用给定历史视图,零表示使用最新可见视图
     pub(crate) at_revision: i64,
     pub(crate) limit: usize,
     pub(crate) count_only: bool,

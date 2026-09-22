@@ -10,4 +10,6 @@
 - [x] 任务 6：集成测试适配与并发业务回归
 - [x] 检查点 3：fmt/check/test/clippy + smoke 全绿
 - [x] 任务 7：验证记录与 STAGE.md 更新
-- [ ] 任务 8：reviewer 终审实现 diff 并关闭发现项
+- [x] 任务 8：reviewer 终审实现 diff 并关闭发现项（历史终审及增量复核见 [VERIFY](../verify/VERIFY.md)）
+
+2026-09-22 按用户指令封版：以上任务沿用本轮既有流程与验证记录，不按新开发规范补建 Task Contract；后续工作从新 Stage 开始。

@@ -16,7 +16,6 @@ mod watch;
 
 /// 根请求头 → 路由元数据：take 后纯转换，零校验——region 缺失或 0 随 Router
 /// 精确匹配自然 miss（Unavailable）；未读字段随信封透传，身份校验语义
-/// 随多成员 Stage 启用。
 pub(crate) fn command_meta(header: Option<RequestHeader>) -> CommandMeta {
     let header = header.unwrap_or_default();
     CommandMeta {

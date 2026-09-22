@@ -32,8 +32,7 @@ pub enum PeerError {
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
-    /// GlobalCtx 注入模式保留；身份消费已上移 `StoreIdentity`，
-    /// 后续共享设施仍经此注入。
+    /// GlobalCtx 注入保留；身份消费经 `StoreIdentity`。
     #[allow(dead_code)]
     ctx: Arc<GlobalCtx>,
     raft: Raft,

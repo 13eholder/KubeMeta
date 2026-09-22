@@ -1,30 +1,42 @@
 # AGENTS.md
 
 ## 项目定位
-- 本系统唯一服务的上层应用是 Kubernetes v1.35.5。
-- 本系统的协议与行为对标 etcd v3.6.5，实现范围以 Kubernetes v1.35.5 实际使用的 etcd API 子集为准。
 
-## 语言规范
+- 唯一上层应用：Kubernetes v1.35.5；协议与行为对标 etcd v3.6.5，实现范围 = K8s 实际使用的 API 子集 → [api-subset](.agents/docs/architecture/api-subset.md)
+- 当前目标: 具有Multiple-Raft骨架的单点Raft存储
+- K8S兼容性: K8S使用自制的Etcd兼容的客户端,内部使用本项目的Multiple-Raft语义
 
-- 文档、提交信息（commit message）一律使用中文编写。
-- 提交信息必须以类型前缀开头（如 `feat:`、`chore:`、`style:`、`fix:`、`refactor:`、`docs:`、`test:`），前缀后具体内容使用中文。
+## 硬规则（违反即返工；细节与示例见链接）
 
-## 文档规范
+- 文档、提交信息一律中文；提交信息带类型前缀（`feat:`/`fix:`/`refactor:`/`docs:`/`test:` 等）→ [commits](.agents/docs/conventions/commits.md)
+- 开发文档统一存放 `.agents/docs/`；Stage 的结构、门禁与封版流程遵循 `stage` 技能
+- 测试命名 `test_<场景>_<行为>`；场景已隐含断言时省略行为段；只测可观测行为，trivial 场景不测 → [testing](.agents/docs/conventions/testing.md)
+- 顶层业务模块明确对外出口；内部子模块由所属模块管理，跨顶层模块不得依赖内部实现；装配层使用显式依赖白名单 → [module-boundaries](.agents/docs/architecture/module-boundaries.md)
+- 注释只解释是什么/怎么做/前提条件，不引用 ADR/spec → [comments](.agents/docs/conventions/comments.md)
 
-- 开发文档（Stage、计划、ADR 等）统一存放到 `.agents/docs/` 目录下。
+## 知识库地图
 
-## 测试规范
+| 我要…                      | 去哪看                                                                              |
+| -------------------------- | ----------------------------------------------------------------------------------- |
+| 了解分层与依赖方向         | [architecture/overview.md](.agents/docs/architecture/overview.md)                   |
+| 改模块边界、加模块         | [architecture/module-boundaries.md](.agents/docs/architecture/module-boundaries.md) |
+| 确认某 RPC/字段是否支持    | [architecture/api-subset.md](.agents/docs/architecture/api-subset.md)               |
+| 追踪一次请求的完整路径     | [architecture/request-flow.md](.agents/docs/architecture/request-flow.md)           |
+| 写测试 / 写注释 / 提交代码 | [conventions/](.agents/docs/conventions/) 下对应文档                                |
+| 委派 sub agent             | [conventions/delegation.md](.agents/docs/conventions/delegation.md)                 |
+| 查某轮变更的决策与差异     | [stages/INDEX.md](.agents/docs/stages/INDEX.md) → 对应 STAGE.md                     |
+| 查技术债 / 待定决策        | [stages/tech-debt-tracker.md](.agents/docs/stages/tech-debt-tracker.md)             |
 
-- Rust 单元测试函数统一命名为 `test_<场景>_<行为>`。
-- 场景和行为使用业务语义；行为不得写成“动词 + 名词”的冗长形式，不重复测试场景已经隐含的前置条件。例如 `test_txn_create` 已隐含 `Compare(ModRevision == 0) + Success(Put) + NoFailure`。
-- trivial的场景不做测试,如getter/setter/unimplement等
-- 测试的是模块的可观测行为而非内部实现
+## 分工
 
-## 分工规范
-- 主模型负责代码阅读、调研、任务编排调度、文档编写、调试、工作验收与代码审阅
-- 主模型必须维护系统设计的概念一致性
-- 主模型亲自执行任务，不得委托给其他模型
+- 主模型负责编排调度，全局统筹、验收、审阅、维护概念一致性
+- 对抗性审查交给advisor/reviewer sub agent
+- 所有 agent（含主模型）串行修改代码；同一时间只允许一个代码写者，文件互不重叠也不得并发修改
+- 主模型在分派时决定 sub agent 的读取范围，按任务需要显式授予跨模块内部只读可见性；读取授权不等于修改权限或跨模块依赖许可
+- 所有委派必须指定阅读顺序、背景、相关裁定与权限；满足 `task-contract` 技能适用条件的委派另须完整 READY Contract，Spec 精确到文件/结构 → [delegation](.agents/docs/conventions/delegation.md)
 
-## Stage文档规范
-- 讨论、行为与当前阶段的目标、设计保持一致
-- 不需要与历史阶段文档保持一致，这种不一致更凸显架构变化和设计
+## 文档防腐
+
+- Stage 封版时：差异表标"是"的稳定结论回沉淀到 `architecture/` 或 `conventions/`；标"否"的登记 `stages/tech-debt-tracker.md`
+- 知识库活文档（architecture/、conventions/）保持自包含：正文写全完成该文档目标所需的规则、前提与边界；允许来源、依据和扩展阅读等辅助链接，不得用跳转替代关键规则正文
+- 提交前校验 Markdown 相对链接目标与 Stage 目录/索引；当前仓库未包含原 `scripts/check-docs.sh`，须执行等价检查并记录结果，不得引用历史通过记录冒充本次验证；链接/索引检查不能证明锚点、技能名称、代码符号或语义一致性

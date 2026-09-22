@@ -508,7 +508,7 @@ async fn test_concurrent_txn_pipelined() {
                         ..Default::default()
                     })),
                 }],
-                // k8s 更新形状：失败分支回读同一 key（convert 形状表）。
+                // k8s 更新形状：失败分支回读同一 key。
                 failure: vec![RequestOp {
                     request: Some(RequestUnion::RequestRange(RangeRequest {
                         key: key.clone(),

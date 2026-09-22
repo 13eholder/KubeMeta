@@ -8,7 +8,7 @@ use serde::Deserialize;
 /// 配置固定取自进程工作目录；不提供命令行或环境变量覆盖。
 pub const CONFIG_FILE: &str = "server/config/config.toml";
 
-/// 当前阶段的配置由唯一维护者保证正确；本类型只定义分层 TOML schema。
+/// 配置由部署方保证正确；本类型只定义分层 TOML schema。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -52,7 +52,7 @@ pub(crate) struct StorageConfig {
 }
 
 impl Config {
-    /// 读取固定 TOML 文件。字段值及启动前 data_dir 状态由当前唯一维护者保证。
+    /// 读取固定 TOML 文件。字段值及启动前 data_dir 状态由部署方保证。
     pub fn load() -> anyhow::Result<Self> {
         let contents = fs::read_to_string(CONFIG_FILE)
             .with_context(|| format!("read config {CONFIG_FILE}"))?;

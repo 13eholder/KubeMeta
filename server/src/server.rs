@@ -22,7 +22,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// Config 是当前唯一维护者提供的可信输入；此处只按顺序获取运行资源。
+    /// Config 是部署方提供的可信输入；此处只按顺序获取运行资源。
     pub async fn bind(config: Config) -> anyhow::Result<Self> {
         let Config {
             network,

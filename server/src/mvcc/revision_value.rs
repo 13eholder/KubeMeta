@@ -1,6 +1,6 @@
 use crate::command::KeyValue;
 
-/// Revision history stores complete key-value records, including tombstones.
+/// revision 历史保存完整 KeyValue 记录，含墓碑。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RevisionValueStore(imbl::OrdMap<i64, KeyValue>);
 

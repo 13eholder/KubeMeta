@@ -1,8 +1,9 @@
+//! 三候选后端：生产默认 PrefixBackend；Etcd/TripleMap 由契约测试消费。
+
 mod etcd;
 mod prefix;
 mod triple_map;
 
-// 保留三候选后端：生产默认仅PrefixBackend，Etcd/TripleMap由契约测试与未来benchmark消费。
 use bytes::Bytes;
 #[allow(unused_imports)]
 pub(crate) use etcd::EtcdBackend;
@@ -153,7 +154,7 @@ impl DualTree {
     }
 }
 
-/// 验证最新的KeyValue是否满足TxnOption,不存在为0是正确语义
+/// 校验最新 KeyValue 是否满足 TxnOption；key 不存在时按 revision 0 参与比较。
 pub(super) fn condition_matches(current: Option<&KeyValue>, option: TxnOption) -> bool {
     match option {
         TxnOption::IfModRevision(expected) => {
