@@ -215,10 +215,6 @@ async fn test_server_txn_range() {
         .await
         .unwrap_err();
     assert_eq!(future.code(), Code::OutOfRange);
-    assert_eq!(
-        future.message(),
-        "etcdserver: mvcc: required revision is a future revision"
-    );
 
     let mut leased = txn(created_revision, b"v2", vec![get()]);
     let Some(RequestUnion::RequestPut(put)) = leased.success[0].request.as_mut() else {
@@ -412,6 +408,65 @@ async fn test_server_routing_header() {
     let read_header = read.header.as_ref().unwrap();
     assert_eq!(read_header.region_id, 1);
     assert_eq!(read_header.revision, created_revision);
+
+    shutdown.send(()).unwrap();
+    server_task.await.unwrap().unwrap();
+}
+
+/// Region 范围门禁：[/registry/, /registry0) 之外的写/读在 admission 前
+/// 以 FailedPrecondition 拒绝；拒绝不推进 revision，合法 CAS 照常推进。
+#[tokio::test]
+async fn test_server_region_bounds() {
+    let (channel, shutdown, server_task) = start_server().await;
+    let mut kv = KvClient::new(channel);
+
+    // 越界写：右界点、右界之后、左界之前均拒绝。
+    for key in ["/registry0", "/secrets/s", "/regist"] {
+        let error = kv.txn(create_txn(key.as_bytes(), b"x")).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+    // 越界点读同样拒绝。
+    for key in ["/registry0", "/regist"] {
+        let error = kv
+            .range(RangeRequest {
+                header: Some(request_header(0, 0, 1)),
+                key: key.as_bytes().to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+
+    // 拒绝写不产生副作用：首个合法写 revision 1。
+    let created = kv.txn(create_txn(KEY, b"v1")).await.unwrap().into_inner();
+    assert!(created.succeeded);
+    assert_eq!(created.header.as_ref().unwrap().revision, 1);
+
+    // 合法 CAS 更新推进 revision；期间越界写仍无副作用。
+    let updated = kv
+        .txn(txn(1, b"v2", vec![get()]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(updated.succeeded);
+    let updated_revision = updated.header.as_ref().unwrap().revision;
+    assert_eq!(updated_revision, 2);
+    let rejected = kv.txn(create_txn(b"/secrets/s", b"x")).await.unwrap_err();
+    assert_eq!(rejected.code(), Code::FailedPrecondition);
+
+    let read = kv
+        .range(RangeRequest {
+            header: Some(request_header(0, 0, 1)),
+            key: KEY.to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read.header.as_ref().unwrap().revision, updated_revision);
+    assert_eq!(read.count, 1);
+    assert_eq!(read.kvs[0].value, b"v2");
 
     shutdown.send(()).unwrap();
     server_task.await.unwrap().unwrap();

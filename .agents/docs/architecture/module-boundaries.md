@@ -1,7 +1,7 @@
 # 模块边界：封装单元与依赖禁令
 
 **来源**：提升自 Stage 002 `MODULE-LAYOUT-DESIGN.md` §8、Stage 005 差异裁定（ADR-030）
-**最后核实**：2026-09-22（核对实际模块出口；落实用户对顶层封装与装配白名单的裁定）
+**最后核实**：2026-09-22（核对 GlobalCtx 消费权限、范围门禁错误面与当前模块出口）
 
 ## 核心规则
 
@@ -19,13 +19,13 @@
 | 调用/使用方 | 允许依赖的顶层模块 | 范围 |
 |---|---|---|
 | service | node、command、peer | 请求入口、领域转换、PeerError 映射；不直读 MVCC |
-| router | peer、command | 注册 Peer、精确派发、传递命令与结果 |
-| peer | raft、command；node 的 `GlobalCtx` | Raft 调用及读视图；`GlobalCtx` 仅为既有共享数据输入，不允许反向调用节点装配 |
+| router | peer、command；node 的 `GlobalCtx` | 注册 Peer、精确派发、传递命令与结果；`GlobalCtx` 只读 command_timeout_ms，不调用 node 装配 |
+| peer | raft、command；node 的 `GlobalCtx` | Raft 调用及读视图；`GlobalCtx` 只读本 Region 描述与 admission_permits，不反向调用节点装配 |
 | raft | mvcc、command | 驱动状态机、发布完整视图、组装含 term 的 outcome |
 | mvcc | command | 纯领域数据与执行，不依赖 raft 或协议层 |
 | command、config | 无其他顶层业务模块 | 领域类型或配置 schema |
-| server（进程装配） | config、node、service | 监听、装配节点与 gRPC 服务、管理进程生命周期 |
-| node（节点装配） | config、router、peer、raft、command | 创建存储/Raft/Peer、登记 Router、提供节点入口与身份 |
+| server（进程装配） | config、node、service | 监听、装配节点与 gRPC 服务、管理进程生命周期；由 Config 构造 StoreMeta/GlobalCtx 并调用 bootstrap |
+| node（节点装配） | config、router、peer、raft、command | 上下文、目录及资源装配；创建/登记 Peer，运行身份从 StoreMeta 消费 |
 
 装配层不享有任意跨层访问权，只能消费白名单模块的对外出口；新增依赖需先明确职责并获批准，再更新白名单。测试装配依赖须在具体任务中明确，不据此扩大生产依赖。
 
@@ -90,4 +90,4 @@ RaftOutcome::Txn(TxnOutcome { revision, raft_term: entry.log_id.leader_id.term, 
 - `service` 将内部错误映射为 `tonic::Status`；proto 业务形状校验失败直接 `Status::invalid_argument`，不经过内部错误类型。
 - raft/openraft 原生错误在 Peer 边界收敛，不直接漏给 service；config 暴露 `ConfigError`（Serde schema 解析失败）。
 - 写结果三分支：成功 → outcome；未入队/原生确定拒绝 → `Unavailable`；admission 后超时/回执丢失 → `OutcomeUnknown`（不可区分已提交与否）。
-- gRPC 映射：`Unavailable` → `Unavailable`，`OutcomeUnknown` → `DeadlineExceeded`，`FutureRevision` → `OutOfRange`，`RegionMismatch` → `Internal`。
+- gRPC 映射：`Unavailable` → `Unavailable`，`OutcomeUnknown` → `DeadlineExceeded`，`FutureRevision` → `OutOfRange`，`RegionMismatch` → `Internal`，`KeyOutOfRegion` → `FailedPrecondition`（Peer 范围门禁在 admission 前拒绝越界 key，不产生写入副作用）。

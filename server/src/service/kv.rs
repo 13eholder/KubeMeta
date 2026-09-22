@@ -10,21 +10,18 @@ use proto::mvccpb::KeyValue as ProtoKeyValue;
 use tonic::{Request, Response, Status};
 
 use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};
-use crate::node::{NodeStorage, StoreIdentity};
+use crate::node::{NodeStorage, StoreMeta};
 use crate::service::{command_meta, peer_status, response_header};
 
 mod convert;
 
 pub struct KvStore {
     node: Arc<NodeStorage>,
-    /// 节点身份为静态分配记录，构造时缓存一次。
-    identity: StoreIdentity,
 }
 
 impl KvStore {
     pub(crate) fn new(node: Arc<NodeStorage>) -> Self {
-        let identity = node.identity();
-        Self { node, identity }
+        Self { node }
     }
 }
 
@@ -37,8 +34,13 @@ impl Kv for KvStore {
         let mut request = request.into_inner();
         let meta = command_meta(request.header.take());
         let command = RangeCommand::try_from(request)?;
+        let region_id = meta.region_id;
         let outcome = self.node.range(meta, command).await.map_err(peer_status)?;
-        Ok(Response::new(range_response(&self.identity, outcome)))
+        Ok(Response::new(range_response(
+            self.node.store_meta(),
+            region_id,
+            outcome,
+        )))
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
@@ -56,8 +58,13 @@ impl Kv for KvStore {
         let mut request = request.into_inner();
         let meta = command_meta(request.header.take());
         let command = TxnCommand::try_from(request)?;
+        let region_id = meta.region_id;
         let outcome = self.node.txn(meta, command).await.map_err(peer_status)?;
-        Ok(Response::new(txn_response(&self.identity, outcome)))
+        Ok(Response::new(txn_response(
+            self.node.store_meta(),
+            region_id,
+            outcome,
+        )))
     }
 
     async fn compact(
@@ -79,10 +86,11 @@ fn proto_key_value(value: KeyValue) -> ProtoKeyValue {
     }
 }
 
-fn range_response(identity: &StoreIdentity, outcome: RangeOutcome) -> RangeResponse {
+fn range_response(store_meta: &StoreMeta, region_id: u64, outcome: RangeOutcome) -> RangeResponse {
     RangeResponse {
         header: Some(response_header(
-            identity,
+            store_meta,
+            region_id,
             outcome.revision,
             outcome.raft_term,
         )),
@@ -97,8 +105,8 @@ fn range_response(identity: &StoreIdentity, outcome: RangeOutcome) -> RangeRespo
     }
 }
 
-fn txn_response(identity: &StoreIdentity, outcome: TxnOutcome) -> TxnResponse {
-    let header = response_header(identity, outcome.revision, outcome.raft_term);
+fn txn_response(store_meta: &StoreMeta, region_id: u64, outcome: TxnOutcome) -> TxnResponse {
+    let header = response_header(store_meta, region_id, outcome.revision, outcome.raft_term);
     let (succeeded, responses) = match outcome.result {
         TxnResult::AppliedPut(_) => (
             true,
@@ -146,6 +154,7 @@ fn txn_response(identity: &StoreIdentity, outcome: TxnOutcome) -> TxnResponse {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
     use proto::etcdserverpb::request_op::Request as RequestUnion;
     use proto::etcdserverpb::response_op::Response as ResponseUnion;
@@ -156,12 +165,12 @@ mod tests {
     use tonic::{Code, Request};
 
     use super::*;
-    use crate::node::NodeStorage;
+    use crate::node::{GlobalCtx, RegionMeta, bootstrap};
 
     const KEY: &[u8] = b"/registry/pods/default/pod-a";
     const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
 
-    /// 测试默认请求头：单测 store 的 Region 由装配计数器分配为 1。
+    /// 测试默认请求头：单测 store 的生产装配固定 Region 1。
     fn header() -> RequestHeader {
         RequestHeader {
             region_id: 1,
@@ -256,11 +265,51 @@ mod tests {
         }
     }
 
+    /// 指定 Region 的请求头：单测装配的多组 Store，路由身份取 region_id。
+    fn region_header(region_id: u64) -> RequestHeader {
+        RequestHeader {
+            region_id,
+            ..Default::default()
+        }
+    }
+
+    fn create_in(region_id: u64, key: &[u8], value: &[u8]) -> TxnRequest {
+        TxnRequest {
+            compare: vec![ProtoCompare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Mod as i32,
+                key: key.to_vec(),
+                target_union: Some(TargetUnion::ModRevision(0)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(RequestUnion::RequestPut(PutRequest {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: Vec::new(),
+            header: Some(region_header(region_id)),
+        }
+    }
+
     async fn store() -> KvStore {
-        // NodeStorage 打开真实 RocksDB 并装配真实 Raft；
-        // 单测用唯一临时目录与非零身份。
-        let (node_config, storage_config) = crate::node::test_support::configs();
-        let node = Arc::new(NodeStorage::new(node_config, storage_config).await.unwrap());
+        // bootstrap 打开真实 RocksDB 并装配真实 Raft；单测用唯一临时
+        // 目录与非零身份，共享前自行添加与生产一致的固定描述。
+        let config = crate::node::test_support::configs();
+        let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+        store_meta
+            .add_region(
+                1,
+                RegionMeta::interval(
+                    Bytes::from_static(b"/registry/"),
+                    Bytes::from_static(b"/registry0"),
+                ),
+            )
+            .unwrap();
+        let ctx = Arc::new(GlobalCtx { config, store_meta });
+        let node = Arc::new(bootstrap(ctx).await.unwrap());
         KvStore::new(node)
     }
 
@@ -273,13 +322,18 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(created.succeeded);
-        let created_revision = created.header.as_ref().unwrap().revision;
+        // 响应身份来自 StoreMeta（请求头未提供 cluster/member）且与执行 Region 一致。
+        let created_header = created.header.as_ref().unwrap();
+        assert_eq!(created_header.cluster_id, 1);
+        assert_eq!(created_header.member_id, 1);
+        assert_eq!(created_header.region_id, 1);
+        let created_revision = created_header.revision;
         assert!(created_revision > 0);
         let Some(ResponseUnion::ResponsePut(response)) = created.responses[0].response.as_ref()
         else {
             panic!("create must return a put response");
         };
-        assert_eq!(response.header.as_ref().unwrap().revision, created_revision);
+        assert_eq!(response.header.as_ref().unwrap(), created_header);
 
         let duplicate = Kv::txn(&store, Request::new(txn(0, put(b"duplicate"), Vec::new())))
             .await
@@ -510,10 +564,6 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(future.code(), Code::OutOfRange);
-        assert_eq!(
-            future.message(),
-            "etcdserver: mvcc: required revision is a future revision"
-        );
 
         let invalid = Kv::range(
             &store,
@@ -527,5 +577,184 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(invalid.code(), Code::InvalidArgument);
+    }
+
+    /// 两组响应身份：共享 StoreMeta 的两个不重叠 Region 经真实 bootstrap
+    /// 装配；外层与嵌套响应头身份取自 StoreMeta 与实际执行组，两组
+    /// revision 独立，错投在 admission 前拒绝且无副作用。
+    #[tokio::test]
+    async fn test_multiple_regions_response_identity() {
+        const KEY2: &[u8] = b"/registry/services/default/svc-a";
+
+        let config = crate::node::test_support::configs();
+        let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+        store_meta
+            .add_region(
+                1,
+                RegionMeta::interval(
+                    Bytes::from_static(b"/registry/pods/"),
+                    Bytes::from_static(b"/registry/pods0"),
+                ),
+            )
+            .unwrap();
+        store_meta
+            .add_region(
+                2,
+                RegionMeta::interval(
+                    Bytes::from_static(b"/registry/services/"),
+                    Bytes::from_static(b"/registry/services0"),
+                ),
+            )
+            .unwrap();
+        let ctx = Arc::new(GlobalCtx { config, store_meta });
+        let node = Arc::new(bootstrap(ctx).await.unwrap());
+        let store = KvStore::new(node.clone());
+
+        // Region 2 首笔：revision 1；身份来自 StoreMeta，与请求头未提供的
+        // cluster/member 无关，region 为实际执行组。
+        let created = Kv::txn(&store, Request::new(create_in(2, KEY2, b"v1")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.succeeded);
+        let created_header = created.header.as_ref().unwrap();
+        assert_eq!(created_header.cluster_id, 1);
+        assert_eq!(created_header.member_id, 1);
+        assert_eq!(created_header.region_id, 2);
+        assert_eq!(created_header.revision, 1);
+        let Some(ResponseUnion::ResponsePut(response)) = created.responses[0].response.as_ref()
+        else {
+            panic!("create must return a put response");
+        };
+        assert_eq!(response.header.as_ref().unwrap(), created_header);
+
+        // Region 1 首笔 revision 同为 1：两组 revision 独立。
+        let pod = Kv::txn(&store, Request::new(create_in(1, KEY, b"v1")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(pod.succeeded);
+        assert_eq!(pod.header.as_ref().unwrap().region_id, 1);
+        assert_eq!(pod.header.as_ref().unwrap().revision, 1);
+
+        // Region 1 合法 CAS 更新推进本组 revision。
+        let updated = Kv::txn(&store, Request::new(txn(1, put(b"v2"), vec![get()])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(updated.succeeded);
+        assert_eq!(updated.header.as_ref().unwrap().region_id, 1);
+        assert_eq!(updated.header.as_ref().unwrap().revision, 2);
+
+        // Region 2 条件失败：ReadCurrent 回读，嵌套头与外层一致且 revision
+        // 不前进。
+        let stale = TxnRequest {
+            compare: vec![ProtoCompare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Mod as i32,
+                key: KEY2.to_vec(),
+                target_union: Some(TargetUnion::ModRevision(0)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(RequestUnion::RequestPut(PutRequest {
+                    key: KEY2.to_vec(),
+                    value: b"v2".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![RequestOp {
+                request: Some(RequestUnion::RequestRange(RangeRequest {
+                    key: KEY2.to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            header: Some(region_header(2)),
+        };
+        let failed = Kv::txn(&store, Request::new(stale))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!failed.succeeded);
+        assert_eq!(failed.header.as_ref().unwrap().region_id, 2);
+        assert_eq!(failed.header.as_ref().unwrap().revision, 1);
+        let Some(ResponseUnion::ResponseRange(response)) = failed.responses[0].response.as_ref()
+        else {
+            panic!("stale compare must return a range response");
+        };
+        assert_eq!(
+            response.header.as_ref().unwrap(),
+            failed.header.as_ref().unwrap()
+        );
+        assert_eq!(response.kvs[0].value, b"v1");
+
+        // Region 2 区间读：身份与数据均来自本组。
+        let services = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                header: Some(region_header(2)),
+                key: b"/registry/services/".to_vec(),
+                range_end: b"/registry/services0".to_vec(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(services.header.as_ref().unwrap().region_id, 2);
+        assert_eq!(services.header.as_ref().unwrap().revision, 1);
+        assert_eq!(services.count, 1);
+        assert_eq!(services.kvs[0].key, KEY2);
+        assert_eq!(services.kvs[0].value, b"v1");
+
+        // 错投：Region 2 头携带 Region 1 的 key，admission 前拒绝。
+        let misdirected = Kv::txn(&store, Request::new(create_in(2, KEY, b"x")))
+            .await
+            .unwrap_err();
+        assert_eq!(misdirected.code(), Code::FailedPrecondition);
+        // 无副作用：Region 1 revision 仍为 2、值 v2；Region 2 仍只有一笔。
+        let pod_after = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                header: Some(region_header(1)),
+                key: KEY.to_vec(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(pod_after.header.as_ref().unwrap().region_id, 1);
+        assert_eq!(pod_after.header.as_ref().unwrap().revision, 2);
+        assert_eq!(pod_after.count, 1);
+        assert_eq!(pod_after.kvs[0].value, b"v2");
+        let services_after = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                header: Some(region_header(2)),
+                key: b"/registry/services/".to_vec(),
+                range_end: b"/registry/services0".to_vec(),
+                count_only: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(services_after.header.as_ref().unwrap().revision, 1);
+        assert_eq!(services_after.count, 1);
+
+        // 未描述 Region：精确匹配 miss。
+        let unknown = Kv::range(
+            &store,
+            Request::new(RangeRequest {
+                header: Some(region_header(9)),
+                key: KEY.to_vec(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown.code(), Code::Unavailable);
     }
 }

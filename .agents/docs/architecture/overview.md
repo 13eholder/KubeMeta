@@ -1,10 +1,11 @@
 # 架构总览：分层与依赖方向
 
 **来源**：提升自 Stage 002 `MODULE-LAYOUT-DESIGN.md`、Stage 005 冻结契约
-**最后核实**：2026-09-22（核对 Stage 005 最新路由裁定与当前模块出口）
+**最后核实**：2026-09-22（原型定位裁定：关闭接口与故障检测撤除后核对 GlobalCtx/StoreMeta 与范围门禁的当前实现）
 
 ## 定位
 
+- 当前为原型开发：不做故障注入、系统关闭检测、分布式正确性检测等，待对外接口稳定后再实现。
 - 唯一上层应用：Kubernetes v1.35.5。
 - 协议与行为对标 etcd v3.6.5，实现范围以 Kubernetes 实际使用的 API 子集为准。
 - 不以覆盖 etcd 全部通用能力为目标；未进入子集的能力不创建空模块、不预设结构。
@@ -14,11 +15,11 @@
 ```text
 service        tonic/proto 适配层：协议级校验、proto ↔ Command 转换、错误映射为 tonic::Status
   │
-node           节点装配层：NodeStorage 装配存储/Raft/Peer，持有 StoreIdentity 与 Region 计数器
+node           节点装配层：NodeStorage 持共享 GlobalCtx/SharedStorage/Router，空构造后经 create_peer/add_peer 分步装配
   │
-router         派发层：HashMap<region_id, PeerState> 注册表，精确匹配 region_id 并过滤 closed
+router         派发层：HashMap<region_id, PeerState> 注册表，精确匹配 region_id
   │
-peer           Region 执行句柄（可 Clone）：admission permit、写提案转交、读屏障两段分离
+peer           Region 执行句柄（可 Clone）：范围门禁、admission permit、写提案转交、屏障后同步扫描
   │
 raft           共识层：openraft TypeConfig（D=RaftCommand, R=RaftOutcome）、log_store、state_machine
   │
@@ -27,7 +28,7 @@ mvcc           确定性内存状态机：MvccStateMachine（唯一 writer）/ M
 command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnCommand/RangeCommand、TxnResult
 ```
 
-`config` 与 `server` 为横向模块：config 只做 Serde schema 解析（`deny_unknown_fields`），server 承载进程入口与生命周期。
+`config` 与 `server` 为横向模块：config 只做 Serde schema 解析（`deny_unknown_fields`），server 承载进程入口与启动编排。
 
 ## 调用方向与模块依赖
 
@@ -35,7 +36,7 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 
 - `command` 定义协议无关领域契约，service/node/router/peer/raft/mvcc 可使用它的公开类型。
 - service 经 node 执行请求，并消费 peer 的公开错误类型；不直连 MVCC reader。
-- peer 使用 raft 的 `Raft`、`ViewReader`；当前还接收 node 导出的 `GlobalCtx` 共享数据，不反向调用节点装配或路由。
+- peer 使用 raft 的 `Raft`、`ViewReader`；从 ctx 读本 Region 描述/admission_permits，Peer 按后者自建运行 Semaphore，不反向调用节点装配或路由。
 - raft 使用 mvcc 的 `MvccStateMachine`、`MvccView`；mvcc 不感知 openraft、raft_term 或 proto/tonic。
 - 装配白名单：server → config/node/service；node → config/router/peer/raft/command。白名单只允许通过对外出口装配资源，不开放内部实现。
 
@@ -55,8 +56,9 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 
 ## 当前实现边界
 
-单节点、单 Region、单 voter 的 Txn/Range 闭环已可用（启动/提案/线性读/apply；Raft log store 落 RocksDB）。MVCC 是内存状态，当前无快照恢复和重启恢复语义；启动前数据目录须不存在或为空，由操作者保证，旧目录启动不支持且不承诺友好失败形态。日志落盘不等于已实现 MVCC 持久恢复。
-
-请求由自研原生客户端显式指定非零 Region；当前请求头纯转换，Region 缺失/0/未注册统一精确匹配失败 → `Unavailable`，cluster/member 与嵌套操作头未读即忽略。这里描述当前行为，不扩大长期兼容性承诺。
-
-显式未覆盖：多节点 Raft RPC、日志复制与选举故障处理、成员变更、多 Region 调度、性能优化；Compact、Watch、LeaseGrant、Status 的业务实现。目标调用面与转换器不代表 RPC 已可用，详见 [API 子集及实现状态](api-subset.md)。
+- 单节点、单 voter 的 Multiple-Raft 骨架已可用：唯一 `StoreMeta`（cluster/store 身份 + Region 描述）与唯一 `Config` 一起经 `Arc<GlobalCtx>` 共享；节点构造与资源添加分离，`bootstrap` 内部依次空 `NodeStorage::new(ctx, storage)` → `create_peer` 创建 → `add_peer` 登记，消费描述完成整节点。生产固定一个 Region 1，范围 [/registry/, /registry0)；测试可用同一管理 API 装配多个不重叠组，不开放生产多组配置。
+- 各组共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 与 admission permit；revision 按组独立，不能跨组比较。Raft log store 落 RocksDB，MVCC 是内存状态。
+- 启动装配任一步失败直接返回错误，已创建资源随句柄释放；进程退出只停 gRPC 服务，节点资源靠句柄 drop 回收，不做收束等待。
+- 请求由自研原生客户端显式指定非零 Region；请求头纯转换，Region 缺失/0/未注册统一精确匹配失败 → `Unavailable`，cluster/member 与嵌套操作头未读即忽略。Peer 在 admission 前守住所属有限区间：点查要求 start <= key < end，区间要求完整包含，越界拒绝 → `FailedPrecondition`、不裁剪、不转发、不推进 revision。这里描述当前行为，不扩大长期兼容性承诺。
+- fresh-start 前提不变：启动前数据目录须不存在或为空，由操作者保证；无快照恢复和重启恢复语义，旧目录启动不支持且不承诺友好失败形态。日志落盘不等于已实现 MVCC 持久恢复。
+- 显式未覆盖：多节点 Raft RPC、日志复制与选举故障处理、成员变更、多 Region 调度、性能优化；Compact、Watch、LeaseGrant、Status 的业务实现。目标调用面与转换器不代表 RPC 已可用，详见 [API 子集及实现状态](api-subset.md)。

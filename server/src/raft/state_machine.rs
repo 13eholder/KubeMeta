@@ -60,7 +60,6 @@ impl ViewReader {
 }
 
 /// OpenRaft状态机,是单个Raft组中唯一的写者
-/// 负责状态机状态更新和不可变视图发布
 pub(crate) struct StateMachine {
     mvcc: MvccStateMachine,
     applied: Option<LogId<NodeId>>,
@@ -69,7 +68,7 @@ pub(crate) struct StateMachine {
 }
 
 impl StateMachine {
-    /// 创建空状态机与对应的 reader；发布点从空视图开始。
+    /// 创建空状态机与对应 reader；发布点从空视图开始。
     pub(crate) fn new() -> (Self, ViewReader) {
         let published = Arc::new(ArcSwap::from_pointee(AppliedView {
             mvcc: MvccStateMachine::new().view(),

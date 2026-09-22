@@ -1,17 +1,21 @@
 //! Peer：可 Clone 的 Region 执行句柄。
 //!
-//! `Raft`/`ViewReader`/`GlobalCtx`/permits 均经 Arc 共享同一底层，clone 即取用。
-//! raft 侧工作（写回执、读屏障）统一由不可取消的完成任务持有 admission permit
-//! 至其终结：openraft 内部通道无界且消费不检查 receiver 存活，请求任务取消
-//! 只停止等待，不得提前释放 permit。
+//! `Raft`/`ViewReader`/`GlobalCtx` 均经 Arc 共享同一底层，clone 即取用；
+//! admission Semaphore 由构造时按共享 Config 的容量自建，同组 clone 共享。
+//! 写路径的 raft 回执由不可取消的完成任务持有 admission permit 至其终结：
+//! openraft 内部通道无界且消费不检查 receiver 存活，请求任务取消只停止等待，
+//! 不得提前释放 permit。读路径在请求任务内等待屏障后同步扫描，permit 覆盖
+//! 屏障与扫描全程，请求取消随任务 drop 归还。
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::{Instant, timeout_at};
 
 use crate::command::{
-    CommandMeta, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome,
+    CommandMeta, KeyRange, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnCommand,
+    TxnOutcome,
 };
 use crate::node::GlobalCtx;
 use crate::raft::{Raft, ViewReader};
@@ -26,47 +30,97 @@ pub enum PeerError {
     FutureRevision,
     #[error("peer region does not match route")]
     RegionMismatch,
+    #[error("key is out of the region key range")]
+    KeyOutOfRegion,
 }
 
-/// Region 执行句柄；admission permit 是 per-Region 计数器，clone 共享。
+/// Region 执行句柄；admission permit per-Region，clone 共享。
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
-    /// GlobalCtx 注入保留；身份消费经 `StoreIdentity`。
-    #[allow(dead_code)]
+    /// 共享节点上下文：Region 描述与节点身份的唯一来源。
     ctx: Arc<GlobalCtx>,
     raft: Raft,
     view_reader: ViewReader,
     permits: Arc<Semaphore>,
-    /// 实例级受控完成 gate：clone 共享同一 gate，其他 Peer 不受影响。
-    #[cfg(test)]
-    gate: Option<Arc<test_gate::TestGate>>,
 }
 
 impl Peer {
+    /// 构造 Region 执行句柄；permit 容量取自共享 Config，自建本组
+    /// Semaphore。
     pub(crate) fn new(
         region_id: u64,
         ctx: Arc<GlobalCtx>,
         raft: Raft,
         view_reader: ViewReader,
-        permits: Arc<Semaphore>,
     ) -> Self {
-        Self {
+        let permits = Arc::new(Semaphore::new(ctx.config.node.admission_permits));
+        let peer = Self {
             region_id,
             ctx,
             raft,
             view_reader,
             permits,
-            #[cfg(test)]
-            gate: None,
-        }
+        };
+        // 实例 Region 必须已在共享 StoreMeta 中描述；缺失属于装配
+        // 不变量破坏，直接 fail-fast。
+        assert!(
+            peer.ctx.store_meta.regions().contains_key(&peer.region_id),
+            "peer region {region_id} missing from shared store meta"
+        );
+        peer
     }
 
-    /// 为该 Peer 实例武装受控完成 gate；仅测试使用。
-    #[cfg(test)]
-    pub(crate) fn with_test_gate(mut self, gate: Arc<test_gate::TestGate>) -> Self {
-        self.gate = Some(gate);
-        self
+    /// 本组 Region ID；Router 登记与派发身份。
+    pub(crate) fn region_id(&self) -> u64 {
+        self.region_id
+    }
+
+    /// 本组描述的有限边界 [start, end)；描述存在性在构造时校验，
+    /// 共享后元数据不可变。
+    fn region_bounds(&self) -> (&Bytes, &Bytes) {
+        let region = self
+            .ctx
+            .store_meta
+            .regions()
+            .get(&self.region_id)
+            .expect("peer region must be described; enforced at construction");
+        let KeyRange::Interval {
+            start,
+            end: Some(end),
+        } = &region.key_range
+        else {
+            unreachable!("region descriptor must be a bounded interval")
+        };
+        (start, end)
+    }
+
+    /// 范围门禁（点）：start <= key < end；检查先于 admission。
+    fn ensure_point_in_region(&self, key: &Bytes) -> Result<(), PeerError> {
+        let (start, end) = self.region_bounds();
+        if key < start || key >= end {
+            return Err(PeerError::KeyOutOfRegion);
+        }
+        Ok(())
+    }
+
+    /// 范围门禁（区间）：完整包含于 start..end；无上界区间不可能
+    /// 落在有限 Region 内。
+    fn ensure_range_in_region(&self, full: &KeyRange) -> Result<(), PeerError> {
+        match full {
+            KeyRange::Point(key) => self.ensure_point_in_region(key),
+            KeyRange::Interval {
+                start: range_start,
+                end: Some(range_end),
+            } => {
+                let (start, end) = self.region_bounds();
+                if range_start < start || range_end > end {
+                    return Err(PeerError::KeyOutOfRegion);
+                }
+                Ok(())
+            }
+            KeyRange::Interval { end: None, .. } => Err(PeerError::KeyOutOfRegion),
+        }
     }
 
     /// 写路径：permit 与 admission 各占同一 deadline 的一段；
@@ -80,6 +134,8 @@ impl Peer {
         if route.region_id != self.region_id {
             return Err(PeerError::RegionMismatch);
         }
+        // 范围门禁先于 admission：越界请求不占 permit、不推进业务 revision。
+        self.ensure_point_in_region(&command.key)?;
         let permit = timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
             .await
             .map_err(|_| PeerError::Unavailable)?
@@ -91,12 +147,6 @@ impl Peer {
         .await
         .map_err(|_| PeerError::Unavailable)?
         .map_err(|_| PeerError::Unavailable)?;
-        #[cfg(test)]
-        if let Some(gate) = self.gate.as_ref() {
-            gate.notify(test_gate::Event::Admitted);
-        }
-        #[cfg(test)]
-        let gate = self.gate.clone();
         // admission 成功后不得再插入任何 await：取消窗口内 receiver
         // 已存在而 permit 仍归请求任务，任何 await 点的取消都会破坏有界性。
         let (handoff, handoff_rx) = oneshot::channel();
@@ -111,11 +161,6 @@ impl Peer {
                     RaftOutcome::None => panic!("txn entry must produce a txn outcome"),
                 },
             };
-            #[cfg(test)]
-            if let Some(gate) = gate.as_ref() {
-                gate.notify(test_gate::Event::AtDelivery);
-                gate.wait_at_delivery().await;
-            }
             let _ = handoff.send(response);
             // permit 释放点：回执终结且结果已交付。
             drop(permit);
@@ -126,8 +171,9 @@ impl Peer {
             .map_err(|_| PeerError::OutcomeUnknown)?
     }
 
-    /// 读路径：屏障在请求任务首次 poll 之前移入完成任务并持有
-    /// permit 至屏障终结；扫描由请求任务同步完成。
+    /// 读路径：屏障在独立完成任务内执行，不受请求 deadline 约束；
+    /// permit 随屏障结果转交请求任务并覆盖同步扫描全程，屏障真实终结
+    /// 后才归还容量（取消/超时同样不提前释放）。
     pub(crate) async fn range(
         &self,
         route: CommandMeta,
@@ -137,6 +183,8 @@ impl Peer {
         if route.region_id != self.region_id {
             return Err(PeerError::RegionMismatch);
         }
+        // 范围门禁先于 admission：有限区间要求完整包含，不裁剪。
+        self.ensure_range_in_region(command.range().full())?;
         let permit = timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
             .await
             .map_err(|_| PeerError::Unavailable)?
@@ -145,10 +193,10 @@ impl Peer {
         let (handoff, handoff_rx) = oneshot::channel();
         tokio::spawn(async move {
             let barrier = raft.ensure_linearizable().await;
-            // permit 随屏障结果转交请求扫描；请求方已消失则此处 drop 即释放。
+            // 请求方已消失则整体 drop：屏障已终结，permit 到此归还。
             let _ = handoff.send((barrier, permit));
         });
-        let (barrier, _scan_permit) = timeout_at(deadline, handoff_rx)
+        let (barrier, permit) = timeout_at(deadline, handoff_rx)
             .await
             .map_err(|_| PeerError::Unavailable)?
             .map_err(|_| PeerError::Unavailable)?;
@@ -162,63 +210,10 @@ impl Peer {
         if command.option().at_revision > view.revision() {
             return Err(PeerError::FutureRevision);
         }
-        Ok(view.range(&command))
-    }
-}
-
-/// 受控完成 gate：只阻塞结果向请求任务的交付，不触碰共识本身。
-/// 实例附着于被测 Peer（clone 共享同一 gate），与同进程其他 Peer/测试互不干扰；
-/// 仅测试构建存在，生产路径零开销。
-#[cfg(test)]
-pub(crate) mod test_gate {
-    use std::sync::{Arc, Mutex};
-
-    use tokio::sync::{mpsc, oneshot};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Event {
-        /// client_write_ff admission 成功。
-        Admitted,
-        /// 完成任务已取得回执、即将交付（gate 生效点）。
-        AtDelivery,
-    }
-
-    pub(crate) struct TestGate {
-        events: Mutex<Option<mpsc::UnboundedSender<Event>>>,
-        gate: Mutex<Option<oneshot::Receiver<()>>>,
-    }
-
-    impl TestGate {
-        /// 以事件流与一次性交付闸门构造。
-        pub(crate) fn new(
-            events: mpsc::UnboundedSender<Event>,
-            gate: oneshot::Receiver<()>,
-        ) -> Arc<Self> {
-            Arc::new(Self {
-                events: Mutex::new(Some(events)),
-                gate: Mutex::new(Some(gate)),
-            })
-        }
-
-        pub(crate) fn notify(&self, event: Event) {
-            if let Some(sink) = self
-                .events
-                .lock()
-                .expect("test events lock poisoned")
-                .as_ref()
-            {
-                let _ = sink.send(event);
-            }
-        }
-
-        /// 一次性交付闸门：武装后的下一次结果交付在此挂起直至释放；
-        /// 锁守卫在 await 前释放。
-        pub(crate) async fn wait_at_delivery(&self) {
-            let gate = self.gate.lock().expect("test gate lock poisoned").take();
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
-        }
+        let outcome = view.range(&command);
+        // permit 覆盖同步扫描：扫描完成在此归还。
+        drop(permit);
+        Ok(outcome)
     }
 }
 
@@ -227,13 +222,13 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use tokio::sync::{Semaphore, mpsc, oneshot};
-    use tokio::time::timeout;
 
-    use super::{test_gate, *};
-    use crate::command::{PutCommand, TxnFailure, TxnOption, TxnResult, TxnSuccess};
-    use crate::node::GlobalCtx;
-    use crate::node::test_support::raft_and_reader;
+    use super::*;
+    use crate::command::{
+        PutCommand, RangeCommand, RangeOption, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+    };
+    use crate::node::test_support::{configs, raft_and_reader};
+    use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
 
     fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
         TxnCommand {
@@ -259,18 +254,44 @@ mod tests {
         Instant::now() + Duration::from_secs(60)
     }
 
-    async fn peer() -> Peer {
-        let (raft, view_reader) = raft_and_reader().await;
-        Peer::new(
-            1,
-            Arc::new(GlobalCtx {
-                cluster_id: 1,
-                member_id: 1,
-            }),
-            raft,
-            view_reader,
-            Arc::new(Semaphore::new(8)),
+    fn point_range(key: &[u8]) -> RangeCommand {
+        RangeCommand::new(
+            Bytes::copy_from_slice(key),
+            Bytes::new(),
+            RangeOption::default(),
         )
+        .unwrap()
+    }
+
+    fn bounded_range(start: &[u8], end: &[u8]) -> RangeCommand {
+        RangeCommand::new(
+            Bytes::copy_from_slice(start),
+            Bytes::copy_from_slice(end),
+            RangeOption::default(),
+        )
+        .unwrap()
+    }
+
+    /// 经公开添加 API 建立的单 Region 共享上下文；Region 范围由调用方给定。
+    fn ctx_with_region(start: &[u8], end: &[u8]) -> Arc<GlobalCtx> {
+        let config = configs();
+        let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+        store_meta
+            .add_region(
+                1,
+                RegionMeta::interval(Bytes::copy_from_slice(start), Bytes::copy_from_slice(end)),
+            )
+            .unwrap();
+        Arc::new(GlobalCtx { config, store_meta })
+    }
+
+    async fn peer_over(ctx: Arc<GlobalCtx>) -> Peer {
+        let (raft, view_reader) = raft_and_reader().await;
+        Peer::new(1, ctx, raft, view_reader)
+    }
+
+    async fn peer() -> Peer {
+        peer_over(ctx_with_region(b"/registry/", b"/registry0")).await
     }
 
     #[tokio::test]
@@ -287,52 +308,99 @@ mod tests {
         assert_eq!(error, PeerError::RegionMismatch);
     }
 
-    /// 形状门禁：gate 挡住 A 的结果交付时，B 仍完成 admission——
-    /// 串行 actor 下不可能。watchdog 只作死锁保险，不作延迟门槛。
+    /// 范围门禁：[a, m) 的边界与越界形状；拒绝写不推进 revision。
     #[tokio::test]
-    async fn test_gate_txn_admission_overlap() {
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        let gate = test_gate::TestGate::new(events_tx, release_rx);
-        let peer = peer().await.with_test_gate(gate);
+    async fn test_region_bounds() {
+        let peer = peer_over(ctx_with_region(
+            b"/registry/pods/default/a",
+            b"/registry/pods/default/m",
+        ))
+        .await;
 
-        let task_a = {
-            let peer = peer.clone();
-            tokio::spawn(async move {
-                peer.txn(
-                    meta(1),
-                    far_deadline(),
-                    create_txn(b"/registry/pods/default/a", b"va"),
-                )
-                .await
-            })
-        };
-        assert_eq!(events_rx.recv().await, Some(test_gate::Event::Admitted));
-        assert_eq!(events_rx.recv().await, Some(test_gate::Event::AtDelivery));
-
-        let task_b = {
-            let peer = peer.clone();
-            tokio::spawn(async move {
-                peer.txn(
-                    meta(1),
-                    far_deadline(),
-                    create_txn(b"/registry/pods/default/b", b"vb"),
-                )
-                .await
-            })
-        };
-        let admitted = timeout(Duration::from_secs(5), events_rx.recv())
+        // 左边界接受：key == start。
+        let boundary = peer
+            .txn(
+                meta(1),
+                far_deadline(),
+                create_txn(b"/registry/pods/default/a", b"v"),
+            )
             .await
-            .expect("watchdog: B must reach admission while A is gated");
-        assert_eq!(admitted, Some(test_gate::Event::Admitted));
+            .unwrap();
+        assert!(matches!(boundary.result, TxnResult::AppliedPut(_)));
+        let base = boundary.revision;
 
-        release_tx.send(()).expect("gate receiver must be alive");
-        let outcome_a = task_a.await.unwrap().unwrap();
-        let outcome_b = task_b.await.unwrap().unwrap();
-        assert!(matches!(outcome_a.result, TxnResult::AppliedPut(_)));
-        assert!(matches!(outcome_b.result, TxnResult::AppliedPut(_)));
-        assert!(outcome_a.raft_term >= 1);
-        assert!(outcome_b.raft_term >= 1);
-        assert_ne!(outcome_a.revision, outcome_b.revision);
+        // 越界写：右边界点与起点之前的 key 均拒绝。
+        let right = peer
+            .txn(
+                meta(1),
+                far_deadline(),
+                create_txn(b"/registry/pods/default/m", b"x"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(right, PeerError::KeyOutOfRegion);
+        let before = peer
+            .txn(
+                meta(1),
+                far_deadline(),
+                create_txn(b"/registry/pods/default/0", b"x"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(before, PeerError::KeyOutOfRegion);
+
+        // 区间终点等于右界接受。
+        let full = peer
+            .range(
+                meta(1),
+                far_deadline(),
+                bounded_range(b"/registry/pods/default/a", b"/registry/pods/default/m"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.result.kvs.len(), 1);
+        assert_eq!(full.revision, base);
+
+        // 越界区间拒绝：上界超出右界、下界先于左界、右边界点读。
+        let crossing = peer
+            .range(
+                meta(1),
+                far_deadline(),
+                bounded_range(b"/registry/pods/default/a", b"/registry/pods/default/z"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(crossing, PeerError::KeyOutOfRegion);
+        let undercut = peer
+            .range(
+                meta(1),
+                far_deadline(),
+                bounded_range(b"/registry/pods/default/0", b"/registry/pods/default/m"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(undercut, PeerError::KeyOutOfRegion);
+        let at_end = peer
+            .range(
+                meta(1),
+                far_deadline(),
+                point_range(b"/registry/pods/default/m"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(at_end, PeerError::KeyOutOfRegion);
+
+        // 拒绝写后数据与 revision 未变。
+        let after = peer
+            .range(
+                meta(1),
+                far_deadline(),
+                point_range(b"/registry/pods/default/a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.result.kvs.len(), 1);
+        assert_eq!(after.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
+        assert_eq!(after.revision, base);
     }
 }

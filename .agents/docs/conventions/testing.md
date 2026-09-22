@@ -1,7 +1,7 @@
 # 测试规范
 
 **来源**：AGENTS.md 测试规范；示例取自 `server/src` 与 `server/tests` 现有测试
-**最后核实**：2026-09-18（命名收紧：场景能隐含的显然行为段省略）
+**最后核实**：2026-09-22（示例随关闭相关测试移除更新为 test_region_bounds；命名收紧：场景能隐含的显然行为段省略）
 
 ## 命名
 
@@ -21,7 +21,7 @@ Rust 单元测试函数统一命名为 `test_<场景>_<行为>`：
 ✅ test_apply_failed                 // 场景已隐含 applied 前进；不再写 advances_applied
 ✅ test_bind_conflict                // 集成；场景已隐含目录保持；不再写 preserves_fresh_directories
 ✅ test_concurrent_txn_pipelined       // 行为不显然（并发下提案流水线化），保留行为段
-✅ test_gate_txn_admission_overlap   // 并发形状：同一场景有多种可能交错，保留行为段
+✅ test_region_bounds                 // 场景 region_bounds + 行为：边界接受与越界拒绝成组断言
 ```
 
 反例：

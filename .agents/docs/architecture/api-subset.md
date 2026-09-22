@@ -1,7 +1,7 @@
 # API 子集：Kubernetes v1.35.5 实际使用的 etcd v3.6.5 调用面
 
 **来源**：提升自 Stage 002 `API-SUBSET.md`（证据：Kubernetes 源码、Sonobuoy、density 测试、etcd-proxy 请求日志）
-**最后核实**：2026-09-22（区分目标调用面、转换器与当前业务实现）
+**最后核实**：2026-09-22（核对当前请求头、范围门禁与错误映射）
 
 ## 目标范围与当前状态
 
@@ -23,7 +23,8 @@ KV 顶层 Put/DeleteRange 不属于 Kubernetes 实际调用子集，当前 RPC �
 
 - 当前接入前提是自研原生客户端显式指定非零 `region_id`；此处记录现有行为，长期兼容性层次与承诺待用户另行裁决。
 - Range/Txn 入口将根请求头纯转换为 `CommandMeta`，不做身份校验；Router 精确匹配 Region，无 `0` 号默认路由。
-- 在业务形状合法的前提下，Region 缺失、0、未注册或 closed → `Unavailable`；根头的 cluster/member 与嵌套操作头未读即忽略。业务形状非法 → `InvalidArgument`，不能把上述未读字段自行补成校验项。
+- 在业务形状合法的前提下，Region 缺失、0、未注册 → `Unavailable`；根头的 cluster/member 与嵌套操作头未读即忽略。业务形状非法 → `InvalidArgument`，不能把上述未读字段自行补成校验项。
+- Peer 在 admission 前守住所属 Region 的有限区间：生产唯一 Region 1 覆盖 [/registry/, /registry0)，点查要求 start <= key < end，区间要求完整包含；越界 key（含 compact_rev_key 等 /registry/ 外单点）→ `FailedPrecondition`，不裁剪、不转发、不产生写入副作用。本轮不实现 Compact，也不为特殊 key 添加绕过。
 - 写 admission 后超时/回执丢失 → `DeadlineExceeded`，结果可能已提交；未入队或原生确定拒绝 → `Unavailable`。未来 revision → `OutOfRange`，内部 Region 不匹配 → `Internal`。
 - 当前仅支持空数据目录启动，无恢复语义；完整请求路径见[请求生命周期](request-flow.md)。
 
