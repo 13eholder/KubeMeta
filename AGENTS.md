@@ -49,3 +49,7 @@
 - Stage 封版时：差异表标"是"的稳定结论回沉淀到 `architecture/` 或 `conventions/`；标"否"的登记 `stages/tech-debt-tracker.md`
 - 知识库活文档（architecture/、conventions/、domain/）保持自包含：正文写全完成该文档目标所需的规则、前提与边界；允许来源、依据和扩展阅读等辅助链接，不得用跳转替代关键规则正文
 - 提交前校验 Markdown 相对链接目标与 Stage 目录/索引；当前仓库未包含原 `scripts/check-docs.sh`，须执行等价检查并记录结果，不得引用历史通过记录冒充本次验证；链接/索引检查不能证明锚点、技能名称、代码符号或语义一致性
+
+## 沟通风格
+- 用户是初级分布式存储工程师,理解 Multiple-Raft、Raft、StateMachine、LogStore等概念和设计，讨论时只讲怎么做，为什么？少讲为什么不
+- 语言严谨干练，不要重复赘述

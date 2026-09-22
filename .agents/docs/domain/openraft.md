@@ -20,6 +20,7 @@
 | 启动、恢复与快照触发 | K6、K7 |
 | 单 voter 与网络适配 | K8 |
 | D/R、序列化、快照载体 | K9 |
+| 单 voter 就绪、关闭与状态机退出 | K10、K11 |
 
 只读本次任务对应章节及其证据；不要求每次全量阅读本文或重新通读依赖源码。
 
@@ -112,6 +113,35 @@
 
 **证据**：S11 `OptionalSerde/AppData/AppDataResponse`（128–200）；S12 `RaftTypeConfig`（49–106）；默认 responder 选择见 S1 `declare_raft_types!`（123–174）。
 
+## K10：shutdown 不等于全任务排空或状态机 worker join
+
+**核实基线**：2026-09-22，固定发布包 commit `8815cdba2826f74e848acef361ad03f93bb1c3f8`，storage-v2/serde、TokioRuntime、默认 responder。方法：只读核对 Raft::shutdown、RaftInner::join_core_task、sm::Worker、TickHandle；不是运行实验。
+
+**已核实事实**：
+
+- `Raft::shutdown` 取一次关闭 sender，等待 core task，然后关闭并等待取得的 tick JoinHandle；不等待 SM worker handle，也不排空 API/notify 队列。
+- core 主循环优先响应 shutdown；已 admission 到 API channel 的请求不因此保证提交。项目须先停止派发/admission，等待自己的完成任务终结，再关闭 Raft，不能把调用方取消视为排空。
+- core 持有 SM handle 的强 command sender；core 结束后 sender drop，SM worker 收到已排队命令后才观察通道关闭并退出。其 JoinHandle 被丢弃而非 await，因此 shutdown 返回后仍可能有 SM 工作。
+- 当前单 voter、Never、无远端成员时，没有远端 vote/replication 或自动 snapshot builder；self-quorum 读屏障不创建远端等待任务。不能将多节点子任务泛化为当前必然存在。
+- StateMachine 自身持有的 drop 通知可以观察该对象/资源释放；ViewReader 或 Peer clone 的 drop 不能替代。即使有通知，也不能将其写成 OpenRaft worker JoinHandle 已 join。
+- 当前 shutdown 丢弃 core join 结果与 tick JoinError，返回 Ok 不证明没有 core fatal/panic。metrics.running_state 可观察正常收尾路径的 core fatal，主动关闭的 Stopped 是预期结果；panic 未执行 metrics 收尾时不能靠该字段获得完整错误。
+
+**条件与不保证**：上述是库边界，不批准项目降低既定关闭承诺，也不替代项目完成任务追踪。并发调用时 tick handle 只被一个调用取走，其他调用不能各自据此证明已等待同一次 tick join；项目若承诺每次 shutdown 返回均已收束，应串行化自身关闭。DB 由 SharedStorage/RaftLogStore 的 Arc 所有权决定，NodeStorage::shutdown(&self) 不释放仍由节点持有的 DB。
+
+
+**关闭后只读探测（2026-09-22 补核实）**：`join_core_task` 在返回前把结果放入私有 CoreState::Done；此时 API receiver 已关闭。随后调用 `Raft::is_initialized()` 会经发送失败路径取得该停止原因，因而可区分预期 `Fatal::Stopped` 与 `Panicked/StorageError` 等可观察 core fatal，而不追加业务命令。这个探测只用于 shutdown 已返回之后，不证明收到全部 SM/tick 错误；SM 退出通知也不分类正常/异常。来源：S1 `is_initialized`、S2 `send_msg/get_core_stopped_error/join_core_task`，经独立源码审阅核对。
+**证据**：S1 `shutdown`（892–909）、S2 `join_core_task`（225–249）、S3 `main`（223–252）、主循环（917–960）及 self-quorum（293–313）、S6 `spawn/worker_loop`（43–126）、S14 `Handle`、S15 `TickHandle::shutdown`（126–148）。
+
+## K11：new 失败的 tick 取消与单 voter 就绪
+
+**已核实事实**：`Raft::new` 先 spawn tick，再读取 StorageHelper 初始状态，成功后创建 SM worker/core。初始读取失败时尚无 Raft 返回给调用方，局部 TickHandle Drop 只发取消信号；enable_tick=false 仅关闭 tick 消息发送，不避免创建 task。当前 API 无法让调用方等待这一失败路径的 tick JoinHandle。
+
+单 voter 的 initialize 回执不等于 Leader：仍须处理持久化 vote 后的本地 VoteResponse。可等待 Leader/current_leader，再执行 ensure_linearizable 等应用水位；失败须传播并收尾。初始化成功后调用方持有 Raft，可以显式 shutdown；Raft::new 自身失败则只有库内部 Drop 取消保证。
+
+**条件与不保证**：不承诺任意 new 失败返回时所有内部任务已经实际退出；也不以最后一个 Raft clone 的 Drop 代替显式等待。涉及该保证的项目规格须先解决差异，不得让实现 agent 猜测。
+
+**证据**：S1 `new`（230–327）、`initialize`（690–729）、S3 本地 SaveVote 回执（1635–1663）、S15 Drop/spawn（41–79）、S16 `Wait::state/current_leader`；其余恢复边界见 K6。
+
 ## 固定版本源码证据
 
 下列路径均相对发布包根目录；链接固定到上述 commit，不依赖当前主分支或易漂移的行号。章节中的行号只作辅助，核实时以符号为准。
@@ -131,6 +161,9 @@
 | S11 | [src/lib.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/lib.rs) |
 | S12 | [src/type_config.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/type_config.rs) |
 | S13 | [src/storage/callback.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/storage/callback.rs) |
+| S14 | [src/core/sm/handle.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/core/sm/handle.rs) |
+| S15 | [src/core/tick.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/core/tick.rs) |
+| S16 | [src/metrics/wait.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/metrics/wait.rs) |
 
 ## 项目对照与重新核实条件
 
