@@ -1,0 +1,141 @@
+# OpenRaft 0.9.25：调用、取消与存储边界
+
+## 适用范围与证据身份
+
+- **核实日期**：2026-09-22。
+- **依赖基线**：本仓库 `Cargo.toml` 固定 `openraft = "=0.9.25"`，启用 `storage-v2`、`serde`；当前 `TypeConfig` 使用 `TokioRuntime` 与宏默认的 `OneshotResponder`。更换 runtime/responder 时不能直接沿用取消与回执结论。
+- **发布包 SHA-256**：`a97014fb78acb77be3a40ac2da305f6dd3a6b243f3a908ace87d29b3972eaafd`，与 `Cargo.lock` 一致。
+- **上游源码 commit**：`8815cdba2826f74e848acef361ad03f93bb1c3f8`，来自发布包 `.cargo_vcs_info.json`，仓库内路径为 `openraft/`。
+- **核实方法**：重读相关 trait、API 和调用链；校验缓存 crate 摘要，并逐字比对本机 240 个 `src/` 文件与该发布包一致。本文为源码核实，不新增运行实验，不将历史测试或文章观点冒充本次实验。
+- **权威边界**：下文“已核实事实”描述此版本上游；“项目消费”仅帮助理解已有设计，不批准新架构，也不替代项目 Spec/ADR。适用版本与条件匹配时可直接消费，只有越界、升级、反例或来源冲突时才重新调查。
+
+## 按任务读取
+
+| 当前问题 | 读取章节 |
+|---|---|
+| 提案何时算入队、成功回执意味着什么 | K1、K2 |
+| 请求取消、超时、容量控制 | K1–K3 |
+| 线性读与应用视图 | K4 |
+| 日志存储、apply、持久化回调、并发访问 | K5 |
+| 启动、恢复与快照触发 | K6、K7 |
+| 单 voter 与网络适配 | K8 |
+| D/R、序列化、快照载体 | K9 |
+
+只读本次任务对应章节及其证据；不要求每次全量阅读本文或重新通读依赖源码。
+
+## K1：admission 不等于 leader 接受、提交或应用
+
+**已核实事实**：`Raft::client_write_ff` 创建 responder 后，通过 `RaftInner::send_msg` 将 `ClientWriteRequest` 送入 API 通道并返回 receiver；成功只代表队列接收消息。`send_msg` 的成功发送路径调用同步 `tx_api.send`，不等待提案结果；发送失败时才异步取得 core 停止原因。core 后续才执行 `write_entry` 和 leader 检查。
+
+**条件与不保证**：`client_write_ff` 没有请求级 deadline。文档中的“admission 超时”如果来自项目 `timeout_at`，属于调用方策略；不能归为库原生超时，也不能把拿到 receiver 当作成功写入。
+
+**证据**：S1 `Raft::client_write_ff`（674–680）；S2 `RaftInner::send_msg`（64–72）；S3 `RaftCore::write_entry`（488–508）及 `ClientWriteRequest` 消费分支（1176–1178）。
+
+## K2：回执要区分外层丢失、内层拒绝与成功
+
+**已核实事实**：默认 `OneshotResponder` 的 receiver 外层表示通道接收成功/失败，内层 `ClientWriteResult` 才表示 `ClientWriteResponse` 或 `ClientWriteError`。`Raft::client_write` 相当于先 `client_write_ff` 再等待回执：外层丢失经 `recv_msg` 转为 `Fatal`，内层错误转为 `RaftError::APIError`；成功响应来自应用状态机后的回执流程，携带应用结果 `R`。
+
+**条件与不保证**：
+
+- 外层丢失、调用方超时不证明写入未发生；官方 `client_write` 文档明确警告“提交后、响应前崩溃”会使重试重复执行，应用需自行处理去重/重试语义。
+- `ForwardToLeader` 不等于“从未追加日志”：既可能来自非 leader 的入站拒绝，也可能来自冲突日志删除后的 callback 通知。不能将所有错误、所有重试历史统一解释为未执行或 exactly-once。
+- 本文不改变 KubeMeta 已有 `Unavailable` / `OutcomeUnknown` 分类；新增错误分支或跨 leader 重试策略需按具体路径重新确认，不能仅凭枚举名推断。
+
+**证据**：S1 `Raft::client_write` 及其重试警告（632–665）；S2 `recv_msg`（74–91）；S3 应用后响应（772–805）、`DeleteConflictLog`（1663–1683）；S4 `OneshotResponder::from_app_data/send`（31–50）。
+
+## K3：克隆共享 core；无界通道不提供背压；取消不撤队
+
+**已核实事实**：`Raft` 的 Clone 复制 `Arc<RaftInner>`，不会新建另一套 core；`Raft::new` 使用 `mpsc::unbounded_channel` 建立 API 通道。core 消费写请求不以 receiver 是否存活为前置检查；默认 responder 向已关闭 receiver 发送失败只记录日志，不撤销 entry。读屏障的 `call_core` 也是先发消息再等待，取消调用方不能据此推断 core/网络工作已经结束。
+
+**条件与不保证**：
+
+- “取消不撤销”针对已经发送的工作，不声称尚未 poll/尚未入队的 future 也会执行。
+- 通道无界不等于应用可以无限提交；限制在途工作是应用责任。
+- 释放调用方资源与终结 raft 侧工作不是同一事件。不能因 RPC 超时或取消就推断在途容量已经归还。
+
+**项目消费**：当前项目用 permit 和独立完成任务维持 raft 侧在途容量；这是项目策略，不是 OpenRaft 自动提供的机制。
+
+**证据**：S1 `Raft`（199–205）、`Raft::new`（241–243）；S2 `call_core`（96–123）；S3 请求消费（1176–1178）；S4 `OneshotResponder::send`（42–50）。
+
+## K4：线性读需要 leader 确认与应用水位，应用视图发布仍由应用负责
+
+**已核实事实**：`get_read_log_id` 返回 `(read_log_id, applied)`，只是取得读屏障所需水位；`ensure_linearizable` 进一步在 `applied` 落后时调用 `wait(None).applied_index_at_least`，等待状态机应用进度追上，再返回原 `read_log_id`。它不扫描业务数据，也不发布应用自建的 ArcSwap 视图。
+
+**条件与不保证**：不能仅调用 `get_read_log_id` 就开始线性读；`ensure_linearizable` 不接受请求 deadline，调用方的等待期限是另一层策略。返回值是水位，不是业务快照句柄；应用必须使对外可读视图与已报告的 apply 进度一致，不能先报告 apply 完成再异步发布旧读视图。
+
+**项目消费**：当前 raft 层在 apply 返回前发布完整 `AppliedView`，Peer 在屏障后加载视图并检查其水位；不由 service 另拼 MVCC 数据和 Raft 元数据。
+
+**证据**：S1 `ensure_linearizable/get_read_log_id`（548–629）；S5 `RaftStateMachine::apply`。应用行为与来源见末尾项目对照。
+
+## K5：storage-v2 明确持久化与并发边界，不保证所有存储操作同协程
+
+**已核实事实**：
+
+- `RaftLogStorage` 要求日志连续、不能有洞；vote 与 log 的 write-IO 均须有序，后一次写不能先于前一次完成。
+- `save_vote` 成功返回前必须持久化。`append` 成功返回时日志必须可被 reader 读到；`LogFlushed::log_io_completed(Ok(()))` 报告成功前必须已经落盘，失败通过 `Err(io::Error)` 通知，不提供落盘保证。callback 可以在 `append` 返回前或后发生，不能把“可读”“完成通知”与“持久化成功”混为一谈。
+- `RaftStateMachine::apply` 按日志更新 last-applied、业务状态及 membership，并返回应用结果。是否持久化状态机及是否保存 committed 共同影响恢复保证；仅实现方法签名不构成持久性证明。
+- log reader 被多个复制任务使用；状态机 worker 串行处理其命令，但 snapshot builder 可在独立任务中执行。不能从单个 worker 或 `&mut self` 推导整个共享存储都没有并发访问。
+
+**条件与不保证**：上述为应用存储适配器必须满足的契约，不是任意 RocksDB 调用方式自动获得的保证。旧 `RaftStorage` trait 中的调用线程描述不能无条件推广到 `storage-v2` 的 reader、snapshot builder 或多个 Raft group；“因此可同步阻塞 runtime worker”也是项目权衡，不是上游性能承诺。
+
+**证据**：S5 `RaftLogStorage`（45–143）、`RaftStateMachine`（153–256）；S6 `Worker` 命令循环（75–126）与快照构建任务（177–191）；S13 `LogFlushed::log_io_completed`（32–46）及 S3 `RaftCore::append_to_log`（709–730）。
+
+## K6：Raft::new 会读取持久状态；fresh-start 是项目限制
+
+**已核实事实**：`Raft::new` 取得 log store/state machine 所有权，先调用 `StorageHelper::get_initial_state` 再启动状态机 worker。初始状态加载涉及 vote、committed、日志边界、applied/membership；applied 落后于已知 committed 时重放已提交日志。此流程还会调用 `get_current_snapshot`；没有现成快照但日志已被 purge 时可能构建快照。
+
+**条件与不保证**：启动调用快照接口不以“本轮是否主动触发 snapshot”为唯一条件。OpenRaft 支持恢复流程，不等于本项目的适配器已经完整支持它；当前 KubeMeta 的空目录前提、无恢复承诺来自项目设计，不能写成库只支持空目录。
+
+**证据**：S1 `Raft::new`（230–270）；S7 `StorageHelper::get_initial_state`（65–170，含重放和快照分支）。
+
+## K7：默认快照阈值为日志数量；Never 不是禁用全部快照路径
+
+**已核实事实**：默认策略为 `LogsSinceLast(5000)`，条件比较 committed 的 next-index 与上次快照的 next-index 加阈值；不是“5000 个业务 key”或“5000 个成功业务事务”。`SnapshotPolicy::Never` 使该自动策略判断为 false，应用仍可手动触发快照。
+
+**条件与不保证**：`Never` 不等于启动不查询快照，也不能屏蔽 K6 的恢复分支或替代快照接收/安装能力。当前项目的 `Never` 必须结合空目录、单节点及不调用未实现接口等前提理解；改变任一前提时重新检查可达路径。
+
+**证据**：S8 `SnapshotPolicy::should_snapshot`（27–47）、`Config::snapshot_policy` 默认值（165–171）；启动分支见 S7。
+
+## K8：单 voter 减少远端通信，但不是通用网络与就绪保证
+
+**已核实事实**：`initialize` 用于 pristine 节点，以初始 membership 启动集群并推动选举；它不是反复重启时清空/覆盖存储的接口。投票 RPC 排除 self；线性读检查以 self 的确认开始，单 voter 可以不向远端发 heartbeat。网络调用通过 `RaftNetworkFactory/RaftNetwork` 适配，入站通过 Raft 的 append/vote/snapshot API 进入库，不要求应用另建 Raft 消息泵。
+
+**条件与不保证**：结论只覆盖已核实的单 voter 路径，不推广为包含远端成员/learner 的网络零调用或集群可用性承诺；不能把 `initialize` 返回当成任意集群的 readiness 证明。多节点传输、重试、身份校验仍需另行设计与核实。
+
+**证据**：S1 `initialize`（690–729）及入站 API；S3 leader 检查（284–332）、投票排除 self（1058–1065）；S9 `RaftNetworkFactory` / S10 `RaftNetwork`。
+
+## K9：D/R 与 serde 约束不指定磁盘编码
+
+**已核实事实**：`RaftTypeConfig::D` 与 `R` 分别约束为 `AppData`、`AppDataResponse`；开启 `serde` 后 `OptionalSerde` 引入 `Serialize + Deserialize` 要求。OpenRaft 不因此替应用选择 bincode 磁盘布局。未启用 `generic-snapshot-data` 时，`SnapshotData` 要求 `AsyncRead + AsyncWrite + AsyncSeek` 等能力，不要求把整个快照放进内存。
+
+**条件与不保证**：`D` 只包含写命令、`R` 的业务枚举形状、bincode 编码及 `SnapshotData = tokio::fs::File` 都是本项目选择；切换 serde、snapshot feature 或编码格式需分别复核类型约束与持久数据兼容性。
+
+**证据**：S11 `OptionalSerde/AppData/AppDataResponse`（128–200）；S12 `RaftTypeConfig`（49–106）；默认 responder 选择见 S1 `declare_raft_types!`（123–174）。
+
+## 固定版本源码证据
+
+下列路径均相对发布包根目录；链接固定到上述 commit，不依赖当前主分支或易漂移的行号。章节中的行号只作辅助，核实时以符号为准。
+
+| 编号 | 路径与源码链接 |
+|---|---|
+| S1 | [src/raft/mod.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/raft/mod.rs) |
+| S2 | [src/raft/raft_inner.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/raft/raft_inner.rs) |
+| S3 | [src/core/raft_core.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/core/raft_core.rs) |
+| S4 | [src/raft/responder/impls.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/raft/responder/impls.rs) |
+| S5 | [src/storage/v2.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/storage/v2.rs) |
+| S6 | [src/core/sm/worker.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/core/sm/worker.rs) |
+| S7 | [src/storage/helper.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/storage/helper.rs) |
+| S8 | [src/config/config.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/config/config.rs) |
+| S9 | [src/network/factory.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/network/factory.rs) |
+| S10 | [src/network/network.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/network/network.rs) |
+| S11 | [src/lib.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/lib.rs) |
+| S12 | [src/type_config.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/type_config.rs) |
+| S13 | [src/storage/callback.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/storage/callback.rs) |
+
+## 项目对照与重新核实条件
+
+- 当前类型配置见 [`server/src/raft.rs`](../../../server/src/raft.rs)，启动与 `Never` 设置见 [`server/src/node.rs`](../../../server/src/node.rs)；本文不扩展当前功能边界。
+- 既有设计来源：[ADR-030](../stages/005-single-node-raft-flow/docs/adr/ADR-030-async-flow-shape-and-router-registry.md)、[ADR-026](../stages/004-openraft-integration/docs/adr/ADR-026-state-machine-assembly.md)、[ADR-025](../stages/004-openraft-integration/docs/adr/ADR-025-fresh-start-config-assembly.md)。这些记录项目当时的选择，不作为上游事实的唯一证明。
+- 当前行为入口：[请求生命周期](../architecture/request-flow.md)。项目的 permit、完成任务、完整视图发布及 fresh-start 限制与库事实分开维护。
+- 升级 OpenRaft、改变 feature/runtime/responder、引入多节点/learner、实现快照或恢复、改变存储执行方式时，只重新核实受影响条目并更新本文；不因一个条目失效而重读整个库。
+- 本文不证明跨节点故障恢复、任意错误安全重试、全局 exactly-once 或性能上界；超出已列条件的结论应标为待核实，不以缓存补猜。
