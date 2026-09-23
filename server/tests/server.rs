@@ -14,7 +14,7 @@ use proto::etcdserverpb::{
     Compare, LeaseGrantRequest, PutRequest, RangeRequest, RequestHeader, RequestOp, StatusRequest,
     TxnRequest, WatchRequest,
 };
-use server::{Config, Server};
+use server::{BindError, Config, Server};
 use tokio::sync::oneshot;
 use tonic::Code;
 use tonic::codegen::tokio_stream;
@@ -133,11 +133,11 @@ async fn test_bind_conflict() {
         Ok(_) => panic!("occupied listener address must be rejected"),
         Err(error) => error,
     };
-    assert!(
-        error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|source| source.kind() == std::io::ErrorKind::AddrInUse)
-    );
+    let source = match error {
+        BindError::Io(source) => source,
+        other => panic!("occupied listener address must fail with BindError::Io, got {other:?}"),
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
     assert!(!data_dir.exists());
     assert!(!snap_dir.exists());
 

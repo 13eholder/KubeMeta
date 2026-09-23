@@ -299,15 +299,13 @@ mod tests {
         // 目录与非零身份，共享前自行添加与生产一致的固定描述。
         let config = crate::node::test_support::configs();
         let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-        store_meta
-            .add_region(
-                1,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/"),
-                    Bytes::from_static(b"/registry0"),
-                ),
-            )
-            .unwrap();
+        store_meta.add_region(
+            1,
+            RegionMeta::interval(
+                Bytes::from_static(b"/registry/"),
+                Bytes::from_static(b"/registry0"),
+            ),
+        );
         let ctx = Arc::new(GlobalCtx { config, store_meta });
         let node = Arc::new(bootstrap(ctx).await.unwrap());
         KvStore::new(node)
@@ -588,24 +586,20 @@ mod tests {
 
         let config = crate::node::test_support::configs();
         let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-        store_meta
-            .add_region(
-                1,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/pods/"),
-                    Bytes::from_static(b"/registry/pods0"),
-                ),
-            )
-            .unwrap();
-        store_meta
-            .add_region(
-                2,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/services/"),
-                    Bytes::from_static(b"/registry/services0"),
-                ),
-            )
-            .unwrap();
+        store_meta.add_region(
+            1,
+            RegionMeta::interval(
+                Bytes::from_static(b"/registry/pods/"),
+                Bytes::from_static(b"/registry/pods0"),
+            ),
+        );
+        store_meta.add_region(
+            2,
+            RegionMeta::interval(
+                Bytes::from_static(b"/registry/services/"),
+                Bytes::from_static(b"/registry/services0"),
+            ),
+        );
         let ctx = Arc::new(GlobalCtx { config, store_meta });
         let node = Arc::new(bootstrap(ctx).await.unwrap());
         let store = KvStore::new(node.clone());

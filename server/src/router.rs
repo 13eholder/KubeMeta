@@ -1,7 +1,8 @@
 //! Router：Region 注册表 + 直接派发。
 //!
 //! dispatch 在读锁内精确匹配 region_id 后 clone Peer、锁外调用；Peer 由节点
-//! 装配层构造后经 register 登记，同 Region 重复登记被拒绝且旧实例保持服务。
+//! 装配层构造后经 register 登记，同 Region 重复登记是装配不变量破坏，
+//! 直接 fail-fast 且不覆盖旧实例。
 //! 命令等待期限按共享 [`GlobalCtx`] 即时换算，不缓存。raft 侧定序归
 //! openraft，Router 不转发任何 raft 消息；无移除接口，已登记组存活至所有
 //! 句柄释放。
@@ -15,13 +16,6 @@ use tokio::time::Instant;
 use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
 use crate::node::GlobalCtx;
 use crate::peer::{Peer, PeerError};
-
-/// 登记拒绝：同 Region 已有登记实例；旧实例保持登记并继续可服务。
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("region {0} already registered")]
-pub(crate) enum RegisterError {
-    DuplicateRegion(u64),
-}
 
 struct PeerState {
     peer: Peer,
@@ -41,15 +35,16 @@ impl Router {
     }
 
     /// 登记一个 Region 执行句柄；Region ID 取 Peer 自身，同 Region
-    /// 重复登记失败且不覆盖旧实例。
-    pub(crate) fn register(&self, peer: Peer) -> Result<(), RegisterError> {
+    /// 重复登记是装配不变量破坏，直接 fail-fast 且不覆盖旧实例。
+    pub(crate) fn register(&self, peer: Peer) {
         let region_id = peer.region_id();
         let mut peers = self.peers.write().expect("peer registry lock poisoned");
         if peers.contains_key(&region_id) {
-            return Err(RegisterError::DuplicateRegion(region_id));
+            // 先释放写锁再 panic：登记表未被修改，不留下中毒状态。
+            drop(peers);
+            panic!("region {region_id} already registered");
         }
         peers.insert(region_id, PeerState { peer });
-        Ok(())
     }
 
     pub(crate) async fn txn(
@@ -92,27 +87,25 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::{RegisterError, Router};
+    use super::Router;
     use crate::command::{
         CommandMeta, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
         TxnResult, TxnSuccess,
     };
     use crate::node::test_support::{configs, raft_and_reader};
     use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
-    use crate::peer::Peer;
+    use crate::peer::{Peer, PeerError};
 
     fn ctx() -> Arc<GlobalCtx> {
         let config = configs();
         let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-        store_meta
-            .add_region(
-                1,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/"),
-                    Bytes::from_static(b"/registry0"),
-                ),
-            )
-            .unwrap();
+        store_meta.add_region(
+            1,
+            RegionMeta::interval(
+                Bytes::from_static(b"/registry/"),
+                Bytes::from_static(b"/registry0"),
+            ),
+        );
         Arc::new(GlobalCtx { config, store_meta })
     }
 
@@ -145,19 +138,20 @@ mod tests {
         .unwrap()
     }
 
-    /// 登记唯一性：同 Region 以同一实例克隆重复登记被拒绝，
-    /// 原组保持真实读写。
+    /// 登记唯一性：同 Region 以同一实例克隆重复登记 fail-fast 且不覆盖
+    /// 原组，原组保持真实读写；未登记 Region 仍是可捕获的请求错误。
     #[tokio::test]
     async fn test_duplicate_region_preserves_peer() {
         let ctx = ctx();
         let (raft, view_reader) = raft_and_reader().await;
         let peer = Peer::new(1, Arc::clone(&ctx), raft, view_reader);
         let router = Router::new(Arc::clone(&ctx));
-        router.register(peer.clone()).unwrap();
+        router.register(peer.clone());
 
-        // 同一实例的克隆重复登记：拒绝且不覆盖。
-        let duplicate = router.register(peer.clone()).unwrap_err();
-        assert_eq!(duplicate, RegisterError::DuplicateRegion(1));
+        // 同一实例的克隆重复登记：fail-fast 且不覆盖。
+        let attempt = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
+        let outcome = std::panic::catch_unwind(attempt);
+        assert!(outcome.is_err());
 
         // 原实例仍可真实写读。
         let write = router
@@ -171,5 +165,12 @@ mod tests {
             .unwrap();
         assert_eq!(read.result.kvs.len(), 1);
         assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
+
+        // 未登记 Region 不因 fail-fast 变成不可捕获的失败。
+        let missing = router
+            .txn(route(9), put_txn(b"/registry/pods/default/p", b"v"))
+            .await
+            .unwrap_err();
+        assert_eq!(missing, PeerError::Unavailable);
     }
 }

@@ -1,4 +1,5 @@
 use std::env;
+use std::error::Error;
 
 use server::{CONFIG_FILE, Config, Server};
 use tokio::signal;
@@ -11,10 +12,14 @@ async fn main() {
         panic!("{}", message);
     }
 
-    let config = Config::load().unwrap_or_else(|error| panic!("{error:#}"));
-    let server = Server::bind(config)
-        .await
-        .unwrap_or_else(|error| panic!("{error:#}"));
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(error) => exit_on_startup_error(&format!("load config {CONFIG_FILE}"), &error),
+    };
+    let server = match Server::bind(config).await {
+        Ok(server) => server,
+        Err(error) => exit_on_startup_error("bind server", &error),
+    };
     eprintln!("listening on {}", server.local_addr());
     server
         .serve(async {
@@ -24,4 +29,15 @@ async fn main() {
         })
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+/// 启动失败立即终止：输出错误自身并逐层遍历可得 `source`，不依赖格式化捷径。
+fn exit_on_startup_error(step: &str, error: &dyn Error) -> ! {
+    eprintln!("{step} failed: {error}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        eprintln!("caused by: {cause}");
+        source = cause.source();
+    }
+    std::process::exit(1);
 }

@@ -273,10 +273,11 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 Ok(())
             }
             Err(error) => {
-                // 错误文本复制供回执与返回值共用；回执通道是 openraft 的 io 契约。
-                let message = format!("append log entries: {error}");
-                callback.log_io_completed(Err(std::io::Error::other(message.clone())));
-                Err(write_logs_ctx(error))
+                // 失败只转换一次：克隆体满足回调的 io 契约，原体作为返回值，
+                // 两个出口保留同一 Logs/Write 分类。
+                let storage_error = write_logs_ctx(error);
+                callback.log_io_completed(Err(std::io::Error::other(storage_error.clone())));
+                Err(storage_error)
             }
         }
     }
@@ -350,13 +351,18 @@ fn meta_key(region_id: u64, meta_type: u8) -> [u8; 10] {
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
 
+    use openraft::storage::RaftLogStorageExt;
     use openraft::{CommittedLeaderId, EntryPayload};
 
     use super::super::rocksdb::SharedStorage;
     use super::*;
 
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// 落盘回调必须完成；用超时把回调缺失变成失败而非挂起。
+    const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn unique_dir(tag: &str) -> PathBuf {
         let id = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -416,6 +422,31 @@ mod tests {
 
         drop(first);
         drop(adjacent);
+        drop(storage);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// append 的真实落盘回调路径：非空批次与空 entries 快速分支都完成回调并返回，
+    /// 返回后批次可读；回调缺失会表现为超时失败。
+    #[tokio::test]
+    async fn test_append_completion_paths() {
+        let path = unique_dir("append");
+        let storage = SharedStorage::open(&path).unwrap();
+        let mut store = storage.log_store(1);
+
+        tokio::time::timeout(APPEND_TIMEOUT, store.blocking_append([entry(1)]))
+            .await
+            .expect("append must complete its log io callback")
+            .unwrap();
+        assert_eq!(store.try_get_log_entries(..).await.unwrap().len(), 1);
+
+        tokio::time::timeout(APPEND_TIMEOUT, store.blocking_append(Vec::<Entry>::new()))
+            .await
+            .expect("empty append must complete its log io callback")
+            .unwrap();
+        assert_eq!(store.try_get_log_entries(..).await.unwrap().len(), 1);
+
+        drop(store);
         drop(storage);
         std::fs::remove_dir_all(path).unwrap();
     }

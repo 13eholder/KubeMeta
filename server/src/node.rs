@@ -4,19 +4,19 @@
 //! [`StoreMeta`]，与唯一 [`Config`] 一起经 [`GlobalCtx`] 共享，发布后
 //! 不再修改。构造与资源添加分离：空节点经 [`NodeStorage::create_peer`]
 //! 创建执行句柄、[`NodeStorage::add_peer`] 登记；[`bootstrap`] 消费已
-//! 完成的描述装配整节点，任一步失败直接返回错误。
+//! 完成的描述装配整节点，create_peer 失败直接返回错误。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
 use bytes::Bytes;
 
+use crate::BindError;
 use crate::command::{CommandMeta, KeyRange, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
 use crate::config::Config;
 use crate::peer::Peer;
 use crate::raft::{NetworkFactory, Raft, RaftLogStore, SharedStorage, StateMachine, ViewReader};
-use crate::router::{RegisterError, Router};
+use crate::router::Router;
 
 /// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 供各组件
 /// 按需读取；发布后不可变，组件不缓存配置字段。
@@ -61,24 +61,26 @@ impl StoreMeta {
         }
     }
 
-    /// 描述唯一添加入口：ID 非法、范围非法或与已有描述重叠即失败；
-    /// 全部校验先于写入，失败不改变已有描述。
-    pub(crate) fn add_region(&mut self, region_id: u64, region: RegionMeta) -> anyhow::Result<()> {
-        if region_id == 0 || region_id == u64::MAX {
-            bail!("region id {region_id} must not be 0 or u64::MAX");
-        }
-        if self.regions.contains_key(&region_id) {
-            bail!("region {region_id} already described");
-        }
-        let (start, end) = region_bounds(&region.key_range)?;
+    /// 描述唯一添加入口：ID 非法、范围非法或与已有描述重叠即 fail-fast；
+    /// 全部校验先于写入，panic 不改变已有描述。
+    pub(crate) fn add_region(&mut self, region_id: u64, region: RegionMeta) {
+        assert!(
+            region_id != 0 && region_id != u64::MAX,
+            "region id must not be 0 or u64::MAX, got {region_id}"
+        );
+        assert!(
+            !self.regions.contains_key(&region_id),
+            "region {region_id} already described"
+        );
+        let (start, end) = region_bounds(region_id, &region.key_range);
         for (existing_id, existing) in &self.regions {
-            let (other_start, other_end) = region_bounds(&existing.key_range)?;
-            if start < other_end && other_start < end {
-                bail!("region {region_id} range overlaps region {existing_id}");
-            }
+            let (other_start, other_end) = region_bounds(*existing_id, &existing.key_range);
+            assert!(
+                start >= other_end || other_start >= end,
+                "region {region_id} range [{start:?}, {end:?}) overlaps region {existing_id} range [{other_start:?}, {other_end:?})"
+            );
         }
         self.regions.insert(region_id, region);
-        Ok(())
     }
 
     /// 只读访问；描述不变量在 add_region 建立，调用方不重验。
@@ -88,19 +90,20 @@ impl StoreMeta {
 }
 
 /// Region 描述的合法边界：仅有限非空区间；Point 与无界上限不属于
-/// Region 描述。
-fn region_bounds(range: &KeyRange) -> anyhow::Result<(&Bytes, &Bytes)> {
+/// Region 描述，非法形状直接 fail-fast。
+fn region_bounds(region_id: u64, range: &KeyRange) -> (&Bytes, &Bytes) {
     let KeyRange::Interval {
         start,
         end: Some(end),
     } = range
     else {
-        bail!("region key range must be a bounded interval");
+        panic!("region {region_id} key range must be a bounded interval");
     };
-    if start >= end {
-        bail!("region key range must be non-empty");
-    }
-    Ok((start, end))
+    assert!(
+        start < end,
+        "region {region_id} key range [{start:?}, {end:?}) must be non-empty"
+    );
+    (start, end)
 }
 
 pub(crate) struct NodeStorage {
@@ -123,12 +126,14 @@ impl NodeStorage {
     }
 
     /// 只创建已描述 Region 的本地执行句柄：构造真实 Raft 并完成
-    /// 单 voter 初始化与线性读就绪，不登记进 Router；失败直接返回
-    /// 错误，已创建资源随句柄释放。
-    pub(crate) async fn create_peer(&self, region_id: u64) -> anyhow::Result<Peer> {
-        if !self.ctx.store_meta.regions().contains_key(&region_id) {
-            bail!("region {region_id} is not described in shared store meta");
-        }
+    /// 单 voter 初始化与线性读就绪，不登记进 Router；未描述的 Region ID
+    /// 违反装配前提，直接 fail-fast，Raft 创建/就绪失败返回带来源的错误，
+    /// 已创建资源随句柄释放。
+    pub(crate) async fn create_peer(&self, region_id: u64) -> Result<Peer, BindError> {
+        assert!(
+            self.ctx.store_meta.regions().contains_key(&region_id),
+            "region {region_id} is not described in shared store meta"
+        );
         let log_store = self.storage.log_store(region_id);
         let (raft, view_reader) = build_raft(self.ctx.store_meta.store_id, log_store).await?;
         Ok(Peer::new(
@@ -139,9 +144,9 @@ impl NodeStorage {
         ))
     }
 
-    /// 只登记已创建的句柄；同 Region 重复登记失败，旧实例保持服务。
-    /// 借用不转移所有权，失败时调用方仍持原句柄。
-    pub(crate) fn add_peer(&self, peer: &Peer) -> Result<(), RegisterError> {
+    /// 只登记已创建的句柄；同 Region 重复登记直接 fail-fast，不覆盖旧实例。
+    /// 借用不转移所有权，调用方仍持原句柄。
+    pub(crate) fn add_peer(&self, peer: &Peer) {
         self.router.register(peer.clone())
     }
 
@@ -167,21 +172,18 @@ impl NodeStorage {
 }
 
 /// 从唯一 Config 读取目录创建共享存储，消费共享前已完成的 Region
-/// 描述：逐项 create_peer 后 add_peer，全部登记完成才返回；任一步
-/// 失败直接返回原始错误。
-pub(crate) async fn bootstrap(ctx: Arc<GlobalCtx>) -> anyhow::Result<NodeStorage> {
+/// 描述：逐项 create_peer 后 add_peer，全部登记完成才返回；任一步真实
+/// 失败直接返回错误，已持有句柄随局部变量释放。
+pub(crate) async fn bootstrap(ctx: Arc<GlobalCtx>) -> Result<NodeStorage, BindError> {
     let data_dir = &ctx.config.storage.data_dir;
     let snap_dir = &ctx.config.storage.snap_dir;
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("create storage.data_dir {}", data_dir.display()))?;
-    std::fs::create_dir_all(snap_dir)
-        .with_context(|| format!("create storage.snap_dir {}", snap_dir.display()))?;
-    let storage = SharedStorage::open(data_dir)
-        .with_context(|| format!("open storage {}", data_dir.display()))?;
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::create_dir_all(snap_dir)?;
+    let storage = SharedStorage::open(data_dir)?;
     let node = NodeStorage::new(Arc::clone(&ctx), storage);
     for &region_id in ctx.store_meta.regions().keys() {
         let peer = node.create_peer(region_id).await?;
-        node.add_peer(&peer)?;
+        node.add_peer(&peer);
     }
     Ok(node)
 }
@@ -190,7 +192,10 @@ pub(crate) async fn bootstrap(ctx: Arc<GlobalCtx>) -> anyhow::Result<NodeStorage
 /// fresh-start 下无条件 initialize 单成员并等待单 voter Leader 与
 /// 线性读水位，pristine 目录由外部启动保证。任一步失败直接返回错误，
 /// 已创建资源随句柄释放。
-async fn build_raft(store_id: u64, log_store: RaftLogStore) -> anyhow::Result<(Raft, ViewReader)> {
+async fn build_raft(
+    store_id: u64,
+    log_store: RaftLogStore,
+) -> Result<(Raft, ViewReader), BindError> {
     let (state_machine, view_reader) = StateMachine::new();
     // 关闭阈值触发，防止写满默认 5000 条后
     // 调用未实现的 get_snapshot_builder 带崩 Raft；Snapshot 轮恢复 LogsSinceLast。
@@ -198,8 +203,7 @@ async fn build_raft(store_id: u64, log_store: RaftLogStore) -> anyhow::Result<(R
         snapshot_policy: openraft::SnapshotPolicy::Never,
         ..openraft::Config::default()
     }
-    .validate()
-    .context("validate raft configuration")?;
+    .validate()?;
     let raft = Raft::new(
         store_id,
         Arc::new(config),
@@ -207,25 +211,19 @@ async fn build_raft(store_id: u64, log_store: RaftLogStore) -> anyhow::Result<(R
         log_store,
         state_machine,
     )
-    .await
-    .context("create raft node")?;
+    .await?;
     ready(&raft, store_id).await?;
     Ok((raft, view_reader))
 }
 
 /// 单 voter 就绪：initialize 单成员，等待本机成为 Leader，再确认
 /// 线性读应用水位。
-async fn ready(raft: &Raft, store_id: u64) -> anyhow::Result<()> {
-    raft.initialize(BTreeSet::from([store_id]))
-        .await
-        .context("initialize raft")?;
+async fn ready(raft: &Raft, store_id: u64) -> Result<(), BindError> {
+    raft.initialize(BTreeSet::from([store_id])).await?;
     raft.wait(None)
         .current_leader(store_id, "single-voter leader")
-        .await
-        .context("wait for leader")?;
-    raft.ensure_linearizable()
-        .await
-        .context("ensure linearizable")?;
+        .await?;
+    raft.ensure_linearizable().await?;
     Ok(())
 }
 
@@ -316,34 +314,40 @@ mod tests {
         }
     }
 
+    /// 非法描述必须 fail-fast；捕获 panic 后调用方可继续，描述未被改动。
+    fn assert_add_region_panics(meta: &mut StoreMeta, region_id: u64, region: RegionMeta) {
+        let attempt = std::panic::AssertUnwindSafe(|| meta.add_region(region_id, region));
+        let outcome = std::panic::catch_unwind(attempt);
+        assert!(outcome.is_err(), "region {region_id} must fail fast");
+    }
+
     #[tokio::test]
     async fn test_region_descriptors_invalid() {
         let mut meta = StoreMeta::new(1, 1);
-        meta.add_region(7, interval(b"a", Some(b"m"))).unwrap();
+        meta.add_region(7, interval(b"a", Some(b"m")));
 
-        // 重复 ID：拒绝且不覆盖已有描述。
-        meta.add_region(7, interval(b"n", Some(b"z"))).unwrap_err();
+        // 重复 ID：fail-fast 且不覆盖已有描述。
+        assert_add_region_panics(&mut meta, 7, interval(b"n", Some(b"z")));
         // 非法 ID：0 与 u64::MAX。
-        meta.add_region(0, interval(b"n", Some(b"z"))).unwrap_err();
-        meta.add_region(u64::MAX, interval(b"n", Some(b"z")))
-            .unwrap_err();
+        assert_add_region_panics(&mut meta, 0, interval(b"n", Some(b"z")));
+        assert_add_region_panics(&mut meta, u64::MAX, interval(b"n", Some(b"z")));
         // 非法范围：Point、无界上限、空区间。
-        meta.add_region(
+        assert_add_region_panics(
+            &mut meta,
             8,
             RegionMeta {
                 key_range: KeyRange::Point(Bytes::copy_from_slice(b"n")),
             },
-        )
-        .unwrap_err();
-        meta.add_region(8, interval(b"n", None)).unwrap_err();
-        meta.add_region(8, interval(b"m", Some(b"m"))).unwrap_err();
+        );
+        assert_add_region_panics(&mut meta, 8, interval(b"n", None));
+        assert_add_region_panics(&mut meta, 8, interval(b"m", Some(b"m")));
         // 重叠：包含、被包含、左跨界、右跨界。
-        meta.add_region(8, interval(b"a", Some(b"z"))).unwrap_err();
-        meta.add_region(8, interval(b"b", Some(b"c"))).unwrap_err();
-        meta.add_region(8, interval(b"0", Some(b"b"))).unwrap_err();
-        meta.add_region(8, interval(b"k", Some(b"n"))).unwrap_err();
+        assert_add_region_panics(&mut meta, 8, interval(b"a", Some(b"z")));
+        assert_add_region_panics(&mut meta, 8, interval(b"b", Some(b"c")));
+        assert_add_region_panics(&mut meta, 8, interval(b"0", Some(b"b")));
+        assert_add_region_panics(&mut meta, 8, interval(b"k", Some(b"n")));
 
-        // 全部失败未改动已有描述；相接不重叠的区间仍可添加。
+        // 全部 fail-fast 未改动已有描述；相接不重叠的区间仍可添加。
         assert_eq!(meta.regions().len(), 1);
         assert_eq!(
             meta.regions().get(&7).map(|region| &region.key_range),
@@ -352,7 +356,7 @@ mod tests {
                 end: Some(Bytes::copy_from_slice(b"m")),
             })
         );
-        meta.add_region(9, interval(b"m", Some(b"z"))).unwrap();
+        meta.add_region(9, interval(b"m", Some(b"z")));
         assert_eq!(meta.regions().len(), 2);
 
         // 经历失败的同一 StoreMeta 直接共享并装配真实组：
@@ -412,21 +416,25 @@ mod tests {
     async fn test_peer_registration_visibility() {
         let config = test_support::configs();
         let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-        store_meta
-            .add_region(
-                1,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/"),
-                    Bytes::from_static(b"/registry0"),
-                ),
-            )
-            .unwrap();
+        store_meta.add_region(
+            1,
+            RegionMeta::interval(
+                Bytes::from_static(b"/registry/"),
+                Bytes::from_static(b"/registry0"),
+            ),
+        );
         let ctx = Arc::new(GlobalCtx { config, store_meta });
         let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
         let node = NodeStorage::new(Arc::clone(&ctx), storage);
 
-        // 未描述的 Region 不能创建。
-        assert!(node.create_peer(2).await.is_err());
+        // 未描述的 Region 不能创建：fail-fast 发生在创建 Raft/触碰 DB 之前，
+        // 捕获 panic 后同一节点仍可继续装配。
+        let mut attempt = std::pin::pin!(node.create_peer(2));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            std::future::Future::poll(attempt.as_mut(), &mut context)
+        }));
+        assert!(outcome.is_err(), "undescribed region must fail fast");
 
         let command = put_txn(Bytes::copy_from_slice(b"/registry/pods/default/p"), b"v");
         // 元数据已描述但节点为空：请求不可达。
@@ -441,7 +449,7 @@ mod tests {
             PeerError::Unavailable
         );
         // 登记后真实写读成功。
-        node.add_peer(&peer).unwrap();
+        node.add_peer(&peer);
         let write = node.txn(route(1), command).await.unwrap();
         assert!(matches!(write.result, TxnResult::AppliedPut(_)));
         let read = node
@@ -467,33 +475,29 @@ mod tests {
     async fn test_multiple_regions_isolated() {
         let config = test_support::configs();
         let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-        store_meta
-            .add_region(
-                1,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/pods/"),
-                    Bytes::from_static(b"/registry/pods0"),
-                ),
-            )
-            .unwrap();
-        store_meta
-            .add_region(
-                2,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/services/"),
-                    Bytes::from_static(b"/registry/services0"),
-                ),
-            )
-            .unwrap();
+        store_meta.add_region(
+            1,
+            RegionMeta::interval(
+                Bytes::from_static(b"/registry/pods/"),
+                Bytes::from_static(b"/registry/pods0"),
+            ),
+        );
+        store_meta.add_region(
+            2,
+            RegionMeta::interval(
+                Bytes::from_static(b"/registry/services/"),
+                Bytes::from_static(b"/registry/services0"),
+            ),
+        );
         let ctx = Arc::new(GlobalCtx { config, store_meta });
         let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
         let node = NodeStorage::new(Arc::clone(&ctx), storage);
 
         // 逐项创建/登记：两组 Raft/状态机/视图独立，日志存储共享同一 DB。
         let peer1 = node.create_peer(1).await.unwrap();
-        node.add_peer(&peer1).unwrap();
+        node.add_peer(&peer1);
         let peer2 = node.create_peer(2).await.unwrap();
-        node.add_peer(&peer2).unwrap();
+        node.add_peer(&peer2);
 
         // 两组首笔 revision 均为 1，交叉写各自 +1：共享 revision 会得到 2 与 4。
         let a1 = node

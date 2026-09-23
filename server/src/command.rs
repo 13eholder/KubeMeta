@@ -19,7 +19,8 @@ pub(crate) use maintenance::MaintenanceCommand;
 pub(crate) use result::{KeyValue, RangeOutcome, RangeResult, TxnOutcome, TxnResult};
 pub(crate) use watch::{WatchCommand, WatchCreateCommand};
 
-/// 路由元数据：Region 由请求头显式指定，0 在 service 边界即被拒绝；
+/// 路由元数据：Region 由请求头显式指定，service 只做转换不校验，
+/// 0 与缺失同样经 Router 精确匹配未命中成为 `Unavailable`；
 /// cluster/member 随根头透传。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandMeta {

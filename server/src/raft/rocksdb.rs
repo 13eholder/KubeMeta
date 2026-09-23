@@ -107,8 +107,8 @@ pub(crate) struct SharedStorage {
 }
 
 impl SharedStorage {
-    /// 节点装配边界擦除具体引擎类型；RocksDb/LogStore 内部仍保留原始 source。
-    pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
+    /// 打开共享数据库句柄；引擎错误直接返回，不在此擦除类型。
+    pub(crate) fn open(path: &Path) -> Result<Self, rust_rocksdb::Error> {
         Ok(Self {
             db: Arc::new(RocksDb::open(path)?),
         })

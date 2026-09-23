@@ -151,8 +151,8 @@ impl Peer {
         // 已存在而 permit 仍归请求任务，任何 await 点的取消都会破坏有界性。
         let (handoff, handoff_rx) = oneshot::channel();
         tokio::spawn(async move {
-            // 三分支：丢失与超时不可区分已提交与否；openraft 原生
-            // 确定拒绝则可安全重试。
+            // 三分支：回执通道丢失不可区分已提交与否；内层拒绝可安全重试
+            // 只对当前单 voter 普通 Txn 成立——此时拒绝发生在追加前，未入队。
             let response = match receiver.await {
                 Err(_) => Err(PeerError::OutcomeUnknown),
                 Ok(Err(_rejected)) => Err(PeerError::Unavailable),
@@ -202,9 +202,11 @@ impl Peer {
             .map_err(|_| PeerError::Unavailable)?;
         let read_log_id = barrier.map_err(|_| PeerError::Unavailable)?;
         let view = self.view_reader.load();
-        let applied_index = view.last_applied().map_or(0, |log| log.index);
+        let applied = view.last_applied();
+        // 屏障成功后同组发布视图必须已覆盖其水位；比较用完整 LogId
+        // （leader 身份与 index），同 index 不同 leader 身份不算覆盖。
         assert!(
-            read_log_id.is_none_or(|log| log.index <= applied_index),
+            read_log_id.is_none_or(|barrier| applied.is_some_and(|log| log >= barrier)),
             "published view must not lag behind the linearizable read barrier"
         );
         if command.option().at_revision > view.revision() {
@@ -222,6 +224,8 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
 
     use super::*;
     use crate::command::{
@@ -229,6 +233,7 @@ mod tests {
     };
     use crate::node::test_support::{configs, raft_and_reader};
     use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
+    use crate::raft::StateMachine;
 
     fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
         TxnCommand {
@@ -276,12 +281,10 @@ mod tests {
     fn ctx_with_region(start: &[u8], end: &[u8]) -> Arc<GlobalCtx> {
         let config = configs();
         let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-        store_meta
-            .add_region(
-                1,
-                RegionMeta::interval(Bytes::copy_from_slice(start), Bytes::copy_from_slice(end)),
-            )
-            .unwrap();
+        store_meta.add_region(
+            1,
+            RegionMeta::interval(Bytes::copy_from_slice(start), Bytes::copy_from_slice(end)),
+        );
         Arc::new(GlobalCtx { config, store_meta })
     }
 
@@ -402,5 +405,42 @@ mod tests {
         assert_eq!(after.result.kvs.len(), 1);
         assert_eq!(after.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
         assert_eq!(after.revision, base);
+    }
+
+    /// 屏障水位按完整 LogId 比较：视图水位 index 更高、leader 身份更旧
+    /// （旧 term）时仍落后于屏障，仅比 index 会误放行；落后须 fail-fast。
+    #[tokio::test]
+    #[should_panic(expected = "published view must not lag behind the linearizable read barrier")]
+    async fn test_read_barrier_rejects_stale_leader_view() {
+        let ctx = ctx_with_region(b"/registry/", b"/registry0");
+        let (raft, view_reader) = raft_and_reader().await;
+        // 先经真实路径提交一条日志，屏障水位必然为 Some。
+        let live = Peer::new(1, Arc::clone(&ctx), raft.clone(), view_reader);
+        live.txn(
+            meta(1),
+            far_deadline(),
+            create_txn(b"/registry/pods/default/p", b"v"),
+        )
+        .await
+        .unwrap();
+
+        // 另一状态机伪造旧 leader 发布的高 index 视图。
+        let (mut stale, stale_reader) = StateMachine::new();
+        stale
+            .apply(vec![Entry {
+                log_id: LogId::new(CommittedLeaderId::new(0, 1), 1_000),
+                payload: EntryPayload::Blank,
+            }])
+            .await
+            .unwrap();
+
+        let peer = Peer::new(1, ctx, raft, stale_reader);
+        peer.range(
+            meta(1),
+            far_deadline(),
+            point_range(b"/registry/pods/default/p"),
+        )
+        .await
+        .unwrap();
     }
 }

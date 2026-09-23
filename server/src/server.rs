@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpSocket};
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
+use crate::BindError;
 use crate::config::Config;
 use crate::node::{GlobalCtx, NodeStorage, RegionMeta, StoreMeta, bootstrap};
 use crate::service::{KvStore, LeaseStore, MaintenanceStore, WatchStore};
@@ -29,19 +30,18 @@ pub struct Server {
 }
 
 impl Server {
-    /// Config 是部署方提供的可信输入；此处只按顺序获取运行资源。
-    pub async fn bind(config: Config) -> anyhow::Result<Self> {
+    /// Config 是部署方提供的可信输入；此处只按顺序获取运行资源，
+    /// 真实失败按实际可达的底层类型返回，已持有句柄随局部变量释放。
+    pub async fn bind(config: Config) -> Result<Self, BindError> {
         // 身份与固定 Region 描述取自同一启动输入；共享后不再修改。
         let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-        store_meta
-            .add_region(
-                REGION_ID,
-                RegionMeta::interval(
-                    Bytes::from_static(REGION_START),
-                    Bytes::from_static(REGION_END),
-                ),
-            )
-            .context("describe production region 1")?;
+        store_meta.add_region(
+            REGION_ID,
+            RegionMeta::interval(
+                Bytes::from_static(REGION_START),
+                Bytes::from_static(REGION_END),
+            ),
+        );
         let ctx = Arc::new(GlobalCtx { config, store_meta });
         // 监听地址先于任何目录创建或存储写入被预留；端口冲突不能消耗 fresh 目录。
         let listen_address = ctx.config.network.listen_address;
@@ -49,18 +49,13 @@ impl Server {
             TcpSocket::new_v4()
         } else {
             TcpSocket::new_v6()
-        }
-        .context("create server socket")?;
-        socket
-            .bind(listen_address)
-            .context("bind server listener")?;
-        let local_addr = socket
-            .local_addr()
-            .context("read server listener address")?;
+        }?;
+        socket.bind(listen_address)?;
+        let local_addr = socket.local_addr()?;
 
         let node = Arc::new(bootstrap(ctx).await?);
         // 延后 listen，避免存储尚未完成装配时 TCP 探针观察到假就绪。
-        let listener = socket.listen(1024).context("listen on server socket")?;
+        let listener = socket.listen(1024)?;
         Ok(Self {
             listener,
             local_addr,
