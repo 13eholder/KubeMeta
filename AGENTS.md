@@ -8,6 +8,8 @@
 
 ## 硬规则（违反即返工；细节与示例见链接）
 
+- **系统不变量具有最高优先级**：先读[系统不变量与错误边界](.agents/docs/architecture/invariants.md)；其裁定高于其他架构文档、历史 Stage 记录及现有代码/测试的冲突表述。不变量破坏须 fail-fast；外部请求失败和真实运行失败按文档区分。发现冲突先报告并修正，不以当前实现反向修改不变量。
+- **错误处理区分性质与边界**：内部不变量破坏在发生处 fail-fast；外部请求返回类型化错误；真实运行失败传播实际可得来源与诊断（直接 DB 打开保留原始 source，OpenRaft storage trait 只保留其转换后的诊断快照），启动失败时库层立即返回、进程入口立即终止，不在每层 panic。库导出错误优先按底层类型最小透明包装，不为同源 I/O 按阶段派生公开分支 → [error-handling](.agents/docs/conventions/error-handling.md)
 - 文档、提交信息一律中文；提交信息带类型前缀（`feat:`/`fix:`/`refactor:`/`docs:`/`test:` 等）→ [commits](.agents/docs/conventions/commits.md)
 - 开发文档统一存放 `.agents/docs/`；Stage 的结构、门禁与封版流程遵循 `stage` 技能
 - 测试命名 `test_<场景>_<行为>`；场景已隐含断言时省略行为段；只测可观测行为，trivial 场景不测 → [testing](.agents/docs/conventions/testing.md)
@@ -19,6 +21,8 @@
 
 | 我要…                                  | 去哪看                                                                                 |
 | -------------------------------------- | -------------------------------------------------------------------------------------- |
+| 判断不变量与错误边界                 | [architecture/invariants.md](.agents/docs/architecture/invariants.md)                  |
+| 选择错误处理模式与导出错误类型         | [conventions/error-handling.md](.agents/docs/conventions/error-handling.md)            |
 | 了解分层与依赖方向                     | [architecture/overview.md](.agents/docs/architecture/overview.md)                      |
 | 改模块边界、加模块                     | [architecture/module-boundaries.md](.agents/docs/architecture/module-boundaries.md)    |
 | 确认某 RPC/字段是否支持                | [architecture/api-subset.md](.agents/docs/architecture/api-subset.md)                  |

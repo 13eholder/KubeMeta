@@ -36,11 +36,13 @@
 
 **已核实事实**：默认 `OneshotResponder` 的 receiver 外层表示通道接收成功/失败，内层 `ClientWriteResult` 才表示 `ClientWriteResponse` 或 `ClientWriteError`。`Raft::client_write` 相当于先 `client_write_ff` 再等待回执：外层丢失经 `recv_msg` 转为 `Fatal`，内层错误转为 `RaftError::APIError`；成功响应来自应用状态机后的回执流程，携带应用结果 `R`。
 
+**内层错误产生路径复核（2026-09-23，固定版本与 feature 不变；只读逐函数追踪，未运行故障实验）**：`ClientWriteError` 仅定义 `ForwardToLeader`、`ChangeMembershipError` 两类。普通 `client_write_ff` 生成的 `ClientWriteRequest` 经 core 消费后调用 `write_entry`；若 `get_leader_handler_or_reject` 判断本机不是有效 Leader，它在追加前通过 responder 发送 `ForwardToLeader`。若已经追加、尚在 `client_resp_channels` 等待应用结果的日志被 `DeleteConflictLog` 截断，core 在 truncate 成功后也会发送同一 `ForwardToLeader`；该命令由 follower 接收冲突日志的路径产生。`ChangeMembershipError` 只在独立的 `ChangeMembership` 消息处理分支产生，普通 `ClientWriteRequest` 不走此分支。普通写入的成功回执则在 `handle_apply_result` 中发送。源码证据：S17 `ClientWriteError` 枚举，S3 `ClientWriteRequest` 分支、`write_entry`、`change_membership`、`DeleteConflictLog`、`handle_apply_result`，S18 `get_leader_handler_or_reject`，S19 `FollowingHandler::truncate_logs`。
+
 **条件与不保证**：
 
 - 外层丢失、调用方超时不证明写入未发生；官方 `client_write` 文档明确警告“提交后、响应前崩溃”会使重试重复执行，应用需自行处理去重/重试语义。
 - `ForwardToLeader` 不等于“从未追加日志”：既可能来自非 leader 的入站拒绝，也可能来自冲突日志删除后的 callback 通知。不能将所有错误、所有重试历史统一解释为未执行或 exactly-once。
-- 本文不改变 KubeMeta 已有 `Unavailable` / `OutcomeUnknown` 分类；新增错误分支或跨 leader 重试策略需按具体路径重新确认，不能仅凭枚举名推断。
+- 本项目当前只有单 voter，不开放入站 Raft 复制接口，普通 KV Txn 不发送成员变更消息；据当前调用路径，内层错误预期只来自提交前的 Leader 拒绝。此结论以当前拓扑及调用面为条件，不可从 `ForwardToLeader` 变体名推广到多节点或任意重试历史，也不证明已取得 receiver 的请求一定未执行。本文不改变 KubeMeta 既有 `Unavailable` / `OutcomeUnknown` 分类；新增错误分支或跨 leader 重试策略需重新核实。
 
 **证据**：S1 `Raft::client_write` 及其重试警告（632–665）；S2 `recv_msg`（74–91）；S3 应用后响应（772–805）、`DeleteConflictLog`（1663–1683）；S4 `OneshotResponder::from_app_data/send`（31–50）。
 
@@ -76,6 +78,7 @@
 - `save_vote` 成功返回前必须持久化。`append` 成功返回时日志必须可被 reader 读到；`LogFlushed::log_io_completed(Ok(()))` 报告成功前必须已经落盘，失败通过 `Err(io::Error)` 通知，不提供落盘保证。callback 可以在 `append` 返回前或后发生，不能把“可读”“完成通知”与“持久化成功”混为一谈。
 - `RaftStateMachine::apply` 按日志更新 last-applied、业务状态及 membership，并返回应用结果。是否持久化状态机及是否保存 committed 共同影响恢复保证；仅实现方法签名不构成持久性证明。
 - log reader 被多个复制任务使用；状态机 worker 串行处理其命令，但 snapshot builder 可在独立任务中执行。不能从单个 worker 或 `&mut self` 推导整个共享存储都没有并发访问。
+- **错误双出口复核（2026-09-23，只读源码与 anyerror 0.1.13 文档）**：`LogFlushed::log_io_completed` 消费 `Result<(), io::Error>`，而 `RaftLogStorage::append` 返回 `Result<(), StorageError>`。`StorageIOError::write_logs(&error)` 通过 `AnyError` 生成可克隆的存储错误，保存错误类型名/文本等可序列化诊断，不是持有原始 `LogStoreError` 的可 downcast source 链；`StorageError` 本身实现 `Clone`。需要给两个出口同一失败上下文时，可先从原始错误构造一次 `StorageError`，再将其克隆体置入 `io::Error::other` 发送回调，原体作为 append 返回值；此法保留 OpenRaft 的 `Logs/Write` 分类，不能宣称保留了原始 DB 错误对象。来源：S20 `StorageError/StorageIOError`、S13 回调签名、S21 `AnyError` 文档。
 
 **条件与不保证**：上述为应用存储适配器必须满足的契约，不是任意 RocksDB 调用方式自动获得的保证。旧 `RaftStorage` trait 中的调用线程描述不能无条件推广到 `storage-v2` 的 reader、snapshot builder 或多个 Raft group；“因此可同步阻塞 runtime worker”也是项目权衡，不是上游性能承诺。
 
@@ -164,6 +167,11 @@
 | S14 | [src/core/sm/handle.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/core/sm/handle.rs) |
 | S15 | [src/core/tick.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/core/tick.rs) |
 | S16 | [src/metrics/wait.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/metrics/wait.rs) |
+| S17 | [src/error.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/error.rs) |
+| S18 | [src/engine/engine_impl.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/engine/engine_impl.rs) |
+| S19 | [src/engine/handler/following_handler/mod.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/engine/handler/following_handler/mod.rs) |
+| S20 | [src/storage_error.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/storage_error.rs) |
+| S21 | [anyerror 0.1.13 AnyError](https://docs.rs/anyerror/0.1.13/anyerror/struct.AnyError.html) |
 
 ## 项目对照与重新核实条件
 

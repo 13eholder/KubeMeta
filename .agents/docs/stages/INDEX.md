@@ -8,3 +8,4 @@
 | 004 | openraft-integration | feat | abandoned | server, raft, mvcc, storage | 2026-09-08 — 2026-09-16 |
 | 005 | single-node-raft-flow | feat | done | server, raft | 2026-09-16 — 2026-09-22 |
 | 006 | multiple-raft-skeleton | feat | done | node, router, peer, service, server | 2026-09-22 — 2026-09-22 |
+| 007 | error-and-invariants | refactor | draft | node, router, peer, raft, config, server, service | 2026-09-23 — 待完成 |

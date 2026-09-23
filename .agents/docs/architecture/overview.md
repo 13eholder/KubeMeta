@@ -1,7 +1,7 @@
 # 架构总览：分层与依赖方向
 
 **来源**：提升自 Stage 002 `MODULE-LAYOUT-DESIGN.md`、Stage 005 冻结契约
-**最后核实**：2026-09-22（原型定位裁定：关闭接口与故障检测撤除后核对 GlobalCtx/StoreMeta 与范围门禁的当前实现）
+**最后核实**：2026-09-23（核对 GlobalCtx/StoreMeta、范围门禁与错误边界：描述/登记/未描述 Peer 创建均 fail-fast，启动错误为薄包装具名错误；线性读屏障按完整 `LogId` 比较发布水位）
 
 ## 定位
 
@@ -44,7 +44,7 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 
 ## 文件布局约定
 - 采用 `模块名.rs + 模块名/`，不使用 `mod.rs`。
-- `lib.rs` 声明顶层模块并导出 crate 真实外部入口（当前为 `Config`、`CONFIG_FILE`、`Server`）；顶层模块对 crate 内的能力默认使用 `pub(crate)`。
+- `lib.rs` 声明顶层模块并导出 crate 真实外部入口（当前为 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`BindError`、`Server`）；顶层模块对 crate 内的能力默认使用 `pub(crate)`。
 - 尚未实现的领域不创建空业务模块；进入对应 Stage 时再追加文件。
 
 ## MVCC 核心不变量
@@ -58,7 +58,7 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 
 - 单节点、单 voter 的 Multiple-Raft 骨架已可用：唯一 `StoreMeta`（cluster/store 身份 + Region 描述）与唯一 `Config` 一起经 `Arc<GlobalCtx>` 共享；节点构造与资源添加分离，`bootstrap` 内部依次空 `NodeStorage::new(ctx, storage)` → `create_peer` 创建 → `add_peer` 登记，消费描述完成整节点。生产固定一个 Region 1，范围 [/registry/, /registry0)；测试可用同一管理 API 装配多个不重叠组，不开放生产多组配置。
 - 各组共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 与 admission permit；revision 按组独立，不能跨组比较。Raft log store 落 RocksDB，MVCC 是内存状态。
-- 启动装配任一步失败直接返回错误，已创建资源随句柄释放；进程退出只停 gRPC 服务，节点资源靠句柄 drop 回收，不做收束等待。
+- 启动装配中的目录、DB、Raft 等运行操作失败直接返回错误，已创建资源随句柄释放；进程退出只停 gRPC 服务，节点资源靠句柄 drop 回收，不做收束等待。描述与登记的不变量破坏（重复/非法/重叠描述、重复登记）与 `create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast；`Config::load`/`Server::bind` 返回薄包装具名错误（`ConfigLoadError`/`BindError`），按实际可达底层类型保留来源，同源 I/O 不拆阶段变体，CLI 启动失败立即终止并输出 source 链。
 - 请求由自研原生客户端显式指定非零 Region；请求头纯转换，Region 缺失/0/未注册统一精确匹配失败 → `Unavailable`，cluster/member 与嵌套操作头未读即忽略。Peer 在 admission 前守住所属有限区间：点查要求 start <= key < end，区间要求完整包含，越界拒绝 → `FailedPrecondition`、不裁剪、不转发、不推进 revision。这里描述当前行为，不扩大长期兼容性承诺。
 - fresh-start 前提不变：启动前数据目录须不存在或为空，由操作者保证；无快照恢复和重启恢复语义，旧目录启动不支持且不承诺友好失败形态。日志落盘不等于已实现 MVCC 持久恢复。
 - 显式未覆盖：多节点 Raft RPC、日志复制与选举故障处理、成员变更、多 Region 调度、性能优化；Compact、Watch、LeaseGrant、Status 的业务实现。目标调用面与转换器不代表 RPC 已可用，详见 [API 子集及实现状态](api-subset.md)。

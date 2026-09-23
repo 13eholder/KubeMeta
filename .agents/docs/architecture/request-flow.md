@@ -1,7 +1,7 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
 **来源**：提升自 Stage 005 冻结契约 `design/raft-interface-contract.md` 与 ADR-030
-**最后核实**：2026-09-22（关闭接口与失败收尾移除后核对装配与读写路径——create_peer 调用 build_raft，任一步失败直接返回错误）
+**最后核实**：2026-09-23（确认运行失败与装配不变量边界：描述/登记/未描述 Peer 创建均 fail-fast，启动错误为 `BindError`/`ConfigLoadError` 薄包装；线性读屏障按完整 `LogId` 比较水位）
 
 ## 启动装配顺序
 
@@ -15,11 +15,11 @@ main：Config::load（生产唯一解析点）→ Server::bind(config)
 → node::bootstrap(ctx)：创建数据/快照目录 → SharedStorage::open → NodeStorage::new(ctx, storage)（空 Router）
    按描述逐项：create_peer 内部 storage.log_store(region_id) → build_raft
      （StateMachine::new 二元组 → Raft::new → initialize 单 voter → wait leader → ensure_linearizable）
-   → 创建成功（就绪但未登记）→ add_peer 经 Router::register 登记（重复登记被拒，旧实例保持服务）
+   → 创建成功（就绪但未登记）→ add_peer 经 Router::register 登记
 → 全部描述登记完成，bootstrap 才返回 → listen → serve
 ```
 
-任一步失败直接返回错误，已创建资源随句柄释放，不做回收等待与关闭收束。
+目录、DB 和 Raft 等运行操作失败直接返回错误，已创建资源随句柄释放，不做回收等待与关闭收束。`StoreMeta::add_region` 的重复/非法/重叠描述、`Router::register` 的重复登记与 `NodeStorage::create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast；启动路径真实失败经 `bootstrap`/`Server::bind` 汇入 `BindError`（I/O、直接 DB 打开、OpenRaft 原生返回类型），CLI 立即终止并输出可得来源链。
 
 `region_id` 不是配置项：生产 Region ID 由 Server 启动编排固定为 1，测试在共享前自己逐项 `add_region`；一个描述恰好对应一个 LogStore、StateMachine、Raft 与 Peer，共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 或 permit。启动前数据目录须不存在或为空、身份合法，由操作者保证；当前无恢复语义，非空目录启动不支持且不承诺友好失败形态，日志落盘不能替代 MVCC 恢复。
 
@@ -43,7 +43,7 @@ gRPC task
             └─ admission 成功 → permit+receiver 立即移入 tokio::spawn 的完成任务（中间不得有任何 await）
                └─ 请求任务等待转交结果：
                    超时 / 结果丢失          → OutcomeUnknown（不可区分已提交与否）
-                   Ok(Err(ClientWriteError)) → Unavailable（原生确定拒绝，可安全重试）
+                   Ok(Err(ClientWriteError)) → Unavailable（当前单 voter 普通 Txn 的追加前拒绝，可安全重试）
                    Ok(Ok(response))          → TxnOutcome（RaftOutcome::Txn 解包）
 ```
 
@@ -60,7 +60,7 @@ service::range → NodeStorage::range → Router::range → Peer::range
 └─ 请求任务：timeout_at(deadline) 等待转交 → load 快照（校验视图 / range）同步扫描 → 扫描完成后归还 permit
 ```
 
-范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待转交超时或屏障失败 → `Unavailable`；permit 由完成任务持有至屏障真实终结，随后覆盖同步扫描全程——请求超时/取消只停止等待，不提前归还容量（与写路径同一原则：openraft 不检查等待方存活，先发出的屏障请求仍在途）。请求方已消失时完成任务整体 drop，屏障已终结、permit 就地归还。请求任务经 raft 的 `ViewReader` 加载完整 `AppliedView`，确认其应用进度不落后于读屏障后扫描其中的 `MvccView`；service 不直连 MVCC reader。revision 按组独立，不能跨组比较。
+范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待转交超时或屏障失败 → `Unavailable`；permit 由完成任务持有至屏障真实终结，随后覆盖同步扫描全程——请求超时/取消只停止等待，不提前归还容量（与写路径同一原则：openraft 不检查等待方存活，先发出的屏障请求仍在途）。请求方已消失时完成任务整体 drop，屏障已终结、permit 就地归还。请求任务经 raft 的 `ViewReader` 加载完整 `AppliedView`，按完整 `LogId`（leader 身份与 index）确认其应用进度不落后于读屏障水位——落后是系统一致性不变量破坏，直接 fail-fast，不返回陈旧数据；随后扫描其中的 `MvccView`。service 不直连 MVCC reader。revision 按组独立，不能跨组比较。
 
 ## apply 行为表（raft/state_machine.rs）
 
@@ -78,7 +78,7 @@ Normal 臂类型穷尽，无非法变体分支。raft 层在批次末无条件�
 
 ## 失败与退出语义
 
-启动装配任一步失败直接返回错误，已创建资源随句柄释放；不做收束等待，也不汇总关闭错误。serve 只负责 gRPC 服务生命周期：退出后节点句柄随之释放，库内 core 与状态机任务随后自行退出并释放 DB 文件锁；进程不等待、不检测停止原因，也无目录删除或恢复承诺。
+启动装配的目录、DB、Raft 等运行操作失败直接返回错误，已创建资源随句柄释放；描述与登记的不变量破坏、`create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast，启动错误经 `ConfigLoadError`/`BindError` 保留实际可达来源，CLI 立即终止并输出 source 链。不做收束等待，也不汇总关闭错误。serve 只负责 gRPC 服务生命周期：退出后节点句柄随之释放，库内 core 与状态机任务随后自行退出并释放 DB 文件锁；进程不等待、不检测停止原因，也无目录删除或恢复承诺。
 
 ## 关键配置
 
