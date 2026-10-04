@@ -13,6 +13,9 @@
 - 文档、提交信息一律中文；提交信息带类型前缀（`feat:`/`fix:`/`refactor:`/`docs:`/`test:` 等）→ [commits](.agents/docs/conventions/commits.md)
 - 开发文档统一存放 `.agents/docs/`；Stage 的结构、门禁与封版流程遵循 `stage` 技能
 - 测试命名 `test_<场景>_<行为>`；场景已隐含断言时省略行为段；只测可观测行为，trivial 场景不测 → [testing](.agents/docs/conventions/testing.md)
+- **当前阶段不做注入测试**：不安排、不执行注入测试。
+- **当前阶段不做冒烟测试**：不安排、不执行冒烟测试。
+- **禁止生产代码测试埋点**：不得在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；常规 `#[cfg(test)] mod tests` 测试模块不属于生产逻辑埋点。
 - 顶层业务模块明确对外出口；内部子模块由所属模块管理，跨顶层模块不得依赖内部实现；装配层使用显式依赖白名单 → [module-boundaries](.agents/docs/architecture/module-boundaries.md)
 - 注释只解释是什么/怎么做/前提条件，不引用 ADR/spec → [comments](.agents/docs/conventions/comments.md)
 - 调研第三方库源码或文章后，将影响系统设计、正确性或排障的可复用结论沉淀到 `.agents/docs/domain/`，记录版本、条件与可追溯证据；

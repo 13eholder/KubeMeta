@@ -1,6 +1,6 @@
 # 错误处理原则与模式
 
-**范围**：当前 KubeMeta 单节点、单 voter Multiple-Raft 骨架；覆盖内部装配、外部请求、启动/运行失败与存储适配。**来源与状态**：系统不变量已裁定；Stage 007 的 ADR/Spec/Task 已获用户整体接受并于 2026-09-23 实施验收（`ConfigLoadError`/`BindError` 已落地）。下文为约定行为；`Server::serve` 导出签名不在薄包装范围。
+**范围**：当前 KubeMeta 单节点、单 voter Multiple-Raft 骨架；覆盖内部装配、外部请求、启动/运行失败与存储适配。**来源与状态**：系统不变量已裁定；当前实现已包含 `ConfigLoadError`/`StartupError`/`BootstrapError`/`RaftStartError`，`BindError` 已删除，Peer 创建与启动独立；生命周期现行代码补录见 [ADR-038](../stages/007-error-and-invariants/docs/adr/ADR-038-node-storage-and-peer-lifecycle.md) 与 [Spec](../stages/007-error-and-invariants/spec/node-storage-lifecycle.md)，文本待审，不作为事先审批记录。下文为约定行为；`Server::serve` 导出签名不在薄包装范围。
 
 ## 先按失败性质决定行动
 
@@ -15,9 +15,10 @@
 
 ## 类型与来源边界
 
-1. **最小透明包装**：库导出 `Config::load` 与 `Server::bind` 返回可分类错误（已落地）。按实际可达的底层 Rust 类型包装，`source()` 指向所持有的错误；`Config::load` 的来源是 `std::io::Error` 和 `toml::de::Error`，`Server::bind` 涉及 `std::io::Error`、直接 DB 打开的 RocksDB 错误及 OpenRaft 实际返回类型（已按 openraft 0.9.25 源码核验并冻结，见 Stage 007 TASK-002 合同）。若几个操作同样返回 `std::io::Error`（如目录与套接字），**不因阶段不同而增加公开变体**；仅当调用方确有不同处置动作时另议阶段信息。
-2. 不从错误字符串、布尔标志或错误链 downcast 推导公开类别；不把不同原始错误统一装入 `Box<dyn Error>`/`anyhow::Error`，迫使调用方 downcast 才能进行常规分类。多个底层类型需要一个返回类型时，使用只透明持有来源的最小枚举或必要组合层；不为每个纯转发函数创造同义错误层。`anyhow` 可以用于最后只需报告、不再按类别决策的出口；本阶段不改 `Server::serve` 公开签名。
-3. **第三方来源有边界**：直接 `SharedStorage::open` 的 DB 打开失败可保留原始 `rust_rocksdb::Error`；`RaftLogStore` 内保留 `LogStoreError` 的 DB/codec 来源，但 OpenRaft storage trait 出口按规定转换为 `StorageError`。OpenRaft `AnyError` 只保存类型名/文本等诊断快照，不持有可 downcast 的原始 RocksDB 错误对象；`Server::bind` 接到这类失败时只能透明包装 OpenRaft 返回的错误和可得诊断，不承诺还原已丢失的 DB source。
+1. **最小类型化包装**：库导出 `Config::load` 与 crate 根 `start` 返回可分类错误（已落地），按实际可达的底层 Rust 类型包装。`ConfigLoadError` 当前使用显式 Display 与 from/source 保存 `std::io::Error` 或 `toml::de::Error`；`StartupError` 透明聚合网络预留 `io::Error` 与 `BootstrapError`，`RaftStartError` 透明包装 OpenRaft 返回类型。非透明包装的 source 指向所持来源；transparent 委托内部 Display 和 source，不为包装层自动增加 source 节点。目录 I/O、直接 RocksDB 和经 OpenRaft 转换的诊断按可得来源传播；原 Stage 007 四合同仅是历史验收，不作为现行生命周期签名的冻结依据。若几个操作同样返回 `std::io::Error`，**不因阶段不同而增加公开变体**；仅当调用方确有不同处置动作时另议阶段信息。
+2. 不从错误字符串、布尔标志或错误链 downcast 推导公开类别；不把不同原始错误统一装入 `Box<dyn Error>`/`anyhow::Error`，迫使调用方 downcast 才能进行常规分类。多个底层类型需要一个返回类型时，使用最小类型化枚举或必要组合层；无新增操作上下文时优先透明包装，不为每个纯转发函数创造同义错误层。`anyhow` 可以用于最后只需报告、不再按类别决策的出口；本阶段不改 `Server::serve` 公开签名。
+3. **第三方来源有边界**：直接 `SharedStorage::open` 的 DB 打开失败可保留原始 `rust_rocksdb::Error`；`RaftLogStore` 内保留 `LogStoreError` 的 DB/codec 来源，但 OpenRaft storage trait 出口按规定转换为 `StorageError`。OpenRaft `AnyError` 只保存类型名/文本等诊断快照，不持有可 downcast 的原始 RocksDB 错误对象；`RaftStartError` 接到这类失败时只能透明包装 OpenRaft 返回的错误和可得诊断，不承诺还原已丢失的 DB source。
+4. **现行启动错误归属（2026-10-04 创建与独立启动）**：`server::reserve -> io::Error`；raft 的 `create_raft` 返回 RaftGroup 或配置校验与 `Raft::new` 的实际来源，`start_single_voter` 返回 initialize、Leader 等待和线性读就绪的实际来源，两者均使用 `RaftStartError`。`NodeStorage::create_peer` 只创建组、构造 Peer，直接传递创建错误；它不调用 `Peer::start`。调用方独立调用 `Peer::start`，由其直接传递 `start_single_voter` 的错误，不增加新的同义错误层。`node::bootstrap` 显式编排创建 → 启动 → 登记，将创建和启动两步的失败统一组合为 `Region { region_id, source }`，并以 `BootstrapError` 组合目录/DB 来源与 `RegionTimeout { region_id }`；crate 根 `start` 只用 `StartupError` 聚合网络预留和存储启动错误，`Server::serve` 继续保留 `anyhow::Result`。`RegionTimeout` 仅表示本地单组启动 deadline 到期，不伪造底层 source，也不覆盖已经观察到的原生失败。上述出口不授权增加字段、阶段错误分支或新的包装层；公共错误签名需要的来源类型由 crate 根最小导出，下层不得依赖 `StartupError`。
 
 下例示意薄包装的形态；已落地类型以 `server/src/lib.rs` 与 `config.rs` 的实际定义为准：
 
@@ -39,6 +40,6 @@ pub enum ConfigLoadError {
 
 ## 实施与核验门禁
 
-Stage 007 已完成迁移（2026-09-23 四任务验收）：`Config::load -> Result<Config, ConfigLoadError::{Io,Toml}>`、`Server::bind -> Result<Server, BindError>`（七变体与调用方清单见 Stage 007 TASK-002 合同及 local://TASK-002-type-freeze.md）；`create_peer` 未描述 ID fail-fast；`SharedStorage::open` 直返 `rust_rocksdb::Error`；`Server::serve` 保持 `anyhow::Result`（最终报告出口，符合第 2 条豁免）。后续若再出现可恢复化倒退或同源 I/O 拆阶段变体，按本文与不变量纠正。验证要求不变：分别证明内部冲突 fail-fast、请求错误可捕获、真实启动失败立即退出并按路径保留直接来源或 OpenRaft 诊断快照、写结果未知不被误判及回调时序；不以错误措辞或无意义 mock echo 代替行为证据。
+Stage 007 已完成的配置错误最小类型化包装（`ConfigLoadError` 使用显式 Display 与 from/source 保留原始来源）、未描述 Region fail-fast、直接 `SharedStorage::open` 保留 `rust_rocksdb::Error`、`Server::serve` 最终报告出口，以及现行生命周期错误归属（“类型与来源边界”第 4 条）均有效；旧 `Server::bind`/`BindError` 已删除，无 alias/shim。真实失败仍须尽快传播实际可得来源或 OpenRaft 诊断快照，启动失败由库立即返回、CLI 按既有约定停止启动。验证仍须证明内部冲突 fail-fast、请求错误可捕获、真实启动失败来源保真、写结果未知不被误判及回调时序；不以错误措辞或无意义 mock echo 代替行为证据。
 
 **优先级**：[系统不变量与错误边界](../architecture/invariants.md)裁定具体不变量，优先于本文；[Stage 007 ADR-036](../stages/007-error-and-invariants/docs/adr/ADR-036-error-boundaries-and-invariants.md)记录本轮决策与验收状态；[OpenRaft 0.9.25](../domain/openraft.md)记录特定版本下回执、屏障与存储 trait 的核实事实。阅读链接不是完成本约定的前提，上述规则与适用限制均已在正文写出。

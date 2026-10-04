@@ -1,7 +1,7 @@
 use std::env;
 use std::error::Error;
 
-use server::{CONFIG_FILE, Config, Server};
+use server::{CONFIG_FILE, Config, start};
 use tokio::signal;
 
 #[tokio::main]
@@ -16,11 +16,11 @@ async fn main() {
         Ok(config) => config,
         Err(error) => exit_on_startup_error(&format!("load config {CONFIG_FILE}"), &error),
     };
-    let server = match Server::bind(config).await {
+    let server = match start(config).await {
         Ok(server) => server,
-        Err(error) => exit_on_startup_error("bind server", &error),
+        Err(error) => exit_on_startup_error("start server", &error),
     };
-    eprintln!("listening on {}", server.local_addr());
+
     server
         .serve(async {
             if let Err(error) = signal::ctrl_c().await {

@@ -92,7 +92,7 @@ mod tests {
         CommandMeta, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
         TxnResult, TxnSuccess,
     };
-    use crate::node::test_support::{configs, raft_and_reader};
+    use crate::node::test_support::{configs, raft_group};
     use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
     use crate::peer::{Peer, PeerError};
 
@@ -143,8 +143,9 @@ mod tests {
     #[tokio::test]
     async fn test_duplicate_region_preserves_peer() {
         let ctx = ctx();
-        let (raft, view_reader) = raft_and_reader().await;
-        let peer = Peer::new(1, Arc::clone(&ctx), raft, view_reader);
+        let raft_group = raft_group().await;
+        let peer = Peer::new(1, Arc::clone(&ctx), raft_group);
+        peer.start().await.unwrap();
         let router = Router::new(Arc::clone(&ctx));
         router.register(peer.clone());
 

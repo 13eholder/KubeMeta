@@ -68,25 +68,26 @@ pub(crate) struct StateMachine {
 }
 
 impl StateMachine {
-    /// 创建空状态机与对应 reader；发布点从空视图开始。
-    pub(crate) fn new() -> (Self, ViewReader) {
+    /// 创建空状态机；发布点从空视图开始。
+    pub(crate) fn new() -> Self {
         let published = Arc::new(ArcSwap::from_pointee(AppliedView {
             mvcc: MvccStateMachine::new().view(),
             last_applied: None,
             membership: StoredMembership::default(),
         }));
-        let reader = ViewReader {
-            published: Arc::clone(&published),
-        };
-        (
-            Self {
-                mvcc: MvccStateMachine::new(),
-                applied: None,
-                membership: StoredMembership::default(),
-                published,
-            },
-            reader,
-        )
+        Self {
+            mvcc: MvccStateMachine::new(),
+            applied: None,
+            membership: StoredMembership::default(),
+            published,
+        }
+    }
+
+    /// 创建共享本状态机发布点的 reader。
+    pub(crate) fn reader(&self) -> ViewReader {
+        ViewReader {
+            published: Arc::clone(&self.published),
+        }
     }
 
     /// 批次末一次发布完整视图。
@@ -203,7 +204,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_apply_batch() {
-        let (mut machine, reader) = StateMachine::new();
+        let mut machine = StateMachine::new();
+        let reader = machine.reader();
         let key = b"/registry/pods/default/pod-a";
 
         let results = machine
@@ -233,7 +235,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_apply_failed() {
-        let (mut machine, reader) = StateMachine::new();
+        let mut machine = StateMachine::new();
+        let reader = machine.reader();
         let key = b"/registry/pods/default/pod-a";
 
         machine
@@ -258,7 +261,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_apply_membership() {
-        let (mut machine, reader) = StateMachine::new();
+        let mut machine = StateMachine::new();
+        let reader = machine.reader();
         let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
 
         let results = machine

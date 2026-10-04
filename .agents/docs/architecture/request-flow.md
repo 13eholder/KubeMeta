@@ -1,27 +1,37 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
 **来源**：提升自 Stage 005 冻结契约 `design/raft-interface-contract.md` 与 ADR-030
-**最后核实**：2026-09-23（确认运行失败与装配不变量边界：描述/登记/未描述 Peer 创建均 fail-fast，启动错误为 `BindError`/`ConfigLoadError` 薄包装；线性读屏障按完整 `LogId` 比较水位）
+**最后核实**：2026-10-04（`create_peer` 只构造持有 RaftGroup 的 Peer；调用方独立 `Peer::start` 初始化并等待就绪，再登记。bootstrap 并发启动、每组固定 10 秒期限、失败请求取消立即返回及完整 `LogId` 读屏障不变）
 
 ## 启动装配顺序
 
-构造与资源添加分离：`StoreMeta` 先空构造再逐项 `add_region`，`NodeStorage` 空构造后经 `create_peer`/`add_peer` 分步装配；固定单组策略属于显式启动编排，不属于构造函数。
+构造与资源添加分离；网络预留、存储启动与对外服务三阶段由 crate 根普通函数编排：
 
 ```text
-main：Config::load（生产唯一解析点）→ Server::bind(config)
+main：Config::load（生产唯一解析点）→ start(config)
 → StoreMeta::new(cluster_id, member_id) → add_region(1, [/registry/, /registry0))   生产固定 Region 1
 → 移入 Arc<GlobalCtx>（config + store_meta，共享后不可变）
-→ 预留监听端口（bind socket，端口冲突不消耗 fresh 目录）
-→ node::bootstrap(ctx)：创建数据/快照目录 → SharedStorage::open → NodeStorage::new(ctx, storage)（空 Router）
-   按描述逐项：create_peer 内部 storage.log_store(region_id) → build_raft
-     （StateMachine::new 二元组 → Raft::new → initialize 单 voter → wait leader → ensure_linearizable）
-   → 创建成功（就绪但未登记）→ add_peer 经 Router::register 登记
-→ 全部描述登记完成，bootstrap 才返回 → listen → serve
+→ server::reserve(listen_address)：bind socket 只预留不 listen（端口冲突不消耗 fresh 目录）
+→ node::bootstrap(ctx)：创建数据/快照目录 → SharedStorage::open（每节点一次）→ NodeStorage::new(ctx, storage)（空 Router）
+   为每个已描述 Region 先提交独立 Tokio task（提交前记录该组固定 10 秒 deadline），全部提交后按完成顺序观察：
+     task 内 bootstrap_region 显式编排（创建与启动共用原组 deadline）：
+       ├─ node.create_peer(region_id)（只创建）
+       │  ├─ raft::create_raft(store_id, region_id, &storage)（内部构造 LogStore/StateMachine/reader/固定配置/NetworkFactory
+       │  │  → Raft::new，返回封装同源 Raft/reader 的 RaftGroup）
+       │  └─ Peer::new(region_id, ctx, raft_group)（不初始化单 voter）
+       ├─ peer.start() → raft::start_single_voter(&group, ctx.store_meta.store_id)
+       │  （initialize 单 voter → wait leader → ensure_linearizable）
+       └─ add_peer 经 Router::register 登记（start 成功后，登记前检查期限）
+   全部组成功才返回 Arc<NodeStorage>
+→ Server::new(socket, local_addr, node)（纯构造，尚未 listen）
+→ serve：listen → 四个 gRPC service；退出信号触发优雅结束
 ```
 
-目录、DB 和 Raft 等运行操作失败直接返回错误，已创建资源随句柄释放，不做回收等待与关闭收束。`StoreMeta::add_region` 的重复/非法/重叠描述、`Router::register` 的重复登记与 `NodeStorage::create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast；启动路径真实失败经 `bootstrap`/`Server::bind` 汇入 `BindError`（I/O、直接 DB 打开、OpenRaft 原生返回类型），CLI 立即终止并输出可得来源链。
+目录、DB 和 Raft 等运行操作失败直接返回错误，已创建资源随句柄释放，不做回收等待与关闭收束。`StoreMeta::add_region` 的重复/非法/重叠描述、`Router::register` 的重复登记与 `NodeStorage::create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast。启动路径真实失败按模块归属返回具名错误：`server::reserve` 直接返回 `io::Error`；`create_peer` 传递配置校验/Raft::new 的 `RaftStartError`，独立 `Peer::start` 传递 initialize/Leader 等待/线性读的 `RaftStartError`；`node::bootstrap` 将创建和启动两步的失败统一组合为 `Region { region_id, source }`，并以 `BootstrapError` 组合目录 I/O、DB 打开与本地 `RegionTimeout { region_id }`；crate 根 `start` 以 `StartupError`（Io/Storage）聚合网络预留与存储启动。CLI 立即终止并输出可得来源链。
 
-`region_id` 不是配置项：生产 Region ID 由 Server 启动编排固定为 1，测试在共享前自己逐项 `add_region`；一个描述恰好对应一个 LogStore、StateMachine、Raft 与 Peer，共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 或 permit。启动前数据目录须不存在或为空、身份合法，由操作者保证；当前无恢复语义，非空目录启动不支持且不承诺友好失败形态，日志落盘不能替代 MVCC 恢复。
+每组 10 秒期限覆盖该 task 的排队等待与组内构造、启动、初始化、就绪、登记全程，不按阶段重置，不计入之前的端口预留与节点级目录/DB 准备；到期判定在 task 内完成（迟到返回的 Ok 判为超时，协调者晚收集不误报）。观察到首个普通失败或超时后，先对其余启动 task 请求取消，随即返回该失败：不等待取消完成、不 drain/join、无后台收尾任务；已观察到的 task panic 先请求取消再恢复 unwind。返回不保证其余 task 已退出、OpenRaft 内部任务已关闭、DB 锁已释放或已发生的初始化/登记已回滚（release `panic=abort` 下 panic 直接终止进程）。
+
+`region_id` 不是配置项：生产 Region ID 由 crate 根启动编排固定为 1，测试在共享前自己逐项 `add_region`；一个描述恰好对应一个 LogStore、StateMachine、Raft 与 Peer，共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 或 permit。启动前数据目录须不存在或为空、身份合法，由操作者保证；当前无恢复语义，非空目录启动不支持且不承诺友好失败形态，日志落盘不能替代 MVCC 恢复。
 
 ## 请求头与路由前提
 
@@ -78,7 +88,7 @@ Normal 臂类型穷尽，无非法变体分支。raft 层在批次末无条件�
 
 ## 失败与退出语义
 
-启动装配的目录、DB、Raft 等运行操作失败直接返回错误，已创建资源随句柄释放；描述与登记的不变量破坏、`create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast，启动错误经 `ConfigLoadError`/`BindError` 保留实际可达来源，CLI 立即终止并输出 source 链。不做收束等待，也不汇总关闭错误。serve 只负责 gRPC 服务生命周期：退出后节点句柄随之释放，库内 core 与状态机任务随后自行退出并释放 DB 文件锁；进程不等待、不检测停止原因，也无目录删除或恢复承诺。
+启动装配的目录、DB、Raft 等运行操作失败直接返回错误，已创建资源随句柄释放；描述与登记的不变量破坏、`create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast，启动错误经 `ConfigLoadError`/`StartupError` 及其下层 `BootstrapError`/`RaftStartError` 保留实际可达来源，CLI 立即终止并输出 source 链。Region 启动失败/超时后请求取消其余启动 task 即返回，不等待收尾。serve 只负责 gRPC 服务生命周期：退出后节点句柄随之释放，库内 core 与状态机任务随后自行退出并释放 DB 文件锁；进程不等待、不检测停止原因，也无目录删除或恢复承诺。
 
 ## 关键配置
 

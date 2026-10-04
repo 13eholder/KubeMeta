@@ -1,6 +1,6 @@
 //! Peer：可 Clone 的 Region 执行句柄。
 //!
-//! `Raft`/`ViewReader`/`GlobalCtx` 均经 Arc 共享同一底层，clone 即取用；
+//! `RaftGroup`/`GlobalCtx` 共享同一底层，clone 即取用；
 //! admission Semaphore 由构造时按共享 Config 的容量自建，同组 clone 共享。
 //! 写路径的 raft 回执由不可取消的完成任务持有 admission permit 至其终结：
 //! openraft 内部通道无界且消费不检查 receiver 存活，请求任务取消只停止等待，
@@ -18,7 +18,7 @@ use crate::command::{
     TxnOutcome,
 };
 use crate::node::GlobalCtx;
-use crate::raft::{Raft, ViewReader};
+use crate::raft::{RaftGroup, RaftStartError, start_single_voter};
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum PeerError {
@@ -40,26 +40,19 @@ pub(crate) struct Peer {
     region_id: u64,
     /// 共享节点上下文：Region 描述与节点身份的唯一来源。
     ctx: Arc<GlobalCtx>,
-    raft: Raft,
-    view_reader: ViewReader,
+    raft_group: RaftGroup,
     permits: Arc<Semaphore>,
 }
 
 impl Peer {
     /// 构造 Region 执行句柄；permit 容量取自共享 Config，自建本组
     /// Semaphore。
-    pub(crate) fn new(
-        region_id: u64,
-        ctx: Arc<GlobalCtx>,
-        raft: Raft,
-        view_reader: ViewReader,
-    ) -> Self {
+    pub(crate) fn new(region_id: u64, ctx: Arc<GlobalCtx>, raft_group: RaftGroup) -> Self {
         let permits = Arc::new(Semaphore::new(ctx.config.node.admission_permits));
         let peer = Self {
             region_id,
             ctx,
-            raft,
-            view_reader,
+            raft_group,
             permits,
         };
         // 实例 Region 必须已在共享 StoreMeta 中描述；缺失属于装配
@@ -69,6 +62,11 @@ impl Peer {
             "peer region {region_id} missing from shared store meta"
         );
         peer
+    }
+
+    /// 初始化内部 Raft 的单 voter，并等待 Leader 与线性读就绪。
+    pub(crate) async fn start(&self) -> Result<(), RaftStartError> {
+        start_single_voter(&self.raft_group, self.ctx.store_meta.store_id).await
     }
 
     /// 本组 Region ID；Router 登记与派发身份。
@@ -142,7 +140,9 @@ impl Peer {
             .map_err(|_| PeerError::Unavailable)?;
         let receiver = timeout_at(
             deadline,
-            self.raft.client_write_ff(RaftCommand::Txn(command)),
+            self.raft_group
+                .raft()
+                .client_write_ff(RaftCommand::Txn(command)),
         )
         .await
         .map_err(|_| PeerError::Unavailable)?
@@ -189,7 +189,7 @@ impl Peer {
             .await
             .map_err(|_| PeerError::Unavailable)?
             .map_err(|_| PeerError::Unavailable)?;
-        let raft = self.raft.clone();
+        let raft = self.raft_group.raft().clone();
         let (handoff, handoff_rx) = oneshot::channel();
         tokio::spawn(async move {
             let barrier = raft.ensure_linearizable().await;
@@ -201,7 +201,7 @@ impl Peer {
             .map_err(|_| PeerError::Unavailable)?
             .map_err(|_| PeerError::Unavailable)?;
         let read_log_id = barrier.map_err(|_| PeerError::Unavailable)?;
-        let view = self.view_reader.load();
+        let view = self.raft_group.reader().load();
         let applied = view.last_applied();
         // 屏障成功后同组发布视图必须已覆盖其水位；比较用完整 LogId
         // （leader 身份与 index），同 index 不同 leader 身份不算覆盖。
@@ -224,16 +224,13 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use openraft::storage::RaftStateMachine;
-    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
 
     use super::*;
     use crate::command::{
         PutCommand, RangeCommand, RangeOption, TxnFailure, TxnOption, TxnResult, TxnSuccess,
     };
-    use crate::node::test_support::{configs, raft_and_reader};
+    use crate::node::test_support::{configs, raft_group};
     use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
-    use crate::raft::StateMachine;
 
     fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
         TxnCommand {
@@ -289,8 +286,9 @@ mod tests {
     }
 
     async fn peer_over(ctx: Arc<GlobalCtx>) -> Peer {
-        let (raft, view_reader) = raft_and_reader().await;
-        Peer::new(1, ctx, raft, view_reader)
+        let peer = Peer::new(1, ctx, raft_group().await);
+        peer.start().await.unwrap();
+        peer
     }
 
     async fn peer() -> Peer {
@@ -405,42 +403,5 @@ mod tests {
         assert_eq!(after.result.kvs.len(), 1);
         assert_eq!(after.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
         assert_eq!(after.revision, base);
-    }
-
-    /// 屏障水位按完整 LogId 比较：视图水位 index 更高、leader 身份更旧
-    /// （旧 term）时仍落后于屏障，仅比 index 会误放行；落后须 fail-fast。
-    #[tokio::test]
-    #[should_panic(expected = "published view must not lag behind the linearizable read barrier")]
-    async fn test_read_barrier_rejects_stale_leader_view() {
-        let ctx = ctx_with_region(b"/registry/", b"/registry0");
-        let (raft, view_reader) = raft_and_reader().await;
-        // 先经真实路径提交一条日志，屏障水位必然为 Some。
-        let live = Peer::new(1, Arc::clone(&ctx), raft.clone(), view_reader);
-        live.txn(
-            meta(1),
-            far_deadline(),
-            create_txn(b"/registry/pods/default/p", b"v"),
-        )
-        .await
-        .unwrap();
-
-        // 另一状态机伪造旧 leader 发布的高 index 视图。
-        let (mut stale, stale_reader) = StateMachine::new();
-        stale
-            .apply(vec![Entry {
-                log_id: LogId::new(CommittedLeaderId::new(0, 1), 1_000),
-                payload: EntryPayload::Blank,
-            }])
-            .await
-            .unwrap();
-
-        let peer = Peer::new(1, ctx, raft, stale_reader);
-        peer.range(
-            meta(1),
-            far_deadline(),
-            point_range(b"/registry/pods/default/p"),
-        )
-        .await
-        .unwrap();
     }
 }

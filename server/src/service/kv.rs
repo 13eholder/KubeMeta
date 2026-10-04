@@ -307,7 +307,7 @@ mod tests {
             ),
         );
         let ctx = Arc::new(GlobalCtx { config, store_meta });
-        let node = Arc::new(bootstrap(ctx).await.unwrap());
+        let node = bootstrap(ctx).await.unwrap();
         KvStore::new(node)
     }
 
@@ -601,7 +601,7 @@ mod tests {
             ),
         );
         let ctx = Arc::new(GlobalCtx { config, store_meta });
-        let node = Arc::new(bootstrap(ctx).await.unwrap());
+        let node = bootstrap(ctx).await.unwrap();
         let store = KvStore::new(node.clone());
 
         // Region 2 首笔：revision 1；身份来自 StoreMeta，与请求头未提供的

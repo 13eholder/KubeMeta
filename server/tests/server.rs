@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use prost::Message;
 use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
@@ -14,7 +15,7 @@ use proto::etcdserverpb::{
     Compare, LeaseGrantRequest, PutRequest, RangeRequest, RequestHeader, RequestOp, StatusRequest,
     TxnRequest, WatchRequest,
 };
-use server::{BindError, Config, Server};
+use server::{Config, StartupError, start};
 use tokio::sync::oneshot;
 use tonic::Code;
 use tonic::codegen::tokio_stream;
@@ -99,7 +100,7 @@ async fn start_server() -> (
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
     let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let server = Server::bind(config.config).await.unwrap();
+    let server = start(config.config).await.unwrap();
     let address = server.local_addr();
     assert_ne!(address.port(), 0);
 
@@ -108,12 +109,69 @@ async fn start_server() -> (
         let _ = shutdown_receiver.await;
     }));
 
-    let channel = Endpoint::from_shared(format!("http://{address}"))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
+    let channel = connect_channel(address).await;
     (channel, shutdown, server_task)
+}
+
+async fn connect_channel(address: SocketAddr) -> Channel {
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(channel) = endpoint.connect().await {
+                break channel;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("server should become connectable before the startup deadline")
+}
+
+#[tokio::test]
+async fn test_start_before_serve() {
+    let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let server = start(config.config).await.unwrap();
+    let address = server.local_addr();
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    .expect("a bound but unserved address should reject TCP connections")
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+
+    let (shutdown, shutdown_receiver) = oneshot::channel();
+    let server_task = tokio::spawn(server.serve(async move {
+        let _ = shutdown_receiver.await;
+    }));
+    let channel = connect_channel(address).await;
+    let mut kv = KvClient::new(channel);
+
+    let created = kv
+        .txn(txn(0, b"served", Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(created.succeeded);
+    assert_eq!(created.header.as_ref().unwrap().revision, 1);
+
+    let read = kv
+        .range(RangeRequest {
+            header: Some(request_header(0, 0, 1)),
+            key: KEY.to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read.header.as_ref().unwrap().revision, 1);
+    assert_eq!(read.kvs.len(), 1);
+    assert_eq!(read.kvs[0].value, b"served");
+
+    shutdown.send(()).unwrap();
+    server_task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -129,20 +187,20 @@ async fn test_bind_conflict() {
         snap_dir,
     } = server_config(address);
 
-    let error = match Server::bind(config.clone()).await {
+    let error = match start(config.clone()).await {
         Ok(_) => panic!("occupied listener address must be rejected"),
         Err(error) => error,
     };
     let source = match error {
-        BindError::Io(source) => source,
-        other => panic!("occupied listener address must fail with BindError::Io, got {other:?}"),
+        StartupError::Io(source) => source,
+        other => panic!("occupied listener address must fail with StartupError::Io, got {other:?}"),
     };
     assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
     assert!(!data_dir.exists());
     assert!(!snap_dir.exists());
 
     drop(blocker);
-    let server = Server::bind(config).await.unwrap();
+    let server = start(config).await.unwrap();
     assert_eq!(server.local_addr(), address);
 }
 

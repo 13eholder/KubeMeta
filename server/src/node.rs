@@ -2,20 +2,23 @@
 //!
 //! 持节点共享上下文与 Router；节点身份与 Region 描述集中在唯一
 //! [`StoreMeta`]，与唯一 [`Config`] 一起经 [`GlobalCtx`] 共享，发布后
-//! 不再修改。构造与资源添加分离：空节点经 [`NodeStorage::create_peer`]
-//! 创建执行句柄、[`NodeStorage::add_peer`] 登记；[`bootstrap`] 消费已
-//! 完成的描述装配整节点，create_peer 失败直接返回错误。
+//! 不再修改。空节点经 [`NodeStorage::create_peer`] 创建执行句柄，调用方
+//! 经 [`Peer::start`] 独立启动后由 [`NodeStorage::add_peer`] 登记；
+//! [`bootstrap`] 准备共享资源后并发装配已描述 Region，失败时保留错误来源。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::panic;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::task::JoinSet;
+use tokio::time::{self, Instant};
 
-use crate::BindError;
 use crate::command::{CommandMeta, KeyRange, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
 use crate::config::Config;
 use crate::peer::Peer;
-use crate::raft::{NetworkFactory, Raft, RaftLogStore, SharedStorage, StateMachine, ViewReader};
+use crate::raft::{RaftStartError, SharedStorage, create_raft};
 use crate::router::Router;
 
 /// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 供各组件
@@ -114,8 +117,8 @@ pub(crate) struct NodeStorage {
 }
 
 impl NodeStorage {
-    /// 空节点：不创建 Raft/Peer、不登记 Region；执行句柄经
-    /// [`NodeStorage::create_peer`] 创建、[`NodeStorage::add_peer`] 登记。
+    /// 空节点：不创建 Raft/Peer、不登记 Region；调用方依次创建 Peer、
+    /// 独立启动、登记，构造节点不执行这些步骤。
     pub(crate) fn new(ctx: Arc<GlobalCtx>, storage: SharedStorage) -> Self {
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
         Self {
@@ -125,23 +128,19 @@ impl NodeStorage {
         }
     }
 
-    /// 只创建已描述 Region 的本地执行句柄：构造真实 Raft 并完成
-    /// 单 voter 初始化与线性读就绪，不登记进 Router；未描述的 Region ID
-    /// 违反装配前提，直接 fail-fast，Raft 创建/就绪失败返回带来源的错误，
-    /// 已创建资源随句柄释放。
-    pub(crate) async fn create_peer(&self, region_id: u64) -> Result<Peer, BindError> {
+    /// 只构造已描述 Region 的 RaftGroup 与 Peer，不初始化单 voter、
+    /// 不等待就绪、不登记进 Router；调用方须独立调用 Peer::start。
+    /// 未描述的 Region ID 违反装配前提，直接 fail-fast；Raft 创建失败
+    /// 返回带来源的错误，已创建资源随句柄释放。
+    pub(crate) async fn create_peer(&self, region_id: u64) -> Result<Peer, RaftStartError> {
         assert!(
             self.ctx.store_meta.regions().contains_key(&region_id),
             "region {region_id} is not described in shared store meta"
         );
-        let log_store = self.storage.log_store(region_id);
-        let (raft, view_reader) = build_raft(self.ctx.store_meta.store_id, log_store).await?;
-        Ok(Peer::new(
-            region_id,
-            Arc::clone(&self.ctx),
-            raft,
-            view_reader,
-        ))
+
+        let store_id = self.ctx.store_meta.store_id;
+        let raft_group = create_raft(store_id, region_id, &self.storage).await?;
+        Ok(Peer::new(region_id, Arc::clone(&self.ctx), raft_group))
     }
 
     /// 只登记已创建的句柄；同 Region 重复登记直接 fail-fast，不覆盖旧实例。
@@ -171,59 +170,95 @@ impl NodeStorage {
     }
 }
 
-/// 从唯一 Config 读取目录创建共享存储，消费共享前已完成的 Region
-/// 描述：逐项 create_peer 后 add_peer，全部登记完成才返回；任一步真实
-/// 失败直接返回错误，已持有句柄随局部变量释放。
-pub(crate) async fn bootstrap(ctx: Arc<GlobalCtx>) -> Result<NodeStorage, BindError> {
+const REGION_START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 节点存储启动失败；来源保留目录、数据库或具体 Region 的原始错误。
+#[derive(Debug, thiserror::Error)]
+#[allow(clippy::large_enum_variant)]
+pub enum BootstrapError {
+    #[error("startup I/O failed")]
+    Io(#[from] std::io::Error),
+    #[error("open rocksdb storage failed")]
+    RocksDb(#[from] rust_rocksdb::Error),
+    #[error("start region {region_id} failed: {source}")]
+    Region {
+        region_id: u64,
+        #[source]
+        source: RaftStartError,
+    },
+    #[error("region {region_id} startup timed out")]
+    RegionTimeout { region_id: u64 },
+}
+
+/// 准备一次节点级共享存储，再并发启动全部已描述 Region；全部成功后
+/// 返回已登记的同一节点。失败时请求取消其余启动 task 后立即返回。
+pub(crate) async fn bootstrap(ctx: Arc<GlobalCtx>) -> Result<Arc<NodeStorage>, BootstrapError> {
     let data_dir = &ctx.config.storage.data_dir;
     let snap_dir = &ctx.config.storage.snap_dir;
     std::fs::create_dir_all(data_dir)?;
     std::fs::create_dir_all(snap_dir)?;
     let storage = SharedStorage::open(data_dir)?;
-    let node = NodeStorage::new(Arc::clone(&ctx), storage);
-    for &region_id in ctx.store_meta.regions().keys() {
-        let peer = node.create_peer(region_id).await?;
-        node.add_peer(&peer);
+    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage));
+    let mut tasks = JoinSet::new();
+    for &region_id in node.store_meta().regions().keys() {
+        let deadline = Instant::now() + REGION_START_TIMEOUT;
+        let region_node = Arc::clone(&node);
+        tasks.spawn(async move { bootstrap_region(region_node, region_id, deadline).await });
     }
+
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tasks.abort_all();
+                return Err(error);
+            }
+            Err(error) if error.is_panic() => {
+                tasks.abort_all();
+                panic::resume_unwind(error.into_panic());
+            }
+            Err(error) => {
+                tasks.abort_all();
+                panic!("region bootstrap task was cancelled unexpectedly: {error}");
+            }
+        }
+    }
+
     Ok(node)
 }
 
-/// 构造真实 Raft 实例：`Raft::new` 消耗 log_store 与状态机所有权；
-/// fresh-start 下无条件 initialize 单成员并等待单 voter Leader 与
-/// 线性读水位，pristine 目录由外部启动保证。任一步失败直接返回错误，
-/// 已创建资源随句柄释放。
-async fn build_raft(
-    store_id: u64,
-    log_store: RaftLogStore,
-) -> Result<(Raft, ViewReader), BindError> {
-    let (state_machine, view_reader) = StateMachine::new();
-    // 关闭阈值触发，防止写满默认 5000 条后
-    // 调用未实现的 get_snapshot_builder 带崩 Raft；Snapshot 轮恢复 LogsSinceLast。
-    let config = openraft::Config {
-        snapshot_policy: openraft::SnapshotPolicy::Never,
-        ..openraft::Config::default()
+async fn bootstrap_region(
+    node: Arc<NodeStorage>,
+    region_id: u64,
+    deadline: Instant,
+) -> Result<(), BootstrapError> {
+    if Instant::now() >= deadline {
+        return Err(BootstrapError::RegionTimeout { region_id });
     }
-    .validate()?;
-    let raft = Raft::new(
-        store_id,
-        Arc::new(config),
-        NetworkFactory,
-        log_store,
-        state_machine,
-    )
-    .await?;
-    ready(&raft, store_id).await?;
-    Ok((raft, view_reader))
-}
 
-/// 单 voter 就绪：initialize 单成员，等待本机成为 Leader，再确认
-/// 线性读应用水位。
-async fn ready(raft: &Raft, store_id: u64) -> Result<(), BindError> {
-    raft.initialize(BTreeSet::from([store_id])).await?;
-    raft.wait(None)
-        .current_leader(store_id, "single-voter leader")
-        .await?;
-    raft.ensure_linearizable().await?;
+    let peer = tokio::select! {
+        biased;
+        result = async {
+            let peer = node.create_peer(region_id).await?;
+            peer.start().await?;
+            Ok::<Peer, RaftStartError>(peer)
+        } => {
+            result.map_err(|source| BootstrapError::Region { region_id, source })?
+        }
+        _ = time::sleep_until(deadline) => {
+            return Err(BootstrapError::RegionTimeout { region_id });
+        }
+    };
+
+    if Instant::now() >= deadline {
+        return Err(BootstrapError::RegionTimeout { region_id });
+    }
+
+    node.add_peer(&peer);
+    if Instant::now() >= deadline {
+        return Err(BootstrapError::RegionTimeout { region_id });
+    }
+
     Ok(())
 }
 
@@ -255,18 +290,10 @@ pub(crate) mod test_support {
         )
     }
 
-    pub(crate) async fn raft_and_reader() -> (crate::raft::Raft, crate::raft::ViewReader) {
-        raft_and_reader_at(1).await
-    }
-
-    /// 指定 Region ID 的独立真实 Raft（各自唯一目录）；按需装配多组时
-    /// 使用。
-    pub(crate) async fn raft_and_reader_at(
-        region_id: u64,
-    ) -> (crate::raft::Raft, crate::raft::ViewReader) {
+    /// 独立真实 RaftGroup；由调用方通过 Peer::start 初始化并等待就绪。
+    pub(crate) async fn raft_group() -> crate::raft::RaftGroup {
         let storage = crate::raft::SharedStorage::open(&unique_dir("raft")).unwrap();
-        let log_store = storage.log_store(region_id);
-        super::build_raft(region_id, log_store).await.unwrap()
+        super::create_raft(1, 1, &storage).await.unwrap()
     }
 }
 
@@ -302,6 +329,23 @@ mod tests {
         Instant::now() + Duration::from_secs(60)
     }
 
+    fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<GlobalCtx> {
+        let config = test_support::configs();
+        let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+        for &(region_id, start, end) in regions {
+            store_meta.add_region(
+                region_id,
+                RegionMeta::interval(Bytes::copy_from_slice(start), Bytes::copy_from_slice(end)),
+            );
+        }
+        Arc::new(GlobalCtx { config, store_meta })
+    }
+
+    fn node_with_context(ctx: Arc<GlobalCtx>) -> Arc<NodeStorage> {
+        let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
+        Arc::new(NodeStorage::new(ctx, storage))
+    }
+
     fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
         TxnCommand {
             key,
@@ -319,6 +363,25 @@ mod tests {
         let attempt = std::panic::AssertUnwindSafe(|| meta.add_region(region_id, region));
         let outcome = std::panic::catch_unwind(attempt);
         assert!(outcome.is_err(), "region {region_id} must fail fast");
+    }
+
+    #[tokio::test]
+    async fn test_reinitialized_region_returns_native_start_error() {
+        let ctx = context_with_regions(&[(1, b"a", b"m")]);
+        let node = node_with_context(ctx);
+        // 创建与启动独立：首次启动后，仍可创建同 Region 的句柄；
+        // 再次初始化的原生拒绝由 Peer::start 返回，而非 create_peer。
+        let first = node.create_peer(1).await.unwrap();
+        first.start().await.unwrap();
+        let second = node.create_peer(1).await.unwrap();
+        let error = second.start().await.unwrap_err();
+        let RaftStartError::Initialize(initialize) = error else {
+            panic!("expected native initialize error, got {error:?}");
+        };
+        assert!(matches!(
+            initialize.api_error(),
+            Some(openraft::error::InitializeError::NotAllowed(_))
+        ));
     }
 
     #[tokio::test]
@@ -366,11 +429,11 @@ mod tests {
             store_meta: meta,
         });
         let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
-        let log_store = storage.log_store(7);
-        let (raft, view_reader) = build_raft(ctx.store_meta.store_id, log_store)
+        let raft_group = create_raft(ctx.store_meta.store_id, 7, &storage)
             .await
             .unwrap();
-        let peer = Peer::new(7, Arc::clone(&ctx), raft, view_reader);
+        let peer = Peer::new(7, Arc::clone(&ctx), raft_group);
+        peer.start().await.unwrap();
 
         let write = peer
             .txn(
@@ -410,8 +473,8 @@ mod tests {
         assert_eq!(mismatch, PeerError::RegionMismatch);
     }
 
-    /// 构造/创建/登记分离：空节点与已创建未登记均不可路由，
-    /// 登记后真实写读成功。
+    /// 创建/启动/登记分离：空节点与已创建未登记均不可路由，
+    /// 显式启动后登记，真实写读成功。
     #[tokio::test]
     async fn test_peer_registration_visibility() {
         let config = test_support::configs();
@@ -448,7 +511,8 @@ mod tests {
             node.txn(route(1), command.clone()).await.unwrap_err(),
             PeerError::Unavailable
         );
-        // 登记后真实写读成功。
+        // 创建不隐式启动；显式 start 成功后才登记。
+        peer.start().await.unwrap();
         node.add_peer(&peer);
         let write = node.txn(route(1), command).await.unwrap();
         assert!(matches!(write.result, TxnResult::AppliedPut(_)));
@@ -469,7 +533,7 @@ mod tests {
     }
 
     /// 两组隔离：同一 StoreMeta 两个不重叠 Region 共享一个上下文与
-    /// DB，空节点逐项 create_peer/add_peer；两组 revision 各自独立，
+    /// DB，空节点逐项创建/启动/登记；两组 revision 各自独立，
     /// 错投在 admission 前拒绝且无副作用。
     #[tokio::test]
     async fn test_multiple_regions_isolated() {
@@ -493,10 +557,12 @@ mod tests {
         let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
         let node = NodeStorage::new(Arc::clone(&ctx), storage);
 
-        // 逐项创建/登记：两组 Raft/状态机/视图独立，日志存储共享同一 DB。
+        // 逐项创建/启动/登记：组内状态独立，日志存储共享同一 DB。
         let peer1 = node.create_peer(1).await.unwrap();
+        peer1.start().await.unwrap();
         node.add_peer(&peer1);
         let peer2 = node.create_peer(2).await.unwrap();
+        peer2.start().await.unwrap();
         node.add_peer(&peer2);
 
         // 两组首笔 revision 均为 1，交叉写各自 +1：共享 revision 会得到 2 与 4。

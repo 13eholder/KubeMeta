@@ -22,7 +22,7 @@
 - `Router::register` 的登记唯一性和 `StoreMeta::add_region` 的描述唯一性遵循同一规则；不能将其中一个实现为可继续服务的拒绝分支。
 - 描述已发布后的代码不得修改 Region 身份或范围；已登记的 Peer 必须对应其 Store 的描述。
 
-节点沿用现有装配顺序：先在尚未共享的 `StoreMeta` 中建立 Region 描述，再移入共享 `GlobalCtx`，之后 `NodeStorage::create_peer(region_id)` 只为已描述的 Region 创建 Peer，最后通过 `NodeStorage::add_peer` 登记。创建 Peer 与新增 Region 描述不另行拆分为新的发布流程；`create_peer` 收到未描述的 Region ID 是内部装配违反前提，应 fail-fast。真实 Raft 创建/就绪失败仍返回带来源的运行错误，不因前提断言而吞没。
+节点装配顺序：先在尚未共享的 `StoreMeta` 中建立 Region 描述，再移入共享 `GlobalCtx`，之后由调用方依次执行 `NodeStorage::create_peer(region_id)`、`Peer::start()`、`NodeStorage::add_peer`。create_peer 只为已描述 Region 构造 Peer，不隐式启动或等待就绪；start 成功后才登记。创建 Peer 与新增 Region 描述不另行拆分为新的发布流程；`create_peer` 收到未描述的 Region ID 是内部装配违反前提，应 fail-fast。真实 Raft 创建/就绪失败分别经 create_peer/start 返回带来源的运行错误，不因前提断言而吞没。
 
 ## 请求 Region 与 Peer 错误
 
@@ -52,4 +52,6 @@ Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可由外
 
 ## 与当前实现的差异
 
-Stage 007 已完成切换（2026-09-23 四任务验收）：`StoreMeta::add_region`/`region_bounds`/`Router::register`/`add_peer` 与 `create_peer` 收到未描述 Region 均按本文 fail-fast（重复登记 panic 前释放写锁）；`Config::load`/`Server::bind` 返回薄包装具名错误并保留实际可达来源，CLI 启动失败立即终止并输出 source 链；未注册 Region 请求仍返回 `Unavailable`。本文规则与当前实现一致，无已知差异。
+描述先行、共享后不变、`create_peer` 只消费已描述 Region、就绪后经 `add_peer` 独立登记，以及重复/非法 Region 与重复 Peer 登记 fail-fast 等行为均为现行实现（2026-09-29 生命周期改造已落地并验证：fmt/clippy 干净、lib 50 过、集成 7 过、workspace 全过；生产函数内无 `cfg(test)` 钩子，确定性时序由实现结构与代码审阅保证——2026-09-29 用户裁定）。
+
+现行启动架构：crate 根 `start` 编排固定描述 → `server::reserve` 端口预留 → `node::bootstrap`（每 Region 一个独立 task，提交前记录固定 10 秒 deadline，覆盖排队至登记；首个普通失败/超时请求取消其余 task 后立即返回，不等待收尾）→ `Server::new` 组装 → `serve` 才 listen。raft 在模块内部由 `create_raft` 构造单组组件并返回封装同源 Raft/reader 的 RaftGroup；Peer 持有组句柄，由独立 `Peer::start` 调用 `start_single_voter(&group, store_id)` 初始化并等待就绪。`NodeStorage::create_peer` 只构造；bootstrap_region 显式执行创建 → start → 登记，创建与启动共用原组 deadline，不按步骤重置；node 不拼装内部组件。Server 仅持有网络与已就绪 NodeStorage；`BindError` 已删除，错误归属为 `StartupError`/`BootstrapError`/`RaftStartError`/`io::Error`。取消返回不保证任务退出、内部 Raft 任务关闭、资源释放或初始化回滚。

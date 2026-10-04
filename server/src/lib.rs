@@ -8,34 +8,45 @@ mod router;
 mod server;
 mod service;
 
+use std::sync::Arc;
+
+use bytes::Bytes;
 pub use config::{CONFIG_FILE, Config, ConfigLoadError};
-use openraft::BasicNode;
-use openraft::error::{CheckIsLeaderError, Fatal, InitializeError, RaftError};
-use openraft::metrics::WaitError;
+pub use node::BootstrapError;
+use node::{GlobalCtx, RegionMeta, StoreMeta};
+pub use raft::RaftStartError;
 pub use server::Server;
-/// 启动装配失败：监听预留、节点装配与 Raft 就绪的共同出口。每个变体透明
-/// 持有一种实际可达的底层错误，`source()` 返回该错误。
+
+/// 生产固定 Region 1 的范围 [/registry/, /registry0)，覆盖当前支持的
+/// Kubernetes 存储前缀。
+const REGION_ID: u64 = 1;
+const REGION_START: &[u8] = b"/registry/";
+const REGION_END: &[u8] = b"/registry0";
+
+/// 预留客户端地址并启动固定生产节点；返回的 Server 尚未开始监听。
+pub async fn start(config: Config) -> Result<Server, StartupError> {
+    let listen_address = config.network.listen_address;
+    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    store_meta.add_region(
+        REGION_ID,
+        RegionMeta::interval(
+            Bytes::from_static(REGION_START),
+            Bytes::from_static(REGION_END),
+        ),
+    );
+    let ctx = Arc::new(GlobalCtx { config, store_meta });
+
+    let (socket, local_addr) = server::reserve(listen_address)?;
+    let node = node::bootstrap(ctx).await?;
+    Ok(Server::new(socket, local_addr, node))
+}
+
+/// 普通启动编排失败：保留网络预留或节点存储启动的实际来源。
 #[derive(Debug, thiserror::Error)]
-pub enum BindError {
-    /// 目录创建、套接字创建/bind/listen 等同源 I/O 失败，不按发生阶段再分支。
-    #[error("startup I/O failed")]
+#[allow(clippy::large_enum_variant)]
+pub enum StartupError {
+    #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// 直接打开 RocksDB 失败；保留原始引擎错误。
-    #[error("open rocksdb storage failed")]
-    RocksDb(#[from] rust_rocksdb::Error),
-    /// Raft 配置校验失败。
-    #[error("validate raft configuration failed")]
-    OpenRaftConfig(#[from] openraft::ConfigError),
-    /// `Raft::new` 失败；存储故障内嵌于 `Fatal::StorageError`，只保留诊断快照。
-    #[error("create raft node failed")]
-    RaftNew(#[from] Fatal<u64>),
-    /// 单成员 initialize 失败。
-    #[error("initialize raft failed")]
-    RaftInitialize(#[from] RaftError<u64, InitializeError<u64, BasicNode>>),
-    /// 等待本机成为 Leader 失败或超时。
-    #[error("wait for leader failed")]
-    LeaderWait(#[from] WaitError),
-    /// 线性读屏障失败或超时。
-    #[error("ensure linearizable failed")]
-    EnsureLinearizable(#[from] RaftError<u64, CheckIsLeaderError<u64, BasicNode>>),
+    #[error(transparent)]
+    Storage(#[from] BootstrapError),
 }

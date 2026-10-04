@@ -9,6 +9,7 @@
 
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
+use std::path::Path;
 use std::sync::Arc;
 
 use bincode::config::standard;
@@ -19,7 +20,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::TypeConfig;
-use super::rocksdb::{LOG_CF, META_CF, RocksDb};
+use super::rocksdb::RocksDb;
 
 /// key 根命名空间。
 const RAFT_NS: u8 = 0x01;
@@ -44,9 +45,29 @@ pub(crate) enum LogStoreError {
     TrailingBytes,
 }
 
+/// 节点级不透明共享存储句柄：NodeStorage 必须持有，
+/// 各 Region 的 RaftLogStore 均从此句柄创建，复用同一 DB 实例。
+#[derive(Clone)]
+pub(crate) struct SharedStorage {
+    db: Arc<RocksDb>,
+}
+
+impl SharedStorage {
+    /// 打开共享数据库句柄；引擎错误直接返回，不在此擦除类型。
+    pub(crate) fn open(path: &Path) -> Result<Self, rust_rocksdb::Error> {
+        Ok(Self {
+            db: Arc::new(RocksDb::open(path)?),
+        })
+    }
+
+    /// 从同一 DB 创建 Region 日志存储；不打开第二个数据库实例。
+    pub(super) fn log_store(&self, region_id: u64) -> RaftLogStore {
+        RaftLogStore::new(region_id, Arc::clone(&self.db))
+    }
+}
+
 /// 仅承担 RaftLogStorage/RaftLogReader 适配的角色。
-/// 由 [`SharedStorage::log_store`](super::rocksdb::SharedStorage::log_store)
-/// 从节点共享 DB 创建，不独立打开数据库。
+/// 由 [`SharedStorage::log_store`] 从节点共享 DB 创建，不独立打开数据库。
 #[derive(Clone)]
 pub(crate) struct RaftLogStore {
     region_id: u64,
@@ -110,7 +131,7 @@ impl RaftLogStore {
     /// 点查一个 meta CF 元数据并解码；不存在返回 None。
     fn read_meta<T: DeserializeOwned>(&self, meta_type: u8) -> Result<Option<T>, LogStoreError> {
         let key = meta_key(self.region_id, meta_type);
-        let value = self.db.get_pinned_cf(META_CF, &key)?;
+        let value = self.db.get_pinned_cf(self.db.meta_cf(), &key)?;
         match value {
             Some(bytes) => Some(decode_value(bytes.as_ref())).transpose(),
             None => Ok(None),
@@ -128,10 +149,10 @@ impl RaftLogStore {
         match value {
             Some(value) => {
                 let encoded = encode_value(value)?;
-                batch.put_cf(self.db.cf(META_CF), key, encoded);
+                batch.put_cf(self.db.meta_cf(), key, encoded);
             }
             None => {
-                batch.delete_cf(self.db.cf(META_CF), key);
+                batch.delete_cf(self.db.meta_cf(), key);
             }
         }
         self.db.write(batch)?;
@@ -144,7 +165,7 @@ impl RaftLogStore {
         let mut seek = [0xffu8; 17];
         seek[..9].copy_from_slice(&self.region_prefix());
         let mut iterator = self.db.iterator_cf(
-            LOG_CF,
+            self.db.log_cf(),
             ReadOptions::default(),
             IteratorMode::From(&seek, Direction::Reverse),
         );
@@ -166,7 +187,7 @@ impl RaftLogStore {
         for entry in entries {
             let encoded = encode_value(entry)?;
             batch.put_cf(
-                self.db.cf(LOG_CF),
+                self.db.log_cf(),
                 log_key(self.region_id, entry.log_id.index),
                 encoded,
             );
@@ -199,7 +220,9 @@ impl RaftLogReader<TypeConfig> for RaftLogStore {
         let mut read = ReadOptions::default();
         read.set_iterate_lower_bound(lower);
         read.set_iterate_upper_bound(upper);
-        let iterator = self.db.iterator_cf(LOG_CF, read, IteratorMode::Start);
+        let iterator = self
+            .db
+            .iterator_cf(self.db.log_cf(), read, IteratorMode::Start);
         let mut entries = Vec::new();
         for item in iterator {
             let (_key, value) = item.map_err(LogStoreError::from).map_err(read_logs_ctx)?;
@@ -288,7 +311,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
             let upper = self.region_upper_bound();
             let mut batch = WriteBatch::default();
             batch.delete_range_cf(
-                self.db.cf(LOG_CF),
+                self.db.log_cf(),
                 log_key(self.region_id, log_id.index).as_slice(),
                 upper.as_slice(),
             );
@@ -304,9 +327,9 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
             let encoded = encode_value(&log_id)?;
             let upper = self.index_upper_bound(log_id.index);
             let mut batch = WriteBatch::default();
-            batch.delete_range_cf(self.db.cf(LOG_CF), log_key(self.region_id, 0), upper);
+            batch.delete_range_cf(self.db.log_cf(), log_key(self.region_id, 0), upper);
             batch.put_cf(
-                self.db.cf(META_CF),
+                self.db.meta_cf(),
                 meta_key(self.region_id, META_LAST_PURGED),
                 encoded,
             );
@@ -356,7 +379,6 @@ mod tests {
     use openraft::storage::RaftLogStorageExt;
     use openraft::{CommittedLeaderId, EntryPayload};
 
-    use super::super::rocksdb::SharedStorage;
     use super::*;
 
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
