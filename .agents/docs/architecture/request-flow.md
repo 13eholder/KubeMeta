@@ -1,7 +1,7 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
 **来源**：提升自 Stage 005 冻结契约 `design/raft-interface-contract.md` 与 ADR-030
-**最后核实**：2026-10-04（`create_peer` 只构造持有 RaftGroup 的 Peer；调用方独立 `Peer::start` 初始化并等待就绪，再登记。bootstrap 并发启动、每组固定 10 秒期限、失败请求取消立即返回及完整 `LogId` 读屏障不变）
+**最后核实**：2026-10-07（Peer 的 permit/admission/回执等待改用 `select!` 与 `sleep_until(deadline)`；结果分支优先，完成任务与 permit 生命周期不变）
 
 ## 启动装配顺序
 
@@ -48,7 +48,7 @@ gRPC task
          └─ Peer::txn(route, deadline, TxnCommand)
             ├─ 核对 route.region_id == self.region_id                 不一致 → RegionMismatch
             ├─ ensure_point_in_region(command.key)   越界 → KeyOutOfRegion（admission 前拒绝，不占 permit）
-            ├─ permits.acquire_owned（timeout_at(deadline)）   超时 → Unavailable（未入队）
+            ├─ permits.acquire_owned（select! 与 sleep_until(deadline) 竞争）   超时 → Unavailable（未入队）
             ├─ client_write_ff                                  失败/超时 → Unavailable（未入队）
             └─ admission 成功 → permit+receiver 立即移入 tokio::spawn 的完成任务（中间不得有任何 await）
                └─ 请求任务等待转交结果：
@@ -59,7 +59,7 @@ gRPC task
 
 - admission 成功后到 spawn 之间不得插入任何 await（取消窗口内 receiver 已存在而 permit 仍归请求任务，任何 await 点的取消都会破坏有界性）。
 - 完成任务持有 permit 直至回执终结并交付结果；openraft 异常不 resolve 则 permit 不释放（fail-stop）。
-- deadline 只约束等待段（permit/admission/回执三段共享），不约束同步执行段。
+- deadline 只约束等待段（permit/admission/回执三段共享），不约束同步执行段。各等待段使用 `select! { biased; ... }`，结果分支在定时器分支之前；同次轮询结果已就绪时优先处理结果，deadline 不是同步执行的硬截止时间。
 
 ## 读路径（Range）
 
@@ -67,7 +67,7 @@ gRPC task
 service::range → NodeStorage::range → Router::range → Peer::range
 └─ 核对 region_id → ensure_range_in_region(command.range().full())   越界 → KeyOutOfRegion
 └─ 完成任务：ensure_linearizable（不受请求 deadline 约束）→ 屏障结果连同 permit 转交请求任务
-└─ 请求任务：timeout_at(deadline) 等待转交 → load 快照（校验视图 / range）同步扫描 → 扫描完成后归还 permit
+└─ 请求任务：select! 与 sleep_until(deadline) 竞争等待转交 → load 快照（校验视图 / range）同步扫描 → 扫描完成后归还 permit
 ```
 
 范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待转交超时或屏障失败 → `Unavailable`；permit 由完成任务持有至屏障真实终结，随后覆盖同步扫描全程——请求超时/取消只停止等待，不提前归还容量（与写路径同一原则：openraft 不检查等待方存活，先发出的屏障请求仍在途）。请求方已消失时完成任务整体 drop，屏障已终结、permit 就地归还。请求任务经 raft 的 `ViewReader` 加载完整 `AppliedView`，按完整 `LogId`（leader 身份与 index）确认其应用进度不落后于读屏障水位——落后是系统一致性不变量破坏，直接 fail-fast，不返回陈旧数据；随后扫描其中的 `MvccView`。service 不直连 MVCC reader。revision 按组独立，不能跨组比较。

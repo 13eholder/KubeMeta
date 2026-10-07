@@ -4,14 +4,14 @@
 //! admission Semaphore 由构造时按共享 Config 的容量自建，同组 clone 共享。
 //! 写路径的 raft 回执由不可取消的完成任务持有 admission permit 至其终结：
 //! openraft 内部通道无界且消费不检查 receiver 存活，请求任务取消只停止等待，
-//! 不得提前释放 permit。读路径在请求任务内等待屏障后同步扫描，permit 覆盖
-//! 屏障与扫描全程，请求取消随任务 drop 归还。
+//! 不得提前释放 permit。读屏障由独立完成任务持有 permit 至其终结，
+//! 随结果转交请求任务后继续覆盖同步扫描全程。
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::{Semaphore, oneshot};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
     CommandMeta, KeyRange, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnCommand,
@@ -132,21 +132,24 @@ impl Peer {
         if route.region_id != self.region_id {
             return Err(PeerError::RegionMismatch);
         }
-        // 范围门禁先于 admission：越界请求不占 permit、不推进业务 revision。
         self.ensure_point_in_region(&command.key)?;
-        let permit = timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
-            .await
-            .map_err(|_| PeerError::Unavailable)?
-            .map_err(|_| PeerError::Unavailable)?;
-        let receiver = timeout_at(
-            deadline,
-            self.raft_group
-                .raft()
-                .client_write_ff(RaftCommand::Txn(command)),
-        )
-        .await
-        .map_err(|_| PeerError::Unavailable)?
-        .map_err(|_| PeerError::Unavailable)?;
+
+        let permit = tokio::select! {
+            biased;
+            result = Arc::clone(&self.permits).acquire_owned() => {
+                result.map_err(|_| PeerError::Unavailable)?
+            }
+            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+        };
+
+        let receiver = tokio::select! {
+            biased;
+            result = self.raft_group.raft().client_write_ff(RaftCommand::Txn(command)) => {
+                result.map_err(|_| PeerError::Unavailable)?
+            }
+            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+        };
+
         // admission 成功后不得再插入任何 await：取消窗口内 receiver
         // 已存在而 permit 仍归请求任务，任何 await 点的取消都会破坏有界性。
         let (handoff, handoff_rx) = oneshot::channel();
@@ -162,13 +165,14 @@ impl Peer {
                 },
             };
             let _ = handoff.send(response);
-            // permit 释放点：回执终结且结果已交付。
             drop(permit);
         });
-        timeout_at(deadline, handoff_rx)
-            .await
-            .map_err(|_| PeerError::OutcomeUnknown)?
-            .map_err(|_| PeerError::OutcomeUnknown)?
+
+        tokio::select! {
+            biased;
+            result = handoff_rx => result.map_err(|_| PeerError::OutcomeUnknown)?,
+            _ = sleep_until(deadline) => Err(PeerError::OutcomeUnknown),
+        }
     }
 
     /// 读路径：屏障在独立完成任务内执行，不受请求 deadline 约束；
@@ -183,12 +187,16 @@ impl Peer {
         if route.region_id != self.region_id {
             return Err(PeerError::RegionMismatch);
         }
-        // 范围门禁先于 admission：有限区间要求完整包含，不裁剪。
         self.ensure_range_in_region(command.range().full())?;
-        let permit = timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
-            .await
-            .map_err(|_| PeerError::Unavailable)?
-            .map_err(|_| PeerError::Unavailable)?;
+
+        let permit = tokio::select! {
+            biased;
+            result = Arc::clone(&self.permits).acquire_owned() => {
+                result.map_err(|_| PeerError::Unavailable)?
+            }
+            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+        };
+
         let raft = self.raft_group.raft().clone();
         let (handoff, handoff_rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -196,10 +204,13 @@ impl Peer {
             // 请求方已消失则整体 drop：屏障已终结，permit 到此归还。
             let _ = handoff.send((barrier, permit));
         });
-        let (barrier, permit) = timeout_at(deadline, handoff_rx)
-            .await
-            .map_err(|_| PeerError::Unavailable)?
-            .map_err(|_| PeerError::Unavailable)?;
+
+        let (barrier, permit) = tokio::select! {
+            biased;
+            result = handoff_rx => result.map_err(|_| PeerError::Unavailable)?,
+            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+        };
+
         let read_log_id = barrier.map_err(|_| PeerError::Unavailable)?;
         let view = self.raft_group.reader().load();
         let applied = view.last_applied();
@@ -212,6 +223,7 @@ impl Peer {
         if command.option().at_revision > view.revision() {
             return Err(PeerError::FutureRevision);
         }
+
         let outcome = view.range(&command);
         // permit 覆盖同步扫描：扫描完成在此归还。
         drop(permit);
