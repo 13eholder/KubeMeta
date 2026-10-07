@@ -1,7 +1,7 @@
 # 架构总览：分层与依赖方向
 
 **来源**：提升自 Stage 002 `MODULE-LAYOUT-DESIGN.md`、Stage 005 冻结契约
-**最后核实**：2026-09-29（生命周期改造落地：crate 根 `start` 编排、bootstrap 每 Region 独立 task 并发 + 固定 10 秒期限 + 失败请求取消立即返回、`serve` 才 listen；raft 组内构造收回模块内；描述/登记 fail-fast 与完整 `LogId` 读屏障不变）
+**最后核实**：2026-10-07（文件布局小节补充单元测试文件位置；此前 2026-09-29 生命周期改造落地：crate 根 `start` 编排、bootstrap 每 Region 独立 task 并发 + 固定 10 秒期限 + 失败请求取消立即返回、`serve` 才 listen；raft 组内构造收回模块内；描述/登记 fail-fast 与完整 `LogId` 读屏障不变）
 
 ## 定位
 
@@ -45,6 +45,7 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 ## 文件布局约定
 - 采用 `模块名.rs + 模块名/`，不使用 `mod.rs`。
 - `lib.rs` 声明顶层模块并导出 crate 真实外部入口（当前为 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`StartupError`、`BootstrapError`、`RaftStartError`、`Server`）；顶层模块对 crate 内的能力默认使用 `pub(crate)`。
+- 单元测试文件不在 src：位于 `server/tests/unit/` 并镜像 src 相对路径，源文件尾以 `#[cfg(test)] #[path] mod tests;` 引用；规则细节见[测试规范](../conventions/testing.md)的位置与布局小节。
 - 尚未实现的领域不创建空业务模块；进入对应 Stage 时再追加文件。
 
 ## MVCC 核心不变量

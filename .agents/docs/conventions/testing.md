@@ -1,7 +1,7 @@
 # 测试规范
 
-**来源**：AGENTS.md 测试规范；示例取自 `server/src` 与 `server/tests` 现有测试
-**最后核实**：2026-09-22（示例随关闭相关测试移除更新为 test_region_bounds；命名收紧：场景能隐含的显然行为段省略）
+**来源**：AGENTS.md 测试规范；示例与布局取自 `server/tests/unit/` 与 `server/tests/server.rs` 现有测试
+**最后核实**：2026-10-07（单元测试迁移至 `server/tests/unit/` 并以 `#[path]` 引用，同步布局约定；此前 2026-09-22 收紧命名：场景能隐含的显然行为段省略）
 
 ## 命名
 
@@ -44,7 +44,15 @@ Rust 单元测试函数统一命名为 `test_<场景>_<行为>`：
 - 测试的是模块的**可观测行为**（输入 → 输出 / 状态变化 / 错误映射），不是内部实现（私有字段、内部调用顺序、中间数据结构）。
 - trivial 场景不做测试：getter/setter、unimplemented 分支、纯转发。
 - 每个受支持的转换形状至少一个成功测试；每类不支持的字段或 operation 至少一个拒绝测试。
-- 单元测试随模块（`src/**` 内 `#[cfg(test)]`）；跨模块端到端行为用集成测试（`server/tests/server.rs`）。
+
+## 位置与布局
+
+- 单元测试与生产代码分文件：测试文件位于 `server/tests/unit/`，相对路径与源文件在 `server/src/` 下一致（如 `src/mvcc/state_machine.rs` → `tests/unit/mvcc/state_machine.rs`）。
+- 源文件尾以三行声明引用测试文件：`#[cfg(test)]` + `#[path = "<相对源文件所在目录的路径>"]` + `mod tests;`。模块树位置不变：测试仍是源模块的子模块，`use super::*`、`crate::…` 引用与 `pub(crate)` 可见性照常，仍由 `cargo test --lib` 作为 lib 单元测试运行。
+- 新增单元测试沿用同一布局：先建 `tests/unit/` 镜像文件，源文件尾加 `#[path]` 声明。
+- 跨模块共享的测试基础设施不是单元测试模块，保留在 src（如 `node.rs` 的 `pub(crate) mod test_support`）；item 级 `#[cfg(test)]`（测试专用访问器）同样保留原位。
+- 禁止创建 `server/tests/unit.rs` 与 `server/tests/unit/main.rs`：Cargo 会将二者识别为集成测试目标（独立 crate，失去 crate 内可见性）。
+- 跨模块端到端行为用集成测试（`server/tests/server.rs`，独立 crate，只经对外出口访问）。
 
 ## 运行
 
