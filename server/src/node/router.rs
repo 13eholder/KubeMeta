@@ -21,13 +21,13 @@ struct PeerState {
     peer: Peer,
 }
 
-pub(crate) struct Router {
+pub(super) struct Router {
     peers: RwLock<HashMap<u64, PeerState>>,
     ctx: Arc<GlobalCtx>,
 }
 
 impl Router {
-    pub(crate) fn new(ctx: Arc<GlobalCtx>) -> Self {
+    pub(super) fn new(ctx: Arc<GlobalCtx>) -> Self {
         Self {
             peers: RwLock::new(HashMap::new()),
             ctx,
@@ -36,7 +36,7 @@ impl Router {
 
     /// 登记一个 Region 执行句柄；Region ID 取 Peer 自身，同 Region
     /// 重复登记是装配不变量破坏，直接 fail-fast 且不覆盖旧实例。
-    pub(crate) fn register(&self, peer: Peer) {
+    pub(super) fn register(&self, peer: Peer) {
         let region_id = peer.region_id();
         let mut peers = self.peers.write().expect("peer registry lock poisoned");
         if peers.contains_key(&region_id) {
@@ -47,7 +47,7 @@ impl Router {
         peers.insert(region_id, PeerState { peer });
     }
 
-    pub(crate) async fn txn(
+    pub(super) async fn txn(
         &self,
         meta: CommandMeta,
         command: TxnCommand,
@@ -57,7 +57,7 @@ impl Router {
         peer.txn(meta, deadline, command).await
     }
 
-    pub(crate) async fn range(
+    pub(super) async fn range(
         &self,
         meta: CommandMeta,
         command: RangeCommand,
@@ -82,5 +82,5 @@ impl Router {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/router.rs"]
+#[path = "../../tests/unit/node/router.rs"]
 mod tests;

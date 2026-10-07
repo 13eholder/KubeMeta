@@ -1,113 +1,25 @@
 //! NodeStorage：节点级存储入口。
 //!
 //! 持节点共享上下文与 Router；节点身份与 Region 描述集中在唯一
-//! [`StoreMeta`]，与唯一 [`Config`] 一起经 [`GlobalCtx`] 共享，发布后
+//! [`StoreMeta`]，与唯一 [`Config`](crate::config::Config) 一起经 [`GlobalCtx`] 共享，发布后
 //! 不再修改。空节点经 [`NodeStorage::create_peer`] 创建执行句柄，调用方
 //! 经 [`Peer::start`] 独立启动后由 [`NodeStorage::add_peer`] 登记；
 //! [`bootstrap`] 准备共享资源后并发装配已描述 Region，失败时保留错误来源。
 
-use std::collections::BTreeMap;
-use std::panic;
+mod bootstrap;
+mod global_ctx;
+mod router;
+
+pub use bootstrap::BootstrapError;
+pub(crate) use bootstrap::bootstrap;
+pub(crate) use global_ctx::{GlobalCtx, RegionMeta, StoreMeta};
+
 use std::sync::Arc;
-use std::time::Duration;
 
-use bytes::Bytes;
-use tokio::task::JoinSet;
-use tokio::time::{self, Instant};
-
-use crate::command::{CommandMeta, KeyRange, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
-use crate::config::Config;
+use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
 use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, create_raft};
-use crate::router::Router;
-
-/// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 供各组件
-/// 按需读取；发布后不可变，组件不缓存配置字段。
-pub(crate) struct GlobalCtx {
-    pub(crate) config: Config,
-    pub(crate) store_meta: StoreMeta,
-}
-
-/// 节点元数据：cluster/store 身份与本 Store 承载的 Region 描述集合；
-/// 一个 Store 对同一 Region 至多承载一个副本。regions 私有，描述仅经
-/// [`StoreMeta::add_region`] 添加。
-pub(crate) struct StoreMeta {
-    pub(crate) cluster_id: u64,
-    pub(crate) store_id: u64,
-    regions: BTreeMap<u64, RegionMeta>,
-}
-
-/// 单个 Region 的描述；key_range 只接受有限非空区间。
-pub(crate) struct RegionMeta {
-    pub(crate) key_range: KeyRange,
-}
-
-impl RegionMeta {
-    /// 有限区间描述；形状与重叠合法性由 [`StoreMeta::add_region`] 校验。
-    pub(crate) fn interval(start: Bytes, end: Bytes) -> Self {
-        Self {
-            key_range: KeyRange::Interval {
-                start,
-                end: Some(end),
-            },
-        }
-    }
-}
-
-impl StoreMeta {
-    /// 只建立身份与空 Region map；描述经 [`StoreMeta::add_region`] 逐项添加。
-    pub(crate) fn new(cluster_id: u64, store_id: u64) -> Self {
-        Self {
-            cluster_id,
-            store_id,
-            regions: BTreeMap::new(),
-        }
-    }
-
-    /// 描述唯一添加入口：ID 非法、范围非法或与已有描述重叠即 fail-fast；
-    /// 全部校验先于写入，panic 不改变已有描述。
-    pub(crate) fn add_region(&mut self, region_id: u64, region: RegionMeta) {
-        assert!(
-            region_id != 0 && region_id != u64::MAX,
-            "region id must not be 0 or u64::MAX, got {region_id}"
-        );
-        assert!(
-            !self.regions.contains_key(&region_id),
-            "region {region_id} already described"
-        );
-        let (start, end) = region_bounds(region_id, &region.key_range);
-        for (existing_id, existing) in &self.regions {
-            let (other_start, other_end) = region_bounds(*existing_id, &existing.key_range);
-            assert!(
-                start >= other_end || other_start >= end,
-                "region {region_id} range [{start:?}, {end:?}) overlaps region {existing_id} range [{other_start:?}, {other_end:?})"
-            );
-        }
-        self.regions.insert(region_id, region);
-    }
-
-    /// 只读访问；描述不变量在 add_region 建立，调用方不重验。
-    pub(crate) fn regions(&self) -> &BTreeMap<u64, RegionMeta> {
-        &self.regions
-    }
-}
-
-/// Region 描述的合法边界：仅有限非空区间；Point 与无界上限不属于
-/// Region 描述，非法形状直接 fail-fast。
-fn region_bounds(region_id: u64, range: &KeyRange) -> (&Bytes, &Bytes) {
-    let KeyRange::Interval {
-        start,
-        end: Some(end),
-    } = range
-    else {
-        panic!("region {region_id} key range must be a bounded interval");
-    };
-    assert!(
-        start < end,
-        "region {region_id} key range [{start:?}, {end:?}) must be non-empty"
-    );
-    (start, end)
-}
+use router::Router;
 
 pub(crate) struct NodeStorage {
     /// 节点级共享存储；Region 日志存储均从该句柄创建。
@@ -168,98 +80,6 @@ impl NodeStorage {
     ) -> Result<RangeOutcome, crate::peer::PeerError> {
         self.router.range(meta, command).await
     }
-}
-
-const REGION_START_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 节点存储启动失败；来源保留目录、数据库或具体 Region 的原始错误。
-#[derive(Debug, thiserror::Error)]
-#[allow(clippy::large_enum_variant)]
-pub enum BootstrapError {
-    #[error("startup I/O failed")]
-    Io(#[from] std::io::Error),
-    #[error("open rocksdb storage failed")]
-    RocksDb(#[from] rust_rocksdb::Error),
-    #[error("start region {region_id} failed: {source}")]
-    Region {
-        region_id: u64,
-        #[source]
-        source: RaftStartError,
-    },
-    #[error("region {region_id} startup timed out")]
-    RegionTimeout { region_id: u64 },
-}
-
-/// 准备一次节点级共享存储，再并发启动全部已描述 Region；全部成功后
-/// 返回已登记的同一节点。失败时请求取消其余启动 task 后立即返回。
-pub(crate) async fn bootstrap(ctx: Arc<GlobalCtx>) -> Result<Arc<NodeStorage>, BootstrapError> {
-    let data_dir = &ctx.config.storage.data_dir;
-    let snap_dir = &ctx.config.storage.snap_dir;
-    std::fs::create_dir_all(data_dir)?;
-    std::fs::create_dir_all(snap_dir)?;
-    let storage = SharedStorage::open(data_dir)?;
-    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage));
-    let mut tasks = JoinSet::new();
-    for &region_id in node.store_meta().regions().keys() {
-        let deadline = Instant::now() + REGION_START_TIMEOUT;
-        let region_node = Arc::clone(&node);
-        tasks.spawn(async move { bootstrap_region(region_node, region_id, deadline).await });
-    }
-
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tasks.abort_all();
-                return Err(error);
-            }
-            Err(error) if error.is_panic() => {
-                tasks.abort_all();
-                panic::resume_unwind(error.into_panic());
-            }
-            Err(error) => {
-                tasks.abort_all();
-                panic!("region bootstrap task was cancelled unexpectedly: {error}");
-            }
-        }
-    }
-
-    Ok(node)
-}
-
-async fn bootstrap_region(
-    node: Arc<NodeStorage>,
-    region_id: u64,
-    deadline: Instant,
-) -> Result<(), BootstrapError> {
-    if Instant::now() >= deadline {
-        return Err(BootstrapError::RegionTimeout { region_id });
-    }
-
-    let peer = tokio::select! {
-        biased;
-        result = async {
-            let peer = node.create_peer(region_id).await?;
-            peer.start().await?;
-            Ok::<Peer, RaftStartError>(peer)
-        } => {
-            result.map_err(|source| BootstrapError::Region { region_id, source })?
-        }
-        _ = time::sleep_until(deadline) => {
-            return Err(BootstrapError::RegionTimeout { region_id });
-        }
-    };
-
-    if Instant::now() >= deadline {
-        return Err(BootstrapError::RegionTimeout { region_id });
-    }
-
-    node.add_peer(&peer);
-    if Instant::now() >= deadline {
-        return Err(BootstrapError::RegionTimeout { region_id });
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 # 架构总览：分层与依赖方向
 
 **来源**：提升自 Stage 002 `MODULE-LAYOUT-DESIGN.md`、Stage 005 冻结契约
-**最后核实**：2026-10-07（文件布局小节补充单元测试文件位置；此前 2026-09-29 生命周期改造落地：crate 根 `start` 编排、bootstrap 每 Region 独立 task 并发 + 固定 10 秒期限 + 失败请求取消立即返回、`serve` 才 listen；raft 组内构造收回模块内；描述/登记 fail-fast 与完整 `LogId` 读屏障不变）
+**最后核实**：2026-10-07（node 拆出 global_ctx、bootstrap、router 内部子模块，保持模块根出口和运行行为；单元测试按源文件路径镜像组织）
 
 ## 定位
 
@@ -17,7 +17,7 @@ service        tonic/proto 适配层：协议级校验、proto ↔ Command 转�
   │
 node           节点装配层：NodeStorage 持共享 GlobalCtx/SharedStorage/Router，空构造后经 create_peer → Peer::start → add_peer 分步装配
   │
-router         派发层：HashMap<region_id, PeerState> 注册表，精确匹配 region_id
+node::router   节点内部派发：HashMap<region_id, PeerState> 注册表，精确匹配 region_id
   │
 peer           Region 执行句柄（可 Clone）：范围门禁、admission permit、写提案转交、屏障后同步扫描
   │
@@ -32,19 +32,20 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 
 ## 调用方向与模块依赖
 
-业务调用主链为 `service → node → router → peer → raft → mvcc`，不是完整的 Rust import 白名单。
+业务调用主链为 `service → node（内部 Router）→ peer → raft → mvcc`，不是完整的 Rust import 白名单；Router 不再构成独立顶层封装边界。
 
-- `command` 定义协议无关领域契约，service/node/router/peer/raft/mvcc 可使用它的公开类型。
+- `command` 定义协议无关领域契约，service/node（含内部 Router）/peer/raft/mvcc 可使用它的公开类型。
 - service 经 node 执行请求，并消费 peer 的公开错误类型；不直连 MVCC reader。
 - peer 持有 raft 的 `RaftGroup`，从组句柄取得 Raft 与同源 ViewReader；独立 `start` 从 ctx 读 store_id 完成单 voter 初始化与就绪等待。Peer 从 ctx 读本 Region 描述/admission_permits，按后者自建运行 Semaphore，不反向调用节点装配或路由。
 - raft 使用 mvcc 的 `MvccStateMachine`、`MvccView`；mvcc 不感知 openraft、raft_term 或 proto/tonic。
-- 装配白名单：crate 根 start → config/node/server；server → node/service；node → config/router/peer/raft/command；raft → mvcc/command。白名单只允许通过对外出口装配资源，不开放内部实现。
+- 装配白名单：crate 根 start → config/node/server；server → node/service；node → config/peer/raft/command；raft → mvcc/command。白名单只允许通过对外出口装配资源，不开放内部实现。
 
 顶层业务模块通过模块根声明或 re-export 明确对外出口；内部子模块由所属模块管理。跨顶层模块不得通过内部路径访问实现，`pub(crate)` 本身不等于批准为对外 API。完整依赖许可见[模块边界](module-boundaries.md)。
 
 ## 文件布局约定
 - 采用 `模块名.rs + 模块名/`，不使用 `mod.rs`。
 - `lib.rs` 声明顶层模块并导出 crate 真实外部入口（当前为 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`StartupError`、`BootstrapError`、`RaftStartError`、`Server`）；顶层模块对 crate 内的能力默认使用 `pub(crate)`。
+- `node.rs` 保留 `NodeStorage` 和对外出口；`node/global_ctx.rs` 保存共享上下文与描述校验，`node/bootstrap.rs` 保存启动编排，`node/router.rs` 保存内部注册和派发。外部经 node 根使用上下文类型与启动入口，不访问内部子模块；Router 不导出。
 - 单元测试文件不在 src：位于 `server/tests/unit/` 并镜像 src 相对路径，源文件尾以 `#[cfg(test)] #[path] mod tests;` 引用；规则细节见[测试规范](../conventions/testing.md)的位置与布局小节。
 - 尚未实现的领域不创建空业务模块；进入对应 Stage 时再追加文件。
 

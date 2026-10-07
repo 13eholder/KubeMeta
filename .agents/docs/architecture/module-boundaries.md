@@ -1,11 +1,11 @@
 # 模块边界：封装单元与依赖禁令
 
 **来源**：提升自 Stage 002 `MODULE-LAYOUT-DESIGN.md` §8、Stage 005 差异裁定（ADR-030）
-**最后核实**：2026-09-22（核对 GlobalCtx 消费权限、范围门禁错误面与当前模块出口）
+**最后核实**：2026-10-07（node 拆出 global_ctx、bootstrap、router 内部子模块；Router 不再是顶层模块，对外出口与运行行为不变）
 
 ## 核心规则
 
-- 顶层业务模块（如 service、node、router、peer、raft、mvcc、command）是封装边界；通过模块根的声明或 re-export 明确对外出口。
+- 顶层业务模块（如 service、node、peer、raft、mvcc、command）是封装边界；通过模块根的声明或 re-export 明确对外出口。
 - 内部子模块由所属顶层模块管理，可以按内部职责协作；禁止其他顶层模块经内部子模块路径依赖其实现。
 - 可见性默认 `pub(crate)`，但它只表示 Rust 可见范围，不自动授予对外 API 身份；当前 crate 对外入口经 `lib.rs` 导出 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`StartupError`、`BootstrapError`、`RaftStartError`、`Server`（2026-09-29 生命周期改造落地）。
 - 返回值及其公开字段/方法也是出口契约的一部分；允许消费不透明返回值，不因此允许访问其私有实现或扩大导出面。
@@ -19,16 +19,19 @@
 | 调用/使用方 | 允许依赖的顶层模块 | 范围 |
 |---|---|---|
 | service | node、command、peer | 请求入口、领域转换、PeerError 映射；不直读 MVCC |
-| router | peer、command；node 的 `GlobalCtx` | 注册 Peer、精确派发、传递命令与结果；`GlobalCtx` 只读 command_timeout_ms，不调用 node 装配 |
 | peer | raft、command；node 的 `GlobalCtx` | 持有 RaftGroup，独立 start 初始化并等待就绪；Raft 调用及读视图；`GlobalCtx` 只读 store_id、本 Region 描述与 admission_permits，不反向调用节点装配 |
 | raft | mvcc、command | 内部构造单组 LogStore、StateMachine/ViewReader、固定配置与 NetworkFactory，以 RaftGroup 封装同源 Raft/reader；提供单 voter 初始化和就绪等待；驱动状态机、发布完整视图、组装含 term 的 outcome |
 | mvcc | command | 纯领域数据与执行，不依赖 raft 或协议层 |
 | command、config | 无其他顶层业务模块 | 领域类型或配置 schema |
 | crate 根普通启动编排 | config、node、server | 构造固定生产描述并编排网络预留、`node::bootstrap` 与既有 `Server`；不直接构造 LogStore、StateMachine 或 Peer |
 | server（网络与 gRPC 服务） | node、service | 预留 socket，接收已就绪的 NodeStorage 并负责 listen/serve；不准备目录/DB、不调用存储 bootstrap |
-| node（节点装配） | config、router、peer、raft、command | 上下文、共享资源准备及存储启动协调；基于既有描述经 `create_peer` 只构造 Peer，由调用方独立 start，再由 `add_peer` 登记；不承担网络或 Raft 内部配置与组件拼装 |
+| node（节点装配与派发） | config、peer、raft、command | 上下文、共享资源准备、存储启动协调及内部 Router 派发；基于既有描述经 `create_peer` 只构造 Peer，由调用方独立 start，再由 `add_peer` 登记；不承担网络或 Raft 内部配置与组件拼装 |
 
 装配层不享有任意跨层访问权，只能消费白名单模块的对外出口；新增依赖需先明确职责并获批准，再更新白名单。测试装配依赖须在具体任务中明确，不据此扩大生产依赖。
+
+node 保留 `node.rs` 作为模块根与 `NodeStorage` 定义；`node/global_ctx.rs` 管理 `GlobalCtx`、`StoreMeta`、`RegionMeta` 及描述校验，`node/bootstrap.rs` 管理共享资源准备、并发启动及 `BootstrapError`，`node/router.rs` 管理注册表和请求派发。模块根导出 `GlobalCtx`、`StoreMeta`、`RegionMeta`、`bootstrap` 与 `BootstrapError`；其他顶层模块只经这些根出口消费能力，不依赖内部子模块路径。
+
+Router 及其供 node 调用的方法使用 `pub(super)`，不从 node 根导出；内部只依赖 peer、command 和节点共享上下文，按请求只读 `command_timeout_ms`，不调用节点装配。子模块划分不改变描述不变量、创建/启动/登记顺序、启动取消或请求期限语义。
 
 Raft 状态机的读能力由 `StateMachine::reader(&self) -> ViewReader` 创建；`StateMachine::new() -> Self` 只构造状态机，不同时返回 reader。`raft::create_raft(store_id, region_id, &storage)` 在模块内部构造 LogStore、StateMachine、固定配置与 NetworkFactory，在移交状态机前取得 reader，返回封装同一发布点的 `RaftGroup`。RaftGroup 的 Raft/reader 字段私有，仅通过 `raft()` / `reader()` 提供借用，不开放跨模块重新配对的构造接口；Peer 只持有 RaftGroup，不另持 reader。
 

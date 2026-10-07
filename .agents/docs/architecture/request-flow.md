@@ -7,6 +7,8 @@
 
 构造与资源添加分离；网络预留、存储启动与对外服务三阶段由 crate 根普通函数编排：
 
+节点实现按职责拆分：`node.rs` 保留 `NodeStorage` 与根出口，`node/global_ctx.rs` 管理共享上下文和 Region 描述，`node/bootstrap.rs` 执行存储启动，`node/router.rs` 管理内部登记和派发。以下 `node::bootstrap` 为根导出的启动入口，Router 是 node 内部实现，不对其他顶层模块开放。
+
 ```text
 main：Config::load（生产唯一解析点）→ start(config)
 → StoreMeta::new(cluster_id, member_id) → add_region(1, [/registry/, /registry0))   生产固定 Region 1
