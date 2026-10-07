@@ -1,0 +1,91 @@
+use proto::etcdserverpb::watch_request::RequestUnion;
+use proto::etcdserverpb::{WatchCancelRequest, WatchCreateRequest, WatchProgressRequest};
+
+use super::*;
+use crate::command::WatchCommand;
+
+fn assert_invalid_create(mutate: impl FnOnce(&mut WatchCreateRequest)) {
+    let mut create = WatchCreateRequest {
+        key: b"k".to_vec(),
+        ..Default::default()
+    };
+    mutate(&mut create);
+    let error = WatchCommand::try_from(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(create)),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+}
+
+#[test]
+fn test_watch_create() {
+    let create = WatchCommand::try_from(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/registry/pods/".to_vec(),
+            range_end: b"/registry/pods0".to_vec(),
+            start_revision: 42,
+            progress_notify: true,
+            prev_kv: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let WatchCommand::Create(create) = create else {
+        panic!("expected create command");
+    };
+    assert_eq!(create.key.as_ref(), b"/registry/pods/");
+    assert_eq!(create.range_end.as_ref(), b"/registry/pods0");
+    assert_eq!(create.start_revision, 42);
+    assert!(create.progress_notify);
+    assert!(create.prev_kv);
+}
+
+#[test]
+fn test_watch_control_commands() {
+    assert_eq!(
+        WatchCommand::try_from(WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: 0,
+            })),
+            ..Default::default()
+        })
+        .unwrap(),
+        WatchCommand::Cancel { watch_id: 0 }
+    );
+    assert_eq!(
+        WatchCommand::try_from(WatchRequest {
+            request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+            ..Default::default()
+        })
+        .unwrap(),
+        WatchCommand::Progress
+    );
+}
+
+#[test]
+fn test_watch_unsupported() {
+    assert_invalid_create(|create| create.key.clear());
+    assert_invalid_create(|create| create.start_revision = -1);
+    assert_invalid_create(|create| create.filters = vec![0]);
+    assert_invalid_create(|create| create.watch_id = 1);
+    assert_invalid_create(|create| create.fragment = true);
+
+    let error = WatchCommand::try_from(WatchRequest {
+        request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+            watch_id: -1,
+        })),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+    let error = WatchCommand::try_from(WatchRequest {
+        request_union: None,
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+}
