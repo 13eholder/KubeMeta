@@ -118,7 +118,12 @@ fn test_range_supported() {
 fn test_range_unsupported() {
     let invalid = [
         ("missing kind", native::KeyRange { kind: None }, "range"),
-        ("empty point key", point(b""), "range"),
+        ("empty point key", point(b""), "key"),
+        (
+            "empty interval key",
+            interval(b"", Some(b"/registry/pods/x")),
+            "key",
+        ),
         (
             "unbounded interval",
             interval(b"/registry/pods/", None),

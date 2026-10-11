@@ -38,6 +38,12 @@ impl TryFrom<native::RangeRequest> for RangeCommand {
             None => return Err(invalid_argument("range", "range kind is required")),
         };
 
+        // 空 key 用结构化 field "key" 定位（与 CAS 一致），兼容层据此无需匹配
+        // 自由文本即可映射 EmptyKey；其余区间边界/形状诊断保持 "range*"。
+        if key.is_empty() {
+            return Err(invalid_argument("key", "range key must not be empty"));
+        }
+
         RangeCommand::new(
             key,
             end,
