@@ -1,0 +1,24 @@
+syntax = "proto3";
+package kubemeta.compat.etcdserverpb;
+option go_package = "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb;etcdserverpb";
+import "gogoproto/gogo.proto";
+import "etcdcompat/kv.proto";
+option (gogoproto.marshaler_all) = true;
+option (gogoproto.unmarshaler_all) = true;
+message StatusRequest {}
+message StatusResponse {
+  ResponseHeader header = 1;
+  string version = 2;
+  int64 dbSize = 3;
+  uint64 leader = 4;
+  uint64 raftIndex = 5;
+  uint64 raftTerm = 6;
+  uint64 raftAppliedIndex = 7;
+  repeated string errors = 8;
+  int64 dbSizeInUse = 9;
+  bool isLearner = 10;
+  string storageVersion = 11;
+  int64 dbSizeQuota = 12;
+  DowngradeInfo downgradeInfo = 13;
+}
+message DowngradeInfo { bool enabled = 1; string targetVersion = 2; }

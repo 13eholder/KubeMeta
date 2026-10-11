@@ -1,0 +1,9 @@
+syntax = "proto3";
+package kubemeta.compat.etcdserverpb;
+option go_package = "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb;etcdserverpb";
+import "gogoproto/gogo.proto";
+import "etcdcompat/kv.proto";
+option (gogoproto.marshaler_all) = true;
+option (gogoproto.unmarshaler_all) = true;
+message LeaseGrantRequest { int64 TTL = 1; int64 ID = 2; }
+message LeaseGrantResponse { ResponseHeader header = 1; int64 ID = 2; int64 TTL = 3; string error = 4; }
