@@ -1,0 +1,180 @@
+syntax = "proto3";
+
+package kubemeta.v1;
+
+import "kubemetapb/meta.proto";
+import "kubemetapb/error.proto";
+
+option go_package = "github.com/13eholder/KubeMeta/client/api/kubemetapb;kubemetapb";
+
+// Scheduler 协议定义；本轮只定义 schema，不注册服务、不提供 handler。
+service Scheduler {
+  rpc GetMembers(GetMembersRequest) returns (GetMembersResponse);
+  rpc IsBootstrapped(IsBootstrappedRequest) returns (IsBootstrappedResponse);
+  rpc Bootstrap(BootstrapRequest) returns (BootstrapResponse);
+  rpc AllocId(AllocIdRequest) returns (AllocIdResponse);
+  rpc PutStore(PutStoreRequest) returns (PutStoreResponse);
+  rpc GetStore(GetStoreRequest) returns (GetStoreResponse);
+  rpc GetAllStores(GetAllStoresRequest) returns (GetAllStoresResponse);
+  rpc StoreHeartbeat(StoreHeartbeatRequest) returns (StoreHeartbeatResponse);
+  rpc RegionHeartbeat(stream RegionHeartbeatRequest) returns (stream RegionHeartbeatResponse);
+  rpc Tso(stream TsoRequest) returns (stream TsoResponse);
+  rpc GetRegion(GetRegionRequest) returns (GetRegionResponse);
+  rpc GetRegionById(GetRegionByIdRequest) returns (GetRegionByIdResponse);
+  rpc ScanRegions(ScanRegionsRequest) returns (ScanRegionsResponse);
+}
+
+// Scheduler 身份/地址，不是 Raft Peer。
+message SchedulerMember {
+  uint64 id = 1;
+  string address = 2;
+}
+
+message GetMembersRequest {}
+
+message GetMembersResponse {
+  ResponseHeader header = 1;
+  repeated SchedulerMember members = 2;
+  optional uint64 leader_member_id = 3;
+}
+
+message IsBootstrappedRequest {
+  RequestHeader header = 1;
+}
+
+message IsBootstrappedResponse {
+  ResponseHeader header = 1;
+  bool bootstrapped = 2;
+}
+
+message BootstrapRequest {
+  RequestHeader header = 1;
+  Store store = 2;
+  Region region = 3;
+}
+
+message BootstrapResponse {
+  ResponseHeader header = 1;
+}
+
+message AllocIdRequest {
+  RequestHeader header = 1;
+  uint32 count = 2;
+}
+
+message AllocIdResponse {
+  ResponseHeader header = 1;
+  uint64 first_id = 2;
+  uint32 count = 3;
+}
+
+message PutStoreRequest {
+  RequestHeader header = 1;
+  Store store = 2;
+}
+
+message PutStoreResponse {
+  ResponseHeader header = 1;
+}
+
+message GetStoreRequest {
+  RequestHeader header = 1;
+  uint64 store_id = 2;
+}
+
+message GetStoreResponse {
+  ResponseHeader header = 1;
+  Store store = 2;
+}
+
+message GetAllStoresRequest {
+  RequestHeader header = 1;
+}
+
+message GetAllStoresResponse {
+  ResponseHeader header = 1;
+  repeated Store stores = 2;
+}
+
+message StoreHeartbeatRequest {
+  RequestHeader header = 1;
+  uint64 store_id = 2;
+  uint64 capacity_bytes = 3;
+  uint64 available_bytes = 4;
+  uint32 replica_count = 5;
+}
+
+// store_state 是注册生命周期状态，不是心跳软存活标记；本轮成功状态仅 STORE_STATE_UP。
+message StoreHeartbeatResponse {
+  ResponseHeader header = 1;
+  int64 scheduler_time_unix_ms = 2;
+  StoreState store_state = 3;
+}
+
+message PeerProgress {
+  uint64 peer_id = 1;
+  optional uint64 matched_index = 2;
+}
+
+message RegionHeartbeatRequest {
+  RequestHeader header = 1;
+  Region region = 2;
+  Peer leader = 3;
+  uint64 leader_term = 4;
+  int64 watermark = 5;
+  int64 compact_revision = 6;
+  optional uint64 leader_last_log_index = 7;
+  repeated PeerProgress progress = 8;
+}
+
+message RegionHeartbeatResponse {
+  ResponseHeader header = 1;
+  uint64 region_id = 2;
+}
+
+message TsoRequest {
+  RequestHeader header = 1;
+  uint32 count = 2;
+  bool peek = 3;
+  int64 min_revision = 4;
+}
+
+message TsoResponse {
+  ResponseHeader header = 1;
+  int64 first_revision = 2;
+  uint32 count = 3;
+  int64 current_revision = 4;
+}
+
+message GetRegionRequest {
+  RequestHeader header = 1;
+  bytes key = 2;
+}
+
+message GetRegionResponse {
+  ResponseHeader header = 1;
+  RegionRoute route = 2;
+}
+
+message GetRegionByIdRequest {
+  RequestHeader header = 1;
+  uint64 region_id = 2;
+}
+
+message GetRegionByIdResponse {
+  ResponseHeader header = 1;
+  RegionRoute route = 2;
+}
+
+message ScanRegionsRequest {
+  RequestHeader header = 1;
+  optional bytes start_key = 2;
+  optional bytes end_key = 3;
+  uint32 limit = 4;
+}
+
+message ScanRegionsResponse {
+  ResponseHeader header = 1;
+  repeated RegionRoute routes = 2;
+  bool more = 3;
+}

@@ -21,13 +21,21 @@ fn main() -> anyhow::Result<()> {
         proto_root.join("etcd/api/authpb/auth.proto"),
         proto_root.join("etcd/api/versionpb/version.proto"),
         proto_root.join("etcd/api/etcdserverpb/rpc.proto"),
+        proto_root.join("kubemetapb/meta.proto"),
+        proto_root.join("kubemetapb/error.proto"),
+        proto_root.join("kubemetapb/kv.proto"),
+        proto_root.join("kubemetapb/scheduler.proto"),
     ];
     let includes = [proto_root, protoc_include];
 
     // tonic 0.14 将 prost 编译集成拆到 tonic-prost-build；它生成的服务代码
     // 仍由 tonic-build 的代码生成组件提供支持。自定义 gogoproto/openapiv2
     // option 仅用于兼容 etcd proto，prost 会忽略这些 option 的语义。
+    //
+    // 原生 kubemeta.v1 的 bytes 字段生成 bytes::Bytes，避免请求/结果深拷贝；
+    // 只匹配原生包，etcd 兼容类型保持 prost 默认的 Vec<u8>，现有导出签名不变。
     tonic_prost_build::configure()
+        .bytes(".kubemeta.v1")
         .compile_protos(&files, &includes)
         .context("编译 proto 失败")?;
 
