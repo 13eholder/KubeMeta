@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package kubemeta.v1;
+
+option go_package = "github.com/13eholder/KubeMeta/client/api/kubemetapb;kubemetapb";
+
+message RegionEpoch {
+  uint64 version = 1;
+  uint64 conf_ver = 2;
+}
+
+// 半开描述区间 [start_key, end_key)；两侧字段 absent 分别表示负/正无界，
+// 不能用空 bytes 同时表示 absent 和有限边界。
+message RegionRange {
+  optional bytes start_key = 1;
+  optional bytes end_key = 2;
+}
+
+message Peer {
+  uint64 id = 1;
+  uint64 store_id = 2;
+}
+
+message Store {
+  uint64 id = 1;
+  string address = 2;
+}
+
+enum StoreState {
+  STORE_STATE_UNSPECIFIED = 0;
+  STORE_STATE_UP = 1;
+}
+
+message Region {
+  uint64 id = 1;
+  RegionRange range = 2;
+  RegionEpoch epoch = 3;
+  repeated Peer peers = 4;
+}
+
+message RegionRoute {
+  Region region = 1;
+  // absent 表示 leader 未知，不伪造 Peer 0。
+  Peer leader = 2;
+  // 每个 Region 独立 term；absent 表示 term 未知，不与数字 0 混用。
+  optional uint64 leader_term = 3;
+}
+
+message RegionContext {
+  uint64 region_id = 1;
+  RegionEpoch epoch = 2;
+}
+
+message KeyInterval {
+  bytes start_key = 1;
+  optional bytes end_key = 2;
+}
+
+// 请求形状：kind 必须存在；point_key 非空；
+// interval 的 end_key 若 present 必须大于 start_key。
+message KeyRange {
+  oneof kind {
+    bytes point_key = 1;
+    KeyInterval interval = 2;
+  }
+}
