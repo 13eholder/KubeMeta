@@ -4,16 +4,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use proto::etcdserverpb::kv_server::KvServer;
-use proto::etcdserverpb::lease_server::LeaseServer;
-use proto::etcdserverpb::maintenance_server::MaintenanceServer;
-use proto::etcdserverpb::watch_server::WatchServer;
+use proto::kubemetapb::kv_server::KvServer;
 use tokio::net::TcpSocket;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
 use crate::node::NodeStorage;
-use crate::service::{KvStore, LeaseStore, MaintenanceStore, WatchStore};
+use crate::service::KvStore;
 
 pub struct Server {
     socket: TcpSocket,
@@ -60,9 +57,6 @@ impl Server {
 
         TonicServer::builder()
             .add_service(KvServer::new(KvStore::new(Arc::clone(&node))))
-            .add_service(WatchServer::new(WatchStore {}))
-            .add_service(LeaseServer::new(LeaseStore {}))
-            .add_service(MaintenanceServer::new(MaintenanceStore {}))
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await
             .context("serve gRPC endpoint")

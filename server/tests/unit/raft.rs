@@ -7,8 +7,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::command::{
-    CommandMeta, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
-    TxnSuccess,
+    CommandMeta, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand, TxnFailure,
+    TxnOption, TxnSuccess,
 };
 use crate::node::test_support::{configs, raft_group};
 use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
@@ -32,9 +32,8 @@ async fn test_read_barrier_rejects_stale_leader_view() {
     let live = Peer::new(1, Arc::clone(&ctx), group.clone());
     live.start().await.unwrap();
     let route = CommandMeta {
-        cluster_id: 1,
-        member_id: 1,
         region_id: 1,
+        epoch: RegionEpoch::initial(),
     };
     let key = Bytes::from_static(b"/registry/pods/default/p");
     // 先经真实路径提交一条日志，屏障水位必然为 Some。

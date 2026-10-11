@@ -5,8 +5,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::command::{
-    CommandMeta, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
-    TxnResult, TxnSuccess,
+    CommandMeta, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand, TxnFailure,
+    TxnOption, TxnResult, TxnSuccess,
 };
 use crate::node::test_support;
 use crate::peer::{Peer, PeerError};
@@ -18,6 +18,7 @@ fn interval(start: &[u8], end: Option<&[u8]>) -> RegionMeta {
             start: Bytes::copy_from_slice(start),
             end: end.map(Bytes::copy_from_slice),
         },
+        epoch: RegionEpoch::initial(),
     }
 }
 
@@ -27,9 +28,8 @@ fn far_deadline() -> Instant {
 
 fn route(region_id: u64) -> CommandMeta {
     CommandMeta {
-        cluster_id: 1,
-        member_id: 1,
         region_id,
+        epoch: RegionEpoch::initial(),
     }
 }
 
@@ -68,6 +68,7 @@ async fn test_region_descriptors_invalid() {
         8,
         RegionMeta {
             key_range: KeyRange::Point(Bytes::copy_from_slice(b"n")),
+            epoch: RegionEpoch::initial(),
         },
     );
     assert_add_region_panics(&mut meta, 8, interval(b"n", None));
@@ -78,7 +79,7 @@ async fn test_region_descriptors_invalid() {
     assert_add_region_panics(&mut meta, 8, interval(b"0", Some(b"b")));
     assert_add_region_panics(&mut meta, 8, interval(b"k", Some(b"n")));
 
-    // 全部 fail-fast 未改动已有描述；相接不重叠的区间仍可添加。
+    // 全部 fail-fast 未改动已有描述；描述保存真实初始 epoch。
     assert_eq!(meta.regions().len(), 1);
     assert_eq!(
         meta.regions().get(&7).map(|region| &region.key_range),
@@ -86,6 +87,10 @@ async fn test_region_descriptors_invalid() {
             start: Bytes::copy_from_slice(b"a"),
             end: Some(Bytes::copy_from_slice(b"m")),
         })
+    );
+    assert_eq!(
+        meta.regions().get(&7).map(|region| region.epoch),
+        Some(RegionEpoch::initial())
     );
     meta.add_region(9, interval(b"m", Some(b"z")));
     assert_eq!(meta.regions().len(), 2);
@@ -138,5 +143,11 @@ async fn test_region_descriptors_invalid() {
         )
         .await
         .unwrap_err();
-    assert_eq!(mismatch, PeerError::RegionMismatch);
+    assert_eq!(
+        mismatch,
+        PeerError::RegionMismatch {
+            requested_region_id: 9,
+            actual_region_id: 7,
+        }
+    );
 }

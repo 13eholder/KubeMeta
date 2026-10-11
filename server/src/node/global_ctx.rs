@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use crate::command::KeyRange;
+use crate::command::{KeyRange, RegionEpoch};
 use crate::config::Config;
 
 /// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 供各组件
@@ -23,19 +23,24 @@ pub(crate) struct StoreMeta {
     regions: BTreeMap<u64, RegionMeta>,
 }
 
-/// 单个 Region 的描述；key_range 只接受有限非空区间。
+/// 单个 Region 的描述；key_range 只接受有限非空区间，epoch 是静态装配
+/// 保存的真实初始协议版本。
 pub(crate) struct RegionMeta {
     pub(crate) key_range: KeyRange,
+    /// 静态装配保存的真实初始协议版本；请求 epoch 与本字段严格相等才可派发。
+    pub(crate) epoch: RegionEpoch,
 }
 
 impl RegionMeta {
-    /// 有限区间描述；形状与重叠合法性由 [`StoreMeta::add_region`] 校验。
+    /// 有限区间描述；形状与重叠合法性由 [`StoreMeta::add_region`] 校验，
+    /// epoch 为真实的初始版本。
     pub(crate) fn interval(start: Bytes, end: Bytes) -> Self {
         Self {
             key_range: KeyRange::Interval {
                 start,
                 end: Some(end),
             },
+            epoch: RegionEpoch::initial(),
         }
     }
 }

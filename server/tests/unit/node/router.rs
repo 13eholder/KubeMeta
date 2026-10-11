@@ -4,8 +4,8 @@ use bytes::Bytes;
 
 use super::Router;
 use crate::command::{
-    CommandMeta, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
-    TxnResult, TxnSuccess,
+    CommandMeta, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand, TxnFailure,
+    TxnOption, TxnResult, TxnSuccess,
 };
 use crate::node::test_support::{configs, raft_group};
 use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
@@ -26,9 +26,8 @@ fn ctx() -> Arc<GlobalCtx> {
 
 fn route(region_id: u64) -> CommandMeta {
     CommandMeta {
-        cluster_id: 1,
-        member_id: 1,
         region_id,
+        epoch: RegionEpoch::initial(),
     }
 }
 
@@ -82,10 +81,66 @@ async fn test_duplicate_region_preserves_peer() {
     assert_eq!(read.result.kvs.len(), 1);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
 
-    // 未登记 Region 不因 fail-fast 变成不可捕获的失败。
+    // 未登记 Region 不因 fail-fast 变成不可捕获的失败，且是精确 miss。
     let missing = router
         .txn(route(9), put_txn(b"/registry/pods/default/p", b"v"))
         .await
         .unwrap_err();
-    assert_eq!(missing, PeerError::Unavailable);
+    assert_eq!(missing, PeerError::RegionNotFound { region_id: 9 });
+}
+
+/// epoch 与不可变描述严格相等：更低/更高的请求值都不接受，拒绝不改变
+/// 描述也不占 permit；命中后照常真实读写。
+#[tokio::test]
+async fn test_router_epoch_mismatch_rejected() {
+    let ctx = ctx();
+    let raft_group = raft_group().await;
+    let peer = Peer::new(1, Arc::clone(&ctx), raft_group);
+    peer.start().await.unwrap();
+    let router = Router::new(Arc::clone(&ctx));
+    router.register(peer.clone());
+
+    for (version, conf_ver) in [(2, 1), (1, 2), (0, 0)] {
+        let epoch = RegionEpoch { version, conf_ver };
+        let wrong_epoch = CommandMeta {
+            region_id: 1,
+            epoch,
+        };
+        let write = router
+            .txn(wrong_epoch, put_txn(b"/registry/pods/default/p", b"v"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            write,
+            PeerError::EpochMismatch {
+                region_id: 1,
+                requested_epoch: epoch,
+                current_epoch: RegionEpoch::initial(),
+            }
+        );
+        let read = router
+            .range(wrong_epoch, point_range(b"/registry/pods/default/p"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            read,
+            PeerError::EpochMismatch {
+                region_id: 1,
+                requested_epoch: epoch,
+                current_epoch: RegionEpoch::initial(),
+            }
+        );
+    }
+
+    // 拒绝不回写描述，也不产生写入：命中描述后首笔 revision 为 1。
+    assert_eq!(
+        ctx.store_meta.regions().get(&1).map(|region| region.epoch),
+        Some(RegionEpoch::initial())
+    );
+    let write = router
+        .txn(route(1), put_txn(b"/registry/pods/default/p", b"v"))
+        .await
+        .unwrap();
+    assert!(matches!(write.result, TxnResult::AppliedPut(_)));
+    assert_eq!(write.revision, 1);
 }

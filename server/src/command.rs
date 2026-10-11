@@ -1,5 +1,5 @@
 // 保留的预留协议边界：Compact/Lease/Maintenance/Watch 等 Command
-// 及其转换在对应 RPC 实现落地前没有生产消费者，dead_code 属预期。
+// 在对应 RPC 实现落地前没有生产消费者，dead_code 属预期。
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
@@ -11,22 +11,35 @@ mod result;
 mod watch;
 
 pub(crate) use kv::{
-    CompactCommand, DeleteCommand, KeyRange, PutCommand, RangeCommand, RangeOption, TxnCommand,
-    TxnFailure, TxnOption, TxnSuccess, ValidatedRange, split_key,
+    DeleteCommand, KeyRange, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure,
+    TxnOption, TxnSuccess, ValidatedRange, split_key,
 };
-pub(crate) use lease::{LeaseCommand, LeaseGrantCommand};
-pub(crate) use maintenance::MaintenanceCommand;
 pub(crate) use result::{KeyValue, RangeOutcome, RangeResult, TxnOutcome, TxnResult};
-pub(crate) use watch::{WatchCommand, WatchCreateCommand};
 
-/// 路由元数据：Region 由请求头显式指定，service 只做转换不校验，
-/// 0 与缺失同样经 Router 精确匹配未命中成为 `Unavailable`；
-/// cluster/member 随根头透传。
+/// Region 描述的协议版本；静态装配的真实初始值，共享后不可变。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionEpoch {
+    pub version: u64,
+    pub conf_ver: u64,
+}
+
+impl RegionEpoch {
+    /// 本轮静态描述的真实初始 epoch。
+    pub fn initial() -> Self {
+        Self {
+            version: 1,
+            conf_ver: 1,
+        }
+    }
+}
+
+/// 路由元数据：Region 与请求 epoch 由根请求显式指定；region_id 为 0 或
+/// 未注册同样经 Router 精确匹配未命中成为 `RegionNotFound`。
+/// cluster/member 已在 Service 根边界校验，不进入领域路由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandMeta {
-    pub cluster_id: u64,
-    pub member_id: u64,
-    pub region_id: u64,
+    pub(crate) region_id: u64,
+    pub(crate) epoch: RegionEpoch,
 }
 
 /// Raft 日志载荷：仅写命令；Range 不进日志，类型上不可表示。

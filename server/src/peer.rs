@@ -14,22 +14,67 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
-    CommandMeta, KeyRange, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnCommand,
-    TxnOutcome,
+    CommandMeta, KeyRange, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, RegionEpoch,
+    TxnCommand, TxnOutcome,
 };
 use crate::node::GlobalCtx;
 use crate::raft::{RaftGroup, RaftStartError, start_single_voter};
 
-#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+/// 写提议结果未知的真实分类；在发生处捕获，调用方不猜测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeUnknownCause {
+    /// 等待回执/转交超过 deadline，未获得任何结果。
+    Timeout,
+    /// 回执通道在送达结果前丢失。
+    ReplyLost,
+}
+
+impl std::fmt::Display for OutcomeUnknownCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "timeout",
+            Self::ReplyLost => "reply lost",
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum PeerError {
-    #[error("peer is unavailable")]
-    Unavailable,
-    #[error("raft proposal result is unknown")]
-    OutcomeUnknown,
+    /// 本组当前不可用：等待 admission permit、raft admission 或读屏障失败；
+    /// 已知的底层诊断在发生处最小保留，无法获知时为 `None`。
+    #[error("peer is unavailable{}", .diagnostic.as_deref().map(|diagnostic| format!(": {diagnostic}")).unwrap_or_default())]
+    Unavailable { diagnostic: Option<Arc<str>> },
+    /// 写提议结果未知；cause 来自真实发生点。
+    #[error("raft proposal result is unknown (cause: {cause})")]
+    OutcomeUnknown { cause: OutcomeUnknownCause },
+    /// 请求的 revision 高于当前发布视图；保留真实请求/当前值。
     #[error("etcdserver: mvcc: required revision is a future revision")]
-    FutureRevision,
-    #[error("peer region does not match route")]
-    RegionMismatch,
+    FutureRevision {
+        requested_revision: i64,
+        current_revision: i64,
+    },
+    /// 请求路由的 Region 与本组不符；仅比较 region_id，发生在范围/permit 之前。
+    #[error("requested region {requested_region_id} does not match peer region {actual_region_id}")]
+    RegionMismatch {
+        requested_region_id: u64,
+        actual_region_id: u64,
+    },
+    /// Router 注册表对 Region ID 的精确 miss。
+    #[error("region {region_id} is not described")]
+    RegionNotFound { region_id: u64 },
+    /// 请求 epoch 与不可变 Region 描述不符；保留真实 requested/current 领域值。
+    #[error(
+        "region {region_id} epoch mismatch: requested version {} conf_ver {}, current version {} conf_ver {}",
+        .requested_epoch.version,
+        .requested_epoch.conf_ver,
+        .current_epoch.version,
+        .current_epoch.conf_ver
+    )]
+    EpochMismatch {
+        region_id: u64,
+        requested_epoch: RegionEpoch,
+        current_epoch: RegionEpoch,
+    },
     #[error("key is out of the region key range")]
     KeyOutOfRegion,
 }
@@ -130,24 +175,39 @@ impl Peer {
         command: TxnCommand,
     ) -> Result<TxnOutcome, PeerError> {
         if route.region_id != self.region_id {
-            return Err(PeerError::RegionMismatch);
+            return Err(PeerError::RegionMismatch {
+                requested_region_id: route.region_id,
+                actual_region_id: self.region_id,
+            });
         }
         self.ensure_point_in_region(&command.key)?;
 
         let permit = tokio::select! {
             biased;
             result = Arc::clone(&self.permits).acquire_owned() => {
-                result.map_err(|_| PeerError::Unavailable)?
+                result.map_err(|_| PeerError::Unavailable {
+                    diagnostic: Some("admission permit semaphore is closed".into()),
+                })?
             }
-            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+            _ = sleep_until(deadline) => {
+                return Err(PeerError::Unavailable {
+                    diagnostic: Some("deadline expired awaiting admission permit".into()),
+                });
+            }
         };
 
         let receiver = tokio::select! {
             biased;
             result = self.raft_group.raft().client_write_ff(RaftCommand::Txn(command)) => {
-                result.map_err(|_| PeerError::Unavailable)?
+                result.map_err(|error| PeerError::Unavailable {
+                    diagnostic: Some(error.to_string().into()),
+                })?
             }
-            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+            _ = sleep_until(deadline) => {
+                return Err(PeerError::Unavailable {
+                    diagnostic: Some("deadline expired awaiting raft admission".into()),
+                });
+            }
         };
 
         // admission 成功后不得再插入任何 await：取消窗口内 receiver
@@ -157,8 +217,12 @@ impl Peer {
             // 三分支：回执通道丢失不可区分已提交与否；内层拒绝可安全重试
             // 只对当前单 voter 普通 Txn 成立——此时拒绝发生在追加前，未入队。
             let response = match receiver.await {
-                Err(_) => Err(PeerError::OutcomeUnknown),
-                Ok(Err(_rejected)) => Err(PeerError::Unavailable),
+                Err(_) => Err(PeerError::OutcomeUnknown {
+                    cause: OutcomeUnknownCause::ReplyLost,
+                }),
+                Ok(Err(rejected)) => Err(PeerError::Unavailable {
+                    diagnostic: Some(rejected.to_string().into()),
+                }),
                 Ok(Ok(response)) => match response.data {
                     RaftOutcome::Txn(outcome) => Ok(outcome),
                     RaftOutcome::None => panic!("txn entry must produce a txn outcome"),
@@ -170,8 +234,12 @@ impl Peer {
 
         tokio::select! {
             biased;
-            result = handoff_rx => result.map_err(|_| PeerError::OutcomeUnknown)?,
-            _ = sleep_until(deadline) => Err(PeerError::OutcomeUnknown),
+            result = handoff_rx => result.map_err(|_| PeerError::OutcomeUnknown {
+                cause: OutcomeUnknownCause::ReplyLost,
+            })?,
+            _ = sleep_until(deadline) => Err(PeerError::OutcomeUnknown {
+                cause: OutcomeUnknownCause::Timeout,
+            }),
         }
     }
 
@@ -185,16 +253,25 @@ impl Peer {
         command: RangeCommand,
     ) -> Result<RangeOutcome, PeerError> {
         if route.region_id != self.region_id {
-            return Err(PeerError::RegionMismatch);
+            return Err(PeerError::RegionMismatch {
+                requested_region_id: route.region_id,
+                actual_region_id: self.region_id,
+            });
         }
         self.ensure_range_in_region(command.range().full())?;
 
         let permit = tokio::select! {
             biased;
             result = Arc::clone(&self.permits).acquire_owned() => {
-                result.map_err(|_| PeerError::Unavailable)?
+                result.map_err(|_| PeerError::Unavailable {
+                    diagnostic: Some("admission permit semaphore is closed".into()),
+                })?
             }
-            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+            _ = sleep_until(deadline) => {
+                return Err(PeerError::Unavailable {
+                    diagnostic: Some("deadline expired awaiting admission permit".into()),
+                });
+            }
         };
 
         let raft = self.raft_group.raft().clone();
@@ -207,11 +284,19 @@ impl Peer {
 
         let (barrier, permit) = tokio::select! {
             biased;
-            result = handoff_rx => result.map_err(|_| PeerError::Unavailable)?,
-            _ = sleep_until(deadline) => return Err(PeerError::Unavailable),
+            result = handoff_rx => result.map_err(|_| PeerError::Unavailable {
+                diagnostic: Some("linearizable read task ended before handoff".into()),
+            })?,
+            _ = sleep_until(deadline) => {
+                return Err(PeerError::Unavailable {
+                    diagnostic: Some("deadline expired awaiting linearizable read barrier".into()),
+                });
+            }
         };
 
-        let read_log_id = barrier.map_err(|_| PeerError::Unavailable)?;
+        let read_log_id = barrier.map_err(|error| PeerError::Unavailable {
+            diagnostic: Some(error.to_string().into()),
+        })?;
         let view = self.raft_group.reader().load();
         let applied = view.last_applied();
         // 屏障成功后同组发布视图必须已覆盖其水位；比较用完整 LogId
@@ -221,7 +306,10 @@ impl Peer {
             "published view must not lag behind the linearizable read barrier"
         );
         if command.option().at_revision > view.revision() {
-            return Err(PeerError::FutureRevision);
+            return Err(PeerError::FutureRevision {
+                requested_revision: command.option().at_revision,
+                current_revision: view.revision(),
+            });
         }
 
         let outcome = view.range(&command);

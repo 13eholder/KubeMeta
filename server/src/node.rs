@@ -10,16 +10,16 @@ mod bootstrap;
 mod global_ctx;
 mod router;
 
+use std::sync::Arc;
+
 pub use bootstrap::BootstrapError;
 pub(crate) use bootstrap::bootstrap;
 pub(crate) use global_ctx::{GlobalCtx, RegionMeta, StoreMeta};
-
-use std::sync::Arc;
+use router::Router;
 
 use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
 use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, create_raft};
-use router::Router;
 
 pub(crate) struct NodeStorage {
     /// 节点级共享存储；Region 日志存储均从该句柄创建。

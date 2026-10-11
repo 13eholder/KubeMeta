@@ -1,89 +1,90 @@
-use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
-use proto::etcdserverpb::request_op::Request;
-use proto::etcdserverpb::{Compare as ProtoCompare, DeleteRangeRequest, PutRequest, RequestOp};
+use bytes::Bytes;
+use proto::kubemetapb::cas_condition::Kind as ConditionKind;
+use proto::kubemetapb::cas_mutation::Kind as MutationKind;
+use proto::kubemetapb::key_range::Kind as KeyKind;
 
 use super::*;
-use crate::command::{DeleteCommand, KeyRange, RangeCommand, TxnFailure, TxnOption, TxnSuccess};
+use crate::command::{DeleteCommand, KeyRange, TxnFailure, TxnOption, TxnSuccess};
 
-fn compare(key: &[u8], target: CompareTarget, value: i64) -> ProtoCompare {
-    let target_union = match target {
-        CompareTarget::Mod => TargetUnion::ModRevision(value),
-        CompareTarget::Version => TargetUnion::Version(value),
-        _ => unreachable!(),
+fn invalid_argument(error: native::Error) -> (String, String) {
+    let Some(native::error::Kind::InvalidRequest(invalid)) = error.kind else {
+        panic!("expected InvalidRequest");
     };
+    let Some(native::invalid_request::Cause::Argument(argument)) = invalid.cause else {
+        panic!("expected InvalidRequest.argument");
+    };
+    (argument.field, argument.reason)
+}
 
-    ProtoCompare {
-        result: CompareResult::Equal as i32,
-        target: target as i32,
-        key: key.to_vec(),
-        target_union: Some(target_union),
-        ..Default::default()
+fn point(key: &[u8]) -> native::KeyRange {
+    native::KeyRange {
+        kind: Some(KeyKind::PointKey(Bytes::copy_from_slice(key))),
     }
 }
 
-fn put(key: &[u8], value: &[u8], lease: i64) -> RequestOp {
-    RequestOp {
-        request: Some(Request::RequestPut(PutRequest {
-            key: key.to_vec(),
-            value: value.to_vec(),
-            lease,
-            ..Default::default()
+fn interval(start: &[u8], end: Option<&[u8]>) -> native::KeyRange {
+    native::KeyRange {
+        kind: Some(KeyKind::Interval(native::KeyInterval {
+            start_key: Bytes::copy_from_slice(start),
+            end_key: end.map(Bytes::copy_from_slice),
         })),
     }
 }
 
-fn get(key: &[u8]) -> RequestOp {
-    RequestOp {
-        request: Some(Request::RequestRange(RangeRequest {
-            key: key.to_vec(),
-            limit: 0,
-            ..Default::default()
-        })),
-    }
-}
-
-fn valid_update_txn() -> TxnRequest {
-    TxnRequest {
-        compare: vec![compare(b"k", CompareTarget::Mod, 9)],
-        success: vec![put(b"k", b"next", 0)],
-        failure: vec![get(b"k")],
+fn range_request(range: native::KeyRange) -> native::RangeRequest {
+    native::RangeRequest {
         header: None,
+        context: None,
+        range: Some(range),
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
     }
 }
 
-fn assert_invalid_txn(mutate: impl FnOnce(&mut TxnRequest)) {
-    let mut request = valid_update_txn();
+fn cas_request(
+    key: &[u8],
+    condition: Option<ConditionKind>,
+    mutation: Option<MutationKind>,
+    failure: native::CasFailure,
+) -> native::CasRequest {
+    native::CasRequest {
+        header: None,
+        context: None,
+        key: Bytes::copy_from_slice(key),
+        condition: condition.map(|kind| native::CasCondition { kind: Some(kind) }),
+        mutation: mutation.map(|kind| native::CasMutation { kind: Some(kind) }),
+        failure: failure as i32,
+    }
+}
+
+fn valid_update() -> native::CasRequest {
+    cas_request(
+        b"k",
+        Some(ConditionKind::ModRevision(9)),
+        Some(MutationKind::PutValue(Bytes::from_static(b"next"))),
+        native::CasFailure::ReadCurrent,
+    )
+}
+
+fn assert_invalid_cas(mutate: impl FnOnce(&mut native::CasRequest)) {
+    let mut request = valid_update();
     mutate(&mut request);
     let error = TxnCommand::try_from(request).unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-}
-
-fn success_put_mut(request: &mut TxnRequest) -> &mut PutRequest {
-    let Some(Request::RequestPut(put)) = request.success[0].request.as_mut() else {
-        panic!("expected put");
+    let Some(native::error::Kind::InvalidRequest(_)) = error.kind else {
+        panic!("unsupported cas shape must be InvalidRequest");
     };
-    put
-}
-
-fn failure_range_mut(request: &mut TxnRequest) -> &mut RangeRequest {
-    let Some(Request::RequestRange(range)) = request.failure[0].request.as_mut() else {
-        panic!("expected range");
-    };
-    range
 }
 
 #[test]
 fn test_range_supported() {
-    let range = RangeCommand::try_from(RangeRequest {
-        key: b"/registry/pods/".to_vec(),
-        range_end: b"/registry/pods0".to_vec(),
-        limit: 101,
-        revision: 42,
-        keys_only: true,
-        count_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let mut request = range_request(interval(b"/registry/pods/", Some(b"/registry/pods0")));
+    request.revision = 42;
+    request.limit = 101;
+    request.keys_only = true;
+    request.count_only = true;
+    let range = RangeCommand::try_from(request).unwrap();
 
     assert_eq!(range.option().at_revision, 42);
     assert_eq!(range.option().limit, 101);
@@ -104,207 +105,150 @@ fn test_range_supported() {
             end: None,
         }
     );
+
+    // Point 是单点读取，不是空上界的区间。
+    let point = RangeCommand::try_from(range_request(point(b"/registry/pods/default/a"))).unwrap();
+    assert_eq!(
+        point.range().full(),
+        &KeyRange::Point(Bytes::from_static(b"/registry/pods/default/a"))
+    );
 }
 
 #[test]
 fn test_range_unsupported() {
-    let baseline = RangeRequest {
-        key: b"k".to_vec(),
-        ..Default::default()
-    };
     let invalid = [
+        ("missing kind", native::KeyRange { kind: None }, "range"),
+        ("empty point key", point(b""), "range"),
         (
-            "empty key",
-            RangeRequest {
-                key: vec![],
-                ..baseline.clone()
-            },
-            "range key must not be empty",
-        ),
-        (
-            "negative limit",
-            RangeRequest {
-                limit: -1,
-                ..baseline.clone()
-            },
-            "range limit must not be negative",
-        ),
-        (
-            "negative revision",
-            RangeRequest {
-                revision: -1,
-                ..baseline.clone()
-            },
-            "range revision must not be negative",
-        ),
-        (
-            "sort order",
-            RangeRequest {
-                sort_order: SortOrder::Ascend as i32,
-                ..baseline.clone()
-            },
-            "range sorting is not supported",
-        ),
-        (
-            "sort target",
-            RangeRequest {
-                sort_target: SortTarget::Value as i32,
-                ..baseline.clone()
-            },
-            "range sorting is not supported",
-        ),
-        (
-            "serializable",
-            RangeRequest {
-                serializable: true,
-                ..baseline.clone()
-            },
-            "serializable range is not supported",
-        ),
-        (
-            "minimum mod revision",
-            RangeRequest {
-                min_mod_revision: 1,
-                ..baseline.clone()
-            },
-            "range revision filters are not supported",
-        ),
-        (
-            "maximum mod revision",
-            RangeRequest {
-                max_mod_revision: 1,
-                ..baseline.clone()
-            },
-            "range revision filters are not supported",
-        ),
-        (
-            "minimum create revision",
-            RangeRequest {
-                min_create_revision: 1,
-                ..baseline.clone()
-            },
-            "range revision filters are not supported",
-        ),
-        (
-            "maximum create revision",
-            RangeRequest {
-                max_create_revision: 1,
-                ..baseline
-            },
-            "range revision filters are not supported",
+            "unbounded interval",
+            interval(b"/registry/pods/", None),
+            "range.interval.end_key",
         ),
         (
             "reversed bounds",
-            RangeRequest {
-                key: b"/registry/pods/default/b".to_vec(),
-                range_end: b"/registry/pods/default/a".to_vec(),
-                ..Default::default()
-            },
-            "range bounds must be ordered",
+            interval(
+                b"/registry/pods/default/b",
+                Some(b"/registry/pods/default/a"),
+            ),
+            "range.interval",
+        ),
+        (
+            "equal bounds",
+            interval(
+                b"/registry/pods/default/a",
+                Some(b"/registry/pods/default/a"),
+            ),
+            "range.interval",
         ),
         (
             "cross resource",
-            RangeRequest {
-                key: b"/registry/pods/".to_vec(),
-                range_end: b"/registry/secrets0".to_vec(),
-                ..Default::default()
-            },
-            "range must stay within one Kubernetes resource",
+            interval(b"/registry/pods/", Some(b"/registry/secrets0")),
+            "range",
         ),
         (
-            "unsupported special range",
-            RangeRequest {
-                key: b"compact_rev_key".to_vec(),
-                range_end: b"compact_rev_kez".to_vec(),
-                ..Default::default()
-            },
-            "range must stay within one Kubernetes resource",
+            "registry root",
+            interval(b"/registry/", Some(b"/registry0")),
+            "range",
+        ),
+        (
+            "special key range",
+            interval(b"compact_rev_key", Some(b"compact_rev_kez")),
+            "range",
+        ),
+        (
+            "sentinel end below start",
+            interval(b"/registry/", Some(&[0])),
+            "range.interval",
         ),
     ];
 
-    for (name, request, message) in invalid {
-        let error = RangeCommand::try_from(request).unwrap_err();
-        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{name}");
-        assert_eq!(error.message(), message, "{name}");
+    for (name, range, field) in invalid {
+        let error = RangeCommand::try_from(range_request(range)).unwrap_err();
+        assert_eq!(invalid_argument(error).0, field, "{name}");
     }
+
+    // 负数 limit/revision 拒绝，不静默变成不限/最新。
+    let mut negative_limit = range_request(point(b"/registry/pods/default/a"));
+    negative_limit.limit = -1;
+    assert_eq!(
+        invalid_argument(RangeCommand::try_from(negative_limit).unwrap_err()).0,
+        "limit"
+    );
+
+    let mut negative_revision = range_request(point(b"/registry/pods/default/a"));
+    negative_revision.revision = -1;
+    assert_eq!(
+        invalid_argument(RangeCommand::try_from(negative_revision).unwrap_err()).0,
+        "range"
+    );
 }
 
 #[test]
-fn test_txn_supported_shapes() {
+fn test_cas_supported_shapes() {
     let cases = [
         (
             "create",
-            TxnRequest {
-                compare: vec![compare(b"k", CompareTarget::Mod, 0)],
-                success: vec![put(b"k", b"value", 0)],
-                failure: vec![],
-                header: None,
-            },
+            cas_request(
+                b"k",
+                Some(ConditionKind::ModRevision(0)),
+                Some(MutationKind::PutValue(Bytes::from_static(b"value"))),
+                native::CasFailure::Nothing,
+            ),
             TxnOption::IfModRevision(0),
             TxnFailure::Nothing,
-            TxnSuccess::Put(crate::command::PutCommand {
-                value: b"value".to_vec().into(),
+            TxnSuccess::Put(PutCommand {
+                value: Bytes::from_static(b"value"),
                 lease_id: 0,
             }),
         ),
         (
             "upsert",
-            TxnRequest {
-                compare: vec![compare(b"k", CompareTarget::Mod, 0)],
-                success: vec![put(b"k", b"next", 0)],
-                failure: vec![get(b"k")],
-                header: None,
-            },
+            cas_request(
+                b"k",
+                Some(ConditionKind::ModRevision(0)),
+                Some(MutationKind::PutValue(Bytes::from_static(b"next"))),
+                native::CasFailure::ReadCurrent,
+            ),
             TxnOption::IfModRevision(0),
             TxnFailure::ReadCurrent,
-            TxnSuccess::Put(crate::command::PutCommand {
-                value: b"next".to_vec().into(),
+            TxnSuccess::Put(PutCommand {
+                value: Bytes::from_static(b"next"),
                 lease_id: 0,
             }),
         ),
         (
             "update",
-            TxnRequest {
-                compare: vec![compare(b"k", CompareTarget::Mod, 9)],
-                success: vec![put(b"k", b"next", 0)],
-                failure: vec![get(b"k")],
-                header: None,
-            },
+            valid_update(),
             TxnOption::IfModRevision(9),
             TxnFailure::ReadCurrent,
-            TxnSuccess::Put(crate::command::PutCommand {
-                value: b"next".to_vec().into(),
+            TxnSuccess::Put(PutCommand {
+                value: Bytes::from_static(b"next"),
                 lease_id: 0,
             }),
         ),
         (
             "version",
-            TxnRequest {
-                compare: vec![compare(b"k", CompareTarget::Version, 3)],
-                success: vec![put(b"k", b"next", 0)],
-                failure: vec![get(b"k")],
-                header: None,
-            },
+            cas_request(
+                b"k",
+                Some(ConditionKind::Version(3)),
+                Some(MutationKind::PutValue(Bytes::from_static(b"next"))),
+                native::CasFailure::ReadCurrent,
+            ),
             TxnOption::IfVersion(3),
             TxnFailure::ReadCurrent,
-            TxnSuccess::Put(crate::command::PutCommand {
-                value: b"next".to_vec().into(),
+            TxnSuccess::Put(PutCommand {
+                value: Bytes::from_static(b"next"),
                 lease_id: 0,
             }),
         ),
         (
             "delete",
-            TxnRequest {
-                compare: vec![compare(b"k", CompareTarget::Mod, 9)],
-                success: vec![RequestOp {
-                    request: Some(Request::RequestDeleteRange(DeleteRangeRequest {
-                        key: b"k".to_vec(),
-                        ..Default::default()
-                    })),
-                }],
-                failure: vec![get(b"k")],
-                header: None,
-            },
+            cas_request(
+                b"k",
+                Some(ConditionKind::ModRevision(9)),
+                Some(MutationKind::Delete(native::DeleteMutation {})),
+                native::CasFailure::ReadCurrent,
+            ),
             TxnOption::IfModRevision(9),
             TxnFailure::ReadCurrent,
             TxnSuccess::Delete(DeleteCommand),
@@ -321,185 +265,66 @@ fn test_txn_supported_shapes() {
 }
 
 #[test]
-fn test_delete_supported() {
-    let command = DeleteCommand::try_from(DeleteRangeRequest {
-        key: b"k".to_vec(),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(command, DeleteCommand);
-}
+fn test_cas_unsupported_shapes() {
+    // ModRevision>0 只支持 Put/ReadCurrent 与 Delete/ReadCurrent。
+    assert_invalid_cas(|request| {
+        request.failure = native::CasFailure::Nothing as i32;
+    });
+    assert_invalid_cas(|request| {
+        request.mutation = Some(native::CasMutation {
+            kind: Some(MutationKind::Delete(native::DeleteMutation {})),
+        });
+        request.failure = native::CasFailure::Nothing as i32;
+    });
+    // Delete 需要 ModRevision>0。
+    assert_invalid_cas(|request| {
+        request.condition = Some(native::CasCondition {
+            kind: Some(ConditionKind::ModRevision(0)),
+        });
+        request.mutation = Some(native::CasMutation {
+            kind: Some(MutationKind::Delete(native::DeleteMutation {})),
+        });
+    });
+    // Version 只支持 Put。
+    assert_invalid_cas(|request| {
+        request.condition = Some(native::CasCondition {
+            kind: Some(ConditionKind::Version(3)),
+        });
+        request.mutation = Some(native::CasMutation {
+            kind: Some(MutationKind::Delete(native::DeleteMutation {})),
+        });
+    });
+    // 期望值必须非负且类型匹配。
+    assert_invalid_cas(|request| {
+        request.condition = Some(native::CasCondition {
+            kind: Some(ConditionKind::ModRevision(-1)),
+        });
+    });
+    assert_invalid_cas(|request| {
+        request.condition = Some(native::CasCondition {
+            kind: Some(ConditionKind::Version(-1)),
+        });
+    });
+    // 缺失 condition/mutation oneof、空 key、未知 failure。
+    assert_invalid_cas(|request| request.condition = None);
+    assert_invalid_cas(|request| {
+        request.condition = Some(native::CasCondition { kind: None });
+    });
+    assert_invalid_cas(|request| request.mutation = None);
+    assert_invalid_cas(|request| {
+        request.mutation = Some(native::CasMutation { kind: None });
+    });
+    assert_invalid_cas(|request| request.key.clear());
+    assert_invalid_cas(|request| {
+        request.failure = native::CasFailure::Unspecified as i32;
+    });
+    assert_invalid_cas(|request| request.failure = 7);
 
-#[test]
-fn test_delete_unsupported() {
-    let invalid = [
-        (
-            DeleteRangeRequest::default(),
-            "delete key must not be empty",
-        ),
-        (
-            DeleteRangeRequest {
-                key: b"k".to_vec(),
-                range_end: b"z".to_vec(),
-                ..Default::default()
-            },
-            "delete only accepts a single key",
-        ),
-        (
-            DeleteRangeRequest {
-                key: b"k".to_vec(),
-                prev_kv: true,
-                ..Default::default()
-            },
-            "delete only accepts a single key",
-        ),
-    ];
-    for (request, message) in invalid {
-        let error = DeleteCommand::try_from(request).unwrap_err();
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(error.message(), message);
-    }
-}
-
-#[test]
-fn test_txn_structure_unsupported() {
-    assert_invalid_txn(|request| request.compare.clear());
-    assert_invalid_txn(|request| request.compare.push(request.compare[0].clone()));
-    assert_invalid_txn(|request| request.success.clear());
-    assert_invalid_txn(|request| request.success.push(request.success[0].clone()));
-    assert_invalid_txn(|request| request.failure.push(get(b"k")));
-    assert_invalid_txn(|request| request.success[0].request = None);
-    assert_invalid_txn(|request| request.failure[0].request = None);
-}
-
-#[test]
-fn test_txn_compare_unsupported() {
-    assert_invalid_txn(|request| request.compare[0].key.clear());
-    assert_invalid_txn(|request| {
-        request.compare[0].result = CompareResult::Greater as i32;
-    });
-    assert_invalid_txn(|request| request.compare[0].range_end = b"z".to_vec());
-    assert_invalid_txn(|request| {
-        request.compare[0].target = CompareTarget::Version as i32;
-    });
-    assert_invalid_txn(|request| {
-        request.compare[0].target = CompareTarget::Value as i32;
-        request.compare[0].target_union = Some(TargetUnion::Value(b"value".to_vec()));
-    });
-    assert_invalid_txn(|request| {
-        request.compare[0].target_union = Some(TargetUnion::ModRevision(-1));
-    });
-}
-
-#[test]
-fn test_txn_success_unsupported() {
-    assert_invalid_txn(|request| success_put_mut(request).key = b"other".to_vec());
-    assert_invalid_txn(|request| {
-        request.success[0].request = Some(Request::RequestDeleteRange(DeleteRangeRequest {
-            key: b"other".to_vec(),
-            ..Default::default()
-        }));
-    });
-    assert_invalid_txn(|request| success_put_mut(request).prev_kv = true);
-    assert_invalid_txn(|request| success_put_mut(request).ignore_value = true);
-    assert_invalid_txn(|request| success_put_mut(request).ignore_lease = true);
-    assert_invalid_txn(|request| success_put_mut(request).lease = 7);
-    assert_invalid_txn(|request| request.success[0] = get(b"k"));
-    assert_invalid_txn(|request| {
-        request.success[0].request = Some(Request::RequestTxn(TxnRequest::default()));
-    });
-
-    assert_invalid_txn(|request| {
-        request.success[0].request = Some(Request::RequestDeleteRange(DeleteRangeRequest {
-            key: b"k".to_vec(),
-            range_end: b"z".to_vec(),
-            ..Default::default()
-        }));
-    });
-    assert_invalid_txn(|request| {
-        request.success[0].request = Some(Request::RequestDeleteRange(DeleteRangeRequest {
-            key: b"k".to_vec(),
-            prev_kv: true,
-            ..Default::default()
-        }));
-    });
-}
-
-#[test]
-fn test_txn_failure_unsupported() {
-    assert_invalid_txn(|request| request.failure[0] = put(b"k", b"value", 0));
-    assert_invalid_txn(|request| failure_range_mut(request).key = b"other".to_vec());
-    assert_invalid_txn(|request| failure_range_mut(request).range_end = b"z".to_vec());
-    assert_invalid_txn(|request| failure_range_mut(request).limit = 1);
-    assert_invalid_txn(|request| failure_range_mut(request).revision = 1);
-    assert_invalid_txn(|request| failure_range_mut(request).count_only = true);
-    assert_invalid_txn(|request| failure_range_mut(request).keys_only = true);
-    assert_invalid_txn(|request| {
-        failure_range_mut(request).sort_order = SortOrder::Ascend as i32;
-    });
-    assert_invalid_txn(|request| {
-        failure_range_mut(request).sort_target = SortTarget::Value as i32;
-    });
-    assert_invalid_txn(|request| failure_range_mut(request).serializable = true);
-    assert_invalid_txn(|request| failure_range_mut(request).min_mod_revision = 1);
-    assert_invalid_txn(|request| failure_range_mut(request).max_mod_revision = 1);
-    assert_invalid_txn(|request| failure_range_mut(request).min_create_revision = 1);
-    assert_invalid_txn(|request| failure_range_mut(request).max_create_revision = 1);
-}
-
-#[test]
-fn test_txn_shape_unsupported() {
-    assert_invalid_txn(|request| request.failure.clear());
-    assert_invalid_txn(|request| {
-        request.compare[0] = compare(b"k", CompareTarget::Version, 3);
-        request.success[0].request = Some(Request::RequestDeleteRange(DeleteRangeRequest {
-            key: b"k".to_vec(),
-            ..Default::default()
-        }));
-    });
-    assert_invalid_txn(|request| {
-        request.compare[0] = compare(b"k", CompareTarget::Mod, 0);
-        request.success[0].request = Some(Request::RequestDeleteRange(DeleteRangeRequest {
-            key: b"k".to_vec(),
-            ..Default::default()
-        }));
-    });
-}
-
-#[test]
-fn test_compaction_supported() {
+    // 拒绝字段可定位，且都经过 typed InvalidRequest。
+    let mut request = valid_update();
+    request.condition = None;
     assert_eq!(
-        CompactCommand::try_from(CompactionRequest {
-            revision: 42,
-            physical: false,
-            ..Default::default()
-        })
-        .unwrap()
-        .revision,
-        42
+        invalid_argument(TxnCommand::try_from(request).unwrap_err()).0,
+        "condition"
     );
-}
-
-#[test]
-fn test_compaction_unsupported() {
-    let physical_error = CompactCommand::try_from(CompactionRequest {
-        revision: 42,
-        physical: true,
-        ..Default::default()
-    })
-    .unwrap_err();
-    assert_eq!(physical_error.code(), tonic::Code::InvalidArgument);
-    let zero_revision_error = CompactCommand::try_from(CompactionRequest {
-        revision: 0,
-        ..Default::default()
-    })
-    .unwrap_err();
-    assert_eq!(zero_revision_error.code(), tonic::Code::InvalidArgument);
-    let negative_revision_error = CompactCommand::try_from(CompactionRequest {
-        revision: -1,
-        physical: false,
-        ..Default::default()
-    })
-    .unwrap_err();
-    assert_eq!(negative_revision_error.code(), tonic::Code::InvalidArgument);
 }

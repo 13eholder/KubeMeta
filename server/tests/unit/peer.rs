@@ -4,7 +4,8 @@ use bytes::Bytes;
 
 use super::*;
 use crate::command::{
-    PutCommand, RangeCommand, RangeOption, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+    PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnFailure, TxnOption, TxnResult,
+    TxnSuccess,
 };
 use crate::node::test_support::{configs, raft_group};
 use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
@@ -23,9 +24,8 @@ fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
 
 fn meta(region_id: u64) -> CommandMeta {
     CommandMeta {
-        cluster_id: 1,
-        member_id: 1,
         region_id,
+        epoch: RegionEpoch::initial(),
     }
 }
 
@@ -83,7 +83,13 @@ async fn test_peer_mismatched_region() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error, PeerError::RegionMismatch);
+    assert_eq!(
+        error,
+        PeerError::RegionMismatch {
+            requested_region_id: 2,
+            actual_region_id: 1,
+        }
+    );
 }
 
 /// 范围门禁：[a, m) 的边界与越界形状；拒绝写不推进 revision。
@@ -180,4 +186,59 @@ async fn test_region_bounds() {
     assert_eq!(after.result.kvs.len(), 1);
     assert_eq!(after.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
     assert_eq!(after.revision, base);
+}
+
+/// 未来 revision 在读取前拒绝；错误携带真实 requested/current 值，视图不变。
+#[tokio::test]
+async fn test_peer_future_revision_reports_real_values() {
+    let peer = peer().await;
+    let created = peer
+        .txn(
+            meta(1),
+            far_deadline(),
+            create_txn(b"/registry/pods/default/p", b"v"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.revision, 1);
+
+    let future = peer
+        .range(
+            meta(1),
+            far_deadline(),
+            RangeCommand::new(
+                Bytes::copy_from_slice(b"/registry/pods/default/p"),
+                Bytes::new(),
+                RangeOption {
+                    at_revision: 2,
+                    ..RangeOption::default()
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        future,
+        PeerError::FutureRevision {
+            requested_revision: 2,
+            current_revision: 1,
+        }
+    );
+
+    // 拒绝未来读不改变视图与数据。
+    let current = peer
+        .range(
+            meta(1),
+            far_deadline(),
+            point_range(b"/registry/pods/default/p"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.revision, 1);
+    assert_eq!(current.result.kvs.len(), 1);
+    assert_eq!(
+        current.result.kvs[0].value.as_deref(),
+        Some(b"v".as_slice())
+    );
 }

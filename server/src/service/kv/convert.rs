@@ -1,47 +1,46 @@
 use bytes::Bytes;
-use proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
-use proto::etcdserverpb::range_request::{SortOrder, SortTarget};
-use proto::etcdserverpb::request_op::Request as RequestUnion;
-use proto::etcdserverpb::{
-    CompactionRequest, Compare as ProtoCompare, DeleteRangeRequest, RangeRequest, RequestOp,
-    TxnRequest,
-};
-use tonic::Status;
+use proto::kubemetapb::cas_condition::Kind as ConditionKind;
+use proto::kubemetapb::cas_mutation::Kind as MutationKind;
+use proto::kubemetapb::key_range::Kind as KeyKind;
+use proto::kubemetapb::{self as native};
 
 use crate::command::{
-    CompactCommand, DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure,
-    TxnOption, TxnSuccess,
+    DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
+    TxnSuccess,
 };
+use crate::service::invalid_argument;
 
-impl TryFrom<RangeRequest> for RangeCommand {
-    type Error = Status;
+impl TryFrom<native::RangeRequest> for RangeCommand {
+    type Error = native::Error;
 
-    fn try_from(request: RangeRequest) -> Result<Self, Self::Error> {
+    fn try_from(request: native::RangeRequest) -> Result<Self, Self::Error> {
         let limit = usize::try_from(request.limit)
-            .map_err(|_| Status::invalid_argument("range limit must not be negative"))?;
-        if request.sort_order != SortOrder::None as i32
-            || request.sort_target != SortTarget::Key as i32
-        {
-            return Err(Status::invalid_argument("range sorting is not supported"));
-        }
-        if request.serializable {
-            return Err(Status::invalid_argument(
-                "serializable range is not supported",
-            ));
-        }
-        if request.min_mod_revision != 0
-            || request.max_mod_revision != 0
-            || request.min_create_revision != 0
-            || request.max_create_revision != 0
-        {
-            return Err(Status::invalid_argument(
-                "range revision filters are not supported",
-            ));
-        }
+            .map_err(|_| invalid_argument("limit", "range limit must not be negative"))?;
+        // 只接受有限请求形状：Point 或带 present 上界的 Interval；
+        // absent 上界是无界请求，本轮不支持。
+        let (key, end) = match request.range.and_then(|range| range.kind) {
+            Some(KeyKind::PointKey(key)) => (key, Bytes::new()),
+            Some(KeyKind::Interval(interval)) => {
+                let Some(end) = interval.end_key else {
+                    return Err(invalid_argument(
+                        "range.interval.end_key",
+                        "range interval must be bounded",
+                    ));
+                };
+                if end <= interval.start_key {
+                    return Err(invalid_argument(
+                        "range.interval",
+                        "range bounds must be ordered",
+                    ));
+                }
+                (interval.start_key, end)
+            }
+            None => return Err(invalid_argument("range", "range kind is required")),
+        };
 
         RangeCommand::new(
-            Bytes::from(request.key),
-            Bytes::from(request.range_end),
+            key,
+            end,
             RangeOption {
                 at_revision: request.revision,
                 limit,
@@ -49,50 +48,56 @@ impl TryFrom<RangeRequest> for RangeCommand {
                 keys_only: request.keys_only,
             },
         )
-        .map_err(|error| Status::invalid_argument(error.to_string()))
+        .map_err(|error| invalid_argument("range", &error.to_string()))
     }
 }
 
-impl TryFrom<DeleteRangeRequest> for DeleteCommand {
-    type Error = Status;
+impl TryFrom<native::CasRequest> for TxnCommand {
+    type Error = native::Error;
 
-    fn try_from(request: DeleteRangeRequest) -> Result<Self, Self::Error> {
+    fn try_from(request: native::CasRequest) -> Result<Self, Self::Error> {
         if request.key.is_empty() {
-            return Err(Status::invalid_argument("delete key must not be empty"));
-        }
-        if !request.range_end.is_empty() || request.prev_kv {
-            return Err(Status::invalid_argument("delete only accepts a single key"));
+            return Err(invalid_argument("key", "cas key must not be empty"));
         }
 
-        Ok(Self)
-    }
-}
+        let option = match request.condition.and_then(|condition| condition.kind) {
+            Some(ConditionKind::ModRevision(revision)) if revision >= 0 => {
+                TxnOption::IfModRevision(revision)
+            }
+            Some(ConditionKind::Version(version)) if version >= 0 => TxnOption::IfVersion(version),
+            _ => {
+                return Err(invalid_argument(
+                    "condition",
+                    "cas condition must be a non-negative mod revision or version",
+                ));
+            }
+        };
 
-impl TryFrom<TxnRequest> for TxnCommand {
-    type Error = Status;
+        let success = match request.mutation.and_then(|mutation| mutation.kind) {
+            Some(MutationKind::PutValue(value)) => {
+                TxnSuccess::Put(PutCommand { value, lease_id: 0 })
+            }
+            Some(MutationKind::Delete(_)) => TxnSuccess::Delete(DeleteCommand),
+            None => {
+                return Err(invalid_argument(
+                    "mutation",
+                    "cas mutation kind is required",
+                ));
+            }
+        };
 
-    fn try_from(request: TxnRequest) -> Result<Self, Self::Error> {
-        if request.compare.len() != 1 {
-            return Err(Status::invalid_argument(
-                "txn must contain exactly one compare",
-            ));
-        }
-        if request.success.len() != 1 {
-            return Err(Status::invalid_argument(
-                "txn must contain exactly one success operation",
-            ));
-        }
-        // failure可以为空,对应创建操作
-        if request.failure.len() > 1 {
-            return Err(Status::invalid_argument(
-                "txn must contain at most one failure operation",
-            ));
-        }
+        let failure = match native::CasFailure::try_from(request.failure) {
+            Ok(native::CasFailure::Nothing) => TxnFailure::Nothing,
+            Ok(native::CasFailure::ReadCurrent) => TxnFailure::ReadCurrent,
+            _ => {
+                return Err(invalid_argument(
+                    "failure",
+                    "cas failure must be nothing or read_current",
+                ));
+            }
+        };
 
-        let (key, option) = convert_compare(request.compare.into_iter().next().unwrap())?;
-        let success = convert_success(request.success.into_iter().next().unwrap(), key.as_ref())?;
-        let failure = convert_failure(request.failure, key.as_ref())?;
-
+        // 唯一受支持的四行矩阵；其余 union 可表达的组合同样拒绝。
         let supported_shape = match (&option, &success, failure) {
             (TxnOption::IfModRevision(0), TxnSuccess::Put(_), TxnFailure::Nothing) => true,
             (TxnOption::IfModRevision(_), TxnSuccess::Put(_), TxnFailure::ReadCurrent) => true,
@@ -105,147 +110,19 @@ impl TryFrom<TxnRequest> for TxnCommand {
             _ => false,
         };
         if !supported_shape {
-            return Err(Status::invalid_argument(
-                "txn does not match a Kubernetes write shape",
+            return Err(invalid_argument(
+                "cas",
+                "cas request does not match a supported mutation shape",
             ));
         }
 
         Ok(Self {
-            key,
+            key: request.key,
             option,
             success,
             failure,
         })
     }
-}
-
-impl TryFrom<CompactionRequest> for CompactCommand {
-    type Error = Status;
-
-    fn try_from(request: CompactionRequest) -> Result<Self, Self::Error> {
-        if request.revision <= 0 {
-            return Err(Status::invalid_argument(
-                "compaction revision must be positive",
-            ));
-        }
-        if request.physical {
-            return Err(Status::invalid_argument(
-                "physical compaction is not supported",
-            ));
-        }
-
-        Ok(Self {
-            revision: request.revision,
-        })
-    }
-}
-
-fn convert_compare(compare: ProtoCompare) -> Result<(Bytes, TxnOption), Status> {
-    if compare.result != CompareResult::Equal as i32 {
-        return Err(Status::invalid_argument(
-            "txn only supports equality compare",
-        ));
-    }
-    if compare.key.is_empty() {
-        return Err(Status::invalid_argument(
-            "txn compare key must not be empty",
-        ));
-    }
-    if !compare.range_end.is_empty() {
-        return Err(Status::invalid_argument(
-            "txn range compare is not supported",
-        ));
-    }
-
-    let command = match (compare.target, compare.target_union) {
-        (target, Some(TargetUnion::ModRevision(revision)))
-            if target == CompareTarget::Mod as i32 && revision >= 0 =>
-        {
-            TxnOption::IfModRevision(revision)
-        }
-        (target, Some(TargetUnion::Version(version)))
-            if target == CompareTarget::Version as i32 && version >= 0 =>
-        {
-            TxnOption::IfVersion(version)
-        }
-        _ => {
-            return Err(Status::invalid_argument(
-                "txn compare must contain a matching mod revision or version target",
-            ));
-        }
-    };
-
-    Ok((Bytes::from(compare.key), command))
-}
-
-fn convert_success(operation: RequestOp, key: &[u8]) -> Result<TxnSuccess, Status> {
-    match operation.request {
-        Some(RequestUnion::RequestPut(put)) => {
-            if put.key != key {
-                return Err(Status::invalid_argument(
-                    "txn success key must match compare key",
-                ));
-            }
-            if put.prev_kv || put.ignore_value || put.ignore_lease {
-                return Err(Status::invalid_argument(
-                    "txn put options are not supported",
-                ));
-            }
-            if put.lease != 0 {
-                return Err(Status::invalid_argument("txn put lease is not supported"));
-            }
-
-            Ok(TxnSuccess::Put(PutCommand {
-                value: Bytes::from(put.value),
-                lease_id: put.lease,
-            }))
-        }
-        Some(RequestUnion::RequestDeleteRange(delete)) => {
-            let same_key = delete.key == key;
-            let delete = DeleteCommand::try_from(delete)?;
-            if !same_key {
-                return Err(Status::invalid_argument(
-                    "txn success key must match compare key",
-                ));
-            }
-
-            Ok(TxnSuccess::Delete(delete))
-        }
-        _ => Err(Status::invalid_argument(
-            "txn success must be put or delete",
-        )),
-    }
-}
-
-fn convert_failure(failure: Vec<RequestOp>, key: &[u8]) -> Result<TxnFailure, Status> {
-    let Some(operation) = failure.into_iter().next() else {
-        return Ok(TxnFailure::Nothing);
-    };
-    let Some(RequestUnion::RequestRange(range)) = operation.request else {
-        return Err(Status::invalid_argument(
-            "txn failure must be a range request",
-        ));
-    };
-    if range.key.as_slice() != key
-        || !range.range_end.is_empty()
-        || range.limit != 0
-        || range.revision != 0
-        || range.sort_order != SortOrder::None as i32
-        || range.sort_target != SortTarget::Key as i32
-        || range.serializable
-        || range.count_only
-        || range.keys_only
-        || range.min_mod_revision != 0
-        || range.max_mod_revision != 0
-        || range.min_create_revision != 0
-        || range.max_create_revision != 0
-    {
-        return Err(Status::invalid_argument(
-            "txn failure must read the latest value of the compare key",
-        ));
-    }
-
-    Ok(TxnFailure::ReadCurrent)
 }
 
 #[cfg(test)]

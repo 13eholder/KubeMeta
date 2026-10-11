@@ -1,14 +1,15 @@
 use bytes::Bytes;
 
 use super::*;
-use crate::command::{PutCommand, RangeOption, TxnFailure, TxnOption, TxnResult, TxnSuccess};
+use crate::command::{
+    PutCommand, RangeOption, RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+};
 use crate::peer::PeerError;
 
 fn route(region_id: u64) -> CommandMeta {
     CommandMeta {
-        cluster_id: 1,
-        member_id: 1,
         region_id,
+        epoch: RegionEpoch::initial(),
     }
 }
 
@@ -87,16 +88,16 @@ async fn test_peer_registration_visibility() {
     assert!(outcome.is_err(), "undescribed region must fail fast");
 
     let command = put_txn(Bytes::copy_from_slice(b"/registry/pods/default/p"), b"v");
-    // 元数据已描述但节点为空：请求不可达。
+    // 元数据已描述但节点为空：请求不可达，是精确的注册 miss。
     assert_eq!(
         node.txn(route(1), command.clone()).await.unwrap_err(),
-        PeerError::Unavailable
+        PeerError::RegionNotFound { region_id: 1 }
     );
     // 已创建未登记：仍不可达。
     let peer = node.create_peer(1).await.unwrap();
     assert_eq!(
         node.txn(route(1), command.clone()).await.unwrap_err(),
-        PeerError::Unavailable
+        PeerError::RegionNotFound { region_id: 1 }
     );
     // 创建不隐式启动；显式 start 成功后才登记。
     peer.start().await.unwrap();
@@ -223,7 +224,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap_err(),
-        PeerError::Unavailable
+        PeerError::RegionNotFound { region_id: 9 }
     );
 
     // 各组只看到自己的 key、自己的 revision：错投与 miss 无副作用。
