@@ -94,3 +94,17 @@ cd client/go && go build ./api/kubemetapb
   `Compare_MOD/VERSION` 枚举名；生成物不 import versionpb/authpb/google.api/openapiv2/grpc。
 - 错误面记录：`api/v3/v3rpc/rpctypes/error.go` 只手写固定九组 (类别, 描述)（含仅 ErrGRPC 的 canceled/deadline），
   由 `LICENSE.etcd` 覆盖；它不经 `generate.sh` 生成，也不会被该脚本的 `.pb.go` 清理波及。
+
+## 7. 当前状态（2026-10-11，TASK-003～009 落库后）
+
+本节是 §5/§6 之后的最新时点记录；§1–§6 历史记录保留原文，不改写。
+
+- 兼容源与生成物：`proto/protos/etcdcompat/` 六源已全部落库（TASK-004：`mvcc.proto`、`kv.proto`；TASK-005：`watch.proto`、
+  `lease.proto`、`maintenance.proto`、`cluster.proto`）。当前 `.pb.go` 共 12 份——compat 6 份：
+  `api/v3/mvccpb/mvcc.pb.go`、`api/v3/etcdserverpb/{kv,cluster,lease,maintenance,watch}.pb.go`；native 6 份：
+  `api/kubemetapb/{meta,error,kv,scheduler}.pb.go`、`api/kubemetapb/{kv,scheduler}_grpc.pb.go`。
+- 依赖（TASK-006）：新增 `go.uber.org/zap v1.27.1`（直接）与 `go.uber.org/multierr v1.10.0`（间接），服务于
+  `client/v3/config.go` 的 `Logger *zap.Logger`/`LogConfig *zap.Config`；其余直接/间接依赖不变（见 §1、§5）。
+- 任务时点（均 2026-10-11，以各 task contract Status 为准）：TASK-003/004/005/008 已 COMPLETED；TASK-006 于本日按
+  API §7.3 对齐修订（Close 仅保留在 Client 与 Watcher，KV/Lease/Maintenance/Cluster 不再要求 Close）；TASK-007/009
+  于本日的 R3 修复见各自 contract；TASK-010/011 为 server 侧任务；TASK-012 跨产物验收待办。
