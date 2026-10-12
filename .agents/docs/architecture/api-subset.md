@@ -1,21 +1,21 @@
 # API 子集：Kubernetes v1.35.5 实际使用的 etcd v3.6.5 调用面
 
-**来源**：提升自 Stage 002 `API-SUBSET.md`（证据：Kubernetes 源码、Sonobuoy、density 测试、etcd-proxy 请求日志）
-**最后核实**：2026-10-11（Stage 009 原生协议切换：数据面改为 kubemeta.v1.Kv，旧 etcd wire 服务删除；Go 兼容产物为源码级声明）
+**子集依据**：Kubernetes 源码、Sonobuoy、density 测试、etcd-proxy 请求日志。
+**最后核实**：2026-10-12
 
 ## 目标范围与当前状态
 
-下表的目标调用面不等于当前已可用能力。当前数据面 wire 为原生 `kubemeta.v1.Kv`（Range、CompareAndMutate），已接通单节点业务路径并以 `ResponseHeader.error` 表达业务错误；旧 etcd wire 服务（etcdserverpb 的 Range/Txn/Watch/Lease/Maintenance）与转换路径已在 Stage 009 删除，不存在双协议或 fallback。
+当前数据面 wire 为原生 `kubemeta.Kv`（Range、CompareAndMutate），单节点业务路径已接通；业务错误经 `ResponseHeader.error` 类型化信封表达，gRPC 返回 OK，只有 transport/codec 失败返回 `tonic::Status`。
 
 | Service | 目标 RPC / 消息子集 | 内部表示 | 当前实现状态 |
 |---|---|---|---|
 | KV（native Kv） | Range、CompareAndMutate | `RangeCommand`、`TxnCommand` | 原生 RPC 与单节点业务路径已接通 |
 | KV | Compact | `CompactCommand`（类型预留） | 服务端无 RPC；不实现，`compact_rev_key` 不放行 |
 | Watch / Lease / Maintenance | K8s 实际使用的消息子集 | 无 Command | 服务端无 RPC；仅 Go 兼容侧消息/ABI 源码声明（client/go，源码级，不可用入口明确 panic） |
-| Scheduler | 13 RPC | 无 | 仅 schema（kubemetapb/scheduler.proto），无 handler/运行 |
+| Scheduler | 13 RPC | 无 | 仅 schema（kubemeta/scheduler.proto），无 handler/运行 |
 | Cluster / Auth | 不使用 | 不定义 Command | 不属于目标子集 |
 
-KV 顶层 Put/DeleteRange 不属于 Kubernetes 实际调用子集；Put/单点 Delete 只作为 CompareAndMutate 的 mutation 出现。下述字段约束描述请求形状边界，不承诺未实现 RPC 的运行行为。
+KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Delete 只作为 CompareAndMutate 的 mutation 出现。
 
 ## 当前请求头与错误边界
 

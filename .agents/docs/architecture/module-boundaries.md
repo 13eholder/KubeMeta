@@ -1,20 +1,18 @@
 # 模块边界：封装单元与依赖禁令
 
-**来源**：提升自 Stage 002 `MODULE-LAYOUT-DESIGN.md` §8、Stage 005 差异裁定（ADR-030）
-**最后核实**：2026-10-11（Stage 009 原生切换：proto crate 只导出 kubemetapb；service 错误编码改原生信封；新增 client/go 顶层产物边界）
+**最后核实**：2026-10-12
 
 ## 核心规则
 
 - 顶层业务模块（如 service、node、peer、raft、mvcc、command）是封装边界；通过模块根的声明或 re-export 明确对外出口。
 - 内部子模块由所属顶层模块管理，可以按内部职责协作；禁止其他顶层模块经内部子模块路径依赖其实现。
-- 可见性默认 `pub(crate)`，但它只表示 Rust 可见范围，不自动授予对外 API 身份；当前 crate 对外入口经 `lib.rs` 导出 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`StartupError`、`BootstrapError`、`RaftStartError`、`Server`（2026-09-29 生命周期改造落地）。
+- 可见性默认 `pub(crate)`，但它只表示 Rust 可见范围，不自动授予对外 API 身份；当前 crate 对外入口经 `lib.rs` 导出 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`StartupError`、`BootstrapError`、`RaftStartError`、`Server`。
 - 返回值及其公开字段/方法也是出口契约的一部分；允许消费不透明返回值，不因此允许访问其私有实现或扩大导出面。
 - 封装同时限定功能、错误暴露与处理责任；读取内部实现的任务授权不改变代码依赖边界。
-- 本次边界规范从 Stage 005 之后的新 Stage 起适用，不据此追溯重构 Stage 005。
 
 ## 允许依赖与装配白名单
 
-下表限定 `server` crate 生产代码的顶层模块间依赖，不包含标准库和外部依赖；模块内部子模块协作不属于跨顶层依赖。2026-09-29 生命周期改造已按此表落地。
+下表限定 `server` crate 生产代码的顶层模块间依赖，不包含标准库和外部依赖；模块内部子模块协作不属于跨顶层依赖。
 
 | 调用/使用方 | 允许依赖的顶层模块 | 范围 |
 |---|---|---|
@@ -31,17 +29,17 @@
 
 node 保留 `node.rs` 作为模块根与 `NodeStorage` 定义；`node/global_ctx.rs` 管理 `GlobalCtx`、`StoreMeta`、`RegionMeta` 及描述校验，`node/bootstrap.rs` 管理共享资源准备、并发启动及 `BootstrapError`，`node/router.rs` 管理注册表和请求派发。模块根导出 `GlobalCtx`、`StoreMeta`、`RegionMeta`、`bootstrap` 与 `BootstrapError`；其他顶层模块只经这些根出口消费能力，不依赖内部子模块路径。
 
-Router 及其供 node 调用的方法使用 `pub(super)`，不从 node 根导出；内部只依赖 peer、command 和节点共享上下文，按请求只读 `command_timeout_ms`，不调用节点装配。子模块划分不改变描述不变量、创建/启动/登记顺序、启动取消或请求期限语义。
+Router 及其供 node 调用的方法使用 `pub(super)`，不从 node 根导出；内部只依赖 peer、command 和节点共享上下文，按请求只读 `command_timeout_ms`，不调用节点装配。
 
-Raft 状态机的读能力由 `StateMachine::reader(&self) -> ViewReader` 创建；`StateMachine::new() -> Self` 只构造状态机，不同时返回 reader。`raft::create_raft(store_id, region_id, &storage)` 在模块内部构造 LogStore、StateMachine、固定配置与 NetworkFactory，在移交状态机前取得 reader，返回封装同一发布点的 `RaftGroup`。RaftGroup 的 Raft/reader 字段私有，仅通过 `raft()` / `reader()` 提供借用，不开放跨模块重新配对的构造接口；Peer 只持有 RaftGroup，不另持 reader。
+Raft 状态机的读能力经 `StateMachine::reader(&self) -> ViewReader` 创建；`StateMachine::new() -> Self` 只构造状态机，不同时返回 reader。RaftGroup 的 Raft/reader 字段私有，仅通过 `raft()` / `reader()` 提供借用，不开放跨模块重新配对的构造接口；Peer 只持有 RaftGroup，不另持 reader。
 
-`Peer::new(region_id, ctx, raft_group)` 只构造执行句柄；`Peer::start(&self) -> Result<(), RaftStartError>` 从共享上下文读取 store_id，调用 `raft::start_single_voter(&group, store_id)` 完成初始化、Leader 等待和线性读就绪。`NodeStorage::create_peer` 只创建组和 Peer，不调用 start、不等待就绪、不登记。调用方必须独立 start 后再 add_peer；bootstrap_region 显式编排创建 → 启动 → 登记，创建与启动共用原组 deadline。start 不增加重试或幂等处理，重复初始化保留 OpenRaft 原生失败。create_raft 调用 Raft::new 时已经生成 OpenRaft 内部任务，start 不是延迟生成这些任务；node 不取得或拼装 Raft 内部组件。
+`Peer::new(region_id, ctx, raft_group)` 只构造执行句柄；`Peer::start` 从共享上下文读取 store_id，经 `raft::start_single_voter` 完成初始化、Leader 等待和线性读就绪。`NodeStorage::create_peer` 只创建组和 Peer，不调用 start、不等待就绪、不登记；调用方必须独立 start 后再 add_peer。start 无重试或幂等处理，重复初始化保留 OpenRaft 原生失败。
 
-`SharedStorage` 定义于 raft 的内部 `log_store` 子模块，经 raft 根导出供 node 持有；各 Region 的 LogStore 复用同一数据库。`rocksdb` 子模块只封装数据库与持久写策略，CF 名称为其私有实现；LogStore 通过 `meta_cf()` / `log_cf()` 取得句柄并用于点查、迭代和批量写入，不直接使用名称或通用 CF 查找。
+`SharedStorage` 定义于 raft 的内部 `log_store` 子模块，经 raft 根导出供 node 持有；各 Region 的 LogStore 复用同一数据库。
 
-## client/go 顶层产物边界（Stage 009 起）
+## client/go 顶层产物边界
 
-Go module `client`（`client/go/`）分三个子域，依赖方向单向：`client/v3`（含 `client/v3/kubernetes` 包装）与 `internal/compat` 都只依赖生成层 `api/**`（kubernetes 包装除 `client/v3` 根类型外还消费 `api/v3/mvccpb` 结果类型）；`internal/compat` 禁止 import `client/v3`（防 facade↔compat 循环）。`api/**/*.pb.go` 全部由 `generate.sh` 从 `proto/protos/` 唯一源生成（native 现代插件 + compat gofast），不手改生成物；`api/v3/v3rpc/rpctypes` 是维护的兼容代码（etcd 派生，见 client/go/SOURCES.md），不属生成物。网络运行入口（New/连接/自动路由/重试）按 7C 延后，不可用入口明确 panic；纯参数构造/正规化/结果与错误适配是真实实现。
+Go module `client`（`client/go/`）分三个子域，依赖方向单向：`client/v3`（含 `client/v3/kubernetes` 包装）与 `internal/compat` 都只依赖生成层 `api/**`（kubernetes 包装除 `client/v3` 根类型外还消费 `api/v3/mvccpb` 结果类型）；`internal/compat` 禁止 import `client/v3`（防 facade↔compat 循环）。`api/**/*.pb.go` 全部由 `generate.sh` 从 `proto/protos/` 唯一源生成（native 现代插件 + compat gofast），不手改生成物；`api/v3/v3rpc/rpctypes` 是维护的兼容代码（etcd 派生，来源与许可见 [docs/proto.md](../../../docs/proto.md)），不属生成物。网络运行入口（New/连接/自动路由/重试）未实现，不可用入口明确 panic；纯参数构造/正规化/结果与错误适配是真实实现。
 
 ```rust
 // service/kv.rs：请求经节点入口执行，领域命令来自 command。
@@ -81,7 +79,7 @@ pub(crate) use view::MvccView;
 
 外部模块无法获取 `State`、`KeyIndex`、`&mut State` 或内部 generation/revision map。
 
-## 裁定案例：mvcc 不得感知 raft_term（Stage 005）
+## 裁定案例：mvcc 不得感知 raft_term
 
 应然计划最初让 mvcc 构造完整 outcome、由 raft 补填字段。用户裁定：mvcc 不得感知 `raft_term`。
 
@@ -103,6 +101,6 @@ RaftOutcome::Txn(TxnOutcome { revision, raft_term: entry.log_id.leader_id.term, 
 - 共享 `PeerError` 经 peer/router/node 传递；不要求每个透传层额外包装一套错误类型。
 - `service` 将内部错误编码为类型化 native `Error` 放入 `ResponseHeader.error`（gRPC OK，错误响应不携带 execution/result）；proto 业务形状校验失败同样走 `InvalidRequest` 信封；只有 transport/codec 失败才返回 `tonic::Status`。
 - raft/openraft 原生请求错误在 Peer 边界收敛，不直接漏给 service；config 暴露 `ConfigLoadError`，按类型保留配置文件读取的 `std::io::Error` 或 TOML 解析的 `toml::de::Error`。
-- 现行启动错误归属：`server::reserve` 返回原始 `io::Error`；raft 的创建和启动边界持有 `RaftStartError`，`NodeStorage::create_peer` 只传递创建错误，独立 `Peer::start` 传递初始化与就绪错误；`node::bootstrap` 将两步错误统一组合为 `Region { region_id, source }`，并以 `BootstrapError` 组合节点资源获取错误和本地 `RegionTimeout`；crate 根 `start` 以 `StartupError` 聚合网络预留与存储启动错误。`StartupError` 不向下传播；公共错误引用所需的类型由 crate 根最小导出，不因此公开内部模块。
+- 现行启动错误归属链（`reserve` → `io::Error`；`RaftStartError`；`BootstrapError` 组合 `Region { region_id, source }` 与 `RegionTimeout`；`StartupError` 聚合）见[错误处理约定](../conventions/error-handling.md)；公共错误类型由 crate 根最小导出，`StartupError` 不向下传播。
 - 写结果三分支：成功 → outcome；未入队/原生确定拒绝 → `NotAdmitted`；admission 后超时/回执丢失 → `OutcomeUnknown`（不可区分已提交与否）。读等待/屏障失败 → `ReadUnavailable`。
 - Go 兼容映射：`client/go/internal/compat` 先按类型化 kind 做确定性分类（NoEffect/ReadOnly/Unknown × None/RefreshMetadata/Temporary），再把明确变体映射为 etcd sentinel/status；未知或不相容错误保守处理，不重放未知写。

@@ -1,7 +1,7 @@
 # 测试规范
 
-**来源**：AGENTS.md 测试规范；示例与布局取自 `server/tests/unit/` 与 `server/tests/server.rs` 现有测试
-**最后核实**：2026-10-07（单元测试迁移至 `server/tests/unit/` 并以 `#[path]` 引用，同步布局约定；此前 2026-09-22 收紧命名：场景能隐含的显然行为段省略）
+**示例来源**：`server/tests/unit/` 与 `server/tests/server.rs` 现有测试。
+**最后核实**：2026-10-12
 
 ## 命名
 
@@ -16,21 +16,21 @@ Rust 单元测试函数统一命名为 `test_<场景>_<行为>`：
 本仓库实际使用的命名：
 
 ```rust
-✅ test_kv_txn_upsert                // 场景即断言：kv txn 更新路径
-✅ test_txn_compare_unsupported      // 场景 txn_compare + 行为 unsupported：不支持形状被拒绝
-✅ test_apply_failed                 // 场景已隐含 applied 前进；不再写 advances_applied
-✅ test_bind_conflict                // 集成；场景已隐含目录保持；不再写 preserves_fresh_directories
-✅ test_concurrent_txn_pipelined       // 行为不显然（并发下提案流水线化），保留行为段
-✅ test_region_bounds                 // 场景 region_bounds + 行为：边界接受与越界拒绝成组断言
+✅ test_state_machine_create          // 场景即断言：create 路径
+✅ test_state_machine_compare_failed  // 场景 compare + 行为 failed：compare 不成立的结果
+✅ test_apply_failed                  // 场景已隐含 applied 前进；不写 advances_applied
+✅ test_bind_conflict                 // 集成；场景已隐含目录保持
+✅ test_concurrent_txn_pipelined      // 行为不显然（并发下提案流水线化），保留行为段
+✅ test_region_bounds                 // 边界接受与越界拒绝成组断言
 ```
 
 反例：
 
 ```rust
 ❌ test_apply_failed_txn_advances_applied
-   // 复述显然结果：apply_failed 场景下 applied 前进是唯一合理断言（已被用户改为 test_apply_failed）
+   // 复述显然结果：apply_failed 场景下 applied 前进是唯一合理断言
 ❌ test_bind_conflict_preserves_fresh_directories
-   // 同上：场景已隐含目录不被破坏（已被用户改为 test_bind_conflict）
+   // 同上：场景已隐含目录不被破坏
 ❌ test_txn_compare_mod_revision_eq_zero_then_success_put
    // 行为冗长：场景 test_txn_create 已隐含 Compare(ModRevision == 0) + Success(Put) + NoFailure
 ❌ test_apply_txn_returns_ok
