@@ -1,4 +1,4 @@
-// 保留候选后端：非生产默认，仅由契约测试消费。
+//! `Backend` 实现：resource → 键 → revision 历史三层映射。
 #![allow(dead_code)]
 
 use std::ops::Bound::{Excluded, Included, Unbounded};

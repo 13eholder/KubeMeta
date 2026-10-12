@@ -1,8 +1,8 @@
 use bytes::Bytes;
-use proto::kubemetapb::cas_condition::Kind as ConditionKind;
-use proto::kubemetapb::cas_mutation::Kind as MutationKind;
-use proto::kubemetapb::key_range::Kind as KeyKind;
-use proto::kubemetapb::{self as native};
+use proto::kubemeta::cas_condition::Kind as ConditionKind;
+use proto::kubemeta::cas_mutation::Kind as MutationKind;
+use proto::kubemeta::key_range::Kind as KeyKind;
+use proto::kubemeta::{self as native};
 
 use crate::command::{
     DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
@@ -17,7 +17,7 @@ impl TryFrom<native::RangeRequest> for RangeCommand {
         let limit = usize::try_from(request.limit)
             .map_err(|_| invalid_argument("limit", "range limit must not be negative"))?;
         // 只接受有限请求形状：Point 或带 present 上界的 Interval；
-        // absent 上界是无界请求，本轮不支持。
+        // absent 上界即无界请求，拒绝。
         let (key, end) = match request.range.and_then(|range| range.kind) {
             Some(KeyKind::PointKey(key)) => (key, Bytes::new()),
             Some(KeyKind::Interval(interval)) => {
@@ -38,8 +38,8 @@ impl TryFrom<native::RangeRequest> for RangeCommand {
             None => return Err(invalid_argument("range", "range kind is required")),
         };
 
-        // 空 key 用结构化 field "key" 定位（与 CAS 一致），兼容层据此无需匹配
-        // 自由文本即可映射 EmptyKey；其余区间边界/形状诊断保持 "range*"。
+        // 空 key 用结构化 field "key" 定位（与 CAS 一致）；其余区间边界/形状
+        // 诊断保持 "range*"。
         if key.is_empty() {
             return Err(invalid_argument("key", "range key must not be empty"));
         }

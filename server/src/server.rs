@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use proto::kubemetapb::kv_server::KvServer;
+use proto::kubemeta::kv_server::KvServer;
 use tokio::net::TcpSocket;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;

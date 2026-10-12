@@ -67,7 +67,7 @@ impl Config {
         Ok(Self::from_toml(&contents)?)
     }
 
-    /// 供库调用方和集成测试构造与配置文件同形的可信配置；等待期限与容量按默认值。
+    /// 构造与配置文件同形的可信配置；等待期限与容量按默认值。
     pub fn new(
         listen_address: SocketAddr,
         data_dir: PathBuf,

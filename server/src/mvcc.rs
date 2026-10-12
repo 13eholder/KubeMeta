@@ -1,5 +1,4 @@
-//! MVCC 执行与发布已解耦；State/Backend/LATEST_REVISION 只在本模块内
-//! 可见，对上层只导出 MvccStateMachine（唯一 writer）与 MvccView（唯一读取出口）。
+//! MVCC 键值存储：多版本事务执行器（MvccStateMachine）与不可变读取视图（MvccView）。
 
 mod backend;
 mod key_index;

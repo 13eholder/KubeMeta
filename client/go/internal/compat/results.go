@@ -4,7 +4,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	native "github.com/13eholder/KubeMeta/client/api/kubemetapb"
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 	etcdpb "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb"
 	"github.com/13eholder/KubeMeta/client/api/v3/mvccpb"
 )
@@ -17,7 +17,7 @@ func protocolError(format string, args ...any) error {
 
 // compatHeader 组装兼容响应头：cluster 来自原生响应头，member/revision/term 来自
 // 同一次 outcome 的 execution；不添加 region 字段。
-func compatHeader(header *native.ResponseHeader, exec *native.ExecutionMeta) *etcdpb.ResponseHeader {
+func compatHeader(header *native.ResponseHeader, exec *native.ResultMeta) *etcdpb.ResponseHeader {
 	return &etcdpb.ResponseHeader{
 		ClusterId: header.ClusterId,
 		MemberId:  exec.StoreId,

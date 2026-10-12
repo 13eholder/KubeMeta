@@ -4,16 +4,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use proto::kubemetapb::cas_condition::Kind as ConditionKind;
-use proto::kubemetapb::cas_mutation::Kind as MutationKind;
-use proto::kubemetapb::cas_result::Kind as CasResultKind;
-use proto::kubemetapb::error::Kind as ErrorKind;
-use proto::kubemetapb::key_range::Kind as KeyKind;
-use proto::kubemetapb::kv_client::KvClient;
-use proto::kubemetapb::{
+use proto::kubemeta::cas_condition::Kind as ConditionKind;
+use proto::kubemeta::cas_mutation::Kind as MutationKind;
+use proto::kubemeta::cas_result::Kind as CasResultKind;
+use proto::kubemeta::error::Kind as ErrorKind;
+use proto::kubemeta::key_range::Kind as KeyKind;
+use proto::kubemeta::kv_client::KvClient;
+use proto::kubemeta::{
     CasCondition, CasFailure, CasMutation, CasRequest, CasResponse, DeleteMutation, Error,
-    ExecutionMeta, KeyInterval, KeyRange, RangeRequest, RangeResponse, RangeResult, RegionContext,
-    RegionEpoch, RequestHeader,
+    KeyInterval, KeyRange, RangeRequest, RangeResponse, RangeResult, RegionContext, RegionEpoch,
+    RequestHeader, ResultMeta,
 };
 use server::{Config, StartupError, start};
 use tokio::sync::oneshot;
@@ -159,11 +159,11 @@ fn error_kind(error: &Error) -> &ErrorKind {
         .expect("typed error kind must be present")
 }
 
-fn execution(response: &CasResponse) -> &ExecutionMeta {
+fn execution(response: &CasResponse) -> &ResultMeta {
     response
         .execution
         .as_ref()
-        .expect("success response must carry execution meta")
+        .expect("success response must carry result metadata")
 }
 
 fn cas_kind(response: &CasResponse) -> &CasResultKind {
@@ -183,11 +183,11 @@ fn range_result(response: &RangeResponse) -> &RangeResult {
         .expect("success response must carry a result")
 }
 
-fn range_execution(response: &RangeResponse) -> &ExecutionMeta {
+fn range_execution(response: &RangeResponse) -> &ResultMeta {
     response
         .execution
         .as_ref()
-        .expect("success response must carry execution meta")
+        .expect("success response must carry result metadata")
 }
 
 async fn cas_call(kv: &mut KvClient<Channel>, request: CasRequest) -> CasResponse {
@@ -314,8 +314,8 @@ async fn test_bind_conflict() {
     assert_eq!(server.local_addr(), address);
 }
 
-/// 手册 6.1：四行 CAS 模板真实执行、失败在同次 compare 内回读、
-/// revision 只随真实 keyspace change 前进；ExecutionMeta 身份与 write 同源。
+/// 四行 CAS 模板真实执行、失败在同次 compare 内回读、
+/// revision 只随真实 keyspace change 前进；ResultMeta 身份与 write 同源。
 #[tokio::test]
 async fn test_server_cas_matrix() {
     let (channel, shutdown, server_task) = start_server().await;
@@ -544,8 +544,7 @@ async fn test_server_envelope_rejections() {
     let ErrorKind::InvalidRequest(invalid) = error_kind(range_error(&rejected)) else {
         panic!("cluster mismatch must be InvalidRequest");
     };
-    let Some(proto::kubemetapb::invalid_request::Cause::ClusterIdMismatch(mismatch)) =
-        &invalid.cause
+    let Some(proto::kubemeta::invalid_request::Cause::ClusterIdMismatch(mismatch)) = &invalid.cause
     else {
         panic!("cluster mismatch must keep structured expected/actual");
     };
@@ -785,7 +784,7 @@ async fn test_server_region_bounds() {
         );
         assert_eq!(
             out.current_range,
-            Some(proto::kubemetapb::RegionRange {
+            Some(proto::kubemeta::RegionRange {
                 start_key: Some(Bytes::from_static(b"/registry/")),
                 end_key: Some(Bytes::from_static(b"/registry0")),
             })

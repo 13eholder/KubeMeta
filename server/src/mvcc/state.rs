@@ -8,9 +8,8 @@ use crate::command::{RangeOption, RangeResult, TxnOption, ValidatedRange};
 ///
 /// State是内存状态机,数据模型和etcd一致,对应etcd中的key_index和bbolt
 ///
-/// 不负责持久化和Revision分配,只维护Revision和Key两个维度的数据
-/// write_revision必须由串行apply层分配且在全局keyspace内唯一
-/// FutureRev由上层校验
+/// 只维护Revision和Key两个维度的数据
+/// write_revision前提：串行 apply 分配、全局 keyspace 内唯一
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State<B: Backend = PrefixBackend> {
     backend: B,

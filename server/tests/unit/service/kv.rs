@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use proto::kubemetapb::cas_condition::Kind as ConditionKind;
-use proto::kubemetapb::cas_mutation::Kind as MutationKind;
-use proto::kubemetapb::cas_result::Kind as CasResultKind;
-use proto::kubemetapb::key_range::Kind as KeyKind;
+use proto::kubemeta::cas_condition::Kind as ConditionKind;
+use proto::kubemeta::cas_mutation::Kind as MutationKind;
+use proto::kubemeta::cas_result::Kind as CasResultKind;
+use proto::kubemeta::key_range::Kind as KeyKind;
 use tonic::Request;
 
 use super::*;
@@ -154,11 +154,11 @@ fn cas_kind(response: &native::CasResponse) -> &native::cas_result::Kind {
         .expect("cas result kind must be present")
 }
 
-fn execution(response: &native::CasResponse) -> &native::ExecutionMeta {
+fn execution(response: &native::CasResponse) -> &native::ResultMeta {
     response
         .execution
         .as_ref()
-        .expect("success response must carry execution meta")
+        .expect("success response must carry result metadata")
 }
 
 fn range_result(response: &native::RangeResponse) -> &native::RangeResult {

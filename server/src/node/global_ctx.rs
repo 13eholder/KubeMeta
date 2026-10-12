@@ -7,8 +7,7 @@ use bytes::Bytes;
 use crate::command::{KeyRange, RegionEpoch};
 use crate::config::Config;
 
-/// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 供各组件
-/// 按需读取；发布后不可变，组件不缓存配置字段。
+/// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 共享；发布后不可变。
 pub(crate) struct GlobalCtx {
     pub(crate) config: Config,
     pub(crate) store_meta: StoreMeta,
@@ -27,7 +26,7 @@ pub(crate) struct StoreMeta {
 /// 保存的真实初始协议版本。
 pub(crate) struct RegionMeta {
     pub(crate) key_range: KeyRange,
-    /// 静态装配保存的真实初始协议版本；请求 epoch 与本字段严格相等才可派发。
+    /// 静态装配保存的真实初始协议版本。
     pub(crate) epoch: RegionEpoch,
 }
 
@@ -77,7 +76,7 @@ impl StoreMeta {
         self.regions.insert(region_id, region);
     }
 
-    /// 只读访问；描述不变量在 add_region 建立，调用方不重验。
+    /// 只读访问。
     pub(crate) fn regions(&self) -> &BTreeMap<u64, RegionMeta> {
         &self.regions
     }

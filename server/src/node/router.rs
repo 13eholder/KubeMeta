@@ -1,15 +1,7 @@
-//! Router：Region 注册表 + 直接派发。
+//! Router：Region 注册表与直接派发。
 //!
-//! dispatch 在读锁内精确匹配 region_id 后 clone Peer、锁外调用；Peer 由节点
-//! 装配层构造后经 register 登记，同 Region 重复登记是装配不变量破坏，
-//! 直接 fail-fast 且不覆盖旧实例。
-//! 命令等待期限按共享 [`GlobalCtx`] 即时换算，不缓存。raft 侧定序归
-//! openraft，Router 不转发任何 raft 消息；无移除接口，已登记组存活至所有
-//! 句柄释放。
-//!
-//! 派发前精确匹配 region_id 后比较请求 epoch 与不可变描述：miss 为
-//! `RegionNotFound`，不等为 `EpochMismatch`，两者都在 permit/范围门禁之前，
-//! 不缓存也不回写描述。
+//! dispatch 读锁内精确匹配 region_id、clone Peer 后锁外调用；已登记组存活至
+//! 所有句柄释放。命令等待期限按共享 [`GlobalCtx`] 即时换算。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};

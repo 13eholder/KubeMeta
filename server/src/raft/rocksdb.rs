@@ -1,8 +1,4 @@
-//! 节点级共享 RocksDB 薄封装。
-//!
-//! [`RocksDb`] 只负责打开数据库、持有固定 CF 与统一持久写策略；不解释 Vote、
-//! Committed、Region 或日志边界，key 编码与 Raft 语义归 RaftLogStore。
-//! 固定 CF 缺失属于装配不变量破坏，直接 fail-fast。
+//! 节点级共享 RocksDB 薄封装：打开数据库、持有固定 CF 与统一持久写策略。
 
 use std::path::Path;
 
@@ -65,7 +61,7 @@ impl RocksDb {
         self.db.write_opt(batch, &self.sync_write)
     }
 
-    /// 指定 CF 的 pinned 点查；调用方直接借用 value 解码，避免中间拷贝。
+    /// 指定 CF 的 pinned 点查；value 以借用切片返回，避免中间拷贝。
     pub(super) fn get_pinned_cf(
         &self,
         cf: &ColumnFamily,
@@ -74,7 +70,7 @@ impl RocksDb {
         self.db.get_pinned_cf(cf, key)
     }
 
-    /// 指定 CF 的迭代；调用方在同步范围内消费完毕，不跨 await 持有。
+    /// 指定 CF 的迭代；同步消费，迭代器不跨 await 持有。
     pub(super) fn iterator_cf(
         &self,
         cf: &ColumnFamily,

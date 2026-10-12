@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use proto::kubemetapb::key_range::Kind as KeyKind;
-use proto::kubemetapb::kv_server::Kv;
-use proto::kubemetapb::{self as native};
+use proto::kubemeta::key_range::Kind as KeyKind;
+use proto::kubemeta::kv_server::Kv;
+use proto::kubemeta::{self as native};
 use tonic::{Request, Response, Status};
 
 use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};
 use crate::node::{NodeStorage, StoreMeta};
-use crate::service::{UnavailablePath, command_meta, execution_meta, peer_error, response_header};
+use crate::service::{UnavailablePath, command_meta, peer_error, response_header, result_meta};
 
 mod convert;
 
@@ -125,7 +125,7 @@ fn range_response(
 ) -> native::RangeResponse {
     native::RangeResponse {
         header: Some(response_header(store_meta, None)),
-        execution: Some(execution_meta(
+        execution: Some(result_meta(
             store_meta,
             region_id,
             outcome.revision,
@@ -174,7 +174,7 @@ fn cas_response(
 
     native::CasResponse {
         header: Some(response_header(store_meta, None)),
-        execution: Some(execution_meta(
+        execution: Some(result_meta(
             store_meta,
             region_id,
             outcome.revision,

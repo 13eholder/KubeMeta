@@ -1,5 +1,4 @@
-// 保留的预留协议边界：Compact/Lease/Maintenance/Watch 等 Command
-// 在对应 RPC 实现落地前没有生产消费者，dead_code 属预期。
+//! 领域命令与结果类型：KV/Lease/Maintenance/Watch 命令、KeyRange、CommandMeta 与 RegionEpoch。
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +23,7 @@ pub struct RegionEpoch {
 }
 
 impl RegionEpoch {
-    /// 本轮静态描述的真实初始 epoch。
+    /// 静态装配的真实初始 epoch。
     pub fn initial() -> Self {
         Self {
             version: 1,
@@ -33,9 +32,7 @@ impl RegionEpoch {
     }
 }
 
-/// 路由元数据：Region 与请求 epoch 由根请求显式指定；region_id 为 0 或
-/// 未注册同样经 Router 精确匹配未命中成为 `RegionNotFound`。
-/// cluster/member 已在 Service 根边界校验，不进入领域路由。
+/// 路由元数据：Region 与请求 epoch 由根请求显式指定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandMeta {
     pub(crate) region_id: u64,

@@ -8,7 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	native "github.com/13eholder/KubeMeta/client/api/kubemetapb"
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 	rpctypes "github.com/13eholder/KubeMeta/client/api/v3/v3rpc/rpctypes"
 )
 
@@ -139,9 +139,9 @@ func TestErrorDecisionClassify(t *testing.T) {
 		{"not admitted", nativeNotAdmitted("append rejected"), RetryTemporary, EffectReadOnly, RetryTemporary, EffectNotApplied, false, false},
 		{"read unavailable", nativeReadUnavailable("barrier wait timed out"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, true},
 		{"future revision", nativeFutureRevision(5, 4), RetryNone, EffectReadOnly, RetryNone, EffectNotApplied, false, false},
-		{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_CAUSE_TIMEOUT, "deadline elapsed"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
-		{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_CAUSE_REPLY_LOST, "reply dropped"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
-		{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_CAUSE_UNSPECIFIED, ""), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
+		{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
+		{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
+		{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, ""), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"outcome unknown cause value", nativeOutcomeUnknown(native.OutcomeUnknown_Cause(99), "future cause"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"already bootstrapped", nativeAlreadyBootstrapped(), RetryNone, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"unknown variant", &native.Error{Message: "opaque"}, RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, true, true},
@@ -232,9 +232,9 @@ func TestErrorDecisionMap(t *testing.T) {
 			{"key out of region", nativeKeyOutOfRegion(), codes.FailedPrecondition, "out of the region range"},
 			{"not admitted", nativeNotAdmitted("append rejected"), codes.Unavailable, "append rejected"},
 			{"read unavailable", nativeReadUnavailable("barrier wait timed out"), codes.Unavailable, "barrier wait timed out"},
-			{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_CAUSE_TIMEOUT, "deadline elapsed"), codes.DeadlineExceeded, "deadline elapsed"},
-			{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_CAUSE_REPLY_LOST, "reply dropped"), codes.Unknown, "may have taken effect"},
-			{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_CAUSE_UNSPECIFIED, "cause missing"), codes.Unknown, "cause missing"},
+			{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), codes.DeadlineExceeded, "deadline elapsed"},
+			{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), codes.Unknown, "may have taken effect"},
+			{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, "cause missing"), codes.Unknown, "cause missing"},
 			{"unknown variant", &native.Error{Message: "opaque"}, codes.Unknown, "opaque"},
 			{"already bootstrapped", nativeAlreadyBootstrapped(), codes.Unknown, "control-plane"},
 		}

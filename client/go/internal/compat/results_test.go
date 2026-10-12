@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	native "github.com/13eholder/KubeMeta/client/api/kubemetapb"
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 	etcdpb "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb"
 	rpctypes "github.com/13eholder/KubeMeta/client/api/v3/v3rpc/rpctypes"
 )
@@ -27,7 +27,7 @@ func assertHeaderFacts(t *testing.T, outer, nested *etcdpb.ResponseHeader) {
 
 func TestDecodeRangeResponse(t *testing.T) {
 	header := &native.ResponseHeader{ClusterId: 1}
-	execution := &native.ExecutionMeta{StoreId: 1, RegionId: 1, Revision: 4, RaftTerm: 1}
+	execution := &native.ResultMeta{StoreId: 1, RegionId: 1, Revision: 4, RaftTerm: 1}
 
 	t.Run("historical kv keeps the current header revision", func(t *testing.T) {
 		resp := &native.RangeResponse{
@@ -239,7 +239,7 @@ func TestDecodeRangeResponse(t *testing.T) {
 
 func TestDecodeCasResponse(t *testing.T) {
 	header := &native.ResponseHeader{ClusterId: 1}
-	execution := &native.ExecutionMeta{StoreId: 1, RegionId: 1, Revision: 2, RaftTerm: 1}
+	execution := &native.ResultMeta{StoreId: 1, RegionId: 1, Revision: 2, RaftTerm: 1}
 	casResponse := func(result *native.CasResult) *native.CasResponse {
 		return &native.CasResponse{Header: header, Execution: execution, Result: result}
 	}

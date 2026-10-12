@@ -1,16 +1,13 @@
-//! MvccView：MVCC 模块拥有的不可变读取视图。
+//! MVCC 不可变读取视图：latest revision 解析、历史范围读与 Backend 调用。
 //!
-//! 由 [`MvccStateMachine::view`](super::state_machine::MvccStateMachine::view)
-//! 在发布点生成：imbl State 的 O(1) 结构共享，不复制键空间。latest revision
-//! 解析、历史范围读与 Backend 调用全部收敛在此；raft 层不接触 State、Backend
-//! 或 LATEST_REVISION。
+//! imbl State 的 O(1) 结构共享，不复制键空间。
 
 use super::backend::Backend;
 use super::key_index::LATEST_REVISION;
 use super::state::State;
 use crate::command::{RangeCommand, RangeResult};
 
-/// MVCC 自有的版本化读结果：revision 与读取数据；raft term 归 raft 层结果。
+/// MVCC 自有的版本化读结果：revision 与读取数据。
 pub(crate) struct MvccRead {
     pub(crate) revision: i64,
     pub(crate) result: RangeResult,
@@ -23,7 +20,6 @@ pub(crate) struct MvccView<B: Backend = super::backend::PrefixBackend> {
     revision: i64,
 }
 impl<B: Backend> MvccView<B> {
-    /// 仅供 mvcc 模块内的 writer 构造；外部经 `MvccStateMachine::view()` 获得。
     pub(super) fn new(state: State<B>, revision: i64) -> Self {
         Self { state, revision }
     }

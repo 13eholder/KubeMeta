@@ -6,7 +6,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	native "github.com/13eholder/KubeMeta/client/api/kubemetapb"
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 	rpctypes "github.com/13eholder/KubeMeta/client/api/v3/v3rpc/rpctypes"
 )
 
@@ -185,10 +185,10 @@ func MapError(err *native.Error) error {
 		return rpctypes.ErrFutureRev
 	case *native.Error_OutcomeUnknown:
 		switch kind.OutcomeUnknown.GetCause() {
-		case native.OutcomeUnknown_CAUSE_TIMEOUT:
+		case native.OutcomeUnknown_TIMEOUT:
 			// 有真实超时依据：DeadlineExceeded，保留原生诊断，不编造 etcd 措辞。
 			return status.Errorf(codes.DeadlineExceeded, "compat: outcome unknown due to timeout: %s", diagnostic)
-		case native.OutcomeUnknown_CAUSE_REPLY_LOST:
+		case native.OutcomeUnknown_REPLY_LOST:
 			// 回执丢失：不编造超时，明确说明可能已生效。
 			return status.Errorf(codes.Unknown, "compat: outcome unknown after reply loss, the write may have taken effect: %s", diagnostic)
 		default:

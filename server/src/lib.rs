@@ -16,13 +16,12 @@ use node::{GlobalCtx, RegionMeta, StoreMeta};
 pub use raft::RaftStartError;
 pub use server::Server;
 
-/// 生产固定 Region 1 的范围 [/registry/, /registry0)，覆盖当前支持的
-/// Kubernetes 存储前缀。
+/// 生产固定 Region 1 的范围 [/registry/, /registry0)，覆盖 Kubernetes 存储前缀。
 const REGION_ID: u64 = 1;
 const REGION_START: &[u8] = b"/registry/";
 const REGION_END: &[u8] = b"/registry0";
 
-/// 预留客户端地址并启动固定生产节点；返回的 Server 尚未开始监听。
+/// 预留客户端地址并启动固定生产节点。
 pub async fn start(config: Config) -> Result<Server, StartupError> {
     let listen_address = config.network.listen_address;
     let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);

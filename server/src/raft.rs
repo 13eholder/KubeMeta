@@ -1,8 +1,5 @@
-//! OpenRaft 单 voter 运行集成。
-//!
-//! RaftLogStore（经节点级 SharedStorage 构造）、StateMachine、读写路径与诚实失败的
-//! 网络适配已接入运行路径；文件快照的构建、接收与安装仍未实现，当前由
-//! fresh-start + SnapshotPolicy::Never 保证不可达。
+//! OpenRaft 单 voter 运行集成：RaftGroup 创建、单 voter 启动、日志存储、
+//! 状态机与网络适配。
 
 mod log_store;
 mod net;
@@ -75,7 +72,7 @@ pub enum RaftStartError {
     ),
 }
 
-/// 构造单组 RaftGroup；尚未初始化单 voter 或等待就绪。
+/// 构造单组 RaftGroup。
 pub(crate) async fn create_raft(
     store_id: u64,
     region_id: u64,
@@ -84,7 +81,7 @@ pub(crate) async fn create_raft(
     let log_store: RaftLogStore = storage.log_store(region_id);
     let state_machine = StateMachine::new();
     let view_reader = state_machine.reader();
-    // 关闭阈值触发，防止写满默认 5000 条后调用未实现的快照构造器。
+    // build_snapshot 触发即 unimplemented! panic，必须禁用阈值触发（默认 5000 条）。
     let config = openraft::Config {
         snapshot_policy: openraft::SnapshotPolicy::Never,
         ..openraft::Config::default()

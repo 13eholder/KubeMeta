@@ -19,7 +19,7 @@ type Node = <TypeConfig as openraft::RaftTypeConfig>::Node;
 pub(crate) struct AppliedView {
     mvcc: MvccView,
     last_applied: Option<LogId<NodeId>>,
-    #[allow(dead_code)] // Snapshot 轮将从同一 AppliedView 编码已应用 membership。
+    #[allow(dead_code)]
     membership: StoredMembership<NodeId, Node>,
 }
 

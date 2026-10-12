@@ -1,4 +1,4 @@
-// 保留候选后端：非生产默认，仅由契约测试消费。
+//! `Backend` 实现：单一 DualTree 承载全部键。
 #![allow(dead_code)]
 
 use bytes::Bytes;

@@ -10,7 +10,7 @@ pub(crate) struct KeyIndex(imbl::OrdMap<Bytes, KeyHistory>);
 
 #[derive(Debug, Clone)]
 struct KeyHistory {
-    /// 对齐etcd KeyIndex的modified revision保留；当前读路径未消费，待Watch/Compact落地使用。
+    /// key 最新一次写入的 revision，对齐 etcd KeyIndex 的 modified。
     #[allow(dead_code)]
     modified_revision: i64,
     generations: Vec<Generation>,

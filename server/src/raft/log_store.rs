@@ -3,9 +3,6 @@
 //! 持 region_id 与共享 [`RocksDb`]，meta/log CF 与 Region 优先 key 布局
 //! 落盘；value 用 bincode 编码。openraft 对同一存储实例的调用在内部
 //! 单协程定序，本实现直接同步调用 RocksDB，不加执行环境。
-//!
-//! 错误分层：编解码与底层 DB 失败在 OpenRaft trait 边界按
-//! read_vote/write_vote/read_logs/write_logs 操作转换为 `StorageError`。
 
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
@@ -45,8 +42,7 @@ pub(crate) enum LogStoreError {
     TrailingBytes,
 }
 
-/// 节点级不透明共享存储句柄：NodeStorage 必须持有，
-/// 各 Region 的 RaftLogStore 均从此句柄创建，复用同一 DB 实例。
+/// 节点级不透明共享存储句柄：全部 Region 复用同一 DB 实例。
 #[derive(Clone)]
 pub(crate) struct SharedStorage {
     db: Arc<RocksDb>,
@@ -66,8 +62,7 @@ impl SharedStorage {
     }
 }
 
-/// 仅承担 RaftLogStorage/RaftLogReader 适配的角色。
-/// 由 [`SharedStorage::log_store`] 从节点共享 DB 创建，不独立打开数据库。
+/// Region 日志与元数据的 RaftLogStorage/RaftLogReader 适配。
 #[derive(Clone)]
 pub(crate) struct RaftLogStore {
     region_id: u64,

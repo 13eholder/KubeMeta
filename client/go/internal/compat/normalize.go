@@ -1,4 +1,4 @@
-// Package compat 是 KubeMeta 原生（kubemetapb）与 etcd 兼容（etcdserverpb）
+// Package compat 是 KubeMeta 原生（kubemeta）与 etcd 兼容（etcdserverpb）
 // 之间的唯一纯适配：请求正规化、结果解码与错误处置/映射。
 //
 // 本包只消费生成的 DTO、rpctypes 与标准 gRPC，不 import client/v3 或
@@ -12,7 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	native "github.com/13eholder/KubeMeta/client/api/kubemetapb"
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 	etcdpb "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb"
 	rpctypes "github.com/13eholder/KubeMeta/client/api/v3/v3rpc/rpctypes"
 )
@@ -215,7 +215,7 @@ func NormalizeTxn(txn *etcdpb.TxnRequest, header *native.RequestHeader, regionCt
 		return nil, invalidArgument("success operation must be a put or a point delete")
 	}
 
-	failure := native.CasFailure_CAS_FAILURE_NOTHING
+	failure := native.CasFailure_NOTHING
 	switch len(txn.Failure) {
 	case 0:
 	case 1:
@@ -233,7 +233,7 @@ func NormalizeTxn(txn *etcdpb.TxnRequest, header *native.RequestHeader, regionCt
 		if !isCurrentPointRead(read.RequestRange) {
 			return nil, invalidArgument("failure read must read the current value without options")
 		}
-		failure = native.CasFailure_CAS_FAILURE_READ_CURRENT
+		failure = native.CasFailure_READ_CURRENT
 	default:
 		return nil, invalidArgument("at most one failure operation is supported")
 	}
@@ -243,10 +243,10 @@ func NormalizeTxn(txn *etcdpb.TxnRequest, header *native.RequestHeader, regionCt
 		if !deleteAllowed {
 			return nil, invalidArgument("delete requires a positive mod revision expectation")
 		}
-		if failure != native.CasFailure_CAS_FAILURE_READ_CURRENT {
+		if failure != native.CasFailure_READ_CURRENT {
 			return nil, invalidArgument("delete requires a failure read of the current value")
 		}
-	case failure == native.CasFailure_CAS_FAILURE_READ_CURRENT:
+	case failure == native.CasFailure_READ_CURRENT:
 		// ModRevision(n>=0)/Version(n>=0) + Put + ReadCurrent 均在矩阵内。
 	default:
 		// Put 无失败分支只对应 ModRevision=0 创建模板。

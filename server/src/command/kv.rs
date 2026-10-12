@@ -25,8 +25,7 @@ pub(crate) struct TxnCommand {
 }
 
 /// 单点写的条件守卫：apply 前校验最新记录的 ModRevision/Version 等值，
-/// key 不存在时按 0 匹配。Kubernetes 只使用等值比较，其余 proto Compare
-/// 形态在 Service 转换边界拒绝；后端与状态机直接消费本类型。
+/// key 不存在时按 0 匹配。Kubernetes 只使用等值比较。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TxnOption {
     IfModRevision(i64),
@@ -61,7 +60,7 @@ pub(crate) struct CompactCommand {
 }
 
 /// Kubernetes 读取不使用 sort、min/max mod revision、min/max create revision 和 serializable。
-/// 当前只保留单点/前缀读取、limit、revision、count_only 和 keys_only。
+/// 只保留单点/前缀读取、limit、revision、count_only 和 keys_only。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RangeOption {
     /// 非零使用给定历史视图,零表示使用最新可见视图
@@ -95,15 +94,14 @@ pub(crate) enum KeyRange {
     Interval { start: Bytes, end: Option<Bytes> },
 }
 
-/// 同一次读取的等价视图，各后端只取自己需要的部分：
-/// - `full`: 完整key视图，EtcdBackend使用；
-/// - `resource` + `local`: 资源前缀与资源内suffix视图，
-///   Prefix/TripleMapBackend定位唯一资源树后在suffix空间读取。
+/// 同一次读取的等价视图。
+/// - `full`: 完整key视图；
+/// - `resource` + `local`: 资源前缀与资源内suffix视图。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ValidatedRange {
-    /// EtcdBackend使用的完整keyspace视图。
+    /// 完整keyspace视图。
     full: KeyRange,
-    /// Prefix/TripleMapBackend使用的唯一resource与resource-local视图。
+    /// 唯一resource与resource-local视图。
     resource: Bytes,
     local: KeyRange,
 }

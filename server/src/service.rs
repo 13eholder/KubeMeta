@@ -1,5 +1,5 @@
 pub(crate) use kv::KvStore;
-use proto::kubemetapb::{self as native, outcome_unknown};
+use proto::kubemeta::{self as native, outcome_unknown};
 
 use crate::command::{CommandMeta, KeyRange, RegionEpoch};
 use crate::node::StoreMeta;
@@ -7,9 +7,8 @@ use crate::peer::{OutcomeUnknownCause, PeerError};
 
 mod kv;
 
-/// 根请求边界：header/context/epoch 必须存在，cluster_id 与共享 StoreMeta
-/// 精确相等；缺失不补默认，region_id 是否为 0 或未注册由 Router 精确匹配
-/// 决定。命中后 Router 再比较 epoch。
+/// 根请求边界：header/context/epoch 必须存在，缺失不补默认；
+/// cluster_id 与共享 StoreMeta 精确相等。
 ///
 /// native Error 是接口固定的错误类型，按值返回以满足统一错误信封。
 #[allow(clippy::result_large_err)]
@@ -92,15 +91,15 @@ pub(crate) fn response_header(
     }
 }
 
-/// 单次执行事实：store/region 身份与本次 outcome 的 revision/raft_term
+/// 单次结果元数据：store/region 身份与本次 outcome 的 revision/raft_term
 /// 来自同一来源，不从其他查询拼装。
-pub(crate) fn execution_meta(
+pub(crate) fn result_meta(
     store_meta: &StoreMeta,
     region_id: u64,
     revision: i64,
     raft_term: u64,
-) -> native::ExecutionMeta {
-    native::ExecutionMeta {
+) -> native::ResultMeta {
+    native::ResultMeta {
         store_id: store_meta.store_id,
         region_id,
         revision,

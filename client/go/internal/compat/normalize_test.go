@@ -6,7 +6,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	native "github.com/13eholder/KubeMeta/client/api/kubemetapb"
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 	etcdpb "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb"
 	rpctypes "github.com/13eholder/KubeMeta/client/api/v3/v3rpc/rpctypes"
 )
@@ -221,7 +221,7 @@ func TestNormalizeTxn(t *testing.T) {
 		if !ok || string(mutation.PutValue) != "v1" {
 			t.Fatalf("mutation = %#v, want put v1", out.Mutation.GetKind())
 		}
-		if out.Failure != native.CasFailure_CAS_FAILURE_NOTHING {
+		if out.Failure != native.CasFailure_NOTHING {
 			t.Fatalf("failure = %v, want NOTHING", out.Failure)
 		}
 	})
@@ -238,7 +238,7 @@ func TestNormalizeTxn(t *testing.T) {
 		if _, ok := out.Mutation.GetKind().(*native.CasMutation_PutValue); !ok {
 			t.Fatalf("mutation = %T, want put", out.Mutation.GetKind())
 		}
-		if out.Failure != native.CasFailure_CAS_FAILURE_READ_CURRENT {
+		if out.Failure != native.CasFailure_READ_CURRENT {
 			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
 		}
 	})
@@ -248,7 +248,7 @@ func TestNormalizeTxn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NormalizeTxn() error = %v", err)
 		}
-		if out.Failure != native.CasFailure_CAS_FAILURE_READ_CURRENT {
+		if out.Failure != native.CasFailure_READ_CURRENT {
 			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
 		}
 	})
@@ -265,7 +265,7 @@ func TestNormalizeTxn(t *testing.T) {
 		if _, ok := out.Mutation.GetKind().(*native.CasMutation_Delete); !ok {
 			t.Fatalf("mutation = %T, want delete", out.Mutation.GetKind())
 		}
-		if out.Failure != native.CasFailure_CAS_FAILURE_READ_CURRENT {
+		if out.Failure != native.CasFailure_READ_CURRENT {
 			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
 		}
 	})
@@ -279,7 +279,7 @@ func TestNormalizeTxn(t *testing.T) {
 		if !ok || condition.Version != 2 {
 			t.Fatalf("condition = %#v, want version 2", out.Condition.GetKind())
 		}
-		if out.Failure != native.CasFailure_CAS_FAILURE_READ_CURRENT {
+		if out.Failure != native.CasFailure_READ_CURRENT {
 			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
 		}
 	})

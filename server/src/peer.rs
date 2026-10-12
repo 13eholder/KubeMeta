@@ -20,7 +20,7 @@ use crate::command::{
 use crate::node::GlobalCtx;
 use crate::raft::{RaftGroup, RaftStartError, start_single_voter};
 
-/// 写提议结果未知的真实分类；在发生处捕获，调用方不猜测。
+/// 写提议结果未知的真实分类；在发生处捕获。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutcomeUnknownCause {
     /// 等待回执/转交超过 deadline，未获得任何结果。
@@ -59,7 +59,7 @@ pub enum PeerError {
         requested_region_id: u64,
         actual_region_id: u64,
     },
-    /// Router 注册表对 Region ID 的精确 miss。
+    /// Region ID 在注册表中的精确 miss。
     #[error("region {region_id} is not described")]
     RegionNotFound { region_id: u64 },
     /// 请求 epoch 与不可变 Region 描述不符；保留真实 requested/current 领域值。
@@ -83,7 +83,7 @@ pub enum PeerError {
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
-    /// 共享节点上下文：Region 描述与节点身份的唯一来源。
+    /// 共享节点上下文。
     ctx: Arc<GlobalCtx>,
     raft_group: RaftGroup,
     permits: Arc<Semaphore>,
@@ -114,7 +114,7 @@ impl Peer {
         start_single_voter(&self.raft_group, self.ctx.store_meta.store_id).await
     }
 
-    /// 本组 Region ID；Router 登记与派发身份。
+    /// 本组 Region ID。
     pub(crate) fn region_id(&self) -> u64 {
         self.region_id
     }
@@ -210,12 +210,14 @@ impl Peer {
             }
         };
 
-        // admission 成功后不得再插入任何 await：取消窗口内 receiver
-        // 已存在而 permit 仍归请求任务，任何 await 点的取消都会破坏有界性。
+        // client_write_ff 成功后到 spawn 之间不能出现任何 await。这时提案
+        // 已进入 Raft 队列、回执通道已建立，但 permit 还没转给完成任务；
+        // 若在这个窗口请求任务被取消，permit 会被直接归还，而队列里的
+        // 提案仍在占用 admission 容量——上限失真。转交由纯同步代码完成。
         let (handoff, handoff_rx) = oneshot::channel();
         tokio::spawn(async move {
-            // 三分支：回执通道丢失不可区分已提交与否；内层拒绝可安全重试
-            // 只对当前单 voter 普通 Txn 成立——此时拒绝发生在追加前，未入队。
+            // 三分支：回执通道丢失不可区分已提交与否；内层拒绝可安全重试——
+            // 单 voter 普通 Txn 下拒绝发生在追加前，未入队。
             let response = match receiver.await {
                 Err(_) => Err(PeerError::OutcomeUnknown {
                     cause: OutcomeUnknownCause::ReplyLost,
@@ -299,8 +301,10 @@ impl Peer {
         })?;
         let view = self.raft_group.reader().load();
         let applied = view.last_applied();
-        // 屏障成功后同组发布视图必须已覆盖其水位；比较用完整 LogId
-        // （leader 身份与 index），同 index 不同 leader 身份不算覆盖。
+        // ensure_linearizable 只保证读请求已排到该日志位置；本地状态机是否
+        // 已应用需另行校验，所以先加载已发布视图再校验。必须比较
+        // 完整 LogId（leader 身份 + index）：同 index 不同 leader 是另一任期的
+        // 日志，不算覆盖。落后即一致性破坏，fail-fast。
         assert!(
             read_log_id.is_none_or(|barrier| applied.is_some_and(|log| log >= barrier)),
             "published view must not lag behind the linearizable read barrier"

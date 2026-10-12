@@ -1,4 +1,5 @@
-//! 三候选后端：生产默认 PrefixBackend；Etcd/TripleMap 由契约测试消费。
+//! MVCC 后端：`Backend` 存储接口与 Prefix/Etcd/TripleMap 三种实现，及共享的
+//! DualTree 索引、条件判定与 range 收尾。
 
 mod etcd;
 mod prefix;
