@@ -1,0 +1,55 @@
+syntax = "proto3";
+package kubemeta.etcd.etcdserverpb;
+
+import "etcd/kv.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb;etcdserverpb";
+option (gogoproto.marshaler_all) = true;
+option (gogoproto.unmarshaler_all) = true;
+
+message Member {
+  uint64 ID = 1;
+  string name = 2;
+  repeated string peerURLs = 3;
+  repeated string clientURLs = 4;
+  bool isLearner = 5;
+}
+
+message MemberAddRequest {
+  repeated string peerURLs = 1;
+  bool isLearner = 2;
+}
+
+message MemberAddResponse {
+  ResponseHeader header = 1;
+  Member member = 2;
+  repeated Member members = 3;
+}
+
+message MemberRemoveRequest {
+  uint64 ID = 1;
+}
+
+message MemberRemoveResponse {
+  ResponseHeader header = 1;
+  repeated Member members = 2;
+}
+
+message MemberListRequest {
+  bool linearizable = 1;
+}
+
+message MemberListResponse {
+  ResponseHeader header = 1;
+  repeated Member members = 2;
+}
+
+message MemberPromoteRequest {
+  uint64 ID = 1;
+}
+
+message MemberPromoteResponse {
+  ResponseHeader header = 1;
+  repeated Member members = 2;
+}

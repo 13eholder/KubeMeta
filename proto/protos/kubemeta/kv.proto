@@ -1,20 +1,18 @@
 syntax = "proto3";
 
-package kubemeta.v1;
+package kubemeta;
 
-import "kubemetapb/meta.proto";
-import "kubemetapb/error.proto";
+import "kubemeta/error.proto";
+import "kubemeta/meta.proto";
 
-option go_package = "github.com/13eholder/KubeMeta/client/api/kubemetapb;kubemetapb";
+option go_package = "github.com/13eholder/KubeMeta/client/api/kubemeta;kubemeta";
 
-// 原生 KV 服务；定义阶段只有协议形状，不注册 handler。
 service Kv {
   rpc Range(RangeRequest) returns (RangeResponse);
   rpc CompareAndMutate(CasRequest) returns (CasResponse);
 }
 
-// 单次执行事实；与同一响应 header 来自同次 outcome，不从其他来源拼装。
-message ExecutionMeta {
+message ResultMeta {
   uint64 store_id = 1;
   uint64 region_id = 2;
   int64 revision = 3;
@@ -47,13 +45,15 @@ message RangeResult {
 
 message RangeResponse {
   ResponseHeader header = 1;
-  ExecutionMeta execution = 2;
+  ResultMeta execution = 2;
   RangeResult result = 3;
 }
 
-// 唯一受支持的 CAS 矩阵：ModRevision=0/Put/Nothing（创建）；ModRevision=n/Put/ReadCurrent（n≥0，
-// 含 n=0 的失败回读形状）；ModRevision=n/Delete/ReadCurrent（n>0）；Version=n/Put/ReadCurrent（n≥0）。
-// 其他组合（含 ModRevision>0+Put+Nothing）可被 union 表达但不受支持。
+// 受支持的 CAS 矩阵：
+// ModRevision=0/Put/Nothing（创建）
+// ModRevision=n/Put/ReadCurrent（n≥0）
+// ModRevision=n/Delete/ReadCurrent（n>0）
+// Version=n/Put/ReadCurrent（n≥0）。
 message CasCondition {
   oneof kind {
     int64 mod_revision = 1;
@@ -72,8 +72,8 @@ message CasMutation {
 
 enum CasFailure {
   CAS_FAILURE_UNSPECIFIED = 0;
-  CAS_FAILURE_NOTHING = 1;
-  CAS_FAILURE_READ_CURRENT = 2;
+  NOTHING = 1;
+  READ_CURRENT = 2;
 }
 
 message CasRequest {
@@ -99,8 +99,7 @@ message FailedReadCurrent {
   KeyValue current = 1;
 }
 
-// 结果没有 succeeded 布尔值：Applied* 表示 compare 成立，Failed* 表示不成立。
-// 缺失的 current/previous 是正常编码（未命中/领域 no-op），不伪造 KeyValue。
+// Applied* 表示 compare 成立，Failed* 表示不成立。
 message CasResult {
   oneof kind {
     AppliedPut applied_put = 1;
@@ -112,6 +111,6 @@ message CasResult {
 
 message CasResponse {
   ResponseHeader header = 1;
-  ExecutionMeta execution = 2;
+  ResultMeta execution = 2;
   CasResult result = 3;
 }

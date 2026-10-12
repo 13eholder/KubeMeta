@@ -2,9 +2,9 @@
 // versions:
 // - protoc-gen-go-grpc v1.5.1
 // - protoc             v6.31.1
-// source: kubemetapb/scheduler.proto
+// source: kubemeta/scheduler.proto
 
-package kubemetapb
+package kubemeta
 
 import (
 	context "context"
@@ -19,19 +19,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Scheduler_GetMembers_FullMethodName      = "/kubemeta.v1.Scheduler/GetMembers"
-	Scheduler_IsBootstrapped_FullMethodName  = "/kubemeta.v1.Scheduler/IsBootstrapped"
-	Scheduler_Bootstrap_FullMethodName       = "/kubemeta.v1.Scheduler/Bootstrap"
-	Scheduler_AllocId_FullMethodName         = "/kubemeta.v1.Scheduler/AllocId"
-	Scheduler_PutStore_FullMethodName        = "/kubemeta.v1.Scheduler/PutStore"
-	Scheduler_GetStore_FullMethodName        = "/kubemeta.v1.Scheduler/GetStore"
-	Scheduler_GetAllStores_FullMethodName    = "/kubemeta.v1.Scheduler/GetAllStores"
-	Scheduler_StoreHeartbeat_FullMethodName  = "/kubemeta.v1.Scheduler/StoreHeartbeat"
-	Scheduler_RegionHeartbeat_FullMethodName = "/kubemeta.v1.Scheduler/RegionHeartbeat"
-	Scheduler_Tso_FullMethodName             = "/kubemeta.v1.Scheduler/Tso"
-	Scheduler_GetRegion_FullMethodName       = "/kubemeta.v1.Scheduler/GetRegion"
-	Scheduler_GetRegionById_FullMethodName   = "/kubemeta.v1.Scheduler/GetRegionById"
-	Scheduler_ScanRegions_FullMethodName     = "/kubemeta.v1.Scheduler/ScanRegions"
+	Scheduler_GetMembers_FullMethodName      = "/kubemeta.Scheduler/GetMembers"
+	Scheduler_IsBootstrapped_FullMethodName  = "/kubemeta.Scheduler/IsBootstrapped"
+	Scheduler_Bootstrap_FullMethodName       = "/kubemeta.Scheduler/Bootstrap"
+	Scheduler_AllocId_FullMethodName         = "/kubemeta.Scheduler/AllocId"
+	Scheduler_PutStore_FullMethodName        = "/kubemeta.Scheduler/PutStore"
+	Scheduler_GetStore_FullMethodName        = "/kubemeta.Scheduler/GetStore"
+	Scheduler_GetAllStores_FullMethodName    = "/kubemeta.Scheduler/GetAllStores"
+	Scheduler_StoreHeartbeat_FullMethodName  = "/kubemeta.Scheduler/StoreHeartbeat"
+	Scheduler_RegionHeartbeat_FullMethodName = "/kubemeta.Scheduler/RegionHeartbeat"
+	Scheduler_Tso_FullMethodName             = "/kubemeta.Scheduler/Tso"
+	Scheduler_GetRegion_FullMethodName       = "/kubemeta.Scheduler/GetRegion"
+	Scheduler_GetRegionById_FullMethodName   = "/kubemeta.Scheduler/GetRegionById"
+	Scheduler_ScanRegions_FullMethodName     = "/kubemeta.Scheduler/ScanRegions"
 )
 
 // SchedulerClient is the client API for Scheduler service.
@@ -504,7 +504,7 @@ func _Scheduler_ScanRegions_Handler(srv interface{}, ctx context.Context, dec fu
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var Scheduler_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "kubemeta.v1.Scheduler",
+	ServiceName: "kubemeta.Scheduler",
 	HandlerType: (*SchedulerServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
@@ -566,5 +566,5 @@ var Scheduler_ServiceDesc = grpc.ServiceDesc{
 			ClientStreams: true,
 		},
 	},
-	Metadata: "kubemetapb/scheduler.proto",
+	Metadata: "kubemeta/scheduler.proto",
 }

@@ -1,11 +1,14 @@
 syntax = "proto3";
-package kubemeta.compat.etcdserverpb;
-option go_package = "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb;etcdserverpb";
+package kubemeta.etcd.etcdserverpb;
+
+import "etcd/kv.proto";
+import "etcd/mvcc.proto";
 import "gogoproto/gogo.proto";
-import "etcdcompat/kv.proto";
-import "etcdcompat/mvcc.proto";
+
+option go_package = "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb;etcdserverpb";
 option (gogoproto.marshaler_all) = true;
 option (gogoproto.unmarshaler_all) = true;
+
 message WatchRequest {
   oneof request_union {
     WatchCreateRequest create_request = 1;
@@ -14,7 +17,10 @@ message WatchRequest {
   }
 }
 message WatchCreateRequest {
-  enum FilterType { NOPUT = 0; NODELETE = 1; }
+  enum FilterType {
+    NOPUT = 0;
+    NODELETE = 1;
+  }
   bytes key = 1;
   bytes range_end = 2;
   int64 start_revision = 3;
@@ -24,7 +30,9 @@ message WatchCreateRequest {
   int64 watch_id = 7;
   bool fragment = 8;
 }
-message WatchCancelRequest { int64 watch_id = 1; }
+message WatchCancelRequest {
+  int64 watch_id = 1;
+}
 message WatchProgressRequest {}
 message WatchResponse {
   ResponseHeader header = 1;
@@ -34,5 +42,5 @@ message WatchResponse {
   int64 compact_revision = 5;
   string cancel_reason = 6;
   bool fragment = 7;
-  repeated kubemeta.compat.mvccpb.Event events = 11;
+  repeated kubemeta.etcd.mvccpb.Event events = 11;
 }

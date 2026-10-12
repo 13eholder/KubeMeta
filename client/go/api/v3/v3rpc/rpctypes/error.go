@@ -3,7 +3,7 @@
 // 只包含手册 §7 固定的九组 (gRPC 类别, 描述)：七个客户端 sentinel（Err*）与对应
 // ErrGRPC* 基础值，以及取消/截止两项仅有 ErrGRPC 基础值的条目。不复制上游
 // auth/version 等完整错误枚举；这些固定描述只服务兼容纯方法，不得用于判定原生
-// （kubemeta.v1）错误类别。
+// （kubemeta）错误类别。
 package rpctypes
 
 import (

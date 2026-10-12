@@ -2,9 +2,9 @@
 // versions:
 // 	protoc-gen-go v1.36.8
 // 	protoc        v6.31.1
-// source: kubemetapb/scheduler.proto
+// source: kubemeta/scheduler.proto
 
-package kubemetapb
+package kubemeta
 
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -21,7 +21,7 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// Scheduler 身份/地址，不是 Raft Peer。
+// Scheduler 身份/地址
 type SchedulerMember struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -32,7 +32,7 @@ type SchedulerMember struct {
 
 func (x *SchedulerMember) Reset() {
 	*x = SchedulerMember{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[0]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44,7 +44,7 @@ func (x *SchedulerMember) String() string {
 func (*SchedulerMember) ProtoMessage() {}
 
 func (x *SchedulerMember) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[0]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57,7 +57,7 @@ func (x *SchedulerMember) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SchedulerMember.ProtoReflect.Descriptor instead.
 func (*SchedulerMember) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{0}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *SchedulerMember) GetId() uint64 {
@@ -82,7 +82,7 @@ type GetMembersRequest struct {
 
 func (x *GetMembersRequest) Reset() {
 	*x = GetMembersRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[1]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -94,7 +94,7 @@ func (x *GetMembersRequest) String() string {
 func (*GetMembersRequest) ProtoMessage() {}
 
 func (x *GetMembersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[1]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -107,7 +107,7 @@ func (x *GetMembersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMembersRequest.ProtoReflect.Descriptor instead.
 func (*GetMembersRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{1}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{1}
 }
 
 type GetMembersResponse struct {
@@ -121,7 +121,7 @@ type GetMembersResponse struct {
 
 func (x *GetMembersResponse) Reset() {
 	*x = GetMembersResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[2]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -133,7 +133,7 @@ func (x *GetMembersResponse) String() string {
 func (*GetMembersResponse) ProtoMessage() {}
 
 func (x *GetMembersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[2]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -146,7 +146,7 @@ func (x *GetMembersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMembersResponse.ProtoReflect.Descriptor instead.
 func (*GetMembersResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{2}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *GetMembersResponse) GetHeader() *ResponseHeader {
@@ -179,7 +179,7 @@ type IsBootstrappedRequest struct {
 
 func (x *IsBootstrappedRequest) Reset() {
 	*x = IsBootstrappedRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[3]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -191,7 +191,7 @@ func (x *IsBootstrappedRequest) String() string {
 func (*IsBootstrappedRequest) ProtoMessage() {}
 
 func (x *IsBootstrappedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[3]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -204,7 +204,7 @@ func (x *IsBootstrappedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IsBootstrappedRequest.ProtoReflect.Descriptor instead.
 func (*IsBootstrappedRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{3}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *IsBootstrappedRequest) GetHeader() *RequestHeader {
@@ -224,7 +224,7 @@ type IsBootstrappedResponse struct {
 
 func (x *IsBootstrappedResponse) Reset() {
 	*x = IsBootstrappedResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[4]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -236,7 +236,7 @@ func (x *IsBootstrappedResponse) String() string {
 func (*IsBootstrappedResponse) ProtoMessage() {}
 
 func (x *IsBootstrappedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[4]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -249,7 +249,7 @@ func (x *IsBootstrappedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IsBootstrappedResponse.ProtoReflect.Descriptor instead.
 func (*IsBootstrappedResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{4}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *IsBootstrappedResponse) GetHeader() *ResponseHeader {
@@ -277,7 +277,7 @@ type BootstrapRequest struct {
 
 func (x *BootstrapRequest) Reset() {
 	*x = BootstrapRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[5]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -289,7 +289,7 @@ func (x *BootstrapRequest) String() string {
 func (*BootstrapRequest) ProtoMessage() {}
 
 func (x *BootstrapRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[5]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -302,7 +302,7 @@ func (x *BootstrapRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapRequest.ProtoReflect.Descriptor instead.
 func (*BootstrapRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{5}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *BootstrapRequest) GetHeader() *RequestHeader {
@@ -335,7 +335,7 @@ type BootstrapResponse struct {
 
 func (x *BootstrapResponse) Reset() {
 	*x = BootstrapResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[6]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -347,7 +347,7 @@ func (x *BootstrapResponse) String() string {
 func (*BootstrapResponse) ProtoMessage() {}
 
 func (x *BootstrapResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[6]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -360,7 +360,7 @@ func (x *BootstrapResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapResponse.ProtoReflect.Descriptor instead.
 func (*BootstrapResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{6}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *BootstrapResponse) GetHeader() *ResponseHeader {
@@ -380,7 +380,7 @@ type AllocIdRequest struct {
 
 func (x *AllocIdRequest) Reset() {
 	*x = AllocIdRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[7]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -392,7 +392,7 @@ func (x *AllocIdRequest) String() string {
 func (*AllocIdRequest) ProtoMessage() {}
 
 func (x *AllocIdRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[7]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -405,7 +405,7 @@ func (x *AllocIdRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AllocIdRequest.ProtoReflect.Descriptor instead.
 func (*AllocIdRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{7}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *AllocIdRequest) GetHeader() *RequestHeader {
@@ -433,7 +433,7 @@ type AllocIdResponse struct {
 
 func (x *AllocIdResponse) Reset() {
 	*x = AllocIdResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[8]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -445,7 +445,7 @@ func (x *AllocIdResponse) String() string {
 func (*AllocIdResponse) ProtoMessage() {}
 
 func (x *AllocIdResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[8]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -458,7 +458,7 @@ func (x *AllocIdResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AllocIdResponse.ProtoReflect.Descriptor instead.
 func (*AllocIdResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{8}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *AllocIdResponse) GetHeader() *ResponseHeader {
@@ -492,7 +492,7 @@ type PutStoreRequest struct {
 
 func (x *PutStoreRequest) Reset() {
 	*x = PutStoreRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[9]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -504,7 +504,7 @@ func (x *PutStoreRequest) String() string {
 func (*PutStoreRequest) ProtoMessage() {}
 
 func (x *PutStoreRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[9]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -517,7 +517,7 @@ func (x *PutStoreRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutStoreRequest.ProtoReflect.Descriptor instead.
 func (*PutStoreRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{9}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *PutStoreRequest) GetHeader() *RequestHeader {
@@ -543,7 +543,7 @@ type PutStoreResponse struct {
 
 func (x *PutStoreResponse) Reset() {
 	*x = PutStoreResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[10]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -555,7 +555,7 @@ func (x *PutStoreResponse) String() string {
 func (*PutStoreResponse) ProtoMessage() {}
 
 func (x *PutStoreResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[10]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -568,7 +568,7 @@ func (x *PutStoreResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutStoreResponse.ProtoReflect.Descriptor instead.
 func (*PutStoreResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{10}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *PutStoreResponse) GetHeader() *ResponseHeader {
@@ -588,7 +588,7 @@ type GetStoreRequest struct {
 
 func (x *GetStoreRequest) Reset() {
 	*x = GetStoreRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[11]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -600,7 +600,7 @@ func (x *GetStoreRequest) String() string {
 func (*GetStoreRequest) ProtoMessage() {}
 
 func (x *GetStoreRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[11]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -613,7 +613,7 @@ func (x *GetStoreRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStoreRequest.ProtoReflect.Descriptor instead.
 func (*GetStoreRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{11}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *GetStoreRequest) GetHeader() *RequestHeader {
@@ -640,7 +640,7 @@ type GetStoreResponse struct {
 
 func (x *GetStoreResponse) Reset() {
 	*x = GetStoreResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[12]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -652,7 +652,7 @@ func (x *GetStoreResponse) String() string {
 func (*GetStoreResponse) ProtoMessage() {}
 
 func (x *GetStoreResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[12]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -665,7 +665,7 @@ func (x *GetStoreResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStoreResponse.ProtoReflect.Descriptor instead.
 func (*GetStoreResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{12}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *GetStoreResponse) GetHeader() *ResponseHeader {
@@ -691,7 +691,7 @@ type GetAllStoresRequest struct {
 
 func (x *GetAllStoresRequest) Reset() {
 	*x = GetAllStoresRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[13]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -703,7 +703,7 @@ func (x *GetAllStoresRequest) String() string {
 func (*GetAllStoresRequest) ProtoMessage() {}
 
 func (x *GetAllStoresRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[13]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -716,7 +716,7 @@ func (x *GetAllStoresRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAllStoresRequest.ProtoReflect.Descriptor instead.
 func (*GetAllStoresRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{13}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GetAllStoresRequest) GetHeader() *RequestHeader {
@@ -736,7 +736,7 @@ type GetAllStoresResponse struct {
 
 func (x *GetAllStoresResponse) Reset() {
 	*x = GetAllStoresResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[14]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -748,7 +748,7 @@ func (x *GetAllStoresResponse) String() string {
 func (*GetAllStoresResponse) ProtoMessage() {}
 
 func (x *GetAllStoresResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[14]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -761,7 +761,7 @@ func (x *GetAllStoresResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAllStoresResponse.ProtoReflect.Descriptor instead.
 func (*GetAllStoresResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{14}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetAllStoresResponse) GetHeader() *ResponseHeader {
@@ -791,7 +791,7 @@ type StoreHeartbeatRequest struct {
 
 func (x *StoreHeartbeatRequest) Reset() {
 	*x = StoreHeartbeatRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[15]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -803,7 +803,7 @@ func (x *StoreHeartbeatRequest) String() string {
 func (*StoreHeartbeatRequest) ProtoMessage() {}
 
 func (x *StoreHeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[15]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -816,7 +816,7 @@ func (x *StoreHeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoreHeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*StoreHeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{15}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *StoreHeartbeatRequest) GetHeader() *RequestHeader {
@@ -854,19 +854,19 @@ func (x *StoreHeartbeatRequest) GetReplicaCount() uint32 {
 	return 0
 }
 
-// store_state 是注册生命周期状态，不是心跳软存活标记；本轮成功状态仅 STORE_STATE_UP。
+// store_state 是注册生命周期状态，不是心跳软存活标记；本轮成功状态仅 UP。
 type StoreHeartbeatResponse struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
 	Header              *ResponseHeader        `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
 	SchedulerTimeUnixMs int64                  `protobuf:"varint,2,opt,name=scheduler_time_unix_ms,json=schedulerTimeUnixMs,proto3" json:"scheduler_time_unix_ms,omitempty"`
-	StoreState          StoreState             `protobuf:"varint,3,opt,name=store_state,json=storeState,proto3,enum=kubemeta.v1.StoreState" json:"store_state,omitempty"`
+	StoreState          StoreState             `protobuf:"varint,3,opt,name=store_state,json=storeState,proto3,enum=kubemeta.StoreState" json:"store_state,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
 
 func (x *StoreHeartbeatResponse) Reset() {
 	*x = StoreHeartbeatResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[16]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -878,7 +878,7 @@ func (x *StoreHeartbeatResponse) String() string {
 func (*StoreHeartbeatResponse) ProtoMessage() {}
 
 func (x *StoreHeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[16]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -891,7 +891,7 @@ func (x *StoreHeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoreHeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*StoreHeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{16}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *StoreHeartbeatResponse) GetHeader() *ResponseHeader {
@@ -912,7 +912,7 @@ func (x *StoreHeartbeatResponse) GetStoreState() StoreState {
 	if x != nil {
 		return x.StoreState
 	}
-	return StoreState_STORE_STATE_UNSPECIFIED
+	return StoreState_UNSPECIFIED
 }
 
 type PeerProgress struct {
@@ -925,7 +925,7 @@ type PeerProgress struct {
 
 func (x *PeerProgress) Reset() {
 	*x = PeerProgress{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[17]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -937,7 +937,7 @@ func (x *PeerProgress) String() string {
 func (*PeerProgress) ProtoMessage() {}
 
 func (x *PeerProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[17]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -950,7 +950,7 @@ func (x *PeerProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerProgress.ProtoReflect.Descriptor instead.
 func (*PeerProgress) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{17}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *PeerProgress) GetPeerId() uint64 {
@@ -983,7 +983,7 @@ type RegionHeartbeatRequest struct {
 
 func (x *RegionHeartbeatRequest) Reset() {
 	*x = RegionHeartbeatRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[18]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -995,7 +995,7 @@ func (x *RegionHeartbeatRequest) String() string {
 func (*RegionHeartbeatRequest) ProtoMessage() {}
 
 func (x *RegionHeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[18]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1008,7 +1008,7 @@ func (x *RegionHeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionHeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*RegionHeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{18}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *RegionHeartbeatRequest) GetHeader() *RequestHeader {
@@ -1077,7 +1077,7 @@ type RegionHeartbeatResponse struct {
 
 func (x *RegionHeartbeatResponse) Reset() {
 	*x = RegionHeartbeatResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[19]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1089,7 +1089,7 @@ func (x *RegionHeartbeatResponse) String() string {
 func (*RegionHeartbeatResponse) ProtoMessage() {}
 
 func (x *RegionHeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[19]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1102,7 +1102,7 @@ func (x *RegionHeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionHeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*RegionHeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{19}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *RegionHeartbeatResponse) GetHeader() *ResponseHeader {
@@ -1131,7 +1131,7 @@ type TsoRequest struct {
 
 func (x *TsoRequest) Reset() {
 	*x = TsoRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[20]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1143,7 +1143,7 @@ func (x *TsoRequest) String() string {
 func (*TsoRequest) ProtoMessage() {}
 
 func (x *TsoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[20]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1156,7 +1156,7 @@ func (x *TsoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TsoRequest.ProtoReflect.Descriptor instead.
 func (*TsoRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{20}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *TsoRequest) GetHeader() *RequestHeader {
@@ -1199,7 +1199,7 @@ type TsoResponse struct {
 
 func (x *TsoResponse) Reset() {
 	*x = TsoResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[21]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1211,7 +1211,7 @@ func (x *TsoResponse) String() string {
 func (*TsoResponse) ProtoMessage() {}
 
 func (x *TsoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[21]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1224,7 +1224,7 @@ func (x *TsoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TsoResponse.ProtoReflect.Descriptor instead.
 func (*TsoResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{21}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *TsoResponse) GetHeader() *ResponseHeader {
@@ -1265,7 +1265,7 @@ type GetRegionRequest struct {
 
 func (x *GetRegionRequest) Reset() {
 	*x = GetRegionRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[22]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1277,7 +1277,7 @@ func (x *GetRegionRequest) String() string {
 func (*GetRegionRequest) ProtoMessage() {}
 
 func (x *GetRegionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[22]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1290,7 +1290,7 @@ func (x *GetRegionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRegionRequest.ProtoReflect.Descriptor instead.
 func (*GetRegionRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{22}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GetRegionRequest) GetHeader() *RequestHeader {
@@ -1317,7 +1317,7 @@ type GetRegionResponse struct {
 
 func (x *GetRegionResponse) Reset() {
 	*x = GetRegionResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[23]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1329,7 +1329,7 @@ func (x *GetRegionResponse) String() string {
 func (*GetRegionResponse) ProtoMessage() {}
 
 func (x *GetRegionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[23]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1342,7 +1342,7 @@ func (x *GetRegionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRegionResponse.ProtoReflect.Descriptor instead.
 func (*GetRegionResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{23}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GetRegionResponse) GetHeader() *ResponseHeader {
@@ -1369,7 +1369,7 @@ type GetRegionByIdRequest struct {
 
 func (x *GetRegionByIdRequest) Reset() {
 	*x = GetRegionByIdRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[24]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1381,7 +1381,7 @@ func (x *GetRegionByIdRequest) String() string {
 func (*GetRegionByIdRequest) ProtoMessage() {}
 
 func (x *GetRegionByIdRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[24]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1394,7 +1394,7 @@ func (x *GetRegionByIdRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRegionByIdRequest.ProtoReflect.Descriptor instead.
 func (*GetRegionByIdRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{24}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *GetRegionByIdRequest) GetHeader() *RequestHeader {
@@ -1421,7 +1421,7 @@ type GetRegionByIdResponse struct {
 
 func (x *GetRegionByIdResponse) Reset() {
 	*x = GetRegionByIdResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[25]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1433,7 +1433,7 @@ func (x *GetRegionByIdResponse) String() string {
 func (*GetRegionByIdResponse) ProtoMessage() {}
 
 func (x *GetRegionByIdResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[25]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1446,7 +1446,7 @@ func (x *GetRegionByIdResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRegionByIdResponse.ProtoReflect.Descriptor instead.
 func (*GetRegionByIdResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{25}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *GetRegionByIdResponse) GetHeader() *ResponseHeader {
@@ -1475,7 +1475,7 @@ type ScanRegionsRequest struct {
 
 func (x *ScanRegionsRequest) Reset() {
 	*x = ScanRegionsRequest{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[26]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1487,7 +1487,7 @@ func (x *ScanRegionsRequest) String() string {
 func (*ScanRegionsRequest) ProtoMessage() {}
 
 func (x *ScanRegionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[26]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1500,7 +1500,7 @@ func (x *ScanRegionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanRegionsRequest.ProtoReflect.Descriptor instead.
 func (*ScanRegionsRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{26}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ScanRegionsRequest) GetHeader() *RequestHeader {
@@ -1542,7 +1542,7 @@ type ScanRegionsResponse struct {
 
 func (x *ScanRegionsResponse) Reset() {
 	*x = ScanRegionsResponse{}
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[27]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1554,7 +1554,7 @@ func (x *ScanRegionsResponse) String() string {
 func (*ScanRegionsResponse) ProtoMessage() {}
 
 func (x *ScanRegionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_scheduler_proto_msgTypes[27]
+	mi := &file_kubemeta_scheduler_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1567,7 +1567,7 @@ func (x *ScanRegionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanRegionsResponse.ProtoReflect.Descriptor instead.
 func (*ScanRegionsResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_scheduler_proto_rawDescGZIP(), []int{27}
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ScanRegionsResponse) GetHeader() *ResponseHeader {
@@ -1591,250 +1591,250 @@ func (x *ScanRegionsResponse) GetMore() bool {
 	return false
 }
 
-var File_kubemetapb_scheduler_proto protoreflect.FileDescriptor
+var File_kubemeta_scheduler_proto protoreflect.FileDescriptor
 
-const file_kubemetapb_scheduler_proto_rawDesc = "" +
+const file_kubemeta_scheduler_proto_rawDesc = "" +
 	"\n" +
-	"\x1akubemetapb/scheduler.proto\x12\vkubemeta.v1\x1a\x15kubemetapb/meta.proto\x1a\x16kubemetapb/error.proto\";\n" +
+	"\x18kubemeta/scheduler.proto\x12\bkubemeta\x1a\x14kubemeta/error.proto\x1a\x13kubemeta/meta.proto\";\n" +
 	"\x0fSchedulerMember\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\"\x13\n" +
-	"\x11GetMembersRequest\"\xc5\x01\n" +
-	"\x12GetMembersResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x126\n" +
-	"\amembers\x18\x02 \x03(\v2\x1c.kubemeta.v1.SchedulerMemberR\amembers\x12-\n" +
+	"\x11GetMembersRequest\"\xbf\x01\n" +
+	"\x12GetMembersResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x123\n" +
+	"\amembers\x18\x02 \x03(\v2\x19.kubemeta.SchedulerMemberR\amembers\x12-\n" +
 	"\x10leader_member_id\x18\x03 \x01(\x04H\x00R\x0eleaderMemberId\x88\x01\x01B\x13\n" +
-	"\x11_leader_member_id\"K\n" +
-	"\x15IsBootstrappedRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\"q\n" +
-	"\x16IsBootstrappedResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12\"\n" +
-	"\fbootstrapped\x18\x02 \x01(\bR\fbootstrapped\"\x9d\x01\n" +
-	"\x10BootstrapRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12(\n" +
-	"\x05store\x18\x02 \x01(\v2\x12.kubemeta.v1.StoreR\x05store\x12+\n" +
-	"\x06region\x18\x03 \x01(\v2\x13.kubemeta.v1.RegionR\x06region\"H\n" +
-	"\x11BootstrapResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\"Z\n" +
-	"\x0eAllocIdRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12\x14\n" +
-	"\x05count\x18\x02 \x01(\rR\x05count\"w\n" +
-	"\x0fAllocIdResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12\x19\n" +
+	"\x11_leader_member_id\"H\n" +
+	"\x15IsBootstrappedRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\"n\n" +
+	"\x16IsBootstrappedResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12\"\n" +
+	"\fbootstrapped\x18\x02 \x01(\bR\fbootstrapped\"\x94\x01\n" +
+	"\x10BootstrapRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12%\n" +
+	"\x05store\x18\x02 \x01(\v2\x0f.kubemeta.StoreR\x05store\x12(\n" +
+	"\x06region\x18\x03 \x01(\v2\x10.kubemeta.RegionR\x06region\"E\n" +
+	"\x11BootstrapResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\"W\n" +
+	"\x0eAllocIdRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x14\n" +
+	"\x05count\x18\x02 \x01(\rR\x05count\"t\n" +
+	"\x0fAllocIdResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12\x19\n" +
 	"\bfirst_id\x18\x02 \x01(\x04R\afirstId\x12\x14\n" +
-	"\x05count\x18\x03 \x01(\rR\x05count\"o\n" +
-	"\x0fPutStoreRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12(\n" +
-	"\x05store\x18\x02 \x01(\v2\x12.kubemeta.v1.StoreR\x05store\"G\n" +
-	"\x10PutStoreResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\"`\n" +
-	"\x0fGetStoreRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12\x19\n" +
-	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"q\n" +
-	"\x10GetStoreResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12(\n" +
-	"\x05store\x18\x02 \x01(\v2\x12.kubemeta.v1.StoreR\x05store\"I\n" +
-	"\x13GetAllStoresRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\"w\n" +
-	"\x14GetAllStoresResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12*\n" +
-	"\x06stores\x18\x02 \x03(\v2\x12.kubemeta.v1.StoreR\x06stores\"\xdb\x01\n" +
-	"\x15StoreHeartbeatRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12\x19\n" +
+	"\x05count\x18\x03 \x01(\rR\x05count\"i\n" +
+	"\x0fPutStoreRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12%\n" +
+	"\x05store\x18\x02 \x01(\v2\x0f.kubemeta.StoreR\x05store\"D\n" +
+	"\x10PutStoreResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\"]\n" +
+	"\x0fGetStoreRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x19\n" +
+	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"k\n" +
+	"\x10GetStoreResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12%\n" +
+	"\x05store\x18\x02 \x01(\v2\x0f.kubemeta.StoreR\x05store\"F\n" +
+	"\x13GetAllStoresRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\"q\n" +
+	"\x14GetAllStoresResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12'\n" +
+	"\x06stores\x18\x02 \x03(\v2\x0f.kubemeta.StoreR\x06stores\"\xd8\x01\n" +
+	"\x15StoreHeartbeatRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x19\n" +
 	"\bstore_id\x18\x02 \x01(\x04R\astoreId\x12%\n" +
 	"\x0ecapacity_bytes\x18\x03 \x01(\x04R\rcapacityBytes\x12'\n" +
 	"\x0favailable_bytes\x18\x04 \x01(\x04R\x0eavailableBytes\x12#\n" +
-	"\rreplica_count\x18\x05 \x01(\rR\freplicaCount\"\xbc\x01\n" +
-	"\x16StoreHeartbeatResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x123\n" +
-	"\x16scheduler_time_unix_ms\x18\x02 \x01(\x03R\x13schedulerTimeUnixMs\x128\n" +
-	"\vstore_state\x18\x03 \x01(\x0e2\x17.kubemeta.v1.StoreStateR\n" +
+	"\rreplica_count\x18\x05 \x01(\rR\freplicaCount\"\xb6\x01\n" +
+	"\x16StoreHeartbeatResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x123\n" +
+	"\x16scheduler_time_unix_ms\x18\x02 \x01(\x03R\x13schedulerTimeUnixMs\x125\n" +
+	"\vstore_state\x18\x03 \x01(\x0e2\x14.kubemeta.StoreStateR\n" +
 	"storeState\"c\n" +
 	"\fPeerProgress\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\x04R\x06peerId\x12(\n" +
 	"\rmatched_index\x18\x02 \x01(\x04H\x00R\fmatchedIndex\x88\x01\x01B\x10\n" +
-	"\x0e_matched_index\"\x97\x03\n" +
-	"\x16RegionHeartbeatRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12+\n" +
-	"\x06region\x18\x02 \x01(\v2\x13.kubemeta.v1.RegionR\x06region\x12)\n" +
-	"\x06leader\x18\x03 \x01(\v2\x11.kubemeta.v1.PeerR\x06leader\x12\x1f\n" +
+	"\x0e_matched_index\"\x8b\x03\n" +
+	"\x16RegionHeartbeatRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12(\n" +
+	"\x06region\x18\x02 \x01(\v2\x10.kubemeta.RegionR\x06region\x12&\n" +
+	"\x06leader\x18\x03 \x01(\v2\x0e.kubemeta.PeerR\x06leader\x12\x1f\n" +
 	"\vleader_term\x18\x04 \x01(\x04R\n" +
 	"leaderTerm\x12\x1c\n" +
 	"\twatermark\x18\x05 \x01(\x03R\twatermark\x12)\n" +
 	"\x10compact_revision\x18\x06 \x01(\x03R\x0fcompactRevision\x126\n" +
-	"\x15leader_last_log_index\x18\a \x01(\x04H\x00R\x12leaderLastLogIndex\x88\x01\x01\x125\n" +
-	"\bprogress\x18\b \x03(\v2\x19.kubemeta.v1.PeerProgressR\bprogressB\x18\n" +
-	"\x16_leader_last_log_index\"k\n" +
-	"\x17RegionHeartbeatResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12\x1b\n" +
-	"\tregion_id\x18\x02 \x01(\x04R\bregionId\"\x8d\x01\n" +
+	"\x15leader_last_log_index\x18\a \x01(\x04H\x00R\x12leaderLastLogIndex\x88\x01\x01\x122\n" +
+	"\bprogress\x18\b \x03(\v2\x16.kubemeta.PeerProgressR\bprogressB\x18\n" +
+	"\x16_leader_last_log_index\"h\n" +
+	"\x17RegionHeartbeatResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12\x1b\n" +
+	"\tregion_id\x18\x02 \x01(\x04R\bregionId\"\x8a\x01\n" +
 	"\n" +
-	"TsoRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12\x14\n" +
+	"TsoRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\rR\x05count\x12\x12\n" +
 	"\x04peek\x18\x03 \x01(\bR\x04peek\x12!\n" +
-	"\fmin_revision\x18\x04 \x01(\x03R\vminRevision\"\xaa\x01\n" +
-	"\vTsoResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12%\n" +
+	"\fmin_revision\x18\x04 \x01(\x03R\vminRevision\"\xa7\x01\n" +
+	"\vTsoResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12%\n" +
 	"\x0efirst_revision\x18\x02 \x01(\x03R\rfirstRevision\x12\x14\n" +
 	"\x05count\x18\x03 \x01(\rR\x05count\x12)\n" +
-	"\x10current_revision\x18\x04 \x01(\x03R\x0fcurrentRevision\"X\n" +
-	"\x10GetRegionRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\fR\x03key\"x\n" +
-	"\x11GetRegionResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12.\n" +
-	"\x05route\x18\x02 \x01(\v2\x18.kubemeta.v1.RegionRouteR\x05route\"g\n" +
-	"\x14GetRegionByIdRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12\x1b\n" +
-	"\tregion_id\x18\x02 \x01(\x04R\bregionId\"|\n" +
-	"\x15GetRegionByIdResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x12.\n" +
-	"\x05route\x18\x02 \x01(\v2\x18.kubemeta.v1.RegionRouteR\x05route\"\xb8\x01\n" +
-	"\x12ScanRegionsRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x12 \n" +
+	"\x10current_revision\x18\x04 \x01(\x03R\x0fcurrentRevision\"U\n" +
+	"\x10GetRegionRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\fR\x03key\"r\n" +
+	"\x11GetRegionResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12+\n" +
+	"\x05route\x18\x02 \x01(\v2\x15.kubemeta.RegionRouteR\x05route\"d\n" +
+	"\x14GetRegionByIdRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x1b\n" +
+	"\tregion_id\x18\x02 \x01(\x04R\bregionId\"v\n" +
+	"\x15GetRegionByIdResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12+\n" +
+	"\x05route\x18\x02 \x01(\v2\x15.kubemeta.RegionRouteR\x05route\"\xb5\x01\n" +
+	"\x12ScanRegionsRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12 \n" +
 	"\tstart_key\x18\x02 \x01(\fH\x00R\bstartKey\x88\x01\x01\x12\x1c\n" +
 	"\aend_key\x18\x03 \x01(\fH\x01R\x06endKey\x88\x01\x01\x12\x14\n" +
 	"\x05limit\x18\x04 \x01(\rR\x05limitB\f\n" +
 	"\n" +
 	"_start_keyB\n" +
 	"\n" +
-	"\b_end_key\"\x90\x01\n" +
-	"\x13ScanRegionsResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x120\n" +
-	"\x06routes\x18\x02 \x03(\v2\x18.kubemeta.v1.RegionRouteR\x06routes\x12\x12\n" +
-	"\x04more\x18\x03 \x01(\bR\x04more2\x9f\b\n" +
-	"\tScheduler\x12M\n" +
+	"\b_end_key\"\x8a\x01\n" +
+	"\x13ScanRegionsResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12-\n" +
+	"\x06routes\x18\x02 \x03(\v2\x15.kubemeta.RegionRouteR\x06routes\x12\x12\n" +
+	"\x04more\x18\x03 \x01(\bR\x04more2\xd1\a\n" +
+	"\tScheduler\x12G\n" +
 	"\n" +
-	"GetMembers\x12\x1e.kubemeta.v1.GetMembersRequest\x1a\x1f.kubemeta.v1.GetMembersResponse\x12Y\n" +
-	"\x0eIsBootstrapped\x12\".kubemeta.v1.IsBootstrappedRequest\x1a#.kubemeta.v1.IsBootstrappedResponse\x12J\n" +
-	"\tBootstrap\x12\x1d.kubemeta.v1.BootstrapRequest\x1a\x1e.kubemeta.v1.BootstrapResponse\x12D\n" +
-	"\aAllocId\x12\x1b.kubemeta.v1.AllocIdRequest\x1a\x1c.kubemeta.v1.AllocIdResponse\x12G\n" +
-	"\bPutStore\x12\x1c.kubemeta.v1.PutStoreRequest\x1a\x1d.kubemeta.v1.PutStoreResponse\x12G\n" +
-	"\bGetStore\x12\x1c.kubemeta.v1.GetStoreRequest\x1a\x1d.kubemeta.v1.GetStoreResponse\x12S\n" +
-	"\fGetAllStores\x12 .kubemeta.v1.GetAllStoresRequest\x1a!.kubemeta.v1.GetAllStoresResponse\x12Y\n" +
-	"\x0eStoreHeartbeat\x12\".kubemeta.v1.StoreHeartbeatRequest\x1a#.kubemeta.v1.StoreHeartbeatResponse\x12`\n" +
-	"\x0fRegionHeartbeat\x12#.kubemeta.v1.RegionHeartbeatRequest\x1a$.kubemeta.v1.RegionHeartbeatResponse(\x010\x01\x12<\n" +
-	"\x03Tso\x12\x17.kubemeta.v1.TsoRequest\x1a\x18.kubemeta.v1.TsoResponse(\x010\x01\x12J\n" +
-	"\tGetRegion\x12\x1d.kubemeta.v1.GetRegionRequest\x1a\x1e.kubemeta.v1.GetRegionResponse\x12V\n" +
-	"\rGetRegionById\x12!.kubemeta.v1.GetRegionByIdRequest\x1a\".kubemeta.v1.GetRegionByIdResponse\x12P\n" +
-	"\vScanRegions\x12\x1f.kubemeta.v1.ScanRegionsRequest\x1a .kubemeta.v1.ScanRegionsResponseB@Z>github.com/13eholder/KubeMeta/client/api/kubemetapb;kubemetapbb\x06proto3"
+	"GetMembers\x12\x1b.kubemeta.GetMembersRequest\x1a\x1c.kubemeta.GetMembersResponse\x12S\n" +
+	"\x0eIsBootstrapped\x12\x1f.kubemeta.IsBootstrappedRequest\x1a .kubemeta.IsBootstrappedResponse\x12D\n" +
+	"\tBootstrap\x12\x1a.kubemeta.BootstrapRequest\x1a\x1b.kubemeta.BootstrapResponse\x12>\n" +
+	"\aAllocId\x12\x18.kubemeta.AllocIdRequest\x1a\x19.kubemeta.AllocIdResponse\x12A\n" +
+	"\bPutStore\x12\x19.kubemeta.PutStoreRequest\x1a\x1a.kubemeta.PutStoreResponse\x12A\n" +
+	"\bGetStore\x12\x19.kubemeta.GetStoreRequest\x1a\x1a.kubemeta.GetStoreResponse\x12M\n" +
+	"\fGetAllStores\x12\x1d.kubemeta.GetAllStoresRequest\x1a\x1e.kubemeta.GetAllStoresResponse\x12S\n" +
+	"\x0eStoreHeartbeat\x12\x1f.kubemeta.StoreHeartbeatRequest\x1a .kubemeta.StoreHeartbeatResponse\x12Z\n" +
+	"\x0fRegionHeartbeat\x12 .kubemeta.RegionHeartbeatRequest\x1a!.kubemeta.RegionHeartbeatResponse(\x010\x01\x126\n" +
+	"\x03Tso\x12\x14.kubemeta.TsoRequest\x1a\x15.kubemeta.TsoResponse(\x010\x01\x12D\n" +
+	"\tGetRegion\x12\x1a.kubemeta.GetRegionRequest\x1a\x1b.kubemeta.GetRegionResponse\x12P\n" +
+	"\rGetRegionById\x12\x1e.kubemeta.GetRegionByIdRequest\x1a\x1f.kubemeta.GetRegionByIdResponse\x12J\n" +
+	"\vScanRegions\x12\x1c.kubemeta.ScanRegionsRequest\x1a\x1d.kubemeta.ScanRegionsResponseB<Z:github.com/13eholder/KubeMeta/client/api/kubemeta;kubemetab\x06proto3"
 
 var (
-	file_kubemetapb_scheduler_proto_rawDescOnce sync.Once
-	file_kubemetapb_scheduler_proto_rawDescData []byte
+	file_kubemeta_scheduler_proto_rawDescOnce sync.Once
+	file_kubemeta_scheduler_proto_rawDescData []byte
 )
 
-func file_kubemetapb_scheduler_proto_rawDescGZIP() []byte {
-	file_kubemetapb_scheduler_proto_rawDescOnce.Do(func() {
-		file_kubemetapb_scheduler_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_kubemetapb_scheduler_proto_rawDesc), len(file_kubemetapb_scheduler_proto_rawDesc)))
+func file_kubemeta_scheduler_proto_rawDescGZIP() []byte {
+	file_kubemeta_scheduler_proto_rawDescOnce.Do(func() {
+		file_kubemeta_scheduler_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_kubemeta_scheduler_proto_rawDesc), len(file_kubemeta_scheduler_proto_rawDesc)))
 	})
-	return file_kubemetapb_scheduler_proto_rawDescData
+	return file_kubemeta_scheduler_proto_rawDescData
 }
 
-var file_kubemetapb_scheduler_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
-var file_kubemetapb_scheduler_proto_goTypes = []any{
-	(*SchedulerMember)(nil),         // 0: kubemeta.v1.SchedulerMember
-	(*GetMembersRequest)(nil),       // 1: kubemeta.v1.GetMembersRequest
-	(*GetMembersResponse)(nil),      // 2: kubemeta.v1.GetMembersResponse
-	(*IsBootstrappedRequest)(nil),   // 3: kubemeta.v1.IsBootstrappedRequest
-	(*IsBootstrappedResponse)(nil),  // 4: kubemeta.v1.IsBootstrappedResponse
-	(*BootstrapRequest)(nil),        // 5: kubemeta.v1.BootstrapRequest
-	(*BootstrapResponse)(nil),       // 6: kubemeta.v1.BootstrapResponse
-	(*AllocIdRequest)(nil),          // 7: kubemeta.v1.AllocIdRequest
-	(*AllocIdResponse)(nil),         // 8: kubemeta.v1.AllocIdResponse
-	(*PutStoreRequest)(nil),         // 9: kubemeta.v1.PutStoreRequest
-	(*PutStoreResponse)(nil),        // 10: kubemeta.v1.PutStoreResponse
-	(*GetStoreRequest)(nil),         // 11: kubemeta.v1.GetStoreRequest
-	(*GetStoreResponse)(nil),        // 12: kubemeta.v1.GetStoreResponse
-	(*GetAllStoresRequest)(nil),     // 13: kubemeta.v1.GetAllStoresRequest
-	(*GetAllStoresResponse)(nil),    // 14: kubemeta.v1.GetAllStoresResponse
-	(*StoreHeartbeatRequest)(nil),   // 15: kubemeta.v1.StoreHeartbeatRequest
-	(*StoreHeartbeatResponse)(nil),  // 16: kubemeta.v1.StoreHeartbeatResponse
-	(*PeerProgress)(nil),            // 17: kubemeta.v1.PeerProgress
-	(*RegionHeartbeatRequest)(nil),  // 18: kubemeta.v1.RegionHeartbeatRequest
-	(*RegionHeartbeatResponse)(nil), // 19: kubemeta.v1.RegionHeartbeatResponse
-	(*TsoRequest)(nil),              // 20: kubemeta.v1.TsoRequest
-	(*TsoResponse)(nil),             // 21: kubemeta.v1.TsoResponse
-	(*GetRegionRequest)(nil),        // 22: kubemeta.v1.GetRegionRequest
-	(*GetRegionResponse)(nil),       // 23: kubemeta.v1.GetRegionResponse
-	(*GetRegionByIdRequest)(nil),    // 24: kubemeta.v1.GetRegionByIdRequest
-	(*GetRegionByIdResponse)(nil),   // 25: kubemeta.v1.GetRegionByIdResponse
-	(*ScanRegionsRequest)(nil),      // 26: kubemeta.v1.ScanRegionsRequest
-	(*ScanRegionsResponse)(nil),     // 27: kubemeta.v1.ScanRegionsResponse
-	(*ResponseHeader)(nil),          // 28: kubemeta.v1.ResponseHeader
-	(*RequestHeader)(nil),           // 29: kubemeta.v1.RequestHeader
-	(*Store)(nil),                   // 30: kubemeta.v1.Store
-	(*Region)(nil),                  // 31: kubemeta.v1.Region
-	(StoreState)(0),                 // 32: kubemeta.v1.StoreState
-	(*Peer)(nil),                    // 33: kubemeta.v1.Peer
-	(*RegionRoute)(nil),             // 34: kubemeta.v1.RegionRoute
+var file_kubemeta_scheduler_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
+var file_kubemeta_scheduler_proto_goTypes = []any{
+	(*SchedulerMember)(nil),         // 0: kubemeta.SchedulerMember
+	(*GetMembersRequest)(nil),       // 1: kubemeta.GetMembersRequest
+	(*GetMembersResponse)(nil),      // 2: kubemeta.GetMembersResponse
+	(*IsBootstrappedRequest)(nil),   // 3: kubemeta.IsBootstrappedRequest
+	(*IsBootstrappedResponse)(nil),  // 4: kubemeta.IsBootstrappedResponse
+	(*BootstrapRequest)(nil),        // 5: kubemeta.BootstrapRequest
+	(*BootstrapResponse)(nil),       // 6: kubemeta.BootstrapResponse
+	(*AllocIdRequest)(nil),          // 7: kubemeta.AllocIdRequest
+	(*AllocIdResponse)(nil),         // 8: kubemeta.AllocIdResponse
+	(*PutStoreRequest)(nil),         // 9: kubemeta.PutStoreRequest
+	(*PutStoreResponse)(nil),        // 10: kubemeta.PutStoreResponse
+	(*GetStoreRequest)(nil),         // 11: kubemeta.GetStoreRequest
+	(*GetStoreResponse)(nil),        // 12: kubemeta.GetStoreResponse
+	(*GetAllStoresRequest)(nil),     // 13: kubemeta.GetAllStoresRequest
+	(*GetAllStoresResponse)(nil),    // 14: kubemeta.GetAllStoresResponse
+	(*StoreHeartbeatRequest)(nil),   // 15: kubemeta.StoreHeartbeatRequest
+	(*StoreHeartbeatResponse)(nil),  // 16: kubemeta.StoreHeartbeatResponse
+	(*PeerProgress)(nil),            // 17: kubemeta.PeerProgress
+	(*RegionHeartbeatRequest)(nil),  // 18: kubemeta.RegionHeartbeatRequest
+	(*RegionHeartbeatResponse)(nil), // 19: kubemeta.RegionHeartbeatResponse
+	(*TsoRequest)(nil),              // 20: kubemeta.TsoRequest
+	(*TsoResponse)(nil),             // 21: kubemeta.TsoResponse
+	(*GetRegionRequest)(nil),        // 22: kubemeta.GetRegionRequest
+	(*GetRegionResponse)(nil),       // 23: kubemeta.GetRegionResponse
+	(*GetRegionByIdRequest)(nil),    // 24: kubemeta.GetRegionByIdRequest
+	(*GetRegionByIdResponse)(nil),   // 25: kubemeta.GetRegionByIdResponse
+	(*ScanRegionsRequest)(nil),      // 26: kubemeta.ScanRegionsRequest
+	(*ScanRegionsResponse)(nil),     // 27: kubemeta.ScanRegionsResponse
+	(*ResponseHeader)(nil),          // 28: kubemeta.ResponseHeader
+	(*RequestHeader)(nil),           // 29: kubemeta.RequestHeader
+	(*Store)(nil),                   // 30: kubemeta.Store
+	(*Region)(nil),                  // 31: kubemeta.Region
+	(StoreState)(0),                 // 32: kubemeta.StoreState
+	(*Peer)(nil),                    // 33: kubemeta.Peer
+	(*RegionRoute)(nil),             // 34: kubemeta.RegionRoute
 }
-var file_kubemetapb_scheduler_proto_depIdxs = []int32{
-	28, // 0: kubemeta.v1.GetMembersResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	0,  // 1: kubemeta.v1.GetMembersResponse.members:type_name -> kubemeta.v1.SchedulerMember
-	29, // 2: kubemeta.v1.IsBootstrappedRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 3: kubemeta.v1.IsBootstrappedResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	29, // 4: kubemeta.v1.BootstrapRequest.header:type_name -> kubemeta.v1.RequestHeader
-	30, // 5: kubemeta.v1.BootstrapRequest.store:type_name -> kubemeta.v1.Store
-	31, // 6: kubemeta.v1.BootstrapRequest.region:type_name -> kubemeta.v1.Region
-	28, // 7: kubemeta.v1.BootstrapResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	29, // 8: kubemeta.v1.AllocIdRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 9: kubemeta.v1.AllocIdResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	29, // 10: kubemeta.v1.PutStoreRequest.header:type_name -> kubemeta.v1.RequestHeader
-	30, // 11: kubemeta.v1.PutStoreRequest.store:type_name -> kubemeta.v1.Store
-	28, // 12: kubemeta.v1.PutStoreResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	29, // 13: kubemeta.v1.GetStoreRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 14: kubemeta.v1.GetStoreResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	30, // 15: kubemeta.v1.GetStoreResponse.store:type_name -> kubemeta.v1.Store
-	29, // 16: kubemeta.v1.GetAllStoresRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 17: kubemeta.v1.GetAllStoresResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	30, // 18: kubemeta.v1.GetAllStoresResponse.stores:type_name -> kubemeta.v1.Store
-	29, // 19: kubemeta.v1.StoreHeartbeatRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 20: kubemeta.v1.StoreHeartbeatResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	32, // 21: kubemeta.v1.StoreHeartbeatResponse.store_state:type_name -> kubemeta.v1.StoreState
-	29, // 22: kubemeta.v1.RegionHeartbeatRequest.header:type_name -> kubemeta.v1.RequestHeader
-	31, // 23: kubemeta.v1.RegionHeartbeatRequest.region:type_name -> kubemeta.v1.Region
-	33, // 24: kubemeta.v1.RegionHeartbeatRequest.leader:type_name -> kubemeta.v1.Peer
-	17, // 25: kubemeta.v1.RegionHeartbeatRequest.progress:type_name -> kubemeta.v1.PeerProgress
-	28, // 26: kubemeta.v1.RegionHeartbeatResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	29, // 27: kubemeta.v1.TsoRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 28: kubemeta.v1.TsoResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	29, // 29: kubemeta.v1.GetRegionRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 30: kubemeta.v1.GetRegionResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	34, // 31: kubemeta.v1.GetRegionResponse.route:type_name -> kubemeta.v1.RegionRoute
-	29, // 32: kubemeta.v1.GetRegionByIdRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 33: kubemeta.v1.GetRegionByIdResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	34, // 34: kubemeta.v1.GetRegionByIdResponse.route:type_name -> kubemeta.v1.RegionRoute
-	29, // 35: kubemeta.v1.ScanRegionsRequest.header:type_name -> kubemeta.v1.RequestHeader
-	28, // 36: kubemeta.v1.ScanRegionsResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	34, // 37: kubemeta.v1.ScanRegionsResponse.routes:type_name -> kubemeta.v1.RegionRoute
-	1,  // 38: kubemeta.v1.Scheduler.GetMembers:input_type -> kubemeta.v1.GetMembersRequest
-	3,  // 39: kubemeta.v1.Scheduler.IsBootstrapped:input_type -> kubemeta.v1.IsBootstrappedRequest
-	5,  // 40: kubemeta.v1.Scheduler.Bootstrap:input_type -> kubemeta.v1.BootstrapRequest
-	7,  // 41: kubemeta.v1.Scheduler.AllocId:input_type -> kubemeta.v1.AllocIdRequest
-	9,  // 42: kubemeta.v1.Scheduler.PutStore:input_type -> kubemeta.v1.PutStoreRequest
-	11, // 43: kubemeta.v1.Scheduler.GetStore:input_type -> kubemeta.v1.GetStoreRequest
-	13, // 44: kubemeta.v1.Scheduler.GetAllStores:input_type -> kubemeta.v1.GetAllStoresRequest
-	15, // 45: kubemeta.v1.Scheduler.StoreHeartbeat:input_type -> kubemeta.v1.StoreHeartbeatRequest
-	18, // 46: kubemeta.v1.Scheduler.RegionHeartbeat:input_type -> kubemeta.v1.RegionHeartbeatRequest
-	20, // 47: kubemeta.v1.Scheduler.Tso:input_type -> kubemeta.v1.TsoRequest
-	22, // 48: kubemeta.v1.Scheduler.GetRegion:input_type -> kubemeta.v1.GetRegionRequest
-	24, // 49: kubemeta.v1.Scheduler.GetRegionById:input_type -> kubemeta.v1.GetRegionByIdRequest
-	26, // 50: kubemeta.v1.Scheduler.ScanRegions:input_type -> kubemeta.v1.ScanRegionsRequest
-	2,  // 51: kubemeta.v1.Scheduler.GetMembers:output_type -> kubemeta.v1.GetMembersResponse
-	4,  // 52: kubemeta.v1.Scheduler.IsBootstrapped:output_type -> kubemeta.v1.IsBootstrappedResponse
-	6,  // 53: kubemeta.v1.Scheduler.Bootstrap:output_type -> kubemeta.v1.BootstrapResponse
-	8,  // 54: kubemeta.v1.Scheduler.AllocId:output_type -> kubemeta.v1.AllocIdResponse
-	10, // 55: kubemeta.v1.Scheduler.PutStore:output_type -> kubemeta.v1.PutStoreResponse
-	12, // 56: kubemeta.v1.Scheduler.GetStore:output_type -> kubemeta.v1.GetStoreResponse
-	14, // 57: kubemeta.v1.Scheduler.GetAllStores:output_type -> kubemeta.v1.GetAllStoresResponse
-	16, // 58: kubemeta.v1.Scheduler.StoreHeartbeat:output_type -> kubemeta.v1.StoreHeartbeatResponse
-	19, // 59: kubemeta.v1.Scheduler.RegionHeartbeat:output_type -> kubemeta.v1.RegionHeartbeatResponse
-	21, // 60: kubemeta.v1.Scheduler.Tso:output_type -> kubemeta.v1.TsoResponse
-	23, // 61: kubemeta.v1.Scheduler.GetRegion:output_type -> kubemeta.v1.GetRegionResponse
-	25, // 62: kubemeta.v1.Scheduler.GetRegionById:output_type -> kubemeta.v1.GetRegionByIdResponse
-	27, // 63: kubemeta.v1.Scheduler.ScanRegions:output_type -> kubemeta.v1.ScanRegionsResponse
+var file_kubemeta_scheduler_proto_depIdxs = []int32{
+	28, // 0: kubemeta.GetMembersResponse.header:type_name -> kubemeta.ResponseHeader
+	0,  // 1: kubemeta.GetMembersResponse.members:type_name -> kubemeta.SchedulerMember
+	29, // 2: kubemeta.IsBootstrappedRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 3: kubemeta.IsBootstrappedResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 4: kubemeta.BootstrapRequest.header:type_name -> kubemeta.RequestHeader
+	30, // 5: kubemeta.BootstrapRequest.store:type_name -> kubemeta.Store
+	31, // 6: kubemeta.BootstrapRequest.region:type_name -> kubemeta.Region
+	28, // 7: kubemeta.BootstrapResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 8: kubemeta.AllocIdRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 9: kubemeta.AllocIdResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 10: kubemeta.PutStoreRequest.header:type_name -> kubemeta.RequestHeader
+	30, // 11: kubemeta.PutStoreRequest.store:type_name -> kubemeta.Store
+	28, // 12: kubemeta.PutStoreResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 13: kubemeta.GetStoreRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 14: kubemeta.GetStoreResponse.header:type_name -> kubemeta.ResponseHeader
+	30, // 15: kubemeta.GetStoreResponse.store:type_name -> kubemeta.Store
+	29, // 16: kubemeta.GetAllStoresRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 17: kubemeta.GetAllStoresResponse.header:type_name -> kubemeta.ResponseHeader
+	30, // 18: kubemeta.GetAllStoresResponse.stores:type_name -> kubemeta.Store
+	29, // 19: kubemeta.StoreHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 20: kubemeta.StoreHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader
+	32, // 21: kubemeta.StoreHeartbeatResponse.store_state:type_name -> kubemeta.StoreState
+	29, // 22: kubemeta.RegionHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
+	31, // 23: kubemeta.RegionHeartbeatRequest.region:type_name -> kubemeta.Region
+	33, // 24: kubemeta.RegionHeartbeatRequest.leader:type_name -> kubemeta.Peer
+	17, // 25: kubemeta.RegionHeartbeatRequest.progress:type_name -> kubemeta.PeerProgress
+	28, // 26: kubemeta.RegionHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 27: kubemeta.TsoRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 28: kubemeta.TsoResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 29: kubemeta.GetRegionRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 30: kubemeta.GetRegionResponse.header:type_name -> kubemeta.ResponseHeader
+	34, // 31: kubemeta.GetRegionResponse.route:type_name -> kubemeta.RegionRoute
+	29, // 32: kubemeta.GetRegionByIdRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 33: kubemeta.GetRegionByIdResponse.header:type_name -> kubemeta.ResponseHeader
+	34, // 34: kubemeta.GetRegionByIdResponse.route:type_name -> kubemeta.RegionRoute
+	29, // 35: kubemeta.ScanRegionsRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 36: kubemeta.ScanRegionsResponse.header:type_name -> kubemeta.ResponseHeader
+	34, // 37: kubemeta.ScanRegionsResponse.routes:type_name -> kubemeta.RegionRoute
+	1,  // 38: kubemeta.Scheduler.GetMembers:input_type -> kubemeta.GetMembersRequest
+	3,  // 39: kubemeta.Scheduler.IsBootstrapped:input_type -> kubemeta.IsBootstrappedRequest
+	5,  // 40: kubemeta.Scheduler.Bootstrap:input_type -> kubemeta.BootstrapRequest
+	7,  // 41: kubemeta.Scheduler.AllocId:input_type -> kubemeta.AllocIdRequest
+	9,  // 42: kubemeta.Scheduler.PutStore:input_type -> kubemeta.PutStoreRequest
+	11, // 43: kubemeta.Scheduler.GetStore:input_type -> kubemeta.GetStoreRequest
+	13, // 44: kubemeta.Scheduler.GetAllStores:input_type -> kubemeta.GetAllStoresRequest
+	15, // 45: kubemeta.Scheduler.StoreHeartbeat:input_type -> kubemeta.StoreHeartbeatRequest
+	18, // 46: kubemeta.Scheduler.RegionHeartbeat:input_type -> kubemeta.RegionHeartbeatRequest
+	20, // 47: kubemeta.Scheduler.Tso:input_type -> kubemeta.TsoRequest
+	22, // 48: kubemeta.Scheduler.GetRegion:input_type -> kubemeta.GetRegionRequest
+	24, // 49: kubemeta.Scheduler.GetRegionById:input_type -> kubemeta.GetRegionByIdRequest
+	26, // 50: kubemeta.Scheduler.ScanRegions:input_type -> kubemeta.ScanRegionsRequest
+	2,  // 51: kubemeta.Scheduler.GetMembers:output_type -> kubemeta.GetMembersResponse
+	4,  // 52: kubemeta.Scheduler.IsBootstrapped:output_type -> kubemeta.IsBootstrappedResponse
+	6,  // 53: kubemeta.Scheduler.Bootstrap:output_type -> kubemeta.BootstrapResponse
+	8,  // 54: kubemeta.Scheduler.AllocId:output_type -> kubemeta.AllocIdResponse
+	10, // 55: kubemeta.Scheduler.PutStore:output_type -> kubemeta.PutStoreResponse
+	12, // 56: kubemeta.Scheduler.GetStore:output_type -> kubemeta.GetStoreResponse
+	14, // 57: kubemeta.Scheduler.GetAllStores:output_type -> kubemeta.GetAllStoresResponse
+	16, // 58: kubemeta.Scheduler.StoreHeartbeat:output_type -> kubemeta.StoreHeartbeatResponse
+	19, // 59: kubemeta.Scheduler.RegionHeartbeat:output_type -> kubemeta.RegionHeartbeatResponse
+	21, // 60: kubemeta.Scheduler.Tso:output_type -> kubemeta.TsoResponse
+	23, // 61: kubemeta.Scheduler.GetRegion:output_type -> kubemeta.GetRegionResponse
+	25, // 62: kubemeta.Scheduler.GetRegionById:output_type -> kubemeta.GetRegionByIdResponse
+	27, // 63: kubemeta.Scheduler.ScanRegions:output_type -> kubemeta.ScanRegionsResponse
 	51, // [51:64] is the sub-list for method output_type
 	38, // [38:51] is the sub-list for method input_type
 	38, // [38:38] is the sub-list for extension type_name
@@ -1842,32 +1842,32 @@ var file_kubemetapb_scheduler_proto_depIdxs = []int32{
 	0,  // [0:38] is the sub-list for field type_name
 }
 
-func init() { file_kubemetapb_scheduler_proto_init() }
-func file_kubemetapb_scheduler_proto_init() {
-	if File_kubemetapb_scheduler_proto != nil {
+func init() { file_kubemeta_scheduler_proto_init() }
+func file_kubemeta_scheduler_proto_init() {
+	if File_kubemeta_scheduler_proto != nil {
 		return
 	}
-	file_kubemetapb_meta_proto_init()
-	file_kubemetapb_error_proto_init()
-	file_kubemetapb_scheduler_proto_msgTypes[2].OneofWrappers = []any{}
-	file_kubemetapb_scheduler_proto_msgTypes[17].OneofWrappers = []any{}
-	file_kubemetapb_scheduler_proto_msgTypes[18].OneofWrappers = []any{}
-	file_kubemetapb_scheduler_proto_msgTypes[26].OneofWrappers = []any{}
+	file_kubemeta_error_proto_init()
+	file_kubemeta_meta_proto_init()
+	file_kubemeta_scheduler_proto_msgTypes[2].OneofWrappers = []any{}
+	file_kubemeta_scheduler_proto_msgTypes[17].OneofWrappers = []any{}
+	file_kubemeta_scheduler_proto_msgTypes[18].OneofWrappers = []any{}
+	file_kubemeta_scheduler_proto_msgTypes[26].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kubemetapb_scheduler_proto_rawDesc), len(file_kubemetapb_scheduler_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kubemeta_scheduler_proto_rawDesc), len(file_kubemeta_scheduler_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_kubemetapb_scheduler_proto_goTypes,
-		DependencyIndexes: file_kubemetapb_scheduler_proto_depIdxs,
-		MessageInfos:      file_kubemetapb_scheduler_proto_msgTypes,
+		GoTypes:           file_kubemeta_scheduler_proto_goTypes,
+		DependencyIndexes: file_kubemeta_scheduler_proto_depIdxs,
+		MessageInfos:      file_kubemeta_scheduler_proto_msgTypes,
 	}.Build()
-	File_kubemetapb_scheduler_proto = out.File
-	file_kubemetapb_scheduler_proto_goTypes = nil
-	file_kubemetapb_scheduler_proto_depIdxs = nil
+	File_kubemeta_scheduler_proto = out.File
+	file_kubemeta_scheduler_proto_goTypes = nil
+	file_kubemeta_scheduler_proto_depIdxs = nil
 }

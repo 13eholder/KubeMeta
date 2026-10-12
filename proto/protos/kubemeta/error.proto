@@ -1,10 +1,10 @@
 syntax = "proto3";
 
-package kubemeta.v1;
+package kubemeta;
 
-import "kubemetapb/meta.proto";
+import "kubemeta/meta.proto";
 
-option go_package = "github.com/13eholder/KubeMeta/client/api/kubemetapb;kubemetapb";
+option go_package = "github.com/13eholder/KubeMeta/client/api/kubemeta;kubemeta";
 
 message RequestHeader {
   uint64 cluster_id = 1;
@@ -12,7 +12,6 @@ message RequestHeader {
 
 message ResponseHeader {
   uint64 cluster_id = 1;
-  // absent 才能读取成功 payload；present 且变体未知或缺失时一律失败。
   Error error = 2;
 }
 
@@ -82,9 +81,9 @@ message ReadUnavailable {
 
 message OutcomeUnknown {
   enum Cause {
-    CAUSE_UNSPECIFIED = 0;
-    CAUSE_TIMEOUT = 1;
-    CAUSE_REPLY_LOST = 2;
+    UNSPECIFIED = 0;
+    TIMEOUT = 1;
+    REPLY_LOST = 2;
   }
   Cause cause = 1;
   string reason = 2;

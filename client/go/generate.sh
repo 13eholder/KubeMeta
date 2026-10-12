@@ -2,12 +2,12 @@
 # KubeMeta Go binding 生成入口（在 client/go，即 module 根执行）。
 #
 # 固定规则：
-#   - 原生：proto/protos/kubemetapb/{meta,error,kv,scheduler}.proto（唯一 native 源）
-#     -> api/kubemetapb/*.pb.go、api/kubemetapb/*_grpc.pb.go（生成 stub，不注册服务）
-#   - 兼容：proto/protos/etcdcompat/*.proto（只枚举实际已存在的源；当前可能为空）
+#   - 原生：proto/protos/kubemeta/{meta,error,kv,scheduler}.proto（唯一 native 源）
+#     -> api/kubemeta/*.pb.go、api/kubemeta/*_grpc.pb.go（生成 stub，不注册服务）
+#   - 兼容：proto/protos/etcd/*.proto（只枚举实际已存在的源）
 #     -> 各源 go_package 映射出的 client 内路径，即 api/v3/mvccpb、api/v3/etcdserverpb
 #
-# 固定工具（版本见 go.mod 的 tool 指令与本目录 SOURCES.md；缺失即失败，不做版本兜底）：
+# 固定工具（版本见 go.mod 的 tool 指令与 docs/proto.md；缺失即失败，不做版本兜底）：
 #   protoc             冻结 protoc-bin-vendored 3.2.0 / libprotoc 31.1；$PROTOC 覆盖必须同版本，缺失即失败、不回退 PATH
 #   protoc-gen-go      v1.36.8  （原生 message）
 #   protoc-gen-go-grpc v1.5.1  （原生 stub）
@@ -24,8 +24,8 @@ cd "$module_root"
 repo_root="$(cd "$module_root/../.." && pwd)"
 source_root="$repo_root/proto/protos"
 
-native_rel="kubemetapb"
-compat_rel="etcdcompat"
+native_rel="kubemeta"
+compat_rel="etcd"
 native_sources=(
   "$native_rel/meta.proto"
   "$native_rel/error.proto"
@@ -39,7 +39,7 @@ die() {
   exit 1
 }
 
-# --- protoc：版本冻结为 SOURCES.md 记录的 protoc-bin-vendored 3.2.0 / libprotoc 31.1 ---
+# --- protoc：版本冻结为 protoc-bin-vendored 3.2.0 / libprotoc 31.1（见 docs/proto.md） ---
 #
 # 解析规则（工具版本是冻结基线的一部分，绝不回退系统 PATH）：
 #   - 设置 $PROTOC 时：显式覆盖，其 --version 必须等于冻结版本，否则立即失败；
@@ -117,7 +117,7 @@ for service in "${native_services[@]}"; do
   [ -f "$stub_file" ] || die "native stub 未生成：${stub_file#"$native_stage/"}"
 done
 
-# --- 兼容源：只枚举实际已存在的 etcdcompat/*.proto，004/005 新增源无需改本脚本 ---
+# --- 兼容源：只枚举实际已存在的 etcd/*.proto ---
 compat_sources=()
 if [ -d "$source_root/$compat_rel" ]; then
   nested="$(find "$source_root/$compat_rel" -mindepth 2 -name '*.proto' -print -quit)"

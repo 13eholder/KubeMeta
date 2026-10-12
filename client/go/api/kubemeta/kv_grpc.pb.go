@@ -2,9 +2,9 @@
 // versions:
 // - protoc-gen-go-grpc v1.5.1
 // - protoc             v6.31.1
-// source: kubemetapb/kv.proto
+// source: kubemeta/kv.proto
 
-package kubemetapb
+package kubemeta
 
 import (
 	context "context"
@@ -19,15 +19,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Kv_Range_FullMethodName            = "/kubemeta.v1.Kv/Range"
-	Kv_CompareAndMutate_FullMethodName = "/kubemeta.v1.Kv/CompareAndMutate"
+	Kv_Range_FullMethodName            = "/kubemeta.Kv/Range"
+	Kv_CompareAndMutate_FullMethodName = "/kubemeta.Kv/CompareAndMutate"
 )
 
 // KvClient is the client API for Kv service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
-//
-// 原生 KV 服务；定义阶段只有协议形状，不注册 handler。
 type KvClient interface {
 	Range(ctx context.Context, in *RangeRequest, opts ...grpc.CallOption) (*RangeResponse, error)
 	CompareAndMutate(ctx context.Context, in *CasRequest, opts ...grpc.CallOption) (*CasResponse, error)
@@ -64,8 +62,6 @@ func (c *kvClient) CompareAndMutate(ctx context.Context, in *CasRequest, opts ..
 // KvServer is the server API for Kv service.
 // All implementations must embed UnimplementedKvServer
 // for forward compatibility.
-//
-// 原生 KV 服务；定义阶段只有协议形状，不注册 handler。
 type KvServer interface {
 	Range(context.Context, *RangeRequest) (*RangeResponse, error)
 	CompareAndMutate(context.Context, *CasRequest) (*CasResponse, error)
@@ -146,7 +142,7 @@ func _Kv_CompareAndMutate_Handler(srv interface{}, ctx context.Context, dec func
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var Kv_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "kubemeta.v1.Kv",
+	ServiceName: "kubemeta.Kv",
 	HandlerType: (*KvServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
@@ -159,5 +155,5 @@ var Kv_ServiceDesc = grpc.ServiceDesc{
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
-	Metadata: "kubemetapb/kv.proto",
+	Metadata: "kubemeta/kv.proto",
 }

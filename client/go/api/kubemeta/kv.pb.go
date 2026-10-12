@@ -2,9 +2,9 @@
 // versions:
 // 	protoc-gen-go v1.36.8
 // 	protoc        v6.31.1
-// source: kubemetapb/kv.proto
+// source: kubemeta/kv.proto
 
-package kubemetapb
+package kubemeta
 
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -24,22 +24,22 @@ const (
 type CasFailure int32
 
 const (
-	CasFailure_CAS_FAILURE_UNSPECIFIED  CasFailure = 0
-	CasFailure_CAS_FAILURE_NOTHING      CasFailure = 1
-	CasFailure_CAS_FAILURE_READ_CURRENT CasFailure = 2
+	CasFailure_CAS_FAILURE_UNSPECIFIED CasFailure = 0
+	CasFailure_NOTHING                 CasFailure = 1
+	CasFailure_READ_CURRENT            CasFailure = 2
 )
 
 // Enum value maps for CasFailure.
 var (
 	CasFailure_name = map[int32]string{
 		0: "CAS_FAILURE_UNSPECIFIED",
-		1: "CAS_FAILURE_NOTHING",
-		2: "CAS_FAILURE_READ_CURRENT",
+		1: "NOTHING",
+		2: "READ_CURRENT",
 	}
 	CasFailure_value = map[string]int32{
-		"CAS_FAILURE_UNSPECIFIED":  0,
-		"CAS_FAILURE_NOTHING":      1,
-		"CAS_FAILURE_READ_CURRENT": 2,
+		"CAS_FAILURE_UNSPECIFIED": 0,
+		"NOTHING":                 1,
+		"READ_CURRENT":            2,
 	}
 )
 
@@ -54,11 +54,11 @@ func (x CasFailure) String() string {
 }
 
 func (CasFailure) Descriptor() protoreflect.EnumDescriptor {
-	return file_kubemetapb_kv_proto_enumTypes[0].Descriptor()
+	return file_kubemeta_kv_proto_enumTypes[0].Descriptor()
 }
 
 func (CasFailure) Type() protoreflect.EnumType {
-	return &file_kubemetapb_kv_proto_enumTypes[0]
+	return &file_kubemeta_kv_proto_enumTypes[0]
 }
 
 func (x CasFailure) Number() protoreflect.EnumNumber {
@@ -67,11 +67,10 @@ func (x CasFailure) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CasFailure.Descriptor instead.
 func (CasFailure) EnumDescriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{0}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{0}
 }
 
-// 单次执行事实；与同一响应 header 来自同次 outcome，不从其他来源拼装。
-type ExecutionMeta struct {
+type ResultMeta struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StoreId       uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
 	RegionId      uint64                 `protobuf:"varint,2,opt,name=region_id,json=regionId,proto3" json:"region_id,omitempty"`
@@ -81,21 +80,21 @@ type ExecutionMeta struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *ExecutionMeta) Reset() {
-	*x = ExecutionMeta{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[0]
+func (x *ResultMeta) Reset() {
+	*x = ResultMeta{}
+	mi := &file_kubemeta_kv_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *ExecutionMeta) String() string {
+func (x *ResultMeta) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*ExecutionMeta) ProtoMessage() {}
+func (*ResultMeta) ProtoMessage() {}
 
-func (x *ExecutionMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[0]
+func (x *ResultMeta) ProtoReflect() protoreflect.Message {
+	mi := &file_kubemeta_kv_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -106,33 +105,33 @@ func (x *ExecutionMeta) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use ExecutionMeta.ProtoReflect.Descriptor instead.
-func (*ExecutionMeta) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{0}
+// Deprecated: Use ResultMeta.ProtoReflect.Descriptor instead.
+func (*ResultMeta) Descriptor() ([]byte, []int) {
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *ExecutionMeta) GetStoreId() uint64 {
+func (x *ResultMeta) GetStoreId() uint64 {
 	if x != nil {
 		return x.StoreId
 	}
 	return 0
 }
 
-func (x *ExecutionMeta) GetRegionId() uint64 {
+func (x *ResultMeta) GetRegionId() uint64 {
 	if x != nil {
 		return x.RegionId
 	}
 	return 0
 }
 
-func (x *ExecutionMeta) GetRevision() int64 {
+func (x *ResultMeta) GetRevision() int64 {
 	if x != nil {
 		return x.Revision
 	}
 	return 0
 }
 
-func (x *ExecutionMeta) GetRaftTerm() uint64 {
+func (x *ResultMeta) GetRaftTerm() uint64 {
 	if x != nil {
 		return x.RaftTerm
 	}
@@ -152,7 +151,7 @@ type KeyValue struct {
 
 func (x *KeyValue) Reset() {
 	*x = KeyValue{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[1]
+	mi := &file_kubemeta_kv_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -164,7 +163,7 @@ func (x *KeyValue) String() string {
 func (*KeyValue) ProtoMessage() {}
 
 func (x *KeyValue) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[1]
+	mi := &file_kubemeta_kv_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -177,7 +176,7 @@ func (x *KeyValue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeyValue.ProtoReflect.Descriptor instead.
 func (*KeyValue) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{1}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *KeyValue) GetKey() []byte {
@@ -230,7 +229,7 @@ type RangeRequest struct {
 
 func (x *RangeRequest) Reset() {
 	*x = RangeRequest{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[2]
+	mi := &file_kubemeta_kv_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -242,7 +241,7 @@ func (x *RangeRequest) String() string {
 func (*RangeRequest) ProtoMessage() {}
 
 func (x *RangeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[2]
+	mi := &file_kubemeta_kv_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -255,7 +254,7 @@ func (x *RangeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RangeRequest.ProtoReflect.Descriptor instead.
 func (*RangeRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{2}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *RangeRequest) GetHeader() *RequestHeader {
@@ -318,7 +317,7 @@ type RangeResult struct {
 
 func (x *RangeResult) Reset() {
 	*x = RangeResult{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[3]
+	mi := &file_kubemeta_kv_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -330,7 +329,7 @@ func (x *RangeResult) String() string {
 func (*RangeResult) ProtoMessage() {}
 
 func (x *RangeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[3]
+	mi := &file_kubemeta_kv_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -343,7 +342,7 @@ func (x *RangeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RangeResult.ProtoReflect.Descriptor instead.
 func (*RangeResult) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{3}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *RangeResult) GetKvs() []*KeyValue {
@@ -370,7 +369,7 @@ func (x *RangeResult) GetMore() bool {
 type RangeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *ResponseHeader        `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
-	Execution     *ExecutionMeta         `protobuf:"bytes,2,opt,name=execution,proto3" json:"execution,omitempty"`
+	Execution     *ResultMeta            `protobuf:"bytes,2,opt,name=execution,proto3" json:"execution,omitempty"`
 	Result        *RangeResult           `protobuf:"bytes,3,opt,name=result,proto3" json:"result,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -378,7 +377,7 @@ type RangeResponse struct {
 
 func (x *RangeResponse) Reset() {
 	*x = RangeResponse{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[4]
+	mi := &file_kubemeta_kv_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -390,7 +389,7 @@ func (x *RangeResponse) String() string {
 func (*RangeResponse) ProtoMessage() {}
 
 func (x *RangeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[4]
+	mi := &file_kubemeta_kv_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -403,7 +402,7 @@ func (x *RangeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RangeResponse.ProtoReflect.Descriptor instead.
 func (*RangeResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{4}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *RangeResponse) GetHeader() *ResponseHeader {
@@ -413,7 +412,7 @@ func (x *RangeResponse) GetHeader() *ResponseHeader {
 	return nil
 }
 
-func (x *RangeResponse) GetExecution() *ExecutionMeta {
+func (x *RangeResponse) GetExecution() *ResultMeta {
 	if x != nil {
 		return x.Execution
 	}
@@ -427,9 +426,11 @@ func (x *RangeResponse) GetResult() *RangeResult {
 	return nil
 }
 
-// 唯一受支持的 CAS 矩阵：ModRevision=0/Put/Nothing（创建）；ModRevision=n/Put/ReadCurrent（n≥0，
-// 含 n=0 的失败回读形状）；ModRevision=n/Delete/ReadCurrent（n>0）；Version=n/Put/ReadCurrent（n≥0）。
-// 其他组合（含 ModRevision>0+Put+Nothing）可被 union 表达但不受支持。
+// 受支持的 CAS 矩阵：
+// ModRevision=0/Put/Nothing（创建）
+// ModRevision=n/Put/ReadCurrent（n≥0）
+// ModRevision=n/Delete/ReadCurrent（n>0）
+// Version=n/Put/ReadCurrent（n≥0）。
 type CasCondition struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Kind:
@@ -443,7 +444,7 @@ type CasCondition struct {
 
 func (x *CasCondition) Reset() {
 	*x = CasCondition{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[5]
+	mi := &file_kubemeta_kv_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -455,7 +456,7 @@ func (x *CasCondition) String() string {
 func (*CasCondition) ProtoMessage() {}
 
 func (x *CasCondition) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[5]
+	mi := &file_kubemeta_kv_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -468,7 +469,7 @@ func (x *CasCondition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CasCondition.ProtoReflect.Descriptor instead.
 func (*CasCondition) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{5}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *CasCondition) GetKind() isCasCondition_Kind {
@@ -520,7 +521,7 @@ type DeleteMutation struct {
 
 func (x *DeleteMutation) Reset() {
 	*x = DeleteMutation{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[6]
+	mi := &file_kubemeta_kv_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -532,7 +533,7 @@ func (x *DeleteMutation) String() string {
 func (*DeleteMutation) ProtoMessage() {}
 
 func (x *DeleteMutation) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[6]
+	mi := &file_kubemeta_kv_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -545,7 +546,7 @@ func (x *DeleteMutation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteMutation.ProtoReflect.Descriptor instead.
 func (*DeleteMutation) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{6}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{6}
 }
 
 type CasMutation struct {
@@ -561,7 +562,7 @@ type CasMutation struct {
 
 func (x *CasMutation) Reset() {
 	*x = CasMutation{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[7]
+	mi := &file_kubemeta_kv_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -573,7 +574,7 @@ func (x *CasMutation) String() string {
 func (*CasMutation) ProtoMessage() {}
 
 func (x *CasMutation) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[7]
+	mi := &file_kubemeta_kv_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -586,7 +587,7 @@ func (x *CasMutation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CasMutation.ProtoReflect.Descriptor instead.
 func (*CasMutation) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{7}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CasMutation) GetKind() isCasMutation_Kind {
@@ -637,14 +638,14 @@ type CasRequest struct {
 	Key           []byte                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
 	Condition     *CasCondition          `protobuf:"bytes,4,opt,name=condition,proto3" json:"condition,omitempty"`
 	Mutation      *CasMutation           `protobuf:"bytes,5,opt,name=mutation,proto3" json:"mutation,omitempty"`
-	Failure       CasFailure             `protobuf:"varint,6,opt,name=failure,proto3,enum=kubemeta.v1.CasFailure" json:"failure,omitempty"`
+	Failure       CasFailure             `protobuf:"varint,6,opt,name=failure,proto3,enum=kubemeta.CasFailure" json:"failure,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CasRequest) Reset() {
 	*x = CasRequest{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[8]
+	mi := &file_kubemeta_kv_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -656,7 +657,7 @@ func (x *CasRequest) String() string {
 func (*CasRequest) ProtoMessage() {}
 
 func (x *CasRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[8]
+	mi := &file_kubemeta_kv_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -669,7 +670,7 @@ func (x *CasRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CasRequest.ProtoReflect.Descriptor instead.
 func (*CasRequest) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{8}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CasRequest) GetHeader() *RequestHeader {
@@ -723,7 +724,7 @@ type AppliedPut struct {
 
 func (x *AppliedPut) Reset() {
 	*x = AppliedPut{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[9]
+	mi := &file_kubemeta_kv_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -735,7 +736,7 @@ func (x *AppliedPut) String() string {
 func (*AppliedPut) ProtoMessage() {}
 
 func (x *AppliedPut) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[9]
+	mi := &file_kubemeta_kv_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -748,7 +749,7 @@ func (x *AppliedPut) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppliedPut.ProtoReflect.Descriptor instead.
 func (*AppliedPut) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{9}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *AppliedPut) GetCurrent() *KeyValue {
@@ -767,7 +768,7 @@ type AppliedDelete struct {
 
 func (x *AppliedDelete) Reset() {
 	*x = AppliedDelete{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[10]
+	mi := &file_kubemeta_kv_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -779,7 +780,7 @@ func (x *AppliedDelete) String() string {
 func (*AppliedDelete) ProtoMessage() {}
 
 func (x *AppliedDelete) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[10]
+	mi := &file_kubemeta_kv_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -792,7 +793,7 @@ func (x *AppliedDelete) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppliedDelete.ProtoReflect.Descriptor instead.
 func (*AppliedDelete) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{10}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *AppliedDelete) GetPrevious() *KeyValue {
@@ -810,7 +811,7 @@ type FailedNothing struct {
 
 func (x *FailedNothing) Reset() {
 	*x = FailedNothing{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[11]
+	mi := &file_kubemeta_kv_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -822,7 +823,7 @@ func (x *FailedNothing) String() string {
 func (*FailedNothing) ProtoMessage() {}
 
 func (x *FailedNothing) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[11]
+	mi := &file_kubemeta_kv_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -835,7 +836,7 @@ func (x *FailedNothing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailedNothing.ProtoReflect.Descriptor instead.
 func (*FailedNothing) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{11}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{11}
 }
 
 type FailedReadCurrent struct {
@@ -847,7 +848,7 @@ type FailedReadCurrent struct {
 
 func (x *FailedReadCurrent) Reset() {
 	*x = FailedReadCurrent{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[12]
+	mi := &file_kubemeta_kv_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -859,7 +860,7 @@ func (x *FailedReadCurrent) String() string {
 func (*FailedReadCurrent) ProtoMessage() {}
 
 func (x *FailedReadCurrent) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[12]
+	mi := &file_kubemeta_kv_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -872,7 +873,7 @@ func (x *FailedReadCurrent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailedReadCurrent.ProtoReflect.Descriptor instead.
 func (*FailedReadCurrent) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{12}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *FailedReadCurrent) GetCurrent() *KeyValue {
@@ -882,8 +883,7 @@ func (x *FailedReadCurrent) GetCurrent() *KeyValue {
 	return nil
 }
 
-// 结果没有 succeeded 布尔值：Applied* 表示 compare 成立，Failed* 表示不成立。
-// 缺失的 current/previous 是正常编码（未命中/领域 no-op），不伪造 KeyValue。
+// Applied* 表示 compare 成立，Failed* 表示不成立。
 type CasResult struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Kind:
@@ -899,7 +899,7 @@ type CasResult struct {
 
 func (x *CasResult) Reset() {
 	*x = CasResult{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[13]
+	mi := &file_kubemeta_kv_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -911,7 +911,7 @@ func (x *CasResult) String() string {
 func (*CasResult) ProtoMessage() {}
 
 func (x *CasResult) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[13]
+	mi := &file_kubemeta_kv_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -924,7 +924,7 @@ func (x *CasResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CasResult.ProtoReflect.Descriptor instead.
 func (*CasResult) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{13}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *CasResult) GetKind() isCasResult_Kind {
@@ -1001,7 +1001,7 @@ func (*CasResult_FailedReadCurrent) isCasResult_Kind() {}
 type CasResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *ResponseHeader        `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
-	Execution     *ExecutionMeta         `protobuf:"bytes,2,opt,name=execution,proto3" json:"execution,omitempty"`
+	Execution     *ResultMeta            `protobuf:"bytes,2,opt,name=execution,proto3" json:"execution,omitempty"`
 	Result        *CasResult             `protobuf:"bytes,3,opt,name=result,proto3" json:"result,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1009,7 +1009,7 @@ type CasResponse struct {
 
 func (x *CasResponse) Reset() {
 	*x = CasResponse{}
-	mi := &file_kubemetapb_kv_proto_msgTypes[14]
+	mi := &file_kubemeta_kv_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1021,7 +1021,7 @@ func (x *CasResponse) String() string {
 func (*CasResponse) ProtoMessage() {}
 
 func (x *CasResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kubemetapb_kv_proto_msgTypes[14]
+	mi := &file_kubemeta_kv_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1034,7 +1034,7 @@ func (x *CasResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CasResponse.ProtoReflect.Descriptor instead.
 func (*CasResponse) Descriptor() ([]byte, []int) {
-	return file_kubemetapb_kv_proto_rawDescGZIP(), []int{14}
+	return file_kubemeta_kv_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *CasResponse) GetHeader() *ResponseHeader {
@@ -1044,7 +1044,7 @@ func (x *CasResponse) GetHeader() *ResponseHeader {
 	return nil
 }
 
-func (x *CasResponse) GetExecution() *ExecutionMeta {
+func (x *CasResponse) GetExecution() *ResultMeta {
 	if x != nil {
 		return x.Execution
 	}
@@ -1058,12 +1058,13 @@ func (x *CasResponse) GetResult() *CasResult {
 	return nil
 }
 
-var File_kubemetapb_kv_proto protoreflect.FileDescriptor
+var File_kubemeta_kv_proto protoreflect.FileDescriptor
 
-const file_kubemetapb_kv_proto_rawDesc = "" +
+const file_kubemeta_kv_proto_rawDesc = "" +
 	"\n" +
-	"\x13kubemetapb/kv.proto\x12\vkubemeta.v1\x1a\x15kubemetapb/meta.proto\x1a\x16kubemetapb/error.proto\"\x80\x01\n" +
-	"\rExecutionMeta\x12\x19\n" +
+	"\x11kubemeta/kv.proto\x12\bkubemeta\x1a\x14kubemeta/error.proto\x1a\x13kubemeta/meta.proto\"}\n" +
+	"\n" +
+	"ResultMeta\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x1b\n" +
 	"\tregion_id\x18\x02 \x01(\x04R\bregionId\x12\x1a\n" +
 	"\brevision\x18\x03 \x01(\x03R\brevision\x12\x1b\n" +
@@ -1073,133 +1074,133 @@ const file_kubemetapb_kv_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12'\n" +
 	"\x0fcreate_revision\x18\x03 \x01(\x03R\x0ecreateRevision\x12!\n" +
 	"\fmod_revision\x18\x04 \x01(\x03R\vmodRevision\x12\x18\n" +
-	"\aversion\x18\x05 \x01(\x03R\aversion\"\x93\x02\n" +
-	"\fRangeRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x124\n" +
-	"\acontext\x18\x02 \x01(\v2\x1a.kubemeta.v1.RegionContextR\acontext\x12+\n" +
-	"\x05range\x18\x03 \x01(\v2\x15.kubemeta.v1.KeyRangeR\x05range\x12\x1a\n" +
+	"\aversion\x18\x05 \x01(\x03R\aversion\"\x8a\x02\n" +
+	"\fRangeRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x121\n" +
+	"\acontext\x18\x02 \x01(\v2\x17.kubemeta.RegionContextR\acontext\x12(\n" +
+	"\x05range\x18\x03 \x01(\v2\x12.kubemeta.KeyRangeR\x05range\x12\x1a\n" +
 	"\brevision\x18\x04 \x01(\x03R\brevision\x12\x14\n" +
 	"\x05limit\x18\x05 \x01(\x03R\x05limit\x12\x1b\n" +
 	"\tkeys_only\x18\x06 \x01(\bR\bkeysOnly\x12\x1d\n" +
 	"\n" +
-	"count_only\x18\a \x01(\bR\tcountOnly\"`\n" +
-	"\vRangeResult\x12'\n" +
-	"\x03kvs\x18\x01 \x03(\v2\x15.kubemeta.v1.KeyValueR\x03kvs\x12\x14\n" +
+	"count_only\x18\a \x01(\bR\tcountOnly\"]\n" +
+	"\vRangeResult\x12$\n" +
+	"\x03kvs\x18\x01 \x03(\v2\x12.kubemeta.KeyValueR\x03kvs\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\x03R\x05count\x12\x12\n" +
-	"\x04more\x18\x03 \x01(\bR\x04more\"\xb0\x01\n" +
-	"\rRangeResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x128\n" +
-	"\texecution\x18\x02 \x01(\v2\x1a.kubemeta.v1.ExecutionMetaR\texecution\x120\n" +
-	"\x06result\x18\x03 \x01(\v2\x18.kubemeta.v1.RangeResultR\x06result\"W\n" +
+	"\x04more\x18\x03 \x01(\bR\x04more\"\xa4\x01\n" +
+	"\rRangeResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x122\n" +
+	"\texecution\x18\x02 \x01(\v2\x14.kubemeta.ResultMetaR\texecution\x12-\n" +
+	"\x06result\x18\x03 \x01(\v2\x15.kubemeta.RangeResultR\x06result\"W\n" +
 	"\fCasCondition\x12#\n" +
 	"\fmod_revision\x18\x01 \x01(\x03H\x00R\vmodRevision\x12\x1a\n" +
 	"\aversion\x18\x02 \x01(\x03H\x00R\aversionB\x06\n" +
 	"\x04kind\"\x10\n" +
-	"\x0eDeleteMutation\"k\n" +
+	"\x0eDeleteMutation\"h\n" +
 	"\vCasMutation\x12\x1d\n" +
-	"\tput_value\x18\x01 \x01(\fH\x00R\bputValue\x125\n" +
-	"\x06delete\x18\x02 \x01(\v2\x1b.kubemeta.v1.DeleteMutationH\x00R\x06deleteB\x06\n" +
-	"\x04kind\"\xaa\x02\n" +
+	"\tput_value\x18\x01 \x01(\fH\x00R\bputValue\x122\n" +
+	"\x06delete\x18\x02 \x01(\v2\x18.kubemeta.DeleteMutationH\x00R\x06deleteB\x06\n" +
+	"\x04kind\"\x9b\x02\n" +
 	"\n" +
-	"CasRequest\x122\n" +
-	"\x06header\x18\x01 \x01(\v2\x1a.kubemeta.v1.RequestHeaderR\x06header\x124\n" +
-	"\acontext\x18\x02 \x01(\v2\x1a.kubemeta.v1.RegionContextR\acontext\x12\x10\n" +
-	"\x03key\x18\x03 \x01(\fR\x03key\x127\n" +
-	"\tcondition\x18\x04 \x01(\v2\x19.kubemeta.v1.CasConditionR\tcondition\x124\n" +
-	"\bmutation\x18\x05 \x01(\v2\x18.kubemeta.v1.CasMutationR\bmutation\x121\n" +
-	"\afailure\x18\x06 \x01(\x0e2\x17.kubemeta.v1.CasFailureR\afailure\"=\n" +
+	"CasRequest\x12/\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x121\n" +
+	"\acontext\x18\x02 \x01(\v2\x17.kubemeta.RegionContextR\acontext\x12\x10\n" +
+	"\x03key\x18\x03 \x01(\fR\x03key\x124\n" +
+	"\tcondition\x18\x04 \x01(\v2\x16.kubemeta.CasConditionR\tcondition\x121\n" +
+	"\bmutation\x18\x05 \x01(\v2\x15.kubemeta.CasMutationR\bmutation\x12.\n" +
+	"\afailure\x18\x06 \x01(\x0e2\x14.kubemeta.CasFailureR\afailure\":\n" +
 	"\n" +
-	"AppliedPut\x12/\n" +
-	"\acurrent\x18\x01 \x01(\v2\x15.kubemeta.v1.KeyValueR\acurrent\"B\n" +
-	"\rAppliedDelete\x121\n" +
-	"\bprevious\x18\x01 \x01(\v2\x15.kubemeta.v1.KeyValueR\bprevious\"\x0f\n" +
-	"\rFailedNothing\"D\n" +
-	"\x11FailedReadCurrent\x12/\n" +
-	"\acurrent\x18\x01 \x01(\v2\x15.kubemeta.v1.KeyValueR\acurrent\"\xab\x02\n" +
-	"\tCasResult\x12:\n" +
-	"\vapplied_put\x18\x01 \x01(\v2\x17.kubemeta.v1.AppliedPutH\x00R\n" +
-	"appliedPut\x12C\n" +
-	"\x0eapplied_delete\x18\x02 \x01(\v2\x1a.kubemeta.v1.AppliedDeleteH\x00R\rappliedDelete\x12C\n" +
-	"\x0efailed_nothing\x18\x03 \x01(\v2\x1a.kubemeta.v1.FailedNothingH\x00R\rfailedNothing\x12P\n" +
-	"\x13failed_read_current\x18\x04 \x01(\v2\x1e.kubemeta.v1.FailedReadCurrentH\x00R\x11failedReadCurrentB\x06\n" +
-	"\x04kind\"\xac\x01\n" +
-	"\vCasResponse\x123\n" +
-	"\x06header\x18\x01 \x01(\v2\x1b.kubemeta.v1.ResponseHeaderR\x06header\x128\n" +
-	"\texecution\x18\x02 \x01(\v2\x1a.kubemeta.v1.ExecutionMetaR\texecution\x12.\n" +
-	"\x06result\x18\x03 \x01(\v2\x16.kubemeta.v1.CasResultR\x06result*`\n" +
+	"AppliedPut\x12,\n" +
+	"\acurrent\x18\x01 \x01(\v2\x12.kubemeta.KeyValueR\acurrent\"?\n" +
+	"\rAppliedDelete\x12.\n" +
+	"\bprevious\x18\x01 \x01(\v2\x12.kubemeta.KeyValueR\bprevious\"\x0f\n" +
+	"\rFailedNothing\"A\n" +
+	"\x11FailedReadCurrent\x12,\n" +
+	"\acurrent\x18\x01 \x01(\v2\x12.kubemeta.KeyValueR\acurrent\"\x9f\x02\n" +
+	"\tCasResult\x127\n" +
+	"\vapplied_put\x18\x01 \x01(\v2\x14.kubemeta.AppliedPutH\x00R\n" +
+	"appliedPut\x12@\n" +
+	"\x0eapplied_delete\x18\x02 \x01(\v2\x17.kubemeta.AppliedDeleteH\x00R\rappliedDelete\x12@\n" +
+	"\x0efailed_nothing\x18\x03 \x01(\v2\x17.kubemeta.FailedNothingH\x00R\rfailedNothing\x12M\n" +
+	"\x13failed_read_current\x18\x04 \x01(\v2\x1b.kubemeta.FailedReadCurrentH\x00R\x11failedReadCurrentB\x06\n" +
+	"\x04kind\"\xa0\x01\n" +
+	"\vCasResponse\x120\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x122\n" +
+	"\texecution\x18\x02 \x01(\v2\x14.kubemeta.ResultMetaR\texecution\x12+\n" +
+	"\x06result\x18\x03 \x01(\v2\x13.kubemeta.CasResultR\x06result*H\n" +
 	"\n" +
 	"CasFailure\x12\x1b\n" +
-	"\x17CAS_FAILURE_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13CAS_FAILURE_NOTHING\x10\x01\x12\x1c\n" +
-	"\x18CAS_FAILURE_READ_CURRENT\x10\x022\x8b\x01\n" +
-	"\x02Kv\x12>\n" +
-	"\x05Range\x12\x19.kubemeta.v1.RangeRequest\x1a\x1a.kubemeta.v1.RangeResponse\x12E\n" +
-	"\x10CompareAndMutate\x12\x17.kubemeta.v1.CasRequest\x1a\x18.kubemeta.v1.CasResponseB@Z>github.com/13eholder/KubeMeta/client/api/kubemetapb;kubemetapbb\x06proto3"
+	"\x17CAS_FAILURE_UNSPECIFIED\x10\x00\x12\v\n" +
+	"\aNOTHING\x10\x01\x12\x10\n" +
+	"\fREAD_CURRENT\x10\x022\x7f\n" +
+	"\x02Kv\x128\n" +
+	"\x05Range\x12\x16.kubemeta.RangeRequest\x1a\x17.kubemeta.RangeResponse\x12?\n" +
+	"\x10CompareAndMutate\x12\x14.kubemeta.CasRequest\x1a\x15.kubemeta.CasResponseB<Z:github.com/13eholder/KubeMeta/client/api/kubemeta;kubemetab\x06proto3"
 
 var (
-	file_kubemetapb_kv_proto_rawDescOnce sync.Once
-	file_kubemetapb_kv_proto_rawDescData []byte
+	file_kubemeta_kv_proto_rawDescOnce sync.Once
+	file_kubemeta_kv_proto_rawDescData []byte
 )
 
-func file_kubemetapb_kv_proto_rawDescGZIP() []byte {
-	file_kubemetapb_kv_proto_rawDescOnce.Do(func() {
-		file_kubemetapb_kv_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_kubemetapb_kv_proto_rawDesc), len(file_kubemetapb_kv_proto_rawDesc)))
+func file_kubemeta_kv_proto_rawDescGZIP() []byte {
+	file_kubemeta_kv_proto_rawDescOnce.Do(func() {
+		file_kubemeta_kv_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_kubemeta_kv_proto_rawDesc), len(file_kubemeta_kv_proto_rawDesc)))
 	})
-	return file_kubemetapb_kv_proto_rawDescData
+	return file_kubemeta_kv_proto_rawDescData
 }
 
-var file_kubemetapb_kv_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_kubemetapb_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
-var file_kubemetapb_kv_proto_goTypes = []any{
-	(CasFailure)(0),           // 0: kubemeta.v1.CasFailure
-	(*ExecutionMeta)(nil),     // 1: kubemeta.v1.ExecutionMeta
-	(*KeyValue)(nil),          // 2: kubemeta.v1.KeyValue
-	(*RangeRequest)(nil),      // 3: kubemeta.v1.RangeRequest
-	(*RangeResult)(nil),       // 4: kubemeta.v1.RangeResult
-	(*RangeResponse)(nil),     // 5: kubemeta.v1.RangeResponse
-	(*CasCondition)(nil),      // 6: kubemeta.v1.CasCondition
-	(*DeleteMutation)(nil),    // 7: kubemeta.v1.DeleteMutation
-	(*CasMutation)(nil),       // 8: kubemeta.v1.CasMutation
-	(*CasRequest)(nil),        // 9: kubemeta.v1.CasRequest
-	(*AppliedPut)(nil),        // 10: kubemeta.v1.AppliedPut
-	(*AppliedDelete)(nil),     // 11: kubemeta.v1.AppliedDelete
-	(*FailedNothing)(nil),     // 12: kubemeta.v1.FailedNothing
-	(*FailedReadCurrent)(nil), // 13: kubemeta.v1.FailedReadCurrent
-	(*CasResult)(nil),         // 14: kubemeta.v1.CasResult
-	(*CasResponse)(nil),       // 15: kubemeta.v1.CasResponse
-	(*RequestHeader)(nil),     // 16: kubemeta.v1.RequestHeader
-	(*RegionContext)(nil),     // 17: kubemeta.v1.RegionContext
-	(*KeyRange)(nil),          // 18: kubemeta.v1.KeyRange
-	(*ResponseHeader)(nil),    // 19: kubemeta.v1.ResponseHeader
+var file_kubemeta_kv_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_kubemeta_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_kubemeta_kv_proto_goTypes = []any{
+	(CasFailure)(0),           // 0: kubemeta.CasFailure
+	(*ResultMeta)(nil),        // 1: kubemeta.ResultMeta
+	(*KeyValue)(nil),          // 2: kubemeta.KeyValue
+	(*RangeRequest)(nil),      // 3: kubemeta.RangeRequest
+	(*RangeResult)(nil),       // 4: kubemeta.RangeResult
+	(*RangeResponse)(nil),     // 5: kubemeta.RangeResponse
+	(*CasCondition)(nil),      // 6: kubemeta.CasCondition
+	(*DeleteMutation)(nil),    // 7: kubemeta.DeleteMutation
+	(*CasMutation)(nil),       // 8: kubemeta.CasMutation
+	(*CasRequest)(nil),        // 9: kubemeta.CasRequest
+	(*AppliedPut)(nil),        // 10: kubemeta.AppliedPut
+	(*AppliedDelete)(nil),     // 11: kubemeta.AppliedDelete
+	(*FailedNothing)(nil),     // 12: kubemeta.FailedNothing
+	(*FailedReadCurrent)(nil), // 13: kubemeta.FailedReadCurrent
+	(*CasResult)(nil),         // 14: kubemeta.CasResult
+	(*CasResponse)(nil),       // 15: kubemeta.CasResponse
+	(*RequestHeader)(nil),     // 16: kubemeta.RequestHeader
+	(*RegionContext)(nil),     // 17: kubemeta.RegionContext
+	(*KeyRange)(nil),          // 18: kubemeta.KeyRange
+	(*ResponseHeader)(nil),    // 19: kubemeta.ResponseHeader
 }
-var file_kubemetapb_kv_proto_depIdxs = []int32{
-	16, // 0: kubemeta.v1.RangeRequest.header:type_name -> kubemeta.v1.RequestHeader
-	17, // 1: kubemeta.v1.RangeRequest.context:type_name -> kubemeta.v1.RegionContext
-	18, // 2: kubemeta.v1.RangeRequest.range:type_name -> kubemeta.v1.KeyRange
-	2,  // 3: kubemeta.v1.RangeResult.kvs:type_name -> kubemeta.v1.KeyValue
-	19, // 4: kubemeta.v1.RangeResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	1,  // 5: kubemeta.v1.RangeResponse.execution:type_name -> kubemeta.v1.ExecutionMeta
-	4,  // 6: kubemeta.v1.RangeResponse.result:type_name -> kubemeta.v1.RangeResult
-	7,  // 7: kubemeta.v1.CasMutation.delete:type_name -> kubemeta.v1.DeleteMutation
-	16, // 8: kubemeta.v1.CasRequest.header:type_name -> kubemeta.v1.RequestHeader
-	17, // 9: kubemeta.v1.CasRequest.context:type_name -> kubemeta.v1.RegionContext
-	6,  // 10: kubemeta.v1.CasRequest.condition:type_name -> kubemeta.v1.CasCondition
-	8,  // 11: kubemeta.v1.CasRequest.mutation:type_name -> kubemeta.v1.CasMutation
-	0,  // 12: kubemeta.v1.CasRequest.failure:type_name -> kubemeta.v1.CasFailure
-	2,  // 13: kubemeta.v1.AppliedPut.current:type_name -> kubemeta.v1.KeyValue
-	2,  // 14: kubemeta.v1.AppliedDelete.previous:type_name -> kubemeta.v1.KeyValue
-	2,  // 15: kubemeta.v1.FailedReadCurrent.current:type_name -> kubemeta.v1.KeyValue
-	10, // 16: kubemeta.v1.CasResult.applied_put:type_name -> kubemeta.v1.AppliedPut
-	11, // 17: kubemeta.v1.CasResult.applied_delete:type_name -> kubemeta.v1.AppliedDelete
-	12, // 18: kubemeta.v1.CasResult.failed_nothing:type_name -> kubemeta.v1.FailedNothing
-	13, // 19: kubemeta.v1.CasResult.failed_read_current:type_name -> kubemeta.v1.FailedReadCurrent
-	19, // 20: kubemeta.v1.CasResponse.header:type_name -> kubemeta.v1.ResponseHeader
-	1,  // 21: kubemeta.v1.CasResponse.execution:type_name -> kubemeta.v1.ExecutionMeta
-	14, // 22: kubemeta.v1.CasResponse.result:type_name -> kubemeta.v1.CasResult
-	3,  // 23: kubemeta.v1.Kv.Range:input_type -> kubemeta.v1.RangeRequest
-	9,  // 24: kubemeta.v1.Kv.CompareAndMutate:input_type -> kubemeta.v1.CasRequest
-	5,  // 25: kubemeta.v1.Kv.Range:output_type -> kubemeta.v1.RangeResponse
-	15, // 26: kubemeta.v1.Kv.CompareAndMutate:output_type -> kubemeta.v1.CasResponse
+var file_kubemeta_kv_proto_depIdxs = []int32{
+	16, // 0: kubemeta.RangeRequest.header:type_name -> kubemeta.RequestHeader
+	17, // 1: kubemeta.RangeRequest.context:type_name -> kubemeta.RegionContext
+	18, // 2: kubemeta.RangeRequest.range:type_name -> kubemeta.KeyRange
+	2,  // 3: kubemeta.RangeResult.kvs:type_name -> kubemeta.KeyValue
+	19, // 4: kubemeta.RangeResponse.header:type_name -> kubemeta.ResponseHeader
+	1,  // 5: kubemeta.RangeResponse.execution:type_name -> kubemeta.ResultMeta
+	4,  // 6: kubemeta.RangeResponse.result:type_name -> kubemeta.RangeResult
+	7,  // 7: kubemeta.CasMutation.delete:type_name -> kubemeta.DeleteMutation
+	16, // 8: kubemeta.CasRequest.header:type_name -> kubemeta.RequestHeader
+	17, // 9: kubemeta.CasRequest.context:type_name -> kubemeta.RegionContext
+	6,  // 10: kubemeta.CasRequest.condition:type_name -> kubemeta.CasCondition
+	8,  // 11: kubemeta.CasRequest.mutation:type_name -> kubemeta.CasMutation
+	0,  // 12: kubemeta.CasRequest.failure:type_name -> kubemeta.CasFailure
+	2,  // 13: kubemeta.AppliedPut.current:type_name -> kubemeta.KeyValue
+	2,  // 14: kubemeta.AppliedDelete.previous:type_name -> kubemeta.KeyValue
+	2,  // 15: kubemeta.FailedReadCurrent.current:type_name -> kubemeta.KeyValue
+	10, // 16: kubemeta.CasResult.applied_put:type_name -> kubemeta.AppliedPut
+	11, // 17: kubemeta.CasResult.applied_delete:type_name -> kubemeta.AppliedDelete
+	12, // 18: kubemeta.CasResult.failed_nothing:type_name -> kubemeta.FailedNothing
+	13, // 19: kubemeta.CasResult.failed_read_current:type_name -> kubemeta.FailedReadCurrent
+	19, // 20: kubemeta.CasResponse.header:type_name -> kubemeta.ResponseHeader
+	1,  // 21: kubemeta.CasResponse.execution:type_name -> kubemeta.ResultMeta
+	14, // 22: kubemeta.CasResponse.result:type_name -> kubemeta.CasResult
+	3,  // 23: kubemeta.Kv.Range:input_type -> kubemeta.RangeRequest
+	9,  // 24: kubemeta.Kv.CompareAndMutate:input_type -> kubemeta.CasRequest
+	5,  // 25: kubemeta.Kv.Range:output_type -> kubemeta.RangeResponse
+	15, // 26: kubemeta.Kv.CompareAndMutate:output_type -> kubemeta.CasResponse
 	25, // [25:27] is the sub-list for method output_type
 	23, // [23:25] is the sub-list for method input_type
 	23, // [23:23] is the sub-list for extension type_name
@@ -1207,22 +1208,22 @@ var file_kubemetapb_kv_proto_depIdxs = []int32{
 	0,  // [0:23] is the sub-list for field type_name
 }
 
-func init() { file_kubemetapb_kv_proto_init() }
-func file_kubemetapb_kv_proto_init() {
-	if File_kubemetapb_kv_proto != nil {
+func init() { file_kubemeta_kv_proto_init() }
+func file_kubemeta_kv_proto_init() {
+	if File_kubemeta_kv_proto != nil {
 		return
 	}
-	file_kubemetapb_meta_proto_init()
-	file_kubemetapb_error_proto_init()
-	file_kubemetapb_kv_proto_msgTypes[5].OneofWrappers = []any{
+	file_kubemeta_error_proto_init()
+	file_kubemeta_meta_proto_init()
+	file_kubemeta_kv_proto_msgTypes[5].OneofWrappers = []any{
 		(*CasCondition_ModRevision)(nil),
 		(*CasCondition_Version)(nil),
 	}
-	file_kubemetapb_kv_proto_msgTypes[7].OneofWrappers = []any{
+	file_kubemeta_kv_proto_msgTypes[7].OneofWrappers = []any{
 		(*CasMutation_PutValue)(nil),
 		(*CasMutation_Delete)(nil),
 	}
-	file_kubemetapb_kv_proto_msgTypes[13].OneofWrappers = []any{
+	file_kubemeta_kv_proto_msgTypes[13].OneofWrappers = []any{
 		(*CasResult_AppliedPut)(nil),
 		(*CasResult_AppliedDelete)(nil),
 		(*CasResult_FailedNothing)(nil),
@@ -1232,18 +1233,18 @@ func file_kubemetapb_kv_proto_init() {
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kubemetapb_kv_proto_rawDesc), len(file_kubemetapb_kv_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kubemeta_kv_proto_rawDesc), len(file_kubemeta_kv_proto_rawDesc)),
 			NumEnums:      1,
 			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_kubemetapb_kv_proto_goTypes,
-		DependencyIndexes: file_kubemetapb_kv_proto_depIdxs,
-		EnumInfos:         file_kubemetapb_kv_proto_enumTypes,
-		MessageInfos:      file_kubemetapb_kv_proto_msgTypes,
+		GoTypes:           file_kubemeta_kv_proto_goTypes,
+		DependencyIndexes: file_kubemeta_kv_proto_depIdxs,
+		EnumInfos:         file_kubemeta_kv_proto_enumTypes,
+		MessageInfos:      file_kubemeta_kv_proto_msgTypes,
 	}.Build()
-	File_kubemetapb_kv_proto = out.File
-	file_kubemetapb_kv_proto_goTypes = nil
-	file_kubemetapb_kv_proto_depIdxs = nil
+	File_kubemeta_kv_proto = out.File
+	file_kubemeta_kv_proto_goTypes = nil
+	file_kubemeta_kv_proto_depIdxs = nil
 }

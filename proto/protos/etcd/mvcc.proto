@@ -1,12 +1,15 @@
 syntax = "proto3";
-package kubemeta.compat.mvccpb;
-option go_package = "github.com/13eholder/KubeMeta/client/api/v3/mvccpb;mvccpb";
+package kubemeta.etcd.mvccpb;
+
 import "gogoproto/gogo.proto";
+
+option go_package = "github.com/13eholder/KubeMeta/client/api/v3/mvccpb;mvccpb";
+option (gogoproto.goproto_enum_prefix_all) = false;
+option (gogoproto.goproto_getters_all) = false;
 option (gogoproto.marshaler_all) = true;
 option (gogoproto.sizer_all) = true;
 option (gogoproto.unmarshaler_all) = true;
-option (gogoproto.goproto_getters_all) = false;
-option (gogoproto.goproto_enum_prefix_all) = false;
+
 message KeyValue {
   bytes key = 1;
   int64 create_revision = 2;
@@ -16,7 +19,10 @@ message KeyValue {
   int64 lease = 6;
 }
 message Event {
-  enum EventType { PUT = 0; DELETE = 1; }
+  enum EventType {
+    PUT = 0;
+    DELETE = 1;
+  }
   EventType type = 1;
   KeyValue kv = 2;
   KeyValue prev_kv = 3;

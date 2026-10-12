@@ -1,11 +1,11 @@
 syntax = "proto3";
 
-package kubemeta.v1;
+package kubemeta;
 
-import "kubemetapb/meta.proto";
-import "kubemetapb/error.proto";
+import "kubemeta/error.proto";
+import "kubemeta/meta.proto";
 
-option go_package = "github.com/13eholder/KubeMeta/client/api/kubemetapb;kubemetapb";
+option go_package = "github.com/13eholder/KubeMeta/client/api/kubemeta;kubemeta";
 
 // Scheduler 协议定义；本轮只定义 schema，不注册服务、不提供 handler。
 service Scheduler {
@@ -24,7 +24,7 @@ service Scheduler {
   rpc ScanRegions(ScanRegionsRequest) returns (ScanRegionsResponse);
 }
 
-// Scheduler 身份/地址，不是 Raft Peer。
+// Scheduler 身份/地址
 message SchedulerMember {
   uint64 id = 1;
   string address = 2;
@@ -104,7 +104,7 @@ message StoreHeartbeatRequest {
   uint32 replica_count = 5;
 }
 
-// store_state 是注册生命周期状态，不是心跳软存活标记；本轮成功状态仅 STORE_STATE_UP。
+// store_state 是注册生命周期状态，不是心跳软存活标记；本轮成功状态仅 UP。
 message StoreHeartbeatResponse {
   ResponseHeader header = 1;
   int64 scheduler_time_unix_ms = 2;
