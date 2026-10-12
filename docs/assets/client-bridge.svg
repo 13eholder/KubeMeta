@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="660" viewBox="0 0 860 660" font-family="'Segoe UI','PingFang SC','Noto Sans CJK SC',sans-serif">
+  <defs>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0969da"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a7f37"/>
+    </marker>
+  </defs>
+
+  <rect width="860" height="660" fill="#ffffff"/>
+  <text x="430" y="34" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">KubeMeta Go 客户端：etcd 调用形状到 kubemeta 原生语义的桥接</text>
+
+  <!-- 调用方 -->
+  <g>
+    <rect x="190" y="56" width="480" height="62" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="430" y="82" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">K8s 组件（kube-apiserver 等）</text>
+    <text x="430" y="102" text-anchor="middle" font-size="12" fill="#57606a">按 etcd clientv3 编程模型构造调用</text>
+  </g>
+
+  <!-- 1 -> 2 请求 -->
+  <line x1="300" y1="118" x2="300" y2="158" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <text x="312" y="140" font-size="12" fill="#0969da">Op / Cmp / Txn 表达</text>
+
+  <!-- 门面层 -->
+  <g>
+    <rect x="190" y="162" width="480" height="78" rx="8" fill="#fff" stroke="#0969da" stroke-width="1.2"/>
+    <text x="430" y="186" text-anchor="middle" font-size="14" font-weight="600" fill="#0969da">client/v3 门面层</text>
+    <text x="430" y="206" text-anchor="middle" font-size="12" fill="#1f2328">Client / KV / Txn / Watcher / Maintenance / Cluster 接口</text>
+    <text x="430" y="224" text-anchor="middle" font-size="12" fill="#57606a">Config、Op/Cmp/事务选项与结果类型的 etcd 形状声明</text>
+  </g>
+
+  <!-- 2 -> 3 请求 -->
+  <line x1="300" y1="240" x2="300" y2="280" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <text x="312" y="262" font-size="12" fill="#0969da">etcd DTO：RangeRequest / TxnRequest</text>
+
+  <!-- 适配层 -->
+  <g>
+    <rect x="190" y="284" width="480" height="100" rx="8" fill="#fff" stroke="#1a7f37" stroke-width="1.2"/>
+    <text x="430" y="308" text-anchor="middle" font-size="14" font-weight="600" fill="#1a7f37">internal/compat 适配层</text>
+    <text x="430" y="328" text-anchor="middle" font-size="12" fill="#1f2328">NormalizeRange / NormalizeTxn：请求收敛为原生单点读与 CAS</text>
+    <text x="430" y="346" text-anchor="middle" font-size="12" fill="#1f2328">DecodeRangeResponse / DecodeCasResponse：结果回编 etcd 形状</text>
+    <text x="430" y="364" text-anchor="middle" font-size="12" fill="#1f2328">ClassifyError / MapError：错误分类与公开映射</text>
+  </g>
+
+  <!-- 3 -> 4 请求 -->
+  <line x1="300" y1="384" x2="300" y2="424" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <text x="312" y="406" font-size="12" fill="#0969da">kubemeta RangeRequest / CasRequest</text>
+
+  <!-- 生成 DTO -->
+  <g>
+    <rect x="190" y="428" width="480" height="78" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="430" y="452" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">api/** 生成 DTO（不手改）</text>
+    <text x="430" y="472" text-anchor="middle" font-size="12" fill="#1f2328">api/kubemeta：原生协议消息与 stub</text>
+    <text x="430" y="490" text-anchor="middle" font-size="12" fill="#1f2328">api/v3：etcd 消息闭包 + rpctypes 错误面</text>
+  </g>
+
+  <!-- 4 -> 5 wire -->
+  <line x1="300" y1="506" x2="300" y2="546" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <text x="312" y="522" font-size="12" fill="#0969da">gRPC kubemeta.Kv</text>
+  <text x="312" y="538" font-size="12" fill="#0969da">Range / CompareAndMutate</text>
+
+  <!-- 服务端 -->
+  <g>
+    <rect x="190" y="550" width="480" height="62" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="430" y="576" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">KubeMeta 服务端</text>
+    <text x="430" y="596" text-anchor="middle" font-size="12" fill="#57606a">Multiple-Raft 语义执行；业务错误置于 ResponseHeader.error</text>
+  </g>
+
+  <!-- 响应路径（右侧上行） -->
+  <line x1="560" y1="550" x2="560" y2="510" stroke="#1a7f37" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrowGreen)"/>
+  <text x="572" y="534" font-size="12" fill="#1a7f37">原生响应 / 错误信封</text>
+
+  <line x1="560" y1="424" x2="560" y2="388" stroke="#1a7f37" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrowGreen)"/>
+  <text x="572" y="410" font-size="12" fill="#1a7f37">native DTO</text>
+
+  <line x1="560" y1="280" x2="560" y2="244" stroke="#1a7f37" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrowGreen)"/>
+  <text x="572" y="258" font-size="12" fill="#1a7f37">结果回编 etcd 形状</text>
+  <text x="572" y="274" font-size="12" fill="#1a7f37">错误 → 分类 + sentinel/status</text>
+
+  <line x1="560" y1="158" x2="560" y2="122" stroke="#1a7f37" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrowGreen)"/>
+  <text x="572" y="144" font-size="12" fill="#1a7f37">返回调用方</text>
+
+  <!-- 图例 -->
+  <g>
+    <line x1="640" y1="652" x2="668" y2="652" stroke="#0969da" stroke-width="1.5"/>
+    <text x="674" y="656" font-size="11" fill="#57606a">请求</text>
+    <line x1="716" y1="652" x2="744" y2="652" stroke="#1a7f37" stroke-width="1.5" stroke-dasharray="5,4"/>
+    <text x="750" y="656" font-size="11" fill="#57606a">响应 / 错误</text>
+  </g>
+</svg>

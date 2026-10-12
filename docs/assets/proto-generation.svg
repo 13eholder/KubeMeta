@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="620" viewBox="0 0 920 620" font-family="'Segoe UI','PingFang SC','Noto Sans CJK SC',sans-serif">
+  <defs>
+    <marker id="arrowGray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0969da"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a7f37"/>
+    </marker>
+  </defs>
+
+  <rect width="920" height="620" fill="#ffffff"/>
+  <text x="460" y="32" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">proto schema 源与双语言代码生成</text>
+
+  <!-- schema 源容器 -->
+  <rect x="60" y="52" width="800" height="140" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="460" y="76" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">proto/protos/ —— 唯一 schema 源</text>
+
+  <!-- kubemeta -->
+  <g>
+    <rect x="84" y="92" width="300" height="82" rx="8" fill="#ffffff" stroke="#0969da" stroke-width="1.2"/>
+    <text x="234" y="114" text-anchor="middle" font-size="13" font-weight="600" fill="#0969da">kubemeta/（4 份）</text>
+    <text x="234" y="133" text-anchor="middle" font-size="11.5" fill="#1f2328">meta · error · kv · scheduler</text>
+    <text x="234" y="151" text-anchor="middle" font-size="11.5" fill="#57606a">原生协议，package kubemeta；服务 Kv / Scheduler</text>
+    <text x="234" y="167" text-anchor="middle" font-size="11.5" fill="#57606a">供 Rust 与 Go 两条生成线消费</text>
+  </g>
+
+  <!-- etcd -->
+  <g>
+    <rect x="408" y="92" width="300" height="82" rx="8" fill="#ffffff" stroke="#1a7f37" stroke-width="1.2"/>
+    <text x="558" y="114" text-anchor="middle" font-size="13" font-weight="600" fill="#1a7f37">etcd/（6 份）</text>
+    <text x="558" y="133" text-anchor="middle" font-size="11.5" fill="#1f2328">mvcc · kv · watch · lease · maintenance · cluster</text>
+    <text x="558" y="151" text-anchor="middle" font-size="11.5" fill="#57606a">etcd v3.6.5 派生消息闭包，package kubemeta.etcd.*</text>
+    <text x="558" y="167" text-anchor="middle" font-size="11.5" fill="#57606a">仅消息、无服务定义；只供 Go 生成线消费</text>
+  </g>
+
+  <!-- gogoproto -->
+  <g>
+    <rect x="732" y="92" width="104" height="82" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="784" y="118" text-anchor="middle" font-size="12" font-weight="600" fill="#1f2328">gogoproto/</text>
+    <text x="784" y="137" text-anchor="middle" font-size="11.5" fill="#57606a">gogo.proto</text>
+    <text x="784" y="155" text-anchor="middle" font-size="11.5" fill="#57606a">生成选项</text>
+  </g>
+  <line x1="732" y1="133" x2="712" y2="133" stroke="#57606a" stroke-width="1.2" marker-end="url(#arrowGray)"/>
+
+  <!-- Rust 生成线 -->
+  <line x1="200" y1="174" x2="200" y2="228" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <text x="212" y="204" font-size="12" fill="#0969da">cargo build（-p proto / workspace）</text>
+
+  <g>
+    <rect x="70" y="232" width="360" height="78" rx="8" fill="#ffffff" stroke="#0969da" stroke-width="1.2"/>
+    <text x="250" y="256" text-anchor="middle" font-size="13" font-weight="600" fill="#0969da">proto/build.rs</text>
+    <text x="250" y="276" text-anchor="middle" font-size="11.5" fill="#1f2328">tonic-prost-build；bytes 字段映射 Bytes（零拷贝）</text>
+    <text x="250" y="294" text-anchor="middle" font-size="11.5" fill="#57606a">vendored protoc（libprotoc 31.1），不依赖系统安装</text>
+  </g>
+
+  <line x1="250" y1="310" x2="250" y2="358" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+
+  <g>
+    <rect x="70" y="362" width="360" height="88" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="250" y="386" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Rust 产物：proto::kubemeta</text>
+    <text x="250" y="406" text-anchor="middle" font-size="11.5" fill="#1f2328">消息类型 + Kv/Scheduler 客户端 stub</text>
+    <text x="250" y="424" text-anchor="middle" font-size="11.5" fill="#57606a">消费方：server crate（service 转换与 gRPC 装配）</text>
+    <text x="250" y="440" text-anchor="middle" font-size="11.5" fill="#57606a">etcd/ 与 gogoproto/ 不参与 Rust 编译</text>
+  </g>
+
+  <!-- Go 生成线 -->
+  <line x1="640" y1="174" x2="640" y2="228" stroke="#1a7f37" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+  <text x="652" y="204" font-size="12" fill="#1a7f37">cd client/go &amp;&amp; ./generate.sh</text>
+
+  <g>
+    <rect x="470" y="232" width="400" height="78" rx="8" fill="#ffffff" stroke="#1a7f37" stroke-width="1.2"/>
+    <text x="670" y="256" text-anchor="middle" font-size="13" font-weight="600" fill="#1a7f37">client/go/generate.sh</text>
+    <text x="670" y="276" text-anchor="middle" font-size="11.5" fill="#1f2328">protoc-gen-go v1.36.8 · protoc-gen-go-grpc v1.5.1（原生）</text>
+    <text x="670" y="294" text-anchor="middle" font-size="11.5" fill="#1f2328">protoc-gen-gofast v1.3.2（兼容源，保 etcd Go ABI）</text>
+  </g>
+
+  <line x1="670" y1="310" x2="670" y2="358" stroke="#1a7f37" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+
+  <g>
+    <rect x="470" y="362" width="400" height="88" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="670" y="386" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Go 产物：client/go/api/**（共 12 份 .pb.go）</text>
+    <text x="670" y="406" text-anchor="middle" font-size="11.5" fill="#1f2328">api/kubemeta：消息 + gRPC stub（6 份）</text>
+    <text x="670" y="424" text-anchor="middle" font-size="11.5" fill="#1f2328">api/v3/mvccpb、api/v3/etcdserverpb：兼容消息（6 份）</text>
+    <text x="670" y="440" text-anchor="middle" font-size="11.5" fill="#57606a">消费方：client/v3 门面、internal/compat、测试</text>
+  </g>
+
+  <!-- 底部注记 -->
+  <g>
+    <rect x="60" y="482" width="800" height="104" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-dasharray="6,4"/>
+    <text x="80" y="510" font-size="12.5" font-weight="600" fill="#1f2328">两条生成线的共同约束</text>
+    <text x="80" y="532" font-size="12" fill="#57606a">· schema 只在 proto/protos/ 修改；生成物一律不手改，重复执行生成不改内容</text>
+    <text x="80" y="552" font-size="12" fill="#57606a">· Go 侧工具版本由 go.mod tool 指令与 vendored protoc 冻结；任一步失败不破坏现有生成物</text>
+    <text x="80" y="572" font-size="12" fill="#57606a">· 来源、许可与逐文件映射记录：client/go/SOURCES.md 与 proto/protos/etcd/SOURCES.md</text>
+  </g>
+</svg>
