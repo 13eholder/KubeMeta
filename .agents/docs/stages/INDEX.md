@@ -10,4 +10,4 @@
 | 007 | error-and-invariants | refactor | in-progress | node, router, peer, raft, config, server, service, crate 根装配 | 2026-09-23 — 待完成 |
 | 008 | unit-test-relocation | refactor | done | server（src 全部内联测试模块 → tests/unit） | 2026-10-07 — 2026-10-07 |
 | 009 | native-interface-co-design | refactor | done | server, proto, client/go（已创建）, scheduler（仅 schema） | 2026-10-11 — 2026-10-12 |
-| 010 | stage9-cleanup | refactor | in-progress | server, proto, client/go, .agents/docs | 2026-10-12 — 待完成 |
+| 010 | stage9-cleanup | refactor | done | server, proto, client/go, .agents/docs | 2026-10-12 — 2026-10-12 |
