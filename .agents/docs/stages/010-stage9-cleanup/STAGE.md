@@ -64,6 +64,7 @@
 - 原生四份 schema 移至 `proto/protos/kubemeta/`，package 为 `kubemeta`；Rust 出口 `proto::kubemeta`、Go 包 `api/kubemeta`；全部消费者迁移，KV/Scheduler stub 服务名同步，旧出口移除。原生更名验证当时记录于 `client/go/SOURCES.md` §9（同上并入 `docs/proto.md`）。
 - 用户 proto 清理后的类型、显式身份字段及枚举命名已从唯一源同步到 Go/Rust 产物和消费者；响应字段 `execution` 保持，元数据类型为 `ResultMeta`。首次生成发现包级枚举值重名，按 ADR-044 将 CasFailure 零值改为 `CAS_FAILURE_UNSPECIFIED=0`，并修正 Scheduler 注释旧状态名；其余用户手改保留。
 - 文档工程增量按 ADR-045～047 执行：AGENTS.md 与十篇活文档重写（原生错误信封对齐、五条防腐规则、黑洞句与 stages 引用清除、唯一正本收敛）；并发与委派模型改为文件集互斥下的默认并行与批量审批；注释放开自包含因果并重写 `server/src/peer.rs` 两处关键注释；新建 `docs/client.md`、`docs/proto.md` 与两张浅色 SVG，两份 `SOURCES.md` 删除、许可溯源并入 `docs/proto.md`。
+- 按用户追加需求新增 `docs/api.md`：API 子集与参数要求（公共请求头、Range/CAS 参数、key range 判定、K8s key 形状与正规化模式），事实取自 api-subset 正本、kv.proto 注释与转换实现。
 
 ## 应然 vs 实然差异
 
