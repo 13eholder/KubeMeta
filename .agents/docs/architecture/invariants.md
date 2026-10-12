@@ -1,6 +1,6 @@
 # 系统不变量与错误边界
 
-**裁定日期**：2026-09-23
+**裁定日期**：2026-09-23；2026-10-11 补充 region_id／peer_id 身份边界。
 **适用范围**：当前单节点、单 voter 的 Multiple-Raft 骨架；本文件只记录已明确裁定的约束，不预先规定尚未讨论的写入回执或其他内部状态约束。
 
 ## 优先级与分类
@@ -21,6 +21,7 @@
 - 重复添加同一 Region、重复登记同一 Region 的 Peer、非法 Region ID、非法或重叠的描述，均是内部装配不变量破坏，必须 fail-fast。
 - `Router::register` 的登记唯一性和 `StoreMeta::add_region` 的描述唯一性遵循同一规则；不能将其中一个实现为可继续服务的拒绝分支。
 - 描述已发布后的代码不得修改 Region 身份或范围；已登记的 Peer 必须对应其 Store 的描述。
+- region_id 与 peer_id 是不同身份，不得交叉比较或互相代替。受信元数据中的 peer_id 与实际选中/已登记 Peer 的 peer_id 必须一致；一旦发现不一致，说明元数据或内部装配违反不变量，必须在发现处 fail-fast，不返回普通 `PeerMismatch` 请求错误，不交给客户端刷新缓存、重试或映射为 etcd 错误。
 
 节点装配顺序：先在尚未共享的 `StoreMeta` 中建立 Region 描述，再移入共享 `GlobalCtx`，之后由调用方依次执行 `NodeStorage::create_peer(region_id)`、`Peer::start()`、`NodeStorage::add_peer`。create_peer 只为已描述 Region 构造 Peer，不隐式启动或等待就绪；start 成功后才登记。创建 Peer 与新增 Region 描述不另行拆分为新的发布流程；`create_peer` 收到未描述的 Region ID 是内部装配违反前提，应 fail-fast。真实 Raft 创建/就绪失败分别经 create_peer/start 返回带来源的运行错误，不因前提断言而吞没。
 
@@ -28,7 +29,7 @@
 
 自研客户端显式指定 Region。请求指定的 Region 未注册时，Router 精确匹配失败并返回可捕获错误；这不表示 Store 描述或登记不变量已被破坏。当前 gRPC 行为是 `Unavailable`，包括缺失、`0` 或未注册的 Region；本文不把该行为扩展为长期协议兼容性承诺。
 
-Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可由外界捕获的 `RegionMismatch`，不得 fail-fast；当前 Service 将其映射为 gRPC `Internal`。当前 Router 按同一 `meta.region_id` 查找 Peer 并传递该 `meta`，因此正常派发不会自行制造此错误；Peer 的错误出口仍须保留。
+Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可由外界捕获的 `RegionMismatch`，不得 fail-fast；这里仅比较 region_id，不比较 peer_id，也不把副本身份不一致归入本错误。当前 Service 将其映射为 gRPC `Internal`。当前 Router 按同一 `meta.region_id` 查找 Peer 并传递该 `meta`，因此正常派发不会自行制造此错误；Peer 的请求错误出口仍须保留。
 
 ## 读屏障与发布视图
 
@@ -55,3 +56,5 @@ Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可由外
 描述先行、共享后不变、`create_peer` 只消费已描述 Region、就绪后经 `add_peer` 独立登记，以及重复/非法 Region 与重复 Peer 登记 fail-fast 等行为均为现行实现（2026-09-29 生命周期改造已落地并验证：fmt/clippy 干净、lib 50 过、集成 7 过、workspace 全过；生产函数内无 `cfg(test)` 钩子，确定性时序由实现结构与代码审阅保证——2026-09-29 用户裁定）。
 
 现行启动架构：crate 根 `start` 编排固定描述 → `server::reserve` 端口预留 → `node::bootstrap`（每 Region 一个独立 task，提交前记录固定 10 秒 deadline，覆盖排队至登记；首个普通失败/超时请求取消其余 task 后立即返回，不等待收尾）→ `Server::new` 组装 → `serve` 才 listen。raft 在模块内部由 `create_raft` 构造单组组件并返回封装同源 Raft/reader 的 RaftGroup；Peer 持有组句柄，由独立 `Peer::start` 调用 `start_single_voter(&group, store_id)` 初始化并等待就绪。`NodeStorage::create_peer` 只构造；bootstrap_region 显式执行创建 → start → 登记，创建与启动共用原组 deadline，不按步骤重置；node 不拼装内部组件。Server 仅持有网络与已就绪 NodeStorage；`BindError` 已删除，错误归属为 `StartupError`/`BootstrapError`/`RaftStartError`/`io::Error`。取消返回不保证任务退出、内部 Raft 任务关闭、资源释放或初始化回滚。
+
+2026-10-11 用户进一步裁定：受信 peer_id 与实际 Peer 身份不一致属于元数据/装配错误，必须 fail-fast；RegionMismatch 只比较 region_id。本次只补充身份与错误性质规则，未给现行 Peer 添加独立 peer_id 字段或新增运行检查，也不引入 PeerMismatch RPC 变体。独立副本身份引入时必须落实该内部一致性门禁，不能声称当前已具备尚未实现的检查。

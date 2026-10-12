@@ -1,31 +1,28 @@
 # API 子集：Kubernetes v1.35.5 实际使用的 etcd v3.6.5 调用面
 
 **来源**：提升自 Stage 002 `API-SUBSET.md`（证据：Kubernetes 源码、Sonobuoy、density 测试、etcd-proxy 请求日志）
-**最后核实**：2026-09-22（核对当前请求头、范围门禁与错误映射）
+**最后核实**：2026-10-11（Stage 009 原生协议切换：数据面改为 kubemeta.v1.Kv，旧 etcd wire 服务删除；Go 兼容产物为源码级声明）
 
 ## 目标范围与当前状态
 
-下表的目标调用面不等于当前已可用能力。Range/Txn 已接通单节点业务路径；其他列为“仅有转换”的 RPC 当前处理函数直接返回 `Unimplemented`，不会因转换器存在而执行校验或业务。
+下表的目标调用面不等于当前已可用能力。当前数据面 wire 为原生 `kubemeta.v1.Kv`（Range、CompareAndMutate），已接通单节点业务路径并以 `ResponseHeader.error` 表达业务错误；旧 etcd wire 服务（etcdserverpb 的 Range/Txn/Watch/Lease/Maintenance）与转换路径已在 Stage 009 删除，不存在双协议或 fallback。
 
 | Service | 目标 RPC / 消息子集 | 内部表示 | 当前实现状态 |
 |---|---|---|---|
-| KV | Range、Txn | `RangeCommand`、`TxnCommand` | 转换及单节点业务路径已接通 |
-| KV | Compact | `CompactCommand` | 仅有转换；RPC 返回 `Unimplemented` |
-| Watch | Watch RPC 内的 Create、Cancel、RequestProgress 消息 | `WatchCommand` | 仅有转换；Watch RPC 返回 `Unimplemented` |
-| Lease | LeaseGrant | `LeaseCommand::Grant` | 仅有转换；RPC 返回 `Unimplemented` |
-| Maintenance | Status | `MaintenanceCommand::Status` | 仅有转换；RPC 返回 `Unimplemented` |
-| Cluster | 不使用 | 不定义 Command | 不属于目标子集 |
-| Auth | 不使用 | 不定义 Command | 不属于目标子集 |
+| KV（native Kv） | Range、CompareAndMutate | `RangeCommand`、`TxnCommand` | 原生 RPC 与单节点业务路径已接通 |
+| KV | Compact | `CompactCommand`（类型预留） | 服务端无 RPC；不实现，`compact_rev_key` 不放行 |
+| Watch / Lease / Maintenance | K8s 实际使用的消息子集 | 无 Command | 服务端无 RPC；仅 Go 兼容侧消息/ABI 源码声明（client/go，源码级，不可用入口明确 panic） |
+| Scheduler | 13 RPC | 无 | 仅 schema（kubemetapb/scheduler.proto），无 handler/运行 |
+| Cluster / Auth | 不使用 | 不定义 Command | 不属于目标子集 |
 
-KV 顶层 Put/DeleteRange 不属于 Kubernetes 实际调用子集，当前 RPC 返回 `Unimplemented`；Put/单点 Delete 只作为 Txn success operation 出现。下述字段约束描述转换器接受的形状，不承诺尚未实现 RPC 的运行行为。
+KV 顶层 Put/DeleteRange 不属于 Kubernetes 实际调用子集；Put/单点 Delete 只作为 CompareAndMutate 的 mutation 出现。下述字段约束描述请求形状边界，不承诺未实现 RPC 的运行行为。
 
 ## 当前请求头与错误边界
 
-- 当前接入前提是自研原生客户端显式指定非零 `region_id`；此处记录现有行为，长期兼容性层次与承诺待用户另行裁决。
-- Range/Txn 入口将根请求头纯转换为 `CommandMeta`，不做身份校验；Router 精确匹配 Region，无 `0` 号默认路由。
-- 在业务形状合法的前提下，Region 缺失、0、未注册 → `Unavailable`；根头的 cluster/member 与嵌套操作头未读即忽略。业务形状非法 → `InvalidArgument`，不能把上述未读字段自行补成校验项。
-- Peer 在 admission 前守住所属 Region 的有限区间：生产唯一 Region 1 覆盖 [/registry/, /registry0)，点查要求 start <= key < end，区间要求完整包含；越界 key（含 compact_rev_key 等 /registry/ 外单点）→ `FailedPrecondition`，不裁剪、不转发、不产生写入副作用。本轮不实现 Compact，也不为特殊 key 添加绕过。
-- 写 admission 后超时/回执丢失 → `DeadlineExceeded`，结果可能已提交；未入队或原生确定拒绝 → `Unavailable`。未来 revision → `OutOfRange`，内部 Region 不匹配 → `Internal`。
+- 数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`；cluster_id 与节点 `StoreMeta` 严格相等，不符为 `InvalidRequest.cluster_id_mismatch`（参数类、永久拒绝，不透明切集群）；RegionContext 或其 epoch 缺失为 `InvalidRequest`（参数类，不重试）；Region 命中后请求 epoch 与不可变描述（初始 (1,1)）数值不严格相等才是 `EpochMismatch`（可修正元数据后重试）；无默认 Region/epoch 兜底。
+- 验证顺序：header 存在且 CID 匹配 → context/epoch 存在 → 业务形状 → Region 精确匹配（未注册/0 → `RegionNotFound`）→ epoch 严格相等 → Peer 范围门禁。
+- 业务错误（含上述拒绝）放 `ResponseHeader.error` 类型化信封且 gRPC 返回 OK，不携带 execution/result；只有 transport/codec 失败才是 `tonic::Status`。读等待/屏障失败 → `ReadUnavailable`；写未入队或 Raft 追加前确定拒绝 → `NotAdmitted`（确定未生效）；admission 后超时/回执丢失 → `OutcomeUnknown{Timeout|ReplyLost}`（结果未知，不可重放）；未来 revision → `FutureRevision`；越界 key（含 compact_rev_key 等 /registry/ 外单点）→ `KeyOutOfRegion`，admission 前拒绝、不产生写入副作用。
+- Peer 在 admission 前守住所属 Region 的有限区间 [/registry/, /registry0)；本轮不实现 Compact，也不为特殊 key 添加绕过。
 - 当前仅支持空数据目录启动，无恢复语义；完整请求路径见[请求生命周期](request-flow.md)。
 
 ## KV 约束要点
@@ -51,4 +48,4 @@ KV 顶层 Put/DeleteRange 不属于 Kubernetes 实际调用子集，当前 RPC �
 
 ## 转换层边界
 
-`TryFrom<ProtoRequest>` / `From<ProtoRequest>` 全部实现在 `service/` 适配层；转换失败直接返回 `tonic::Status`，不进入内部 Command 错误类型。Command 模块不 import proto/tonic。
+proto/tonic 只在 service 边界：`TryFrom<native::RangeRequest/CasRequest>` 转换失败返回类型化 `native::Error`（InvalidRequest 信封），不再以 `tonic::Status` 表达业务失败。Command 模块不 import proto/tonic。Go 兼容侧的纯正规化/结果/错误适配在 `client/go/internal/compat`（只消费生成 DTO，不 import client/v3），分类确定性优先、再映射 etcd sentinel。

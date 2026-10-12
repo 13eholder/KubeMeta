@@ -1,7 +1,7 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
 **来源**：提升自 Stage 005 冻结契约 `design/raft-interface-contract.md` 与 ADR-030
-**最后核实**：2026-10-07（Peer 的 permit/admission/回执等待改用 `select!` 与 `sleep_until(deadline)`；结果分支优先，完成任务与 permit 生命周期不变）
+**最后核实**：2026-10-11（Stage 009 原生切换：serve 只注册 kubemeta.v1.Kv，请求头/错误边界为原生信封；permit/屏障/启动生命周期不变）
 
 ## 启动装配顺序
 
@@ -26,7 +26,7 @@ main：Config::load（生产唯一解析点）→ start(config)
        └─ add_peer 经 Router::register 登记（start 成功后，登记前检查期限）
    全部组成功才返回 Arc<NodeStorage>
 → Server::new(socket, local_addr, node)（纯构造，尚未 listen）
-→ serve：listen → 四个 gRPC service；退出信号触发优雅结束
+→ serve：listen → 原生 `kubemeta.v1.Kv` 一个 gRPC service（Range/CompareAndMutate）；退出信号触发优雅结束
 ```
 
 目录、DB 和 Raft 等运行操作失败直接返回错误，已创建资源随句柄释放，不做回收等待与关闭收束。`StoreMeta::add_region` 的重复/非法/重叠描述、`Router::register` 的重复登记与 `NodeStorage::create_peer` 收到未描述 Region 均按[系统不变量](invariants.md) fail-fast。启动路径真实失败按模块归属返回具名错误：`server::reserve` 直接返回 `io::Error`；`create_peer` 传递配置校验/Raft::new 的 `RaftStartError`，独立 `Peer::start` 传递 initialize/Leader 等待/线性读的 `RaftStartError`；`node::bootstrap` 将创建和启动两步的失败统一组合为 `Region { region_id, source }`，并以 `BootstrapError` 组合目录 I/O、DB 打开与本地 `RegionTimeout { region_id }`；crate 根 `start` 以 `StartupError`（Io/Storage）聚合网络预留与存储启动。CLI 立即终止并输出可得来源链。
@@ -37,25 +37,25 @@ main：Config::load（生产唯一解析点）→ start(config)
 
 ## 请求头与路由前提
 
-自研原生客户端显式提供非零 Region；service 的 `command_meta` 只转换根请求头，不校验身份字段。业务形状合法时，Region 缺失/0/未注册都经精确匹配失败返回 `Unavailable`；不存在 `0` 号默认 Region。cluster/member 与嵌套操作头未读即忽略。业务字段校验仍在 service 的转换器执行，非法形状返回 `InvalidArgument`。已解析 Peer 先核对 route.region_id 与自身一致（不一致 → `RegionMismatch`/`Internal`），再在 admission 前执行范围门禁（见写/读路径）；本轮 /registry/ 范围包含健康检查 key /registry/health，不包含 compact_rev_key。
+数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`。service 的 `command_meta` 依次验证：header 存在且 cluster_id 与共享 `StoreMeta` 严格相等（不符 → `InvalidRequest.cluster_id_mismatch`，永久拒绝）、context 与 epoch 存在、业务形状合法（非法 → `InvalidRequest`）。Router 精确匹配 region_id：未注册/0 → `RegionNotFound`；命中后请求 epoch 与不可变描述（初始 (1,1)）严格相等，不等 → `EpochMismatch`（不缓存、不回写描述）。不存在 `0` 号默认 Region。已解析 Peer 再核对 route.region_id 与自身一致（不一致 → `RegionMismatch`），随后在 admission 前执行范围门禁（见写/读路径）；本轮 /registry/ 范围包含健康检查 key /registry/health，不包含 compact_rev_key。
 
 ## 写路径（Txn）
 
 ```text
 gRPC task
-└─ service::txn                    proto 校验/转换；identity 逐请求取共享 StoreMeta
+└─ service::compare_and_mutate        native 校验/转换；身份逐请求取共享 StoreMeta
    └─ NodeStorage::txn
-      └─ Router::txn               resolve（读锁内精确查找 region_id）→ clone Peer，
+      └─ Router::txn               resolve（读锁内精确查找 region_id + epoch 严格相等）→ clone Peer，
                                   锁外由私有 command_timeout() 即时换算 deadline（不缓存配置）
-         └─ Peer::txn(route, deadline, TxnCommand)
+         └─ Peer::txn(meta, deadline, TxnCommand)
             ├─ 核对 route.region_id == self.region_id                 不一致 → RegionMismatch
             ├─ ensure_point_in_region(command.key)   越界 → KeyOutOfRegion（admission 前拒绝，不占 permit）
-            ├─ permits.acquire_owned（select! 与 sleep_until(deadline) 竞争）   超时 → Unavailable（未入队）
-            ├─ client_write_ff                                  失败/超时 → Unavailable（未入队）
+            ├─ permits.acquire_owned（select! 与 sleep_until(deadline) 竞争）   超时 → NotAdmitted（未入队）
+            ├─ client_write_ff                                  失败/超时 → NotAdmitted（未入队）
             └─ admission 成功 → permit+receiver 立即移入 tokio::spawn 的完成任务（中间不得有任何 await）
                └─ 请求任务等待转交结果：
-                   超时 / 结果丢失          → OutcomeUnknown（不可区分已提交与否）
-                   Ok(Err(ClientWriteError)) → Unavailable（当前单 voter 普通 Txn 的追加前拒绝，可安全重试）
+                   超时 / 结果丢失          → OutcomeUnknown{Timeout|ReplyLost}（不可区分已提交与否）
+                   Ok(Err(ClientWriteError)) → NotAdmitted（当前单 voter 普通 Txn 的追加前拒绝，可安全重试）
                    Ok(Ok(response))          → TxnOutcome（RaftOutcome::Txn 解包）
 ```
 
@@ -72,7 +72,7 @@ service::range → NodeStorage::range → Router::range → Peer::range
 └─ 请求任务：select! 与 sleep_until(deadline) 竞争等待转交 → load 快照（校验视图 / range）同步扫描 → 扫描完成后归还 permit
 ```
 
-范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待转交超时或屏障失败 → `Unavailable`；permit 由完成任务持有至屏障真实终结，随后覆盖同步扫描全程——请求超时/取消只停止等待，不提前归还容量（与写路径同一原则：openraft 不检查等待方存活，先发出的屏障请求仍在途）。请求方已消失时完成任务整体 drop，屏障已终结、permit 就地归还。请求任务经 raft 的 `ViewReader` 加载完整 `AppliedView`，按完整 `LogId`（leader 身份与 index）确认其应用进度不落后于读屏障水位——落后是系统一致性不变量破坏，直接 fail-fast，不返回陈旧数据；随后扫描其中的 `MvccView`。service 不直连 MVCC reader。revision 按组独立，不能跨组比较。
+范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待转交超时或屏障失败 → `ReadUnavailable`；permit 由完成任务持有至屏障真实终结，随后覆盖同步扫描全程——请求超时/取消只停止等待，不提前归还容量（与写路径同一原则：openraft 不检查等待方存活，先发出的屏障请求仍在途）。请求方已消失时完成任务整体 drop，屏障已终结、permit 就地归还。请求任务经 raft 的 `ViewReader` 加载完整 `AppliedView`，按完整 `LogId`（leader 身份与 index）确认其应用进度不落后于读屏障水位——落后是系统一致性不变量破坏，直接 fail-fast，不返回陈旧数据；随后扫描其中的 `MvccView`。service 不直连 MVCC reader。revision 按组独立，不能跨组比较。
 
 ## apply 行为表（raft/state_machine.rs）
 
@@ -86,7 +86,7 @@ Normal 臂类型穷尽，无非法变体分支。raft 层在批次末无条件�
 
 ## 响应头组装
 
-`service::response_header(store_meta, region_id, revision, raft_term)`：节点身份逐请求取共享 `StoreMeta`（wire member_id 即 store_id，TOML `member_id` 初始化时映射），region_id 是成功精确派发且被 Peer 核对的请求 Region，revision 与 raft_term 从本次 outcome 取；Range、Txn 外层及嵌套结果头保持一致，没有成功结果不构造成功响应头。
+成功路径：`response_header(store_meta, None)` 组装原生 `ResponseHeader{cluster_id}`，`ExecutionMeta` 四字段为 store_id、region_id、本次 outcome 的 revision 与 raft_term（无 member_id；Go 兼容转换侧才把 store_id 映射为兼容头的 MemberId）；Range/CAS 外层与结果字段同次组装。失败路径：`response_header(store_meta, Some(error))` 的 `ResponseHeader.error` 携带类型化 `Error` 信封（保留 requested/actual、revision、cause、可得诊断），不携带 execution/result，gRPC 仍返回 OK；只有 transport/codec 失败才返回 `tonic::Status`。没有成功结果不构造成功响应。
 
 ## 失败与退出语义
 
