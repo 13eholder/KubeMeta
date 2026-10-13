@@ -8,15 +8,10 @@
 
 ## 硬规则（违反即返工）
 
-- **系统不变量具有最高优先级**：[系统不变量与错误边界](.agents/docs/architecture/invariants.md)裁定高于其他架构文档、历史记录及现有代码/测试的冲突表述。不变量破坏须 fail-fast；外部请求失败和真实运行失败按文档区分。发现冲突先报告并修正，不以当前实现反向修改不变量。
-- **错误处理区分性质与边界**：内部不变量破坏在发生处 fail-fast；外部请求返回类型化错误；真实运行失败传播实际可得来源与诊断，启动失败时库层立即返回、进程入口立即终止，不在每层 panic。库导出错误按底层类型最小透明包装，不为同源 I/O 按阶段派生公开分支 → [error-handling](.agents/docs/conventions/error-handling.md)
+- **系统不变量具有最高优先级**：[系统不变量与错误边界](.agents/docs/architecture/invariants.md)裁定高于其他架构文档、历史记录及现有代码/测试的冲突表述。发现冲突先报告并修正，不以当前实现反向修改不变量。
 - 文档、提交信息一律中文；提交信息带类型前缀（`feat:`/`fix:`/`refactor:`/`docs:`/`test:` 等）→ [commits](.agents/docs/conventions/commits.md)
+- **版本管理以 Jujutsu（JJ）为主，采用 Git 后端兼容 Git**：版本管理操作使用 `jj`，远端同步使用 `jj git`；Git 仅用于必要的只读兼容工具，不混用 Git 写操作 → [JJ 使用范式](.agents/docs/domain/jujutsu.md)
 - 开发文档统一存放 `.agents/docs/`；Stage 的结构、门禁与封版流程遵循 `stage` 技能。
-- 测试命名 `test_<场景>_<行为>`；场景已隐含断言时省略行为段；只测可观测行为，trivial 场景不测 → [testing](.agents/docs/conventions/testing.md)
-- 当前阶段不做注入测试与冒烟测试。
-- **禁止生产代码测试埋点**：不得在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；常规 `#[cfg(test)] mod tests` 测试模块不属于生产逻辑埋点。
-- 顶层业务模块明确对外出口；内部子模块由所属模块管理，跨顶层模块不得依赖内部实现；装配层使用显式依赖白名单 → [module-boundaries](.agents/docs/architecture/module-boundaries.md)
-- 注释解释是什么、怎么做、为什么（代码层面自包含的因果），不引用 ADR/spec → [comments](.agents/docs/conventions/comments.md)
 - 调研第三方库源码或文章后，将影响系统设计、正确性或排障的可复用结论沉淀到 `.agents/docs/domain/`，记录版本、条件与可追溯证据。
 
 ## 知识库地图
@@ -30,7 +25,10 @@
 | 确认某 RPC/字段是否支持                | [architecture/api-subset.md](.agents/docs/architecture/api-subset.md)                  |
 | 追踪一次请求的完整路径                 | [architecture/request-flow.md](.agents/docs/architecture/request-flow.md)              |
 | 修改 Raft 调用、取消、读屏障或存储适配 | [domain/openraft.md](.agents/docs/domain/openraft.md) 中对应主题；按需读取，不全量加载 |
-| 写测试 / 写注释 / 提交代码             | [conventions/](.agents/docs/conventions/) 下对应文档                                   |
+| 写测试 / 确认测试边界                 | [conventions/testing.md](.agents/docs/conventions/testing.md)                        |
+| 写注释                               | [conventions/comments.md](.agents/docs/conventions/comments.md)                      |
+| 编写提交信息                         | [conventions/commits.md](.agents/docs/conventions/commits.md)                        |
+| 查看版本状态 / 拆分提交 / 整理历史 / 恢复改动 | [domain/jujutsu.md](.agents/docs/domain/jujutsu.md) |
 | 委派 sub agent                         | [conventions/delegation.md](.agents/docs/conventions/delegation.md)                    |
 | 查某轮变更的决策与差异                 | [stages/INDEX.md](.agents/docs/stages/INDEX.md) → 对应 STAGE.md                        |
 | 查技术债 / 待定决策                    | [stages/tech-debt-tracker.md](.agents/docs/stages/tech-debt-tracker.md)                |

@@ -1,7 +1,12 @@
 # 测试规范
 
 **示例来源**：`server/tests/unit/` 与 `server/tests/server.rs` 现有测试。
-**最后核实**：2026-10-12
+**最后核实**：2026-10-13
+
+## 当前测试边界
+
+- 当前阶段不做注入测试与冒烟测试。
+- 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；常规 `#[cfg(test)] mod tests` 测试模块不属于生产逻辑埋点。
 
 ## 命名
 
@@ -50,7 +55,7 @@ Rust 单元测试函数统一命名为 `test_<场景>_<行为>`：
 - 单元测试与生产代码分文件：测试文件位于 `server/tests/unit/`，相对路径与源文件在 `server/src/` 下一致（如 `src/mvcc/state_machine.rs` → `tests/unit/mvcc/state_machine.rs`）。
 - 源文件尾以三行声明引用测试文件：`#[cfg(test)]` + `#[path = "<相对源文件所在目录的路径>"]` + `mod tests;`。模块树位置不变：测试仍是源模块的子模块，`use super::*`、`crate::…` 引用与 `pub(crate)` 可见性照常，仍由 `cargo test --lib` 作为 lib 单元测试运行。
 - 新增单元测试沿用同一布局：先建 `tests/unit/` 镜像文件，源文件尾加 `#[path]` 声明。
-- 跨模块共享的测试基础设施不是单元测试模块，保留在 src（如 `node.rs` 的 `pub(crate) mod test_support`）；item 级 `#[cfg(test)]`（测试专用访问器）同样保留原位。
+- 跨模块共享的测试基础设施不是单元测试模块，保留在 src（如 `node.rs` 的 `pub(crate) mod test_support`）。
 - 禁止创建 `server/tests/unit.rs` 与 `server/tests/unit/main.rs`：Cargo 会将二者识别为集成测试目标（独立 crate，失去 crate 内可见性）。
 - 跨模块端到端行为用集成测试（`server/tests/server.rs`，独立 crate，只经对外出口访问）。
 
