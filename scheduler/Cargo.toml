@@ -7,3 +7,5 @@ license.workspace = true
 description.workspace = true
 
 [dependencies]
+kubemeta-proto.workspace = true
+kubemeta-rocksdb.workspace = true

@@ -37,8 +37,6 @@ const (
 // SchedulerClient is the client API for Scheduler service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
-//
-// Scheduler 协议定义；本轮只定义 schema，不注册服务、不提供 handler。
 type SchedulerClient interface {
 	GetMembers(ctx context.Context, in *GetMembersRequest, opts ...grpc.CallOption) (*GetMembersResponse, error)
 	IsBootstrapped(ctx context.Context, in *IsBootstrappedRequest, opts ...grpc.CallOption) (*IsBootstrappedResponse, error)
@@ -202,8 +200,6 @@ func (c *schedulerClient) ScanRegions(ctx context.Context, in *ScanRegionsReques
 // SchedulerServer is the server API for Scheduler service.
 // All implementations must embed UnimplementedSchedulerServer
 // for forward compatibility.
-//
-// Scheduler 协议定义；本轮只定义 schema，不注册服务、不提供 handler。
 type SchedulerServer interface {
 	GetMembers(context.Context, *GetMembersRequest) (*GetMembersResponse, error)
 	IsBootstrapped(context.Context, *IsBootstrappedRequest) (*IsBootstrappedResponse, error)

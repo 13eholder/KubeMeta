@@ -29,7 +29,8 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkConfig {
-    pub(crate) listen_address: SocketAddr,
+    pub(crate) client_listen_address: SocketAddr,
+    pub(crate) client_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -68,15 +69,20 @@ impl Config {
     }
 
     /// 构造与配置文件同形的可信配置；等待期限与容量按默认值。
+    /// 监听地址与通告 URL 由调用方独立提供并原样保存，不互相推导。
     pub fn new(
-        listen_address: SocketAddr,
+        client_listen_address: SocketAddr,
+        client_url: String,
         data_dir: PathBuf,
         snap_dir: PathBuf,
         cluster_id: u64,
         member_id: u64,
     ) -> Self {
         Self {
-            network: NetworkConfig { listen_address },
+            network: NetworkConfig {
+                client_listen_address,
+                client_url,
+            },
             node: NodeConfig {
                 cluster_id,
                 member_id,

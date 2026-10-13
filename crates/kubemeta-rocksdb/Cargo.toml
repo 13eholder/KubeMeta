@@ -1,0 +1,14 @@
+[package]
+name = "kubemeta-rocksdb"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "kubemeta_rocksdb"
+path = "src/lib.rs"
+
+[dependencies]
+rust-rocksdb.workspace = true

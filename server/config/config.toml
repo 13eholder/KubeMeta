@@ -1,5 +1,6 @@
 [network]
-listen_address = "127.0.0.1:2379"
+client_listen_address = "127.0.0.1:2379"
+client_url = "http://127.0.0.1:2379"
 
 [node]
 cluster_id = 1

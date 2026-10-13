@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use proto::kubemeta::key_range::Kind as KeyKind;
-use proto::kubemeta::kv_server::Kv;
-use proto::kubemeta::{self as native};
+use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
+use kubemeta_proto::kubemeta::kv_server::Kv;
+use kubemeta_proto::kubemeta::{self as native};
 use tonic::{Request, Response, Status};
 
 use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};

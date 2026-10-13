@@ -3,7 +3,6 @@
 
 mod log_store;
 mod net;
-mod rocksdb;
 mod snapshot;
 mod state_machine;
 

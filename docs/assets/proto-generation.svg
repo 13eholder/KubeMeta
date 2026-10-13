@@ -16,7 +16,7 @@
 
   <!-- schema 源容器 -->
   <rect x="60" y="52" width="800" height="140" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="460" y="76" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">proto/protos/ —— 唯一 schema 源</text>
+  <text x="460" y="76" text-anchor="middle" font-size="14" font-weight="600" fill="#1f2328">protos/ —— 唯一 schema 源</text>
 
   <!-- kubemeta -->
   <g>
@@ -47,11 +47,11 @@
 
   <!-- Rust 生成线 -->
   <line x1="200" y1="174" x2="200" y2="228" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
-  <text x="212" y="204" font-size="12" fill="#0969da">cargo build（-p proto / workspace）</text>
+  <text x="212" y="204" font-size="12" fill="#0969da">cargo build（-p kubemeta-proto / workspace）</text>
 
   <g>
     <rect x="70" y="232" width="360" height="78" rx="8" fill="#ffffff" stroke="#0969da" stroke-width="1.2"/>
-    <text x="250" y="256" text-anchor="middle" font-size="13" font-weight="600" fill="#0969da">proto/build.rs</text>
+    <text x="250" y="256" text-anchor="middle" font-size="13" font-weight="600" fill="#0969da">crates/kubemeta-proto/build.rs</text>
     <text x="250" y="276" text-anchor="middle" font-size="11.5" fill="#1f2328">tonic-prost-build；bytes 字段映射 Bytes（零拷贝）</text>
     <text x="250" y="294" text-anchor="middle" font-size="11.5" fill="#57606a">vendored protoc（libprotoc 31.1），不依赖系统安装</text>
   </g>
@@ -60,7 +60,7 @@
 
   <g>
     <rect x="70" y="362" width="360" height="88" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="250" y="386" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Rust 产物：proto::kubemeta</text>
+    <text x="250" y="386" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">Rust 产物：kubemeta_proto::kubemeta</text>
     <text x="250" y="406" text-anchor="middle" font-size="11.5" fill="#1f2328">消息类型 + Kv/Scheduler 客户端 stub</text>
     <text x="250" y="424" text-anchor="middle" font-size="11.5" fill="#57606a">消费方：server crate（service 转换与 gRPC 装配）</text>
     <text x="250" y="440" text-anchor="middle" font-size="11.5" fill="#57606a">etcd/ 与 gogoproto/ 不参与 Rust 编译</text>
@@ -91,8 +91,8 @@
   <g>
     <rect x="60" y="482" width="800" height="104" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-dasharray="6,4"/>
     <text x="80" y="510" font-size="12.5" font-weight="600" fill="#1f2328">两条生成线的共同约束</text>
-    <text x="80" y="532" font-size="12" fill="#57606a">· schema 只在 proto/protos/ 修改；生成物一律不手改，重复执行生成不改内容</text>
+    <text x="80" y="532" font-size="12" fill="#57606a">· schema 只在 protos/ 修改；生成物一律不手改，重复执行生成不改内容</text>
     <text x="80" y="552" font-size="12" fill="#57606a">· Go 侧工具版本由 go.mod tool 指令与 vendored protoc 冻结；任一步失败不破坏现有生成物</text>
-    <text x="80" y="572" font-size="12" fill="#57606a">· 来源、许可与逐文件映射记录：client/go/SOURCES.md 与 proto/protos/etcd/SOURCES.md</text>
+    <text x="80" y="572" font-size="12" fill="#57606a">· 来源、许可与逐文件映射记录：docs/proto.md</text>
   </g>
 </svg>

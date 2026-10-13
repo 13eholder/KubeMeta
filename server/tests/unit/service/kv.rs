@@ -1,14 +1,13 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
-use proto::kubemeta::cas_condition::Kind as ConditionKind;
-use proto::kubemeta::cas_mutation::Kind as MutationKind;
-use proto::kubemeta::cas_result::Kind as CasResultKind;
-use proto::kubemeta::key_range::Kind as KeyKind;
+use kubemeta_proto::kubemeta::cas_condition::Kind as ConditionKind;
+use kubemeta_proto::kubemeta::cas_mutation::Kind as MutationKind;
+use kubemeta_proto::kubemeta::cas_result::Kind as CasResultKind;
+use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use tonic::Request;
 
 use super::*;
-use crate::node::{GlobalCtx, RegionMeta, bootstrap};
+use crate::bootstrap::node::bootstrap_node;
+use crate::node::RegionMeta;
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
 const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
@@ -180,8 +179,7 @@ async fn store() -> KvStore {
             Bytes::from_static(b"/registry/pods0"),
         ),
     );
-    let ctx = Arc::new(GlobalCtx { config, store_meta });
-    let node = bootstrap(ctx).await.unwrap();
+    let node = bootstrap_node(config, store_meta).await.unwrap();
     KvStore::new(node)
 }
 
@@ -593,8 +591,7 @@ async fn test_multiple_regions_response_identity() {
             Bytes::from_static(b"/registry/services0"),
         ),
     );
-    let ctx = Arc::new(GlobalCtx { config, store_meta });
-    let node = bootstrap(ctx).await.unwrap();
+    let node = bootstrap_node(config, store_meta).await.unwrap();
     let store = KvStore::new(node.clone());
 
     // Region 2 首笔：revision 1；身份来自 StoreMeta 与实际执行组。

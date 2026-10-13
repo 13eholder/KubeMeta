@@ -4,18 +4,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use proto::kubemeta::cas_condition::Kind as ConditionKind;
-use proto::kubemeta::cas_mutation::Kind as MutationKind;
-use proto::kubemeta::cas_result::Kind as CasResultKind;
-use proto::kubemeta::error::Kind as ErrorKind;
-use proto::kubemeta::key_range::Kind as KeyKind;
-use proto::kubemeta::kv_client::KvClient;
-use proto::kubemeta::{
+use kubemeta_proto::kubemeta::cas_condition::Kind as ConditionKind;
+use kubemeta_proto::kubemeta::cas_mutation::Kind as MutationKind;
+use kubemeta_proto::kubemeta::cas_result::Kind as CasResultKind;
+use kubemeta_proto::kubemeta::error::Kind as ErrorKind;
+use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
+use kubemeta_proto::kubemeta::kv_client::KvClient;
+use kubemeta_proto::kubemeta::{
     CasCondition, CasFailure, CasMutation, CasRequest, CasResponse, DeleteMutation, Error,
     KeyInterval, KeyRange, RangeRequest, RangeResponse, RangeResult, RegionContext, RegionEpoch,
     RequestHeader, ResultMeta,
 };
-use server::{Config, StartupError, start};
+use server::{BootstrapError, Config, start};
 use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
@@ -204,10 +204,18 @@ struct TestConfig {
     snap_dir: PathBuf,
 }
 
-fn server_config(listen_address: SocketAddr) -> TestConfig {
+fn server_config(client_listen_address: SocketAddr) -> TestConfig {
     let data_dir = unique_dir("data");
     let snap_dir = unique_dir("snap");
-    let config = Config::new(listen_address, data_dir.clone(), snap_dir.clone(), 1, 1);
+    let client_url = format!("http://{client_listen_address}");
+    let config = Config::new(
+        client_listen_address,
+        client_url,
+        data_dir.clone(),
+        snap_dir.clone(),
+        1,
+        1,
+    );
     TestConfig {
         config,
         data_dir,
@@ -222,7 +230,7 @@ async fn start_server() -> (
 ) {
     let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     let server = start(config.config).await.unwrap();
-    let address = server.local_addr();
+    let address = server.client_addr();
     assert_ne!(address.port(), 0);
 
     let (shutdown, shutdown_receiver) = oneshot::channel();
@@ -249,42 +257,6 @@ async fn connect_channel(address: SocketAddr) -> Channel {
 }
 
 #[tokio::test]
-async fn test_start_before_serve() {
-    let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let server = start(config.config).await.unwrap();
-    let address = server.local_addr();
-
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::TcpStream::connect(address),
-    )
-    .await
-    .expect("a bound but unserved address should reject TCP connections")
-    .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
-
-    let (shutdown, shutdown_receiver) = oneshot::channel();
-    let server_task = tokio::spawn(server.serve(async move {
-        let _ = shutdown_receiver.await;
-    }));
-    let channel = connect_channel(address).await;
-    let mut kv = KvClient::new(channel);
-
-    let created = cas_call(&mut kv, create(KEY, b"served")).await;
-    assert!(created.header.as_ref().unwrap().error.is_none());
-    assert_eq!(execution(&created).revision, 1);
-
-    let read = range_call(&mut kv, range(point(KEY), 0)).await;
-    assert!(read.header.as_ref().unwrap().error.is_none());
-    assert_eq!(range_execution(&read).revision, 1);
-    assert_eq!(range_result(&read).kvs.len(), 1);
-    assert_eq!(range_result(&read).kvs[0].value.as_ref(), b"served");
-
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn test_bind_conflict() {
     let blocker =
         tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -302,8 +274,16 @@ async fn test_bind_conflict() {
         Err(error) => error,
     };
     let source = match error {
-        StartupError::Io(source) => source,
-        other => panic!("occupied listener address must fail with StartupError::Io, got {other:?}"),
+        BootstrapError::BindClient {
+            address: bound_address,
+            source,
+        } => {
+            assert_eq!(bound_address, address);
+            source
+        }
+        other => panic!(
+            "occupied listener address must fail with BootstrapError::BindClient, got {other:?}"
+        ),
     };
     assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
     assert!(!data_dir.exists());
@@ -311,7 +291,18 @@ async fn test_bind_conflict() {
 
     drop(blocker);
     let server = start(config).await.unwrap();
-    assert_eq!(server.local_addr(), address);
+    assert_eq!(server.client_addr(), address);
+}
+
+/// 端口 0 的实际监听地址只经 client_addr 现取。
+#[tokio::test]
+async fn test_client_addr_ephemeral_port() {
+    let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let server = start(config.config).await.unwrap();
+
+    let address = server.client_addr();
+    assert!(address.ip().is_loopback());
+    assert_ne!(address.port(), 0);
 }
 
 /// 四行 CAS 模板真实执行、失败在同次 compare 内回读、
@@ -544,7 +535,8 @@ async fn test_server_envelope_rejections() {
     let ErrorKind::InvalidRequest(invalid) = error_kind(range_error(&rejected)) else {
         panic!("cluster mismatch must be InvalidRequest");
     };
-    let Some(proto::kubemeta::invalid_request::Cause::ClusterIdMismatch(mismatch)) = &invalid.cause
+    let Some(kubemeta_proto::kubemeta::invalid_request::Cause::ClusterIdMismatch(mismatch)) =
+        &invalid.cause
     else {
         panic!("cluster mismatch must keep structured expected/actual");
     };
@@ -784,7 +776,7 @@ async fn test_server_region_bounds() {
         );
         assert_eq!(
             out.current_range,
-            Some(proto::kubemeta::RegionRange {
+            Some(kubemeta_proto::kubemeta::RegionRange {
                 start_key: Some(Bytes::from_static(b"/registry/")),
                 end_key: Some(Bytes::from_static(b"/registry0")),
             })

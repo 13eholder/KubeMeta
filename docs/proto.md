@@ -1,6 +1,6 @@
 # Proto 定义与代码生成
 
-`proto/protos/` 是全部协议 schema 的唯一源。同一份 schema 生成两种语言的绑定：Rust 侧由 `proto` crate 的构建脚本在 `cargo build` 时自动生成；Go 侧由 `client/go/generate.sh` 显式生成。schema 变更只发生在 `proto/protos/`，生成物一律不手改。
+`protos/` 是全部协议 schema 的唯一源。同一份 schema 生成两种语言的绑定：Rust 侧由 `crates/kubemeta-proto` 的构建脚本在 `cargo build` 时自动生成；Go 侧由 `client/go/generate.sh` 显式生成。schema 变更只发生在 `protos/`，生成物一律不手改。
 
 ![proto 双语言生成](assets/proto-generation.svg)
 
@@ -29,15 +29,15 @@
 
 ## Rust 生成线
 
-`proto` crate 的 `build.rs` 在 `cargo build` 时编译 `kubemeta/` 四源：
+`crates/kubemeta-proto` 的 `build.rs` 在 `cargo build` 时编译 `kubemeta/` 四源：
 
 - 工具链：`tonic-prost-build` + crate 自带的 vendored protoc（`libprotoc 31.1`），不依赖系统安装；
 - `.kubemeta` 命名空间的 bytes 字段生成 `bytes::Bytes`，请求/结果不做深拷贝；
-- 出口为单一模块 `proto::kubemeta`（消息类型 + `Kv`/`Scheduler` 客户端 stub），server crate 的 service 层与集成测试经此消费；
+- 出口为单一模块 `kubemeta_proto::kubemeta`（消息类型 + `Kv`/`Scheduler` client/server stub），server crate 的 service 层、gRPC 装配与集成测试经此消费；
 - `etcd/` 与 `gogoproto/` 不参与 Rust 编译。
 
 ```bash
-cargo build -p proto            # 触发生成
+cargo build -p kubemeta-proto   # 触发生成
 cargo build --workspace         # server 等下游同步使用
 ```
 
@@ -69,10 +69,10 @@ go build ./api/...              # 编译验证
 
 | 源 | Rust 出口 | Go 出口 |
 |---|---|---|
-| `kubemeta/meta.proto` | `proto::kubemeta` | `api/kubemeta/meta.pb.go` |
-| `kubemeta/error.proto` | `proto::kubemeta` | `api/kubemeta/error.pb.go` |
-| `kubemeta/kv.proto` | `proto::kubemeta`（含 `Kv` stub） | `api/kubemeta/kv.pb.go` + `kv_grpc.pb.go` |
-| `kubemeta/scheduler.proto` | `proto::kubemeta`（含 `Scheduler` stub） | `api/kubemeta/scheduler.pb.go` + `scheduler_grpc.pb.go` |
+| `kubemeta/meta.proto` | `kubemeta_proto::kubemeta` | `api/kubemeta/meta.pb.go` |
+| `kubemeta/error.proto` | `kubemeta_proto::kubemeta` | `api/kubemeta/error.pb.go` |
+| `kubemeta/kv.proto` | `kubemeta_proto::kubemeta`（含 `Kv` stub） | `api/kubemeta/kv.pb.go` + `kv_grpc.pb.go` |
+| `kubemeta/scheduler.proto` | `kubemeta_proto::kubemeta`（含 `Scheduler` stub） | `api/kubemeta/scheduler.pb.go` + `scheduler_grpc.pb.go` |
 | `etcd/mvcc.proto` | — | `api/v3/mvccpb/mvcc.pb.go` |
 | `etcd/kv.proto` | — | `api/v3/etcdserverpb/kv.pb.go` |
 | `etcd/{watch,lease,maintenance,cluster}.proto` | — | `api/v3/etcdserverpb/<name>.pb.go` |
@@ -92,6 +92,6 @@ go build ./api/...              # 编译验证
 
 ## 维护规则
 
-- 改 schema 只改 `proto/protos/` 下的 `.proto`，随后重新生成 Rust（`cargo build`）与 Go（`./generate.sh`）两侧产物；
+- 改 schema 只改 `protos/` 下的 `.proto`，随后重新生成 Rust（`cargo build`）与 Go（`./generate.sh`）两侧产物；
 - `api/**/*.pb.go` 与 `OUT_DIR` 生成物不手改；
 - 工具版本固定点（go.mod `tool` 指令、vendored protoc）变更时，同步更新本文的版本表。

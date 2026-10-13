@@ -1,8 +1,8 @@
 //! RaftLogStore：Region 命名空间内的 Raft 日志与元数据存储。
 //!
-//! 持 region_id 与共享 [`RocksDb`]，meta/log CF 与 Region 优先 key 布局
-//! 落盘；value 用 bincode 编码。openraft 对同一存储实例的调用在内部
-//! 单协程定序，本实现直接同步调用 RocksDB，不加执行环境。
+//! 持 region_id 与共享 `kubemeta_rocksdb::Db`，meta/log CF 与 Region 优先
+//! key 布局落盘；value 用 bincode 编码。openraft 对同一存储实例的调用在
+//! 内部单协程定序，本实现直接同步调用 RocksDB，不加执行环境。
 
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
@@ -10,17 +10,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bincode::config::standard;
+use kubemeta_rocksdb::{Db, Direction, IteratorMode, ReadOptions, WriteBatch};
 use openraft::storage::{LogFlushed, RaftLogStorage};
 use openraft::{LogId, LogState, OptionalSend, RaftLogReader, StorageError, StorageIOError, Vote};
-use rust_rocksdb::{Direction, IteratorMode, ReadOptions, WriteBatch};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::TypeConfig;
-use super::rocksdb::RocksDb;
 
 /// key 根命名空间。
 const RAFT_NS: u8 = 0x01;
+/// 固定 CF：`default` 保留不承载业务数据，`meta` 存 Raft 元数据，`log` 存日志条目。
+const META_CF: &str = "meta";
+const LOG_CF: &str = "log";
 /// meta_type 编号；RegionMeta 排在其他元数据之前
 const META_VOTE: u8 = 0x02;
 const META_COMMITTED: u8 = 0x03;
@@ -33,7 +35,7 @@ type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LogStoreError {
     #[error(transparent)]
-    Db(#[from] rust_rocksdb::Error),
+    Db(#[from] kubemeta_rocksdb::Error),
     #[error("encode raft record: {0}")]
     Encode(#[source] bincode::error::EncodeError),
     #[error("decode raft record: {0}")]
@@ -45,14 +47,14 @@ pub(crate) enum LogStoreError {
 /// 节点级不透明共享存储句柄：全部 Region 复用同一 DB 实例。
 #[derive(Clone)]
 pub(crate) struct SharedStorage {
-    db: Arc<RocksDb>,
+    db: Arc<Db>,
 }
 
 impl SharedStorage {
     /// 打开共享数据库句柄；引擎错误直接返回，不在此擦除类型。
-    pub(crate) fn open(path: &Path) -> Result<Self, rust_rocksdb::Error> {
+    pub(crate) fn open(path: &Path) -> Result<Self, kubemeta_rocksdb::Error> {
         Ok(Self {
-            db: Arc::new(RocksDb::open(path)?),
+            db: Arc::new(Db::open(path, &[META_CF, LOG_CF])?),
         })
     }
 
@@ -66,7 +68,7 @@ impl SharedStorage {
 #[derive(Clone)]
 pub(crate) struct RaftLogStore {
     region_id: u64,
-    db: Arc<RocksDb>,
+    db: Arc<Db>,
 }
 
 fn read_vote_ctx(error: LogStoreError) -> StorageError<NodeId> {
@@ -86,7 +88,7 @@ fn write_logs_ctx(error: LogStoreError) -> StorageError<NodeId> {
 }
 
 impl RaftLogStore {
-    pub(super) fn new(region_id: u64, db: Arc<RocksDb>) -> Self {
+    pub(super) fn new(region_id: u64, db: Arc<Db>) -> Self {
         Self { region_id, db }
     }
 
@@ -126,7 +128,9 @@ impl RaftLogStore {
     /// 点查一个 meta CF 元数据并解码；不存在返回 None。
     fn read_meta<T: DeserializeOwned>(&self, meta_type: u8) -> Result<Option<T>, LogStoreError> {
         let key = meta_key(self.region_id, meta_type);
-        let value = self.db.get_pinned_cf(self.db.meta_cf(), &key)?;
+        let value = self
+            .db
+            .get_pinned_cf(self.db.column_family(META_CF), &key)?;
         match value {
             Some(bytes) => Some(decode_value(bytes.as_ref())).transpose(),
             None => Ok(None),
@@ -144,13 +148,13 @@ impl RaftLogStore {
         match value {
             Some(value) => {
                 let encoded = encode_value(value)?;
-                batch.put_cf(self.db.meta_cf(), key, encoded);
+                batch.put_cf(self.db.column_family(META_CF), key, encoded);
             }
             None => {
-                batch.delete_cf(self.db.meta_cf(), key);
+                batch.delete_cf(self.db.column_family(META_CF), key);
             }
         }
-        self.db.write(batch)?;
+        self.db.write_sync(batch)?;
         Ok(())
     }
 
@@ -160,7 +164,7 @@ impl RaftLogStore {
         let mut seek = [0xffu8; 17];
         seek[..9].copy_from_slice(&self.region_prefix());
         let mut iterator = self.db.iterator_cf(
-            self.db.log_cf(),
+            self.db.column_family(LOG_CF),
             ReadOptions::default(),
             IteratorMode::From(&seek, Direction::Reverse),
         );
@@ -182,12 +186,12 @@ impl RaftLogStore {
         for entry in entries {
             let encoded = encode_value(entry)?;
             batch.put_cf(
-                self.db.log_cf(),
+                self.db.column_family(LOG_CF),
                 log_key(self.region_id, entry.log_id.index),
                 encoded,
             );
         }
-        self.db.write(batch)?;
+        self.db.write_sync(batch)?;
         Ok(())
     }
 }
@@ -215,9 +219,9 @@ impl RaftLogReader<TypeConfig> for RaftLogStore {
         let mut read = ReadOptions::default();
         read.set_iterate_lower_bound(lower);
         read.set_iterate_upper_bound(upper);
-        let iterator = self
-            .db
-            .iterator_cf(self.db.log_cf(), read, IteratorMode::Start);
+        let iterator =
+            self.db
+                .iterator_cf(self.db.column_family(LOG_CF), read, IteratorMode::Start);
         let mut entries = Vec::new();
         for item in iterator {
             let (_key, value) = item.map_err(LogStoreError::from).map_err(read_logs_ctx)?;
@@ -306,11 +310,11 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
             let upper = self.region_upper_bound();
             let mut batch = WriteBatch::default();
             batch.delete_range_cf(
-                self.db.log_cf(),
+                self.db.column_family(LOG_CF),
                 log_key(self.region_id, log_id.index).as_slice(),
                 upper.as_slice(),
             );
-            self.db.write(batch)?;
+            self.db.write_sync(batch)?;
             Ok(())
         })()
         .map_err(write_logs_ctx)
@@ -322,13 +326,17 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
             let encoded = encode_value(&log_id)?;
             let upper = self.index_upper_bound(log_id.index);
             let mut batch = WriteBatch::default();
-            batch.delete_range_cf(self.db.log_cf(), log_key(self.region_id, 0), upper);
+            batch.delete_range_cf(
+                self.db.column_family(LOG_CF),
+                log_key(self.region_id, 0),
+                upper,
+            );
             batch.put_cf(
-                self.db.meta_cf(),
+                self.db.column_family(META_CF),
                 meta_key(self.region_id, META_LAST_PURGED),
                 encoded,
             );
-            self.db.write(batch)?;
+            self.db.write_sync(batch)?;
             Ok(())
         })()
         .map_err(write_logs_ctx)

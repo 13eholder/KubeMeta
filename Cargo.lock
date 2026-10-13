@@ -864,6 +864,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubemeta-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "protoc-bin-vendored",
+ "tonic",
+ "tonic-build",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "kubemeta-rocksdb"
+version = "0.1.0"
+dependencies = [
+ "rust-rocksdb",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1178,19 +1198,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proto"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "prost",
- "protoc-bin-vendored",
- "tonic",
- "tonic-build",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
 name = "protoc-bin-vendored"
 version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1492,6 +1499,10 @@ dependencies = [
 [[package]]
 name = "scheduler"
 version = "0.1.0"
+dependencies = [
+ "kubemeta-proto",
+ "kubemeta-rocksdb",
+]
 
 [[package]]
 name = "schemars"
@@ -1572,10 +1583,10 @@ dependencies = [
  "bincode",
  "bytes",
  "imbl",
+ "kubemeta-proto",
+ "kubemeta-rocksdb",
  "openraft",
  "prost",
- "proto",
- "rust-rocksdb",
  "serde",
  "thiserror 2.0.20",
  "tokio",

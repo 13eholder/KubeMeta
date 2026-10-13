@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 
 fn main() -> anyhow::Result<()> {
-    let proto_root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("protos");
+    let proto_root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../protos");
     let protoc_include = protoc_bin_vendored::include_path()?;
     let protoc = protoc_bin_vendored::protoc_bin_path()?;
 

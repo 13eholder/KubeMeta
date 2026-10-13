@@ -2,9 +2,9 @@
 # KubeMeta Go binding 生成入口（在 client/go，即 module 根执行）。
 #
 # 固定规则：
-#   - 原生：proto/protos/kubemeta/{meta,error,kv,scheduler}.proto（唯一 native 源）
+#   - 原生：protos/kubemeta/{meta,error,kv,scheduler}.proto（唯一 native 源）
 #     -> api/kubemeta/*.pb.go、api/kubemeta/*_grpc.pb.go（生成 stub，不注册服务）
-#   - 兼容：proto/protos/etcd/*.proto（只枚举实际已存在的源）
+#   - 兼容：protos/etcd/*.proto（只枚举实际已存在的源）
 #     -> 各源 go_package 映射出的 client 内路径，即 api/v3/mvccpb、api/v3/etcdserverpb
 #
 # 固定工具（版本见 go.mod 的 tool 指令与 docs/proto.md；缺失即失败，不做版本兜底）：
@@ -22,7 +22,7 @@ module_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$module_root"
 
 repo_root="$(cd "$module_root/../.." && pwd)"
-source_root="$repo_root/proto/protos"
+source_root="$repo_root/protos"
 
 native_rel="kubemeta"
 compat_rel="etcd"

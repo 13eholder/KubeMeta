@@ -7,7 +7,6 @@ import "kubemeta/meta.proto";
 
 option go_package = "github.com/13eholder/KubeMeta/client/api/kubemeta;kubemeta";
 
-// Scheduler 协议定义；本轮只定义 schema，不注册服务、不提供 handler。
 service Scheduler {
   rpc GetMembers(GetMembersRequest) returns (GetMembersResponse);
   rpc IsBootstrapped(IsBootstrappedRequest) returns (IsBootstrappedResponse);

@@ -4,14 +4,11 @@
 //! [`StoreMeta`]，与唯一 [`Config`](crate::config::Config) 一起经 [`GlobalCtx`] 共享，发布后
 //! 不再修改。
 
-mod bootstrap;
 mod global_ctx;
 mod router;
 
 use std::sync::Arc;
 
-pub use bootstrap::BootstrapError;
-pub(crate) use bootstrap::bootstrap;
 pub(crate) use global_ctx::{GlobalCtx, RegionMeta, StoreMeta};
 use router::Router;
 
@@ -20,14 +17,12 @@ use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, create_raft};
 
 pub(crate) struct NodeStorage {
-    /// 节点级共享存储。
     storage: SharedStorage,
     ctx: Arc<GlobalCtx>,
     router: Arc<Router>,
 }
 
 impl NodeStorage {
-    /// 空节点：不含任何 Region 执行句柄。
     pub(crate) fn new(ctx: Arc<GlobalCtx>, storage: SharedStorage) -> Self {
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
         Self {
@@ -37,9 +32,6 @@ impl NodeStorage {
         }
     }
 
-    /// 构造已描述 Region 的 RaftGroup 与 Peer。
-    /// 未描述的 Region ID 违反装配前提，直接 fail-fast；Raft 创建失败
-    /// 返回带来源的错误，已创建资源随句柄释放。
     pub(crate) async fn create_peer(&self, region_id: u64) -> Result<Peer, RaftStartError> {
         assert!(
             self.ctx.store_meta.regions().contains_key(&region_id),
@@ -51,8 +43,6 @@ impl NodeStorage {
         Ok(Peer::new(region_id, Arc::clone(&self.ctx), raft_group))
     }
 
-    /// 只登记已创建的句柄；同 Region 重复登记直接 fail-fast，不覆盖旧实例。
-    /// 借用不转移所有权。
     pub(crate) fn add_peer(&self, peer: &Peer) {
         self.router.register(peer.clone())
     }
@@ -99,6 +89,7 @@ pub(crate) mod test_support {
     pub(crate) fn configs() -> Config {
         Config::new(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            String::from("http://127.0.0.1:2379"),
             unique_dir("data"),
             unique_dir("snap"),
             1,

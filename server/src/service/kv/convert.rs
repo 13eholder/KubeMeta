@@ -1,8 +1,8 @@
 use bytes::Bytes;
-use proto::kubemeta::cas_condition::Kind as ConditionKind;
-use proto::kubemeta::cas_mutation::Kind as MutationKind;
-use proto::kubemeta::key_range::Kind as KeyKind;
-use proto::kubemeta::{self as native};
+use kubemeta_proto::kubemeta::cas_condition::Kind as ConditionKind;
+use kubemeta_proto::kubemeta::cas_mutation::Kind as MutationKind;
+use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
+use kubemeta_proto::kubemeta::{self as native};
 
 use crate::command::{
     DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,

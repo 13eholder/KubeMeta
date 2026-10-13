@@ -1,5 +1,5 @@
+use kubemeta_proto::kubemeta::{self as native, outcome_unknown};
 pub(crate) use kv::KvStore;
-use proto::kubemeta::{self as native, outcome_unknown};
 
 use crate::command::{CommandMeta, KeyRange, RegionEpoch};
 use crate::node::StoreMeta;
