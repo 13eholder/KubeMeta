@@ -2,9 +2,10 @@
 
 ## Status
 
-DRAFT
+COMPLETED
 
-内容已由 `SchedulerContractReviewer` 最终 AGREE；TASK-012／019 未完成，保持 DRAFT。
+2026-10-15 前置 TASK-012／019 COMPLETED，经 READY 门禁转 READY。
+2026-10-15 B2 主模型验收通过（V1～V4 证据见下）；deviation #1 见 Required Evidence 与 Stage 差异表。
 
 ## Task
 
@@ -133,10 +134,13 @@ DRAFT
 
 ## Required Evidence
 
-- 新增文件、类型、key/version 和 helper 列表。
-- V1～V4 命令与结果。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- 新增：`scheduler/src/meta_store.rs`（MetaStore、AllocatorRecord、PersistedStoreV1、PersistedBootstrapV1、LoadedMetadata、`MetaStore::open`、三个 `pub(crate) async fn commit_*`；固定 key/version/大端/bincode 布局：`0x01` cluster、`0x02` allocator 双 u64、`0x03` bootstrap、`0x04‖store_id_be` store；私有 helper open_db/store_key/encode_*/decode_*/classify_key/read_entries/load_metadata/initialize/verify_hard_state/check_id/check_url）；`scheduler/src/lib.rs` 仅加 `mod meta_store;`；`scheduler/tests/unit/meta_store.rs` 27 tests。
+- V1 通过：首次初始化与同 cluster 重开定向测试 2/2（cluster=BE(7)、allocator 首启原子写 `{1,1}`、重开读回 `{5,9}`）。
+- V2 通过：损坏拒绝定向测试 22 个（cluster mismatch、缺项、坏版本、尾随字节、截断、非 canonical URL、双角色同址、跨 Store 冲突、ID 越界、claim 冲突、Bootstrap 区间/epoch；未识别 key 容忍）。
+- V3 通过：commit 后重开读回与字节级布局断言 3/3（default CF 迭代为空）。
+- V4 通过：`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0、`cargo test --workspace` 117 passed／0 failed（scheduler lib 58=31+27）、`cargo fmt --all -- --check` 通过；同步 DB 调用全部位于 `spawn_blocking`；无 trait/mock/注入钩子/新增注释；`jj diff --stat` 恰为 Allowed 文件集。
+- Contract deviation：① C2 字面把"尾随字节"列入 `CorruptState`，实现按更高优先级的 Spec §6/§8 将 bincode 尾随字节→`MetaStoreError::TrailingBytes`、解码失败→`MetaStoreError::Decode`（经 `StartupError::Storage` 拒绝启动，保留来源）；两者可观察行为一致（拒绝启动），已登记 Stage 差异表并提交 R1 复核。② `meta_store.rs` 顶部暂置 `#![allow(dead_code)]`（无 crate 内消费者，随 TASK-014～017 接入统一移除）。③ 加载新增两项布局一致性检查（Store key 与记录 store_id 一致；未识别 key 一律忽略）。
+- 上游假设冲突：无阻断。附带发现并已由主模型修复：TASK-012 `config.rs:44` `needless_question_mark`、TASK-007 遗留 `kubemeta-rocksdb` `type_complexity`（私有 `CfEntry` 别名）、TASK-008 遗留 `server` `result_large_err`（定点 allow；ADR-051 唯一启动错误裁定不拆分）；Spec §18 clippy 门禁首次全量执行暴露。
 
 ## Stop Conditions
 

@@ -2,7 +2,7 @@
 
 ## 概述
 
-Stage 011 为 `in-progress`。TASK-006～010 已完成；Scheduler 业务实现与共享存储纠偏拆为 TASK-011～019，`SchedulerContractReviewer` 多轮复审最终 AGREE。B1 批次（TASK-011／012／019）已实施并验收 COMPLETED；TASK-013～018 按依赖推进。
+Stage 011 为 `in-progress`。TASK-006～010 已完成；Scheduler 业务实现与共享存储纠偏拆为 TASK-011～019，`SchedulerContractReviewer` 多轮复审最终 AGREE。B1（TASK-011／012／019）与 B2（TASK-013）已实施并验收 COMPLETED；TASK-014～018 按依赖推进。
 
 ## 适用架构决策
 
@@ -50,7 +50,7 @@ reviewer 输入为区间内全部 Contract 的 Required Evidence、实际 diff �
 
 - [x] TASK-011：协议与消费者单版本迁移。
 - [x] TASK-012：配置、模型、错误和 FatalState。
-- [ ] TASK-013：MetaStore 持久化与恢复。
+- [x] TASK-013：MetaStore 持久化与恢复。
 - [ ] TASK-014：Metadata 硬状态提交。
 - [ ] TASK-015：统一 ID Allocator。
 - [ ] TASK-016：心跳软状态与 Region 查询。

@@ -60,7 +60,7 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | TASK-008 | [TASK-008](./task-contract/TASK-008.md) | COMPLETED | V1～V6 通过：配置 4 tests、bind/client_addr、server lib 48、workspace 62、真实 CAS 与生产二进制启动；旧 API 与假 Peer 能力检查为零 |
 | TASK-011 | [TASK-011](./task-contract/TASK-011.md) | COMPLETED | B1 验收：workspace 构建、90 tests、Go 生成两连稳定、旧引用清零、fmt 通过；deviation none |
 | TASK-012 | [TASK-012](./task-contract/TASK-012.md) | COMPLETED | B1 验收：config/model/error 31 tests、fmt 通过；暂置 `#![allow(dead_code)]` 待 TASK-013～017 接入后移除；deviation none |
-| TASK-013 | [TASK-013](./task-contract/TASK-013.md) | DRAFT | 内容已 AGREE；须 TASK-012／019 COMPLETED |
+| TASK-013 | [TASK-013](./task-contract/TASK-013.md) | COMPLETED | B2 验收：27 新测试、workspace 117/0、clippy `-D warnings` 通过；deviation ①错误分类按 Spec 层级（见差异表，R1 复核）②暂置 allow(dead_code) ③两项布局一致性检查 |
 | TASK-014 | [TASK-014](./task-contract/TASK-014.md) | DRAFT | 内容已 AGREE；须 TASK-013 COMPLETED |
 | TASK-015 | [TASK-015](./task-contract/TASK-015.md) | DRAFT | 内容已 AGREE；须 TASK-014 COMPLETED |
 | TASK-016 | [TASK-016](./task-contract/TASK-016.md) | DRAFT | 内容已 AGREE；须 TASK-014 COMPLETED |
@@ -86,6 +86,8 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | 计划偏离 | 共享 crates Spec §6.4 原规定空 CF 列表调用 `DB::open` | TASK-007 当时改为显式 LZ4 default descriptor，以满足 default handle 合同 | `rust-rocksdb` 0.25.0 的 raw open 不登记 default handle | TASK-007 Required Evidence、[版本化源码证据](../../domain/scheduler-runtime-dependencies.md#rocksdb-内建-default-cf-边界) | 已被后续 TASK-009 的具名 CF 规范取代；仅保留历史证据 |
 | 规范变更 | TASK-007 完成时 default 与具名 CF 使用 LZ4，Scheduler 计划使用 default CF | 用户批准业务使用具名 CF且全部 CF 无压缩；TASK-009 历史测试通过，但后续源码审查确认 `DB::open_cf` 未为各 descriptor 显式设置 None，当前实现未满足裁定 | 用户明确要求全部 CF 无压缩；reviewer 对 rust-rocksdb 0.25 打开路径的源码核对推翻原实现结论 | ADR-051 D2/D3、当前 Spec、系统不变量与模块边界 | TASK-019 接管生产纠偏，完成前阻塞 TASK-013 |
 | 规范变更 | 独立注释规范允许按详细风格新增代码注释 | 删除独立规范；`AGENTS.md` 硬规则改为代码不得新增注释，迁移代码必须原样保留已有注释 | 用户要求收敛上下文工程规则，避免新增注释 | 2026-10-15 用户明确指示；`AGENTS.md` 硬规则 | TASK-010 已完成 |
+| 计划偏离 | TASK-013/C2 字面将"尾随字节、非 canonical 字节"均归 `CorruptState` | 实现按 Spec §6/§8：定长字节非 canonical→`CorruptState`；bincode 尾随字节→`MetaStoreError::TrailingBytes`、解码失败→`MetaStoreError::Decode`（保留来源，经 `StartupError::Storage` 拒绝启动） | Contract C2 措辞与 Spec 错误层级不一致；来源优先级 Spec > Task Contract，且两者可观察行为一致（均拒绝启动） | [TASK-013 Required Evidence](./task-contract/TASK-013.md#required-evidence)、Spec §6/§8 | R1 reviewer 对抗复核 |
+| 计划偏离 | Spec §18 clippy 门禁此前未全量执行，B1/TASK-007/008 遗留 3 处 lint 失败 | 主模型 B2 验收期间修复：`scheduler/src/config.rs` 去除 needless_question_mark、`kubemeta-rocksdb` 私有 `CfEntry` 别名消除 type_complexity、`server/src/bootstrap/node.rs::prepare_directory` 定点 `#[allow(clippy::result_large_err)]` | B2 首次执行 `cargo clippy --workspace --all-targets -- -D warnings` 暴露存量问题；`BootstrapError` 体积是 ADR-051 唯一启动错误裁定的既有代价 | 各提交与 B2 验证结果；[ADR-051](./docs/adr/ADR-051-shared-crates-and-server-bootstrap.md) | 无 |
 
 ## 验证结果
 
@@ -109,6 +111,7 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | TASK-019 共享 Db descriptor 纠偏 | 通过 | B1 批次验收：`DB::open_cf_descriptors` 显式 None descriptor、db 2/2（含重开读回）、LogStore 回归无调用方修改；详见 [TASK-019 Required Evidence](./task-contract/TASK-019.md#required-evidence) |
 | Scheduler TASK-011～019 Task Contract 审查 | 通过 | `SchedulerContractReviewer` 三轮对抗审查后最终 AGREE，无剩余 blocker/non-blocker；TASK-011／012／019 READY，其余只因真实依赖未完成保持 DRAFT；未运行生产代码校验 |
 | B1 批次实施验收（TASK-011／012／019） | 通过 | `cargo build --workspace`、`cargo test --workspace` 90/0、`cargo fmt --all -- --check`、Go 两次生成 sha256 全等、`go test ./...`、旧类型/字段 grep 清零、无新增注释；详见各 Contract Required Evidence |
+| B2 批次实施验收（TASK-013） | 通过 | 27 个 MetaStore 真实 RocksDB 测试、`cargo test --workspace` 117/0、`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0、fmt 通过；范围恰为 Allowed 文件集；详见 [TASK-013 Required Evidence](./task-contract/TASK-013.md#required-evidence) |
 
 ## 学习摘要
 

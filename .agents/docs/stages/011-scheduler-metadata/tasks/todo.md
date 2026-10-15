@@ -212,12 +212,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 **描述：** 实现 Scheduler 独占 `meta` CF、硬状态编码、首次初始化、完整加载和损坏拒绝；全部同步 RocksDB 操作进入 blocking 边界。
 
 **验收条件**：
-- [ ] AC-01：首次打开原子写入 cluster 与 allocator；相同配置重开恢复，cluster mismatch、缺项、尾随字节和不变量损坏拒绝启动。
-- [ ] AC-02：Allocator、Store、Bootstrap 使用固定 key/version/bincode 布局和单 WriteBatch 同步提交；default CF 无业务读写。
-- [ ] AC-03：真实 DB 错误、编码／解码和 blocking Join 错误保留来源；MetaStore 不定义 trait 或内存替身。
-- [ ] AC-04：真实 RocksDB 测试覆盖初始化、重开、四类硬状态加载和损坏状态。
+- [x] AC-01：首次打开原子写入 cluster 与 allocator；相同配置重开恢复，cluster mismatch、缺项、尾随字节和不变量损坏拒绝启动。
+- [x] AC-02：Allocator、Store、Bootstrap 使用固定 key/version/bincode 布局和单 WriteBatch 同步提交；default CF 无业务读写。
+- [x] AC-03：真实 DB 错误、编码／解码和 blocking Join 错误保留来源；MetaStore 不定义 trait 或内存替身。
+- [x] AC-04：真实 RocksDB 测试覆盖初始化、重开、四类硬状态加载和损坏状态。
 
-**验证：** 见 [TASK-013 Contract](../task-contract/TASK-013.md) 的 V1～V4。
+**验证：** V1～V4 全部通过，命令与结果见 [TASK-013 Contract](../task-contract/TASK-013.md) Required Evidence。
 
 **依赖项：** TASK-012、TASK-019。
 
