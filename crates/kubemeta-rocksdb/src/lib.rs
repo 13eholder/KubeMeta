@@ -3,7 +3,10 @@ use std::path::Path;
 pub use rust_rocksdb::{
     ColumnFamily, DBPinnableSlice, Direction, Error, IteratorMode, ReadOptions, WriteBatch,
 };
-use rust_rocksdb::{DB, DBCompressionType, Options, WriteOptions};
+use rust_rocksdb::{
+    ColumnFamilyDescriptor, DB, DBCompressionType, DEFAULT_COLUMN_FAMILY_NAME, Options,
+    WriteOptions,
+};
 
 pub struct Db {
     db: DB,
@@ -15,9 +18,12 @@ impl Db {
         let mut db_options = Options::default();
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
-        db_options.set_compression_type(DBCompressionType::None);
 
-        let db = DB::open_cf(&db_options, path, column_families)?;
+        let db = DB::open_cf_descriptors(
+            &db_options,
+            path,
+            no_compression_descriptors(column_families),
+        )?;
 
         let mut sync_write = WriteOptions::default();
         sync_write.set_sync(true);
@@ -53,4 +59,17 @@ impl Db {
     ) -> impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), Error>> + 'a {
         self.db.iterator_cf_opt(column_family, options, mode)
     }
+}
+
+fn no_compression_descriptors(column_families: &[&'static str]) -> Vec<ColumnFamilyDescriptor> {
+    std::iter::once(DEFAULT_COLUMN_FAMILY_NAME)
+        .chain(column_families.iter().copied())
+        .map(|name| ColumnFamilyDescriptor::new(name, no_compression_options()))
+        .collect()
+}
+
+fn no_compression_options() -> Options {
+    let mut options = Options::default();
+    options.set_compression_type(DBCompressionType::None);
+    options
 }

@@ -183,6 +183,8 @@ type Error struct {
 	//	*Error_FutureRevision
 	//	*Error_AlreadyBootstrapped
 	//	*Error_AddressOccupied
+	//	*Error_StoreNotFound
+	//	*Error_IdExhausted
 	Kind          isError_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -331,6 +333,24 @@ func (x *Error) GetAddressOccupied() *AddressOccupied {
 	return nil
 }
 
+func (x *Error) GetStoreNotFound() *StoreNotFound {
+	if x != nil {
+		if x, ok := x.Kind.(*Error_StoreNotFound); ok {
+			return x.StoreNotFound
+		}
+	}
+	return nil
+}
+
+func (x *Error) GetIdExhausted() *IdExhausted {
+	if x != nil {
+		if x, ok := x.Kind.(*Error_IdExhausted); ok {
+			return x.IdExhausted
+		}
+	}
+	return nil
+}
+
 type isError_Kind interface {
 	isError_Kind()
 }
@@ -379,6 +399,14 @@ type Error_AddressOccupied struct {
 	AddressOccupied *AddressOccupied `protobuf:"bytes,12,opt,name=address_occupied,json=addressOccupied,proto3,oneof"`
 }
 
+type Error_StoreNotFound struct {
+	StoreNotFound *StoreNotFound `protobuf:"bytes,13,opt,name=store_not_found,json=storeNotFound,proto3,oneof"`
+}
+
+type Error_IdExhausted struct {
+	IdExhausted *IdExhausted `protobuf:"bytes,14,opt,name=id_exhausted,json=idExhausted,proto3,oneof"`
+}
+
 func (*Error_InvalidRequest) isError_Kind() {}
 
 func (*Error_RegionNotFound) isError_Kind() {}
@@ -400,6 +428,10 @@ func (*Error_FutureRevision) isError_Kind() {}
 func (*Error_AlreadyBootstrapped) isError_Kind() {}
 
 func (*Error_AddressOccupied) isError_Kind() {}
+
+func (*Error_StoreNotFound) isError_Kind() {}
+
+func (*Error_IdExhausted) isError_Kind() {}
 
 type InvalidArgument struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -747,7 +779,7 @@ type KeyOutOfRegion struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	RegionId       uint64                 `protobuf:"varint,1,opt,name=region_id,json=regionId,proto3" json:"region_id,omitempty"`
 	RequestedRange *KeyRange              `protobuf:"bytes,2,opt,name=requested_range,json=requestedRange,proto3" json:"requested_range,omitempty"`
-	CurrentRange   *RegionRange           `protobuf:"bytes,3,opt,name=current_range,json=currentRange,proto3" json:"current_range,omitempty"`
+	CurrentRange   *Interval              `protobuf:"bytes,3,opt,name=current_range,json=currentRange,proto3" json:"current_range,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -796,7 +828,7 @@ func (x *KeyOutOfRegion) GetRequestedRange() *KeyRange {
 	return nil
 }
 
-func (x *KeyOutOfRegion) GetCurrentRange() *RegionRange {
+func (x *KeyOutOfRegion) GetCurrentRange() *Interval {
 	if x != nil {
 		return x.CurrentRange
 	}
@@ -1107,6 +1139,86 @@ func (x *AddressOccupied) GetOwnerStoreId() uint64 {
 	return 0
 }
 
+type StoreNotFound struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StoreId       uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StoreNotFound) Reset() {
+	*x = StoreNotFound{}
+	mi := &file_kubemeta_error_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StoreNotFound) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StoreNotFound) ProtoMessage() {}
+
+func (x *StoreNotFound) ProtoReflect() protoreflect.Message {
+	mi := &file_kubemeta_error_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StoreNotFound.ProtoReflect.Descriptor instead.
+func (*StoreNotFound) Descriptor() ([]byte, []int) {
+	return file_kubemeta_error_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *StoreNotFound) GetStoreId() uint64 {
+	if x != nil {
+		return x.StoreId
+	}
+	return 0
+}
+
+type IdExhausted struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IdExhausted) Reset() {
+	*x = IdExhausted{}
+	mi := &file_kubemeta_error_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IdExhausted) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IdExhausted) ProtoMessage() {}
+
+func (x *IdExhausted) ProtoReflect() protoreflect.Message {
+	mi := &file_kubemeta_error_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IdExhausted.ProtoReflect.Descriptor instead.
+func (*IdExhausted) Descriptor() ([]byte, []int) {
+	return file_kubemeta_error_proto_rawDescGZIP(), []int{17}
+}
+
 var File_kubemeta_error_proto protoreflect.FileDescriptor
 
 const file_kubemeta_error_proto_rawDesc = "" +
@@ -1118,7 +1230,7 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\x0eResponseHeader\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12%\n" +
-	"\x05error\x18\x02 \x01(\v2\x0f.kubemeta.ErrorR\x05error\"\xac\x06\n" +
+	"\x05error\x18\x02 \x01(\v2\x0f.kubemeta.ErrorR\x05error\"\xab\a\n" +
 	"\x05Error\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12C\n" +
 	"\x0finvalid_request\x18\x02 \x01(\v2\x18.kubemeta.InvalidRequestH\x00R\x0einvalidRequest\x12D\n" +
@@ -1132,7 +1244,9 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\x0ffuture_revision\x18\n" +
 	" \x01(\v2\x18.kubemeta.FutureRevisionH\x00R\x0efutureRevision\x12R\n" +
 	"\x14already_bootstrapped\x18\v \x01(\v2\x1d.kubemeta.AlreadyBootstrappedH\x00R\x13alreadyBootstrapped\x12F\n" +
-	"\x10address_occupied\x18\f \x01(\v2\x19.kubemeta.AddressOccupiedH\x00R\x0faddressOccupiedB\x06\n" +
+	"\x10address_occupied\x18\f \x01(\v2\x19.kubemeta.AddressOccupiedH\x00R\x0faddressOccupied\x12A\n" +
+	"\x0fstore_not_found\x18\r \x01(\v2\x17.kubemeta.StoreNotFoundH\x00R\rstoreNotFound\x12:\n" +
+	"\fid_exhausted\x18\x0e \x01(\v2\x15.kubemeta.IdExhaustedH\x00R\vidExhaustedB\x06\n" +
 	"\x04kind\"?\n" +
 	"\x0fInvalidArgument\x12\x14\n" +
 	"\x05field\x18\x01 \x01(\tR\x05field\x12\x16\n" +
@@ -1152,11 +1266,11 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\rEpochMismatch\x12\x1b\n" +
 	"\tregion_id\x18\x01 \x01(\x04R\bregionId\x12>\n" +
 	"\x0frequested_epoch\x18\x02 \x01(\v2\x15.kubemeta.RegionEpochR\x0erequestedEpoch\x12:\n" +
-	"\rcurrent_epoch\x18\x03 \x01(\v2\x15.kubemeta.RegionEpochR\fcurrentEpoch\"\xa6\x01\n" +
+	"\rcurrent_epoch\x18\x03 \x01(\v2\x15.kubemeta.RegionEpochR\fcurrentEpoch\"\xa3\x01\n" +
 	"\x0eKeyOutOfRegion\x12\x1b\n" +
 	"\tregion_id\x18\x01 \x01(\x04R\bregionId\x12;\n" +
-	"\x0frequested_range\x18\x02 \x01(\v2\x12.kubemeta.KeyRangeR\x0erequestedRange\x12:\n" +
-	"\rcurrent_range\x18\x03 \x01(\v2\x15.kubemeta.RegionRangeR\fcurrentRange\"%\n" +
+	"\x0frequested_range\x18\x02 \x01(\v2\x12.kubemeta.KeyRangeR\x0erequestedRange\x127\n" +
+	"\rcurrent_range\x18\x03 \x01(\v2\x12.kubemeta.IntervalR\fcurrentRange\"%\n" +
 	"\vNotAdmitted\x12\x16\n" +
 	"\x06reason\x18\x01 \x01(\tR\x06reason\")\n" +
 	"\x0fReadUnavailable\x12\x16\n" +
@@ -1178,7 +1292,10 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\apeer_id\x18\x03 \x01(\x04R\x06peerId\"Q\n" +
 	"\x0fAddressOccupied\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12$\n" +
-	"\x0eowner_store_id\x18\x02 \x01(\x04R\fownerStoreIdB<Z:github.com/13eholder/KubeMeta/client/api/kubemeta;kubemetab\x06proto3"
+	"\x0eowner_store_id\x18\x02 \x01(\x04R\fownerStoreId\"*\n" +
+	"\rStoreNotFound\x12\x19\n" +
+	"\bstore_id\x18\x01 \x01(\x04R\astoreId\"\r\n" +
+	"\vIdExhaustedB<Z:github.com/13eholder/KubeMeta/client/api/kubemeta;kubemetab\x06proto3"
 
 var (
 	file_kubemeta_error_proto_rawDescOnce sync.Once
@@ -1193,7 +1310,7 @@ func file_kubemeta_error_proto_rawDescGZIP() []byte {
 }
 
 var file_kubemeta_error_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_kubemeta_error_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_kubemeta_error_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_kubemeta_error_proto_goTypes = []any{
 	(OutcomeUnknown_Cause)(0),   // 0: kubemeta.OutcomeUnknown.Cause
 	(*RequestHeader)(nil),       // 1: kubemeta.RequestHeader
@@ -1212,9 +1329,11 @@ var file_kubemeta_error_proto_goTypes = []any{
 	(*FutureRevision)(nil),      // 14: kubemeta.FutureRevision
 	(*AlreadyBootstrapped)(nil), // 15: kubemeta.AlreadyBootstrapped
 	(*AddressOccupied)(nil),     // 16: kubemeta.AddressOccupied
-	(*RegionEpoch)(nil),         // 17: kubemeta.RegionEpoch
-	(*KeyRange)(nil),            // 18: kubemeta.KeyRange
-	(*RegionRange)(nil),         // 19: kubemeta.RegionRange
+	(*StoreNotFound)(nil),       // 17: kubemeta.StoreNotFound
+	(*IdExhausted)(nil),         // 18: kubemeta.IdExhausted
+	(*RegionEpoch)(nil),         // 19: kubemeta.RegionEpoch
+	(*KeyRange)(nil),            // 20: kubemeta.KeyRange
+	(*Interval)(nil),            // 21: kubemeta.Interval
 }
 var file_kubemeta_error_proto_depIdxs = []int32{
 	3,  // 0: kubemeta.ResponseHeader.error:type_name -> kubemeta.Error
@@ -1229,18 +1348,20 @@ var file_kubemeta_error_proto_depIdxs = []int32{
 	14, // 9: kubemeta.Error.future_revision:type_name -> kubemeta.FutureRevision
 	15, // 10: kubemeta.Error.already_bootstrapped:type_name -> kubemeta.AlreadyBootstrapped
 	16, // 11: kubemeta.Error.address_occupied:type_name -> kubemeta.AddressOccupied
-	4,  // 12: kubemeta.InvalidRequest.argument:type_name -> kubemeta.InvalidArgument
-	5,  // 13: kubemeta.InvalidRequest.cluster_id_mismatch:type_name -> kubemeta.ClusterIdMismatch
-	17, // 14: kubemeta.EpochMismatch.requested_epoch:type_name -> kubemeta.RegionEpoch
-	17, // 15: kubemeta.EpochMismatch.current_epoch:type_name -> kubemeta.RegionEpoch
-	18, // 16: kubemeta.KeyOutOfRegion.requested_range:type_name -> kubemeta.KeyRange
-	19, // 17: kubemeta.KeyOutOfRegion.current_range:type_name -> kubemeta.RegionRange
-	0,  // 18: kubemeta.OutcomeUnknown.cause:type_name -> kubemeta.OutcomeUnknown.Cause
-	19, // [19:19] is the sub-list for method output_type
-	19, // [19:19] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	17, // 12: kubemeta.Error.store_not_found:type_name -> kubemeta.StoreNotFound
+	18, // 13: kubemeta.Error.id_exhausted:type_name -> kubemeta.IdExhausted
+	4,  // 14: kubemeta.InvalidRequest.argument:type_name -> kubemeta.InvalidArgument
+	5,  // 15: kubemeta.InvalidRequest.cluster_id_mismatch:type_name -> kubemeta.ClusterIdMismatch
+	19, // 16: kubemeta.EpochMismatch.requested_epoch:type_name -> kubemeta.RegionEpoch
+	19, // 17: kubemeta.EpochMismatch.current_epoch:type_name -> kubemeta.RegionEpoch
+	20, // 18: kubemeta.KeyOutOfRegion.requested_range:type_name -> kubemeta.KeyRange
+	21, // 19: kubemeta.KeyOutOfRegion.current_range:type_name -> kubemeta.Interval
+	0,  // 20: kubemeta.OutcomeUnknown.cause:type_name -> kubemeta.OutcomeUnknown.Cause
+	21, // [21:21] is the sub-list for method output_type
+	21, // [21:21] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_kubemeta_error_proto_init() }
@@ -1261,6 +1382,8 @@ func file_kubemeta_error_proto_init() {
 		(*Error_FutureRevision)(nil),
 		(*Error_AlreadyBootstrapped)(nil),
 		(*Error_AddressOccupied)(nil),
+		(*Error_StoreNotFound)(nil),
+		(*Error_IdExhausted)(nil),
 	}
 	file_kubemeta_error_proto_msgTypes[5].OneofWrappers = []any{
 		(*InvalidRequest_Argument)(nil),
@@ -1272,7 +1395,7 @@ func file_kubemeta_error_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kubemeta_error_proto_rawDesc), len(file_kubemeta_error_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   16,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -1,0 +1,5 @@
+cluster_id = 1
+listen_address = "127.0.0.1:2380"
+advertise_url = "http://127.0.0.1:2380"
+data_dir = "/tmp/kube-meta/scheduler"
+id_window = 1000

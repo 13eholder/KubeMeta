@@ -202,9 +202,9 @@ fn test_peer_error_encodes_key_out_with_real_region_range() {
     assert_eq!(out.requested_range, Some(requested));
     assert_eq!(
         out.current_range,
-        Some(native::RegionRange {
-            start_key: Some(Bytes::from_static(b"/registry/")),
-            end_key: Some(Bytes::from_static(b"/registry0")),
+        Some(native::Interval {
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
         })
     );
 

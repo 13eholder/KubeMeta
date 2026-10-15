@@ -269,8 +269,8 @@ func (x *IsBootstrappedResponse) GetBootstrapped() bool {
 type BootstrapRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *RequestHeader         `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
-	Store         *Store                 `protobuf:"bytes,2,opt,name=store,proto3" json:"store,omitempty"`
 	Region        *Region                `protobuf:"bytes,3,opt,name=region,proto3" json:"region,omitempty"`
+	StoreId       uint64                 `protobuf:"varint,4,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -312,18 +312,18 @@ func (x *BootstrapRequest) GetHeader() *RequestHeader {
 	return nil
 }
 
-func (x *BootstrapRequest) GetStore() *Store {
-	if x != nil {
-		return x.Store
-	}
-	return nil
-}
-
 func (x *BootstrapRequest) GetRegion() *Region {
 	if x != nil {
 		return x.Region
 	}
 	return nil
+}
+
+func (x *BootstrapRequest) GetStoreId() uint64 {
+	if x != nil {
+		return x.StoreId
+	}
+	return 0
 }
 
 type BootstrapResponse struct {
@@ -537,6 +537,7 @@ func (x *PutStoreRequest) GetStore() *Store {
 type PutStoreResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *ResponseHeader        `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
+	Store         *Store                 `protobuf:"bytes,2,opt,name=store,proto3" json:"store,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -574,6 +575,13 @@ func (*PutStoreResponse) Descriptor() ([]byte, []int) {
 func (x *PutStoreResponse) GetHeader() *ResponseHeader {
 	if x != nil {
 		return x.Header
+	}
+	return nil
+}
+
+func (x *PutStoreResponse) GetStore() *Store {
+	if x != nil {
+		return x.Store
 	}
 	return nil
 }
@@ -1609,11 +1617,11 @@ const file_kubemeta_scheduler_proto_rawDesc = "" +
 	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\"n\n" +
 	"\x16IsBootstrappedResponse\x120\n" +
 	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12\"\n" +
-	"\fbootstrapped\x18\x02 \x01(\bR\fbootstrapped\"\x94\x01\n" +
+	"\fbootstrapped\x18\x02 \x01(\bR\fbootstrapped\"\x95\x01\n" +
 	"\x10BootstrapRequest\x12/\n" +
-	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12%\n" +
-	"\x05store\x18\x02 \x01(\v2\x0f.kubemeta.StoreR\x05store\x12(\n" +
-	"\x06region\x18\x03 \x01(\v2\x10.kubemeta.RegionR\x06region\"E\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12(\n" +
+	"\x06region\x18\x03 \x01(\v2\x10.kubemeta.RegionR\x06region\x12\x19\n" +
+	"\bstore_id\x18\x04 \x01(\x04R\astoreIdJ\x04\b\x02\x10\x03R\x05store\"E\n" +
 	"\x11BootstrapResponse\x120\n" +
 	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\"W\n" +
 	"\x0eAllocIdRequest\x12/\n" +
@@ -1625,9 +1633,10 @@ const file_kubemeta_scheduler_proto_rawDesc = "" +
 	"\x05count\x18\x03 \x01(\rR\x05count\"i\n" +
 	"\x0fPutStoreRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12%\n" +
-	"\x05store\x18\x02 \x01(\v2\x0f.kubemeta.StoreR\x05store\"D\n" +
+	"\x05store\x18\x02 \x01(\v2\x0f.kubemeta.StoreR\x05store\"k\n" +
 	"\x10PutStoreResponse\x120\n" +
-	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\"]\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12%\n" +
+	"\x05store\x18\x02 \x01(\v2\x0f.kubemeta.StoreR\x05store\"]\n" +
 	"\x0fGetStoreRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x19\n" +
 	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"k\n" +
@@ -1764,8 +1773,8 @@ var file_kubemeta_scheduler_proto_goTypes = []any{
 	(*ScanRegionsResponse)(nil),     // 27: kubemeta.ScanRegionsResponse
 	(*ResponseHeader)(nil),          // 28: kubemeta.ResponseHeader
 	(*RequestHeader)(nil),           // 29: kubemeta.RequestHeader
-	(*Store)(nil),                   // 30: kubemeta.Store
-	(*Region)(nil),                  // 31: kubemeta.Region
+	(*Region)(nil),                  // 30: kubemeta.Region
+	(*Store)(nil),                   // 31: kubemeta.Store
 	(StoreState)(0),                 // 32: kubemeta.StoreState
 	(*Peer)(nil),                    // 33: kubemeta.Peer
 	(*RegionRoute)(nil),             // 34: kubemeta.RegionRoute
@@ -1776,25 +1785,25 @@ var file_kubemeta_scheduler_proto_depIdxs = []int32{
 	29, // 2: kubemeta.IsBootstrappedRequest.header:type_name -> kubemeta.RequestHeader
 	28, // 3: kubemeta.IsBootstrappedResponse.header:type_name -> kubemeta.ResponseHeader
 	29, // 4: kubemeta.BootstrapRequest.header:type_name -> kubemeta.RequestHeader
-	30, // 5: kubemeta.BootstrapRequest.store:type_name -> kubemeta.Store
-	31, // 6: kubemeta.BootstrapRequest.region:type_name -> kubemeta.Region
-	28, // 7: kubemeta.BootstrapResponse.header:type_name -> kubemeta.ResponseHeader
-	29, // 8: kubemeta.AllocIdRequest.header:type_name -> kubemeta.RequestHeader
-	28, // 9: kubemeta.AllocIdResponse.header:type_name -> kubemeta.ResponseHeader
-	29, // 10: kubemeta.PutStoreRequest.header:type_name -> kubemeta.RequestHeader
-	30, // 11: kubemeta.PutStoreRequest.store:type_name -> kubemeta.Store
-	28, // 12: kubemeta.PutStoreResponse.header:type_name -> kubemeta.ResponseHeader
+	30, // 5: kubemeta.BootstrapRequest.region:type_name -> kubemeta.Region
+	28, // 6: kubemeta.BootstrapResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 7: kubemeta.AllocIdRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 8: kubemeta.AllocIdResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 9: kubemeta.PutStoreRequest.header:type_name -> kubemeta.RequestHeader
+	31, // 10: kubemeta.PutStoreRequest.store:type_name -> kubemeta.Store
+	28, // 11: kubemeta.PutStoreResponse.header:type_name -> kubemeta.ResponseHeader
+	31, // 12: kubemeta.PutStoreResponse.store:type_name -> kubemeta.Store
 	29, // 13: kubemeta.GetStoreRequest.header:type_name -> kubemeta.RequestHeader
 	28, // 14: kubemeta.GetStoreResponse.header:type_name -> kubemeta.ResponseHeader
-	30, // 15: kubemeta.GetStoreResponse.store:type_name -> kubemeta.Store
+	31, // 15: kubemeta.GetStoreResponse.store:type_name -> kubemeta.Store
 	29, // 16: kubemeta.GetAllStoresRequest.header:type_name -> kubemeta.RequestHeader
 	28, // 17: kubemeta.GetAllStoresResponse.header:type_name -> kubemeta.ResponseHeader
-	30, // 18: kubemeta.GetAllStoresResponse.stores:type_name -> kubemeta.Store
+	31, // 18: kubemeta.GetAllStoresResponse.stores:type_name -> kubemeta.Store
 	29, // 19: kubemeta.StoreHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
 	28, // 20: kubemeta.StoreHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader
 	32, // 21: kubemeta.StoreHeartbeatResponse.store_state:type_name -> kubemeta.StoreState
 	29, // 22: kubemeta.RegionHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
-	31, // 23: kubemeta.RegionHeartbeatRequest.region:type_name -> kubemeta.Region
+	30, // 23: kubemeta.RegionHeartbeatRequest.region:type_name -> kubemeta.Region
 	33, // 24: kubemeta.RegionHeartbeatRequest.leader:type_name -> kubemeta.Peer
 	17, // 25: kubemeta.RegionHeartbeatRequest.progress:type_name -> kubemeta.PeerProgress
 	28, // 26: kubemeta.RegionHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader

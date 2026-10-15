@@ -198,7 +198,7 @@ pub(crate) fn peer_error(
 }
 
 /// Region 描述的真实有限区间；描述缺失时返回 None，不伪造 actual 范围。
-fn region_description(store_meta: &StoreMeta, region_id: u64) -> Option<native::RegionRange> {
+fn region_description(store_meta: &StoreMeta, region_id: u64) -> Option<native::Interval> {
     let region = store_meta.regions().get(&region_id)?;
     let KeyRange::Interval {
         start,
@@ -207,9 +207,9 @@ fn region_description(store_meta: &StoreMeta, region_id: u64) -> Option<native::
     else {
         return None;
     };
-    Some(native::RegionRange {
-        start_key: Some(start.clone()),
-        end_key: Some(end.clone()),
+    Some(native::Interval {
+        start_key: start.clone(),
+        end_key: end.clone(),
     })
 }
 

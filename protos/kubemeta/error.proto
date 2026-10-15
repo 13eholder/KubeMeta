@@ -30,6 +30,8 @@ message Error {
     FutureRevision future_revision = 10;
     AlreadyBootstrapped already_bootstrapped = 11;
     AddressOccupied address_occupied = 12;
+    StoreNotFound store_not_found = 13;
+    IdExhausted id_exhausted = 14;
   }
 }
 
@@ -68,7 +70,7 @@ message EpochMismatch {
 message KeyOutOfRegion {
   uint64 region_id = 1;
   KeyRange requested_range = 2;
-  RegionRange current_range = 3;
+  Interval current_range = 3;
 }
 
 message NotAdmitted {
@@ -104,3 +106,9 @@ message AddressOccupied {
   string address = 1;
   uint64 owner_store_id = 2;
 }
+
+message StoreNotFound {
+  uint64 store_id = 1;
+}
+
+message IdExhausted {}

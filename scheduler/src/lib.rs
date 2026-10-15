@@ -1,3 +1,10 @@
+mod config;
+mod error;
+mod model;
+
+pub use config::{CONFIG_FILE, Config};
+pub use error::{ConfigError, ConfigLoadError, UrlError};
+
 pub fn run() {
     println!("kubemeta scheduler");
 }

@@ -776,9 +776,9 @@ async fn test_server_region_bounds() {
         );
         assert_eq!(
             out.current_range,
-            Some(kubemeta_proto::kubemeta::RegionRange {
-                start_key: Some(Bytes::from_static(b"/registry/")),
-                end_key: Some(Bytes::from_static(b"/registry0")),
+            Some(kubemeta_proto::kubemeta::Interval {
+                start_key: Bytes::from_static(b"/registry/"),
+                end_key: Bytes::from_static(b"/registry0"),
             })
         );
     }

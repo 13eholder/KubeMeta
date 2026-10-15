@@ -48,8 +48,10 @@ message IsBootstrappedResponse {
 
 message BootstrapRequest {
   RequestHeader header = 1;
-  Store store = 2;
+  reserved 2;
+  reserved "store";
   Region region = 3;
+  uint64 store_id = 4;
 }
 
 message BootstrapResponse {
@@ -74,6 +76,7 @@ message PutStoreRequest {
 
 message PutStoreResponse {
   ResponseHeader header = 1;
+  Store store = 2;
 }
 
 message GetStoreRequest {

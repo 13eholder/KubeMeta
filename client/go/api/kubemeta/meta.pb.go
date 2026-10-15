@@ -119,29 +119,28 @@ func (x *RegionEpoch) GetConfVer() uint64 {
 	return 0
 }
 
-// 半开描述区间 [start_key, end_key),字段缺失表示无界限
-type RegionRange struct {
+type Interval struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	StartKey      []byte                 `protobuf:"bytes,1,opt,name=start_key,json=startKey,proto3,oneof" json:"start_key,omitempty"`
-	EndKey        []byte                 `protobuf:"bytes,2,opt,name=end_key,json=endKey,proto3,oneof" json:"end_key,omitempty"`
+	StartKey      []byte                 `protobuf:"bytes,1,opt,name=start_key,json=startKey,proto3" json:"start_key,omitempty"`
+	EndKey        []byte                 `protobuf:"bytes,2,opt,name=end_key,json=endKey,proto3" json:"end_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *RegionRange) Reset() {
-	*x = RegionRange{}
+func (x *Interval) Reset() {
+	*x = Interval{}
 	mi := &file_kubemeta_meta_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *RegionRange) String() string {
+func (x *Interval) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*RegionRange) ProtoMessage() {}
+func (*Interval) ProtoMessage() {}
 
-func (x *RegionRange) ProtoReflect() protoreflect.Message {
+func (x *Interval) ProtoReflect() protoreflect.Message {
 	mi := &file_kubemeta_meta_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -153,19 +152,19 @@ func (x *RegionRange) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use RegionRange.ProtoReflect.Descriptor instead.
-func (*RegionRange) Descriptor() ([]byte, []int) {
+// Deprecated: Use Interval.ProtoReflect.Descriptor instead.
+func (*Interval) Descriptor() ([]byte, []int) {
 	return file_kubemeta_meta_proto_rawDescGZIP(), []int{1}
 }
 
-func (x *RegionRange) GetStartKey() []byte {
+func (x *Interval) GetStartKey() []byte {
 	if x != nil {
 		return x.StartKey
 	}
 	return nil
 }
 
-func (x *RegionRange) GetEndKey() []byte {
+func (x *Interval) GetEndKey() []byte {
 	if x != nil {
 		return x.EndKey
 	}
@@ -227,7 +226,8 @@ func (x *Peer) GetStoreId() uint64 {
 type Store struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StoreId       uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
-	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`
+	ClientUrl     string                 `protobuf:"bytes,2,opt,name=client_url,json=clientUrl,proto3" json:"client_url,omitempty"`
+	PeerUrl       string                 `protobuf:"bytes,3,opt,name=peer_url,json=peerUrl,proto3" json:"peer_url,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -269,9 +269,16 @@ func (x *Store) GetStoreId() uint64 {
 	return 0
 }
 
-func (x *Store) GetAddress() string {
+func (x *Store) GetClientUrl() string {
 	if x != nil {
-		return x.Address
+		return x.ClientUrl
+	}
+	return ""
+}
+
+func (x *Store) GetPeerUrl() string {
+	if x != nil {
+		return x.PeerUrl
 	}
 	return ""
 }
@@ -279,7 +286,7 @@ func (x *Store) GetAddress() string {
 type Region struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RegionId      uint64                 `protobuf:"varint,1,opt,name=region_id,json=regionId,proto3" json:"region_id,omitempty"`
-	Range         *RegionRange           `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
+	Range         *Interval              `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
 	Epoch         *RegionEpoch           `protobuf:"bytes,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	Peers         []*Peer                `protobuf:"bytes,4,rep,name=peers,proto3" json:"peers,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -323,7 +330,7 @@ func (x *Region) GetRegionId() uint64 {
 	return 0
 }
 
-func (x *Region) GetRange() *RegionRange {
+func (x *Region) GetRange() *Interval {
 	if x != nil {
 		return x.Range
 	}
@@ -597,23 +604,21 @@ const file_kubemeta_meta_proto_rawDesc = "" +
 	"\x13kubemeta/meta.proto\x12\bkubemeta\"B\n" +
 	"\vRegionEpoch\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\x12\x19\n" +
-	"\bconf_ver\x18\x02 \x01(\x04R\aconfVer\"g\n" +
-	"\vRegionRange\x12 \n" +
-	"\tstart_key\x18\x01 \x01(\fH\x00R\bstartKey\x88\x01\x01\x12\x1c\n" +
-	"\aend_key\x18\x02 \x01(\fH\x01R\x06endKey\x88\x01\x01B\f\n" +
-	"\n" +
-	"_start_keyB\n" +
-	"\n" +
-	"\b_end_key\":\n" +
+	"\bconf_ver\x18\x02 \x01(\x04R\aconfVer\"@\n" +
+	"\bInterval\x12\x1b\n" +
+	"\tstart_key\x18\x01 \x01(\fR\bstartKey\x12\x17\n" +
+	"\aend_key\x18\x02 \x01(\fR\x06endKey\":\n" +
 	"\x04Peer\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\x04R\x06peerId\x12\x19\n" +
-	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"<\n" +
+	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"\\\n" +
 	"\x05Store\x12\x19\n" +
-	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x18\n" +
-	"\aaddress\x18\x02 \x01(\tR\aaddress\"\xa5\x01\n" +
+	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x1d\n" +
+	"\n" +
+	"client_url\x18\x02 \x01(\tR\tclientUrl\x12\x19\n" +
+	"\bpeer_url\x18\x03 \x01(\tR\apeerUrl\"\xa2\x01\n" +
 	"\x06Region\x12\x1b\n" +
-	"\tregion_id\x18\x01 \x01(\x04R\bregionId\x12+\n" +
-	"\x05range\x18\x02 \x01(\v2\x15.kubemeta.RegionRangeR\x05range\x12+\n" +
+	"\tregion_id\x18\x01 \x01(\x04R\bregionId\x12(\n" +
+	"\x05range\x18\x02 \x01(\v2\x12.kubemeta.IntervalR\x05range\x12+\n" +
 	"\x05epoch\x18\x03 \x01(\v2\x15.kubemeta.RegionEpochR\x05epoch\x12$\n" +
 	"\x05peers\x18\x04 \x03(\v2\x0e.kubemeta.PeerR\x05peers\"\x95\x01\n" +
 	"\vRegionRoute\x12(\n" +
@@ -656,7 +661,7 @@ var file_kubemeta_meta_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_kubemeta_meta_proto_goTypes = []any{
 	(StoreState)(0),       // 0: kubemeta.StoreState
 	(*RegionEpoch)(nil),   // 1: kubemeta.RegionEpoch
-	(*RegionRange)(nil),   // 2: kubemeta.RegionRange
+	(*Interval)(nil),      // 2: kubemeta.Interval
 	(*Peer)(nil),          // 3: kubemeta.Peer
 	(*Store)(nil),         // 4: kubemeta.Store
 	(*Region)(nil),        // 5: kubemeta.Region
@@ -666,7 +671,7 @@ var file_kubemeta_meta_proto_goTypes = []any{
 	(*KeyRange)(nil),      // 9: kubemeta.KeyRange
 }
 var file_kubemeta_meta_proto_depIdxs = []int32{
-	2, // 0: kubemeta.Region.range:type_name -> kubemeta.RegionRange
+	2, // 0: kubemeta.Region.range:type_name -> kubemeta.Interval
 	1, // 1: kubemeta.Region.epoch:type_name -> kubemeta.RegionEpoch
 	3, // 2: kubemeta.Region.peers:type_name -> kubemeta.Peer
 	5, // 3: kubemeta.RegionRoute.region:type_name -> kubemeta.Region
@@ -685,7 +690,6 @@ func file_kubemeta_meta_proto_init() {
 	if File_kubemeta_meta_proto != nil {
 		return
 	}
-	file_kubemeta_meta_proto_msgTypes[1].OneofWrappers = []any{}
 	file_kubemeta_meta_proto_msgTypes[5].OneofWrappers = []any{}
 	file_kubemeta_meta_proto_msgTypes[7].OneofWrappers = []any{}
 	file_kubemeta_meta_proto_msgTypes[8].OneofWrappers = []any{

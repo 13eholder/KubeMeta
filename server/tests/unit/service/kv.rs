@@ -645,9 +645,9 @@ async fn test_multiple_regions_response_identity() {
     assert_eq!(out.region_id, 2);
     assert_eq!(
         out.current_range,
-        Some(native::RegionRange {
-            start_key: Some(Bytes::from_static(b"/registry/services/")),
-            end_key: Some(Bytes::from_static(b"/registry/services0")),
+        Some(native::Interval {
+            start_key: Bytes::from_static(b"/registry/services/"),
+            end_key: Bytes::from_static(b"/registry/services0"),
         })
     );
 
