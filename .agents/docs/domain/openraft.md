@@ -175,7 +175,7 @@
 
 ## 项目对照与重新核实条件
 
-- 当前类型配置、单组 Raft 构造与 `SnapshotPolicy::Never` 设置见 [`server/src/raft.rs`](../../../server/src/raft.rs)，节点级 bootstrap 编排见 [`server/src/node/bootstrap.rs`](../../../server/src/node/bootstrap.rs)（2026-10-07 迁移，node 根仍导出原入口）；本文不扩展当前功能边界。
+- 当前类型配置、单组 Raft 构造与 `SnapshotPolicy::Never` 设置见 [`server/src/raft.rs`](../../../server/src/raft.rs)，节点级 bootstrap 编排见 [`server/src/bootstrap.rs`](../../../server/src/bootstrap.rs)（原 node/bootstrap.rs 经两轮迁移：2026-10-07 迁至 node 根，2026-10-16 起为顶层 bootstrap 模块）；本文不扩展当前功能边界。
 - 既有设计来源：[ADR-030](../stages/005-single-node-raft-flow/docs/adr/ADR-030-async-flow-shape-and-router-registry.md)、[ADR-026](../stages/004-openraft-integration/docs/adr/ADR-026-state-machine-assembly.md)、[ADR-025](../stages/004-openraft-integration/docs/adr/ADR-025-fresh-start-config-assembly.md)。这些记录项目当时的选择，不作为上游事实的唯一证明。
 - 当前行为入口：[请求生命周期](../architecture/request-flow.md)。项目的 permit、完成任务、完整视图发布及 fresh-start 限制与库事实分开维护。
 - 升级 OpenRaft、改变 feature/runtime/responder、引入多节点/learner、实现快照或恢复、改变存储执行方式时，只重新核实受影响条目并更新本文；不因一个条目失效而重读整个库。

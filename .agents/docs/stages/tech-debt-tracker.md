@@ -16,3 +16,10 @@
 | 2026-10-15 | Stage 011 R2 N2 | Allocator inner JoinError 由 `resume_unwind` 改 typed poison | 需 Metadata 暴露 FatalState 访问器；触发前提（共享 crate 在 Result 之外 panic）当前不可达，无盘/内存不一致窗口（R2/R3 已核实论断） | open |
 | 2026-10-15 | Stage 011 R2 N5 | `metadata.rs` 错误消息 "scan limit must not exceed 10000" 改 `{MAX_SCAN_LIMIT}` 内插 | 常量-文案漂移风险（service.rs 已用内插） | open |
 | 2026-10-15 | Stage 011 R3 建议 | `scheduler/src/main.rs` ctrl_c 失败视作 fatal；集成测试 `connect_channel` 的 `yield_now` 忙等改 1ms sleep | 低优先：Linux 信号驱动不可用不可达；忙等仅测试期 CPU 占用 | open |
+| 2026-10-16 | Stage 012 TASK-004 验收 | Store 心跳容量数据无配置来源：capacity=available=0、replica_count=Region 数 | S1 无容量字段、kubemeta_rocksdb 无空间 API；Scheduler 仅校验 available≤capacity | open：补容量配置项后上报真实值 |
+| 2026-10-16 | Stage 012 合并审查 M1 | client_url 端口 0 且监听端口非 0 的组合被原样通告（`:0` 写入 PutStore，客户端拨号必败且无具名拒绝） | Spec 字面为「否则保持独立通告值」，当前行为不违约；具名拒绝需 Spec 先裁定语义 | open |
+| 2026-10-16 | Stage 012 合并审查 M2 | 控制面重试可重试集含 `Cancelled`/`Internal`/`Unknown`，宽于 Spec 枚举（连接拒绝、Unavailable、超时/DeadlineExceeded、响应前 EOF/reset） | `Internal`/`Unknown` 是 h2 EOF/reset 实际上报码；`Cancelled` 超枚举，有 10s 总预算兜底 | open：Spec 措辞对齐或收窄分类 |
+| 2026-10-16 | Stage 012 合并审查 M9 | server/tests/server.rs 夹具无 Drop 兜底，断言失败时残留临时目录与后台任务（仅测试进程生命周期内） | 正常路径零残留（TASK-007 已验证）；失败路径清理属测试卫生 | open |
+| 2026-10-16 | Stage 012 端到端验收观察 | 空 keyspace 响应头 revision=0、首次写 revision=1（etcd 语义为空库 revision=1） | Spec 未裁定 revision 起步值；差异影响依赖 etcd revision 起步语义的调用方 | open：兼容目标明确后裁定 |
+| 2026-10-16 | Stage 012 提交前链接检查 | 全仓 md 相对链接复检：1099 条中 24 条失效——历史 Stage 002/003/004/006/009/010 内部跨 Stage 引用与 user_design.md 引用（含既有 2026-09-18/09-23 登记批次）；本轮已修复活文档 domain/openraft.md 的 bootstrap 路径漂移 | 历史 Stage 是归档快照不回写；user_design.md 属未提交设计材料 | open |
+| 2026-10-16 | Stage 012 提交前链接检查 | domain/openraft.md「既有设计来源」节仍引用 stages/ 路径（ADR-030/026/025），不符合活文档不引用 stages/ 的防腐规则 | 该节早于防腐规则落地；本轮仅修复断链不重写其结构 | open：domain 活文档治理时统一处理 |

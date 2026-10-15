@@ -7,8 +7,10 @@
 | 003 | fake-raft-facade | feat | done | server | 2026-09-04 — 2026-09-08 |
 | 004 | openraft-integration | feat | abandoned | server, raft, mvcc, storage | 2026-09-08 — 2026-09-16 |
 | 005 | single-node-raft-flow | feat | done | server, raft | 2026-09-16 — 2026-09-22 |
+| 006 | multiple-raft-skeleton | feat | done | server（bootstrap、config、node、raft 接线） | 2026-09-22 — 2026-09-22 |
 | 007 | error-and-invariants | refactor | in-progress | node, router, peer, raft, config, server, service, crate 根装配 | 2026-09-23 — 待完成 |
 | 008 | unit-test-relocation | refactor | done | server（src 全部内联测试模块 → tests/unit） | 2026-10-07 — 2026-10-07 |
 | 009 | native-interface-co-design | refactor | done | server, proto, client/go（已创建）, scheduler（仅 schema） | 2026-10-11 — 2026-10-12 |
 | 010 | stage9-cleanup | refactor | done | server, proto, client/go, .agents/docs | 2026-10-12 — 2026-10-12 |
 | 011 | scheduler-metadata | feat | done | scheduler, server, crates, protos, client/go；项目布局与 Server bootstrap | 2026-10-13 — 2026-10-15 |
+| 012 | scheduler-integration | feat | in-progress | server, client/go, scripts；冷启动、动态身份与命令校验迁移（实施与验收完成，待用户封版） | 2026-10-16 — 2026-10-16 |
