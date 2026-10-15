@@ -20,9 +20,11 @@ const CLUSTER_KEY: u8 = 0x01;
 const ALLOCATOR_KEY: u8 = 0x02;
 const BOOTSTRAP_KEY: u8 = 0x03;
 const STORE_KEY_PREFIX: u8 = 0x04;
+const TSO_KEY: u8 = 0x05;
 const RECORD_VERSION: u8 = 1;
 
 const INITIAL_ISSUED_END: u64 = 1;
+const INITIAL_TSO_RESERVED_END: i64 = 1;
 const INITIAL_RESERVED_END: u64 = 1;
 
 const BOOTSTRAP_START_KEY: &[u8] = b"/registry/";
@@ -38,6 +40,11 @@ pub(crate) struct MetaStore {
 pub(crate) struct AllocatorRecord {
     pub(crate) issued_end: u64,
     pub(crate) reserved_end: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TsoRecord {
+    pub(crate) reserved_end: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +68,7 @@ pub(crate) struct PersistedBootstrapV1 {
 pub(crate) struct LoadedMetadata {
     pub(crate) cluster_id: ClusterId,
     pub(crate) allocator: AllocatorRecord,
+    pub(crate) tso: TsoRecord,
     pub(crate) stores: Vec<PersistedStoreV1>,
     pub(crate) bootstrap: Option<PersistedBootstrapV1>,
 }
@@ -92,6 +100,18 @@ impl MetaStore {
                 [ALLOCATOR_KEY],
                 encode_allocator(record),
             );
+            db.write_sync(batch).map_err(MetaStoreError::Db)
+        })
+        .await
+        .map_err(MetaStoreError::Join)?
+    }
+
+    pub(crate) async fn commit_tso(&self, record: TsoRecord) -> Result<(), MetaStoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let value = encode_record(&record)?;
+            let mut batch = WriteBatch::default();
+            batch.put_cf(db.column_family(META_CF), [TSO_KEY], value);
             db.write_sync(batch).map_err(MetaStoreError::Db)
         })
         .await
@@ -187,6 +207,14 @@ fn decode_allocator(value: &[u8]) -> Result<AllocatorRecord, StartupError> {
     })
 }
 
+fn decode_tso(value: &[u8]) -> Result<TsoRecord, StartupError> {
+    let record: TsoRecord = decode_record(value, "TSO")?;
+    if record.reserved_end < INITIAL_TSO_RESERVED_END {
+        return Err(CorruptState::new("TSO record requires reserved_end >= 1").into());
+    }
+    Ok(record)
+}
+
 fn decode_record<T: DeserializeOwned>(value: &[u8], kind: &str) -> Result<T, StartupError> {
     let Some((version, payload)) = value.split_first() else {
         return Err(CorruptState::new(format!("{kind} record is empty")).into());
@@ -208,6 +236,7 @@ enum EntryKey {
     Cluster,
     Allocator,
     Bootstrap,
+    Tso,
     Store(u64),
     Unrecognized,
 }
@@ -220,6 +249,7 @@ fn classify_key(key: &[u8]) -> EntryKey {
         CLUSTER_KEY if rest.is_empty() => EntryKey::Cluster,
         ALLOCATOR_KEY if rest.is_empty() => EntryKey::Allocator,
         BOOTSTRAP_KEY if rest.is_empty() => EntryKey::Bootstrap,
+        TSO_KEY if rest.is_empty() => EntryKey::Tso,
         STORE_KEY_PREFIX => match <[u8; 8]>::try_from(rest) {
             Ok(store_id) => EntryKey::Store(u64::from_be_bytes(store_id)),
             Err(_) => EntryKey::Unrecognized,
@@ -232,6 +262,7 @@ fn classify_key(key: &[u8]) -> EntryKey {
 struct RawEntries {
     cluster: Option<Box<[u8]>>,
     allocator: Option<Box<[u8]>>,
+    tso: Option<Box<[u8]>>,
     bootstrap: Option<Box<[u8]>>,
     stores: Vec<(u64, Box<[u8]>)>,
 }
@@ -243,6 +274,7 @@ fn read_entries(db: &Db) -> Result<RawEntries, MetaStoreError> {
         let (key, value) = item.map_err(MetaStoreError::Db)?;
         match classify_key(&key) {
             EntryKey::Cluster => entries.cluster = Some(value),
+            EntryKey::Tso => entries.tso = Some(value),
             EntryKey::Allocator => entries.allocator = Some(value),
             EntryKey::Bootstrap => entries.bootstrap = Some(value),
             EntryKey::Store(store_id) => entries.stores.push((store_id, value)),
@@ -284,9 +316,14 @@ fn load_metadata(
         stores.push(store);
     }
     verify_hard_state(allocator, &stores, bootstrap.as_ref())?;
+    let Some(tso) = entries.tso.as_deref() else {
+        return Err(CorruptState::new("TSO record is missing").into());
+    };
+    let tso = decode_tso(tso)?;
     Ok(LoadedMetadata {
         cluster_id,
         allocator,
+        tso,
         stores,
         bootstrap,
     })
@@ -297,7 +334,11 @@ fn initialize(
     entries: &RawEntries,
     cluster_id: ClusterId,
 ) -> Result<LoadedMetadata, StartupError> {
-    if entries.allocator.is_some() || entries.bootstrap.is_some() || !entries.stores.is_empty() {
+    if entries.allocator.is_some()
+        || entries.tso.is_some()
+        || entries.bootstrap.is_some()
+        || !entries.stores.is_empty()
+    {
         return Err(
             CorruptState::new("cluster record is missing while other records exist").into(),
         );
@@ -305,6 +346,9 @@ fn initialize(
     let allocator = AllocatorRecord {
         issued_end: INITIAL_ISSUED_END,
         reserved_end: INITIAL_RESERVED_END,
+    };
+    let tso = TsoRecord {
+        reserved_end: INITIAL_TSO_RESERVED_END,
     };
     let mut batch = WriteBatch::default();
     batch.put_cf(
@@ -317,10 +361,16 @@ fn initialize(
         [ALLOCATOR_KEY],
         encode_allocator(allocator),
     );
+    batch.put_cf(
+        db.column_family(META_CF),
+        [TSO_KEY],
+        encode_record(&tso)?,
+    );
     db.write_sync(batch).map_err(MetaStoreError::Db)?;
     Ok(LoadedMetadata {
         cluster_id,
         allocator,
+        tso,
         stores: Vec::new(),
         bootstrap: None,
     })

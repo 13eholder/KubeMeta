@@ -13,7 +13,7 @@ use crate::error::{
     RequestError, StartupError,
 };
 use crate::meta_store::{
-    AllocatorRecord, LoadedMetadata, MetaStore, PersistedBootstrapV1, PersistedStoreV1,
+    AllocatorRecord, LoadedMetadata, MetaStore, PersistedBootstrapV1, PersistedStoreV1, TsoRecord,
 };
 use crate::model::{
     BootstrapInput, BootstrapRecord, ClusterId, HeartbeatOutcome, IdKind, IssuedId, MetaId, PeerId,
@@ -151,11 +151,12 @@ impl Metadata {
     pub(crate) async fn open(
         config: &Config,
         fatal: Arc<FatalState>,
-    ) -> Result<(Arc<Self>, AllocatorRecord), StartupError> {
+    ) -> Result<(Arc<Self>, AllocatorRecord, TsoRecord), StartupError> {
         let (store, loaded) =
             MetaStore::open(config.data_dir().to_path_buf(), config.cluster_id()).await?;
         let cluster_id = loaded.cluster_id;
         let allocator = loaded.allocator;
+        let tso = loaded.tso;
         let published = restore(loaded)?;
         let member = SchedulerMemberRecord {
             id: SCHEDULER_MEMBER_ID,
@@ -171,6 +172,7 @@ impl Metadata {
                 fatal,
             }),
             allocator,
+            tso,
         ))
     }
 
@@ -200,6 +202,26 @@ impl Metadata {
             .commit_allocator(record)
             .await
             .map_err(|source| self.fatal.poison(HardStateOperation::Allocate, source))
+    }
+
+    pub(crate) async fn persist_tso(
+        &self,
+        record: TsoRecord,
+    ) -> Result<(), Arc<FatalError>> {
+        let _commit = self.commit.lock().await;
+        self.ensure_serving()?;
+        self.store
+            .commit_tso(record)
+            .await
+            .map_err(|source| self.fatal.poison(HardStateOperation::Tso, source))
+    }
+
+    pub(crate) fn report_tso_task_failure(
+        &self,
+        source: tokio::task::JoinError,
+    ) -> Arc<FatalError> {
+        self.fatal
+            .poison(HardStateOperation::Tso, MetaStoreError::Join(source))
     }
 
     pub(crate) fn is_bootstrapped(&self) -> bool {

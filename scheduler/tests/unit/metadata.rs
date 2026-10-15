@@ -118,7 +118,7 @@ fn config(dir: &Path, cluster_id: u64, advertise: &str) -> Config {
 
 async fn open_config(config: &Config) -> (Arc<Metadata>, Arc<FatalState>, AllocatorRecord) {
     let fatal = FatalState::new();
-    let (metadata, allocator) = Metadata::open(config, Arc::clone(&fatal)).await.unwrap();
+    let (metadata, allocator, _tso) = Metadata::open(config, Arc::clone(&fatal)).await.unwrap();
     (metadata, fatal, allocator)
 }
 
@@ -938,6 +938,12 @@ async fn test_poison_stops_hard_writes_without_publishing() {
         .unwrap_err();
     assert!(Arc::ptr_eq(&error, &first));
 
+    let error = metadata
+        .persist_tso(TsoRecord { reserved_end: 9 })
+        .await
+        .unwrap_err();
+    assert!(Arc::ptr_eq(&error, &first));
+
     let second = fatal.poison(HardStateOperation::Bootstrap, MetaStoreError::TrailingBytes);
     assert!(Arc::ptr_eq(&first, &second));
     assert!(Arc::ptr_eq(&metadata.ensure_serving().unwrap_err(), &first));
@@ -952,7 +958,10 @@ async fn test_poison_stops_hard_writes_without_publishing() {
     }
     drop(metadata);
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, allocator, tso) =
+        Metadata::open(&config(dir.path(), CLUSTER, ADVERTISE), FatalState::new())
+            .await
+            .unwrap();
     assert_eq!(
         allocator,
         AllocatorRecord {
@@ -960,6 +969,7 @@ async fn test_poison_stops_hard_writes_without_publishing() {
             reserved_end: ISSUED_END
         }
     );
+    assert_eq!(tso, TsoRecord { reserved_end: 1 });
     assert_eq!(metadata.all_stores(), vec![store_record(2)]);
     assert!(!metadata.is_bootstrapped());
 }

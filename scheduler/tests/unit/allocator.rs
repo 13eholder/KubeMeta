@@ -65,7 +65,7 @@ fn id_window(value: u64) -> NonZeroU64 {
 }
 
 async fn open_metadata(dir: &Path, fatal: Arc<FatalState>) -> (Arc<Metadata>, AllocatorRecord) {
-    let (metadata, persisted) = Metadata::open(&config(dir), fatal).await.unwrap();
+    let (metadata, persisted, _tso) = Metadata::open(&config(dir), fatal).await.unwrap();
     (metadata, persisted)
 }
 

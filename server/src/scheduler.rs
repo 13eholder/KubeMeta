@@ -10,6 +10,9 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status, Streaming};
 
+mod tso;
+pub(crate) use tso::{TsoClient, TsoRange};
+
 const TOTAL_BUDGET: Duration = Duration::from_secs(10);
 const RPC_DEADLINE: Duration = Duration::from_secs(2);
 const RETRY_BACKOFF: Duration = Duration::from_millis(50);
@@ -165,6 +168,10 @@ impl Client {
 
     pub(crate) fn cluster_id(&self) -> u64 {
         self.cluster_id
+    }
+
+    pub(crate) fn tso_client(&self) -> TsoClient {
+        TsoClient::new(self)
     }
 
     pub(crate) async fn get_members(&mut self) -> Result<(), Error> {

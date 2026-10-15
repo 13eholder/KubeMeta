@@ -18,14 +18,15 @@ type Node = <TypeConfig as openraft::RaftTypeConfig>::Node;
 /// Raft状态机的发布视图,同时固定住全局Revision和Raft日志的最后应用点,以及Membership信息。
 pub(crate) struct AppliedView {
     mvcc: MvccView,
+    watermark: i64,
     last_applied: Option<LogId<NodeId>>,
     #[allow(dead_code)]
     membership: StoredMembership<NodeId, Node>,
 }
 
 impl AppliedView {
-    pub(crate) fn revision(&self) -> i64 {
-        self.mvcc.revision()
+    pub(crate) fn watermark(&self) -> i64 {
+        self.watermark
     }
 
     pub(crate) fn last_applied(&self) -> Option<LogId<NodeId>> {
@@ -37,12 +38,16 @@ impl AppliedView {
         &self.membership
     }
 
-    pub(crate) fn range(&self, command: &RangeCommand) -> RangeOutcome {
-        let read = self.mvcc.range(command);
+    pub(crate) fn range(
+        &self,
+        command: &RangeCommand,
+        read_revision: i64,
+        response_revision: i64,
+    ) -> RangeOutcome {
         RangeOutcome {
-            revision: read.revision,
+            revision: response_revision,
             raft_term: self.last_applied.map_or(0, |log| log.leader_id.term),
-            result: read.result,
+            result: self.mvcc.range(command, read_revision),
         }
     }
 }
@@ -62,6 +67,7 @@ impl ViewReader {
 /// OpenRaft状态机,是单个Raft组中唯一的写者
 pub(crate) struct StateMachine {
     mvcc: MvccStateMachine,
+    watermark: i64,
     applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, Node>,
     published: Arc<ArcSwap<AppliedView>>,
@@ -70,13 +76,16 @@ pub(crate) struct StateMachine {
 impl StateMachine {
     /// 创建空状态机；发布点从空视图开始。
     pub(crate) fn new() -> Self {
+        let mvcc = MvccStateMachine::new();
         let published = Arc::new(ArcSwap::from_pointee(AppliedView {
-            mvcc: MvccStateMachine::new().view(),
+            mvcc: mvcc.view(),
+            watermark: 0,
             last_applied: None,
             membership: StoredMembership::default(),
         }));
         Self {
-            mvcc: MvccStateMachine::new(),
+            mvcc,
+            watermark: 0,
             applied: None,
             membership: StoredMembership::default(),
             published,
@@ -94,6 +103,7 @@ impl StateMachine {
     fn publish(&mut self) {
         self.published.store(Arc::new(AppliedView {
             mvcc: self.mvcc.view(),
+            watermark: self.watermark,
             last_applied: self.applied,
             membership: self.membership.clone(),
         }));
@@ -123,13 +133,26 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     RaftOutcome::None
                 }
                 // term 与业务结果同源：apply 该 entry 时即确定，由本层组装 outcome。
-                EntryPayload::Normal(RaftCommand::Txn(txn)) => {
-                    let applied = self.mvcc.apply_txn(txn);
-                    RaftOutcome::Txn(TxnOutcome {
-                        revision: applied.revision,
-                        raft_term: entry.log_id.leader_id.term,
-                        result: applied.result,
-                    })
+                EntryPayload::Normal(RaftCommand::Txn { revision, command }) => {
+                    if revision <= self.watermark {
+                        RaftOutcome::RevisionReject {
+                            watermark: self.watermark,
+                        }
+                    } else {
+                        let result = self.mvcc.apply_txn(command, revision);
+                        self.watermark = revision;
+                        RaftOutcome::Txn(TxnOutcome {
+                            revision,
+                            raft_term: entry.log_id.leader_id.term,
+                            result,
+                        })
+                    }
+                }
+                EntryPayload::Normal(RaftCommand::Advance { revision }) => {
+                    self.watermark = self.watermark.max(revision);
+                    RaftOutcome::Advance {
+                        watermark: self.watermark,
+                    }
                 }
             };
             self.applied = Some(entry.log_id);

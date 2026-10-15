@@ -95,6 +95,7 @@ pub(crate) enum HardStateOperation {
     Allocate,
     PutStore,
     Bootstrap,
+    Tso,
 }
 
 #[derive(Debug, thiserror::Error)]

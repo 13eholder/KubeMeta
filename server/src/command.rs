@@ -43,12 +43,15 @@ pub(crate) struct CommandMeta {
 /// serde derive 是磁盘编码需要。
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum RaftCommand {
-    Txn(TxnCommand),
+    Txn { revision: i64, command: TxnCommand },
+    Advance { revision: i64 },
 }
 
 /// apply 结果；`None` 为控制日志结果变体，业务日志不得用它代替应有结果。
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum RaftOutcome {
     Txn(TxnOutcome),
+    RevisionReject { watermark: i64 },
+    Advance { watermark: i64 },
     None,
 }

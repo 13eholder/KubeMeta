@@ -40,14 +40,23 @@ fn delete_txn(key: &'static [u8], mod_revision: i64) -> TxnCommand {
 }
 
 /// 纯执行器读取出口：经 MvccView 点读（不接触 State 字段）。
-fn point(machine: &MvccStateMachine<PrefixBackend>, key: &'static [u8]) -> Option<KeyValue> {
+fn point(
+    machine: &MvccStateMachine<PrefixBackend>,
+    key: &'static [u8],
+    read_revision: i64,
+) -> Option<KeyValue> {
     let command = RangeCommand::new(
         Bytes::from_static(key),
         Bytes::new(),
         RangeOption::default(),
     )
     .unwrap();
-    machine.view().range(&command).result.kvs.into_iter().next()
+    machine
+        .view()
+        .range(&command, read_revision)
+        .kvs
+        .into_iter()
+        .next()
 }
 
 #[test]
@@ -55,16 +64,13 @@ fn test_state_machine_create() {
     let mut machine = MvccStateMachine::<PrefixBackend>::new();
     let key = b"/registry/pods/default/pod-a";
 
-    let outcome = machine.apply_txn(create_txn(key, b"v1"));
-    let revision = outcome.revision;
+    let outcome = machine.apply_txn(create_txn(key, b"v1"), 10);
 
-    assert!(revision > 0);
-    assert!(matches!(outcome.result, TxnResult::AppliedPut(Some(_))));
-    assert_eq!(machine.view().revision(), revision);
-    let stored = point(&machine, key).unwrap();
+    assert!(matches!(outcome, TxnResult::AppliedPut(Some(_))));
+    let stored = point(&machine, key, 10).unwrap();
     assert_eq!(stored.value.as_deref(), Some(b"v1".as_slice()));
-    assert_eq!(stored.create_revision, revision);
-    assert_eq!(stored.mod_revision, revision);
+    assert_eq!(stored.create_revision, 10);
+    assert_eq!(stored.mod_revision, 10);
     assert_eq!(stored.version, 1);
 }
 
@@ -72,56 +78,42 @@ fn test_state_machine_create() {
 fn test_state_machine_compare_failed() {
     let mut machine = MvccStateMachine::<PrefixBackend>::new();
     let key = b"/registry/pods/default/pod-a";
-    let created = machine.apply_txn(create_txn(key, b"v1"));
-    assert!(matches!(created.result, TxnResult::AppliedPut(Some(_))));
+    assert!(matches!(
+        machine.apply_txn(create_txn(key, b"v1"), 10),
+        TxnResult::AppliedPut(Some(_))
+    ));
 
-    let failed = machine.apply_txn(update_txn(key, b"v2", created.revision.saturating_add(10)));
+    let failed = machine.apply_txn(update_txn(key, b"v2", 40), 40);
 
-    assert_eq!(failed.revision, created.revision);
-    let TxnResult::FailedReadCurrent(Some(current)) = failed.result else {
+    let TxnResult::FailedReadCurrent(Some(current)) = failed else {
         panic!("stale compare must fail with the current value");
     };
     assert_eq!(current.value.as_deref(), Some(b"v1".as_slice()));
-    assert_eq!(current.mod_revision, created.revision);
-    // compare 失败不推进 revision。
-    assert_eq!(machine.view().revision(), created.revision);
+    assert_eq!(current.mod_revision, 10);
+    let stored = point(&machine, key, 40).unwrap();
+    assert_eq!(stored, current);
 }
 
 #[test]
 fn test_state_machine_delete() {
     let mut machine = MvccStateMachine::<PrefixBackend>::new();
     let key = b"/registry/pods/default/pod-a";
-    let created = machine.apply_txn(create_txn(key, b"v1"));
-    assert!(matches!(created.result, TxnResult::AppliedPut(Some(_))));
+    assert!(matches!(
+        machine.apply_txn(create_txn(key, b"v1"), 10),
+        TxnResult::AppliedPut(Some(_))
+    ));
 
-    let outcome = machine.apply_txn(delete_txn(key, created.revision));
+    let outcome = machine.apply_txn(delete_txn(key, 10), 100);
 
-    assert!(outcome.revision > created.revision);
-    let TxnResult::AppliedDelete(Some(deleted)) = outcome.result else {
+    let TxnResult::AppliedDelete(Some(deleted)) = outcome else {
         panic!("applied delete must return the removed record");
     };
     assert_eq!(deleted.value.as_deref(), Some(b"v1".as_slice()));
-    assert_eq!(deleted.mod_revision, created.revision);
-    assert_eq!(point(&machine, key), None);
-    // 历史读仍可见删除前的值。
-    let command = RangeCommand::new(
-        Bytes::from_static(key),
-        Bytes::new(),
-        RangeOption {
-            at_revision: created.revision,
-            ..RangeOption::default()
-        },
-    )
-    .unwrap();
-    let historical = machine
-        .view()
-        .range(&command)
-        .result
-        .kvs
-        .into_iter()
-        .next()
-        .unwrap();
+    assert_eq!(deleted.mod_revision, 10);
+    assert_eq!(point(&machine, key, 100), None);
+    let historical = point(&machine, key, 50).unwrap();
     assert_eq!(historical.value.as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(historical.mod_revision, 10);
 }
 
 #[test]
@@ -129,9 +121,50 @@ fn test_state_machine_empty_delete() {
     let mut machine = MvccStateMachine::<PrefixBackend>::new();
     let key = b"/registry/pods/default/missing";
 
-    let outcome = machine.apply_txn(delete_txn(key, 0));
+    let outcome = machine.apply_txn(delete_txn(key, 0), 77);
 
-    assert_eq!(outcome.revision, 0);
-    assert_eq!(outcome.result, TxnResult::AppliedDelete(None));
-    assert_eq!(machine.view().revision(), 0);
+    assert_eq!(outcome, TxnResult::AppliedDelete(None));
+    assert_eq!(point(&machine, key, 77), None);
+    let created = machine.apply_txn(create_txn(key, b"v1"), 150);
+    let TxnResult::AppliedPut(Some(created)) = created else {
+        panic!("subsequent put must create a version");
+    };
+    assert_eq!(created.create_revision, 150);
+    assert_eq!(created.mod_revision, 150);
+}
+
+#[test]
+fn test_view_uses_explicit_read_revision() {
+    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let key = b"/registry/pods/default/pod-a";
+    assert!(matches!(
+        machine.apply_txn(create_txn(key, b"v1"), 10),
+        TxnResult::AppliedPut(Some(_))
+    ));
+    assert!(matches!(
+        machine.apply_txn(update_txn(key, b"v2", 10), 100),
+        TxnResult::AppliedPut(Some(_))
+    ));
+
+    let command = RangeCommand::new(
+        Bytes::from_static(key),
+        Bytes::new(),
+        RangeOption::default(),
+    )
+    .unwrap();
+    let view = machine.view();
+
+    let at_ten = view.range(&command, 10);
+    assert_eq!(at_ten.kvs[0].value.as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(at_ten.kvs[0].mod_revision, 10);
+    let in_gap = view.range(&command, 50);
+    assert_eq!(in_gap.kvs[0].value.as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(in_gap.kvs[0].mod_revision, 10);
+    let at_hundred = view.range(&command, 100);
+    assert_eq!(
+        at_hundred.kvs[0].value.as_deref(),
+        Some(b"v2".as_slice())
+    );
+    assert_eq!(at_hundred.kvs[0].mod_revision, 100);
+    assert!(view.range(&command, -1).kvs.is_empty());
 }

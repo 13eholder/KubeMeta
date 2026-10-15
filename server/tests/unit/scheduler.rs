@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -6,9 +7,10 @@ use kubemeta_proto::kubemeta as native;
 use tokio::net::TcpListener;
 use tonic::Status;
 
+use super::tso::{validate_tso_allocation, validate_tso_peek};
 use super::test_support::SchedulerHarness;
 use super::{
-    Client, ClientPolicy, Epoch, Error, RegionHeartbeatInput, discovery_cluster,
+    Client, ClientPolicy, Epoch, Error, RegionHeartbeatInput, TsoRange, discovery_cluster,
     encode_region_heartbeat, envelope, validate_region_heartbeat, validate_store_heartbeat,
 };
 
@@ -19,6 +21,19 @@ const PEER: u64 = 8;
 
 fn header(cluster_id: u64, error: Option<native::Error>) -> Option<native::ResponseHeader> {
     Some(native::ResponseHeader { cluster_id, error })
+}
+
+fn tso_response(
+    first_revision: i64,
+    count: u32,
+    current_revision: i64,
+) -> native::TsoResponse {
+    native::TsoResponse {
+        header: header(CLUSTER, None),
+        first_revision,
+        count,
+        current_revision,
+    }
 }
 
 fn invalid_request() -> native::Error {
@@ -176,6 +191,105 @@ fn test_discovery_requires_a_non_zero_cluster() {
     assert!(matches!(
         discovery_cluster(header(CLUSTER, Some(invalid_request())).as_ref()),
         Err(Error::Business(_))
+    ));
+}
+
+#[test]
+fn test_tso_allocation_response_requires_a_valid_range() {
+    let count = NonZeroU32::new(3).expect("test count must be positive");
+    let response = tso_response(2, count.get(), 4);
+    assert_eq!(
+        validate_tso_allocation(&response, CLUSTER, count, 0).unwrap(),
+        TsoRange {
+            first_revision: 2,
+            count,
+            current_revision: 4,
+        }
+    );
+
+    let first_one = tso_response(1, count.get(), 3);
+    assert!(matches!(
+        validate_tso_allocation(&first_one, CLUSTER, count, 0),
+        Err(Error::Protocol(
+            "TSO allocation first revision does not exceed the minimum"
+        ))
+    ));
+
+    let mismatched_count = tso_response(2, 2, 3);
+    assert!(matches!(
+        validate_tso_allocation(&mismatched_count, CLUSTER, count, 0),
+        Err(Error::Protocol(
+            "TSO allocation count does not match the request"
+        ))
+    ));
+
+    let mismatched_current = tso_response(2, count.get(), 5);
+    assert!(matches!(
+        validate_tso_allocation(&mismatched_current, CLUSTER, count, 0),
+        Err(Error::Protocol(
+            "TSO allocation current revision does not match the range end"
+        ))
+    ));
+
+    let overflow = tso_response(i64::MAX, 2, i64::MAX);
+    assert!(matches!(
+        validate_tso_allocation(&overflow, CLUSTER, NonZeroU32::new(2).unwrap(), 0),
+        Err(Error::Protocol("TSO allocation range overflows"))
+    ));
+
+    let at_minimum = tso_response(10, 1, 10);
+    assert!(matches!(
+        validate_tso_allocation(&at_minimum, CLUSTER, NonZeroU32::new(1).unwrap(), 10),
+        Err(Error::Protocol(
+            "TSO allocation first revision does not exceed the minimum"
+        ))
+    ));
+
+    let foreign_cluster = native::TsoResponse {
+        header: header(CLUSTER + 1, None),
+        ..response
+    };
+    assert!(matches!(
+        validate_tso_allocation(&foreign_cluster, CLUSTER, count, 0),
+        Err(Error::Protocol(
+            "response cluster id does not match"
+        ))
+    ));
+}
+
+#[test]
+fn test_tso_peek_response_requires_zero_range_and_current_minimum() {
+    let valid = tso_response(0, 0, 3);
+    assert_eq!(validate_tso_peek(&valid, CLUSTER, 3).unwrap(), 3);
+
+    let nonzero_first = tso_response(1, 0, 3);
+    assert!(matches!(
+        validate_tso_peek(&nonzero_first, CLUSTER, 0),
+        Err(Error::Protocol(
+            "TSO peek response first revision must be zero"
+        ))
+    ));
+
+    let nonzero_count = tso_response(0, 1, 3);
+    assert!(matches!(
+        validate_tso_peek(&nonzero_count, CLUSTER, 0),
+        Err(Error::Protocol("TSO peek response count must be zero"))
+    ));
+
+    let below_minimum = tso_response(0, 0, 2);
+    assert!(matches!(
+        validate_tso_peek(&below_minimum, CLUSTER, 3),
+        Err(Error::Protocol(
+            "TSO peek current revision is below the minimum"
+        ))
+    ));
+
+    let below_initial_revision = tso_response(0, 0, 0);
+    assert!(matches!(
+        validate_tso_peek(&below_initial_revision, CLUSTER, 0),
+        Err(Error::Protocol(
+            "TSO peek current revision is below the minimum"
+        ))
     ));
 }
 

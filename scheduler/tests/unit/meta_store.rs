@@ -80,6 +80,18 @@ fn allocator_entry(issued_end: u64, reserved_end: u64) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+fn tso_entry(reserved_end: i64) -> (Vec<u8>, Vec<u8>) {
+    (
+        vec![TSO_KEY],
+        versioned(
+            RECORD_VERSION,
+            &TsoRecord {
+                reserved_end,
+            },
+        ),
+    )
+}
+
 fn store_raw_key(store_id: u64) -> Vec<u8> {
     let mut key = vec![STORE_KEY_PREFIX];
     key.extend_from_slice(&store_id.to_be_bytes());
@@ -101,6 +113,12 @@ fn raw_write(path: &Path, entries: &[(Vec<u8>, Vec<u8>)]) {
     let db = Db::open(path, &[META_CF]).unwrap();
     let column_family = db.column_family(META_CF);
     let mut batch = WriteBatch::default();
+    if entries.iter().any(|(key, _)| key.as_slice() == &[CLUSTER_KEY][..])
+        && !entries.iter().any(|(key, _)| key.as_slice() == &[TSO_KEY][..])
+    {
+        let (key, value) = tso_entry(1);
+        batch.put_cf(column_family, key.as_slice(), value.as_slice());
+    }
     for (key, value) in entries {
         batch.put_cf(column_family, key.as_slice(), value.as_slice());
     }
@@ -149,7 +167,7 @@ fn corrupt_detail(error: StartupError) -> String {
 }
 
 #[tokio::test]
-async fn test_first_open_initializes_cluster_and_allocator() {
+async fn test_first_open_initializes_cluster_allocator_and_tso() {
     let dir = TempDir::new("first-open");
     let cluster = cluster_id(7);
     let (store, loaded) = MetaStore::open(dir.path().to_path_buf(), cluster)
@@ -163,6 +181,7 @@ async fn test_first_open_initializes_cluster_and_allocator() {
             reserved_end: 1
         }
     );
+    assert_eq!(loaded.tso, TsoRecord { reserved_end: 1 });
     assert!(loaded.stores.is_empty());
     assert!(loaded.bootstrap.is_none());
     drop(store);
@@ -176,8 +195,17 @@ async fn test_first_open_initializes_cluster_and_allocator() {
         Some(allocator_value(1, 1))
     );
     assert_eq!(
+        raw_get(dir.path(), &[TSO_KEY]),
+        Some(versioned(
+            RECORD_VERSION,
+            &TsoRecord {
+                reserved_end: 1,
+            },
+        ))
+    );
+    assert_eq!(
         raw_keys(dir.path(), META_CF),
-        vec![vec![CLUSTER_KEY], vec![ALLOCATOR_KEY]]
+        vec![vec![CLUSTER_KEY], vec![ALLOCATOR_KEY], vec![TSO_KEY]]
     );
 }
 
@@ -195,6 +223,10 @@ async fn test_reopen_same_cluster_restores_allocator() {
         })
         .await
         .unwrap();
+    store
+        .commit_tso(TsoRecord { reserved_end: 9 })
+        .await
+        .unwrap();
     drop(store);
 
     let (_reopened, loaded) = MetaStore::open(dir.path().to_path_buf(), cluster)
@@ -208,6 +240,7 @@ async fn test_reopen_same_cluster_restores_allocator() {
             reserved_end: 9
         }
     );
+    assert_eq!(loaded.tso, TsoRecord { reserved_end: 9 });
 }
 
 #[tokio::test]
@@ -233,6 +266,10 @@ async fn test_first_open_rejects_records_without_cluster() {
     raw_write(store_only.path(), &[store_entry(&store_fixture(2))]);
     let detail = corrupt_detail(open_error(store_only.path(), cluster_id(7)).await);
     assert!(detail.contains("cluster"));
+    let tso_only = TempDir::new("tso-without-cluster");
+    raw_write(tso_only.path(), &[tso_entry(1)]);
+    let detail = corrupt_detail(open_error(tso_only.path(), cluster_id(7)).await);
+    assert!(detail.contains("cluster"));
 }
 
 #[tokio::test]
@@ -247,6 +284,19 @@ async fn test_load_missing_allocator_record() {
     raw_delete(dir.path(), &[vec![ALLOCATOR_KEY]]);
     let detail = corrupt_detail(open_error(dir.path(), cluster).await);
     assert!(detail.contains("allocator"));
+}
+#[tokio::test]
+async fn test_load_missing_tso_record() {
+    let dir = TempDir::new("missing-tso");
+    let cluster = cluster_id(7);
+    let (store, _) = MetaStore::open(dir.path().to_path_buf(), cluster)
+        .await
+        .unwrap();
+    drop(store);
+
+    raw_delete(dir.path(), &[vec![TSO_KEY]]);
+    let detail = corrupt_detail(open_error(dir.path(), cluster).await);
+    assert!(detail.contains("TSO record is missing"));
 }
 
 #[tokio::test]
@@ -332,6 +382,56 @@ async fn test_load_record_trailing_bytes() {
         matches!(error, StartupError::Storage(MetaStoreError::TrailingBytes)),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn test_load_tso_record_invalid() {
+    let invalid_version = TempDir::new("tso-invalid-version");
+    raw_write(
+        invalid_version.path(),
+        &[
+            cluster_entry(7),
+            allocator_entry(1, 1),
+            (
+                vec![TSO_KEY],
+                versioned(2, &TsoRecord { reserved_end: 1 }),
+            ),
+        ],
+    );
+    let detail = corrupt_detail(open_error(invalid_version.path(), cluster_id(7)).await);
+    assert!(detail.contains("version"));
+
+    let negative = TempDir::new("tso-negative");
+    raw_write(
+        negative.path(),
+        &[cluster_entry(7), allocator_entry(1, 1), tso_entry(-1)],
+    );
+    let detail = corrupt_detail(open_error(negative.path(), cluster_id(7)).await);
+    assert!(detail.contains("reserved_end"));
+    let zero = TempDir::new("tso-zero");
+    raw_write(
+        zero.path(),
+        &[cluster_entry(7), allocator_entry(1, 1), tso_entry(0)],
+    );
+    let detail = corrupt_detail(open_error(zero.path(), cluster_id(7)).await);
+    assert!(detail.contains("reserved_end"));
+
+    let trailing = TempDir::new("tso-trailing");
+    let mut value = versioned(RECORD_VERSION, &TsoRecord { reserved_end: 1 });
+    value.push(0x00);
+    raw_write(
+        trailing.path(),
+        &[
+            cluster_entry(7),
+            allocator_entry(1, 1),
+            (vec![TSO_KEY], value),
+        ],
+    );
+    let error = open_error(trailing.path(), cluster_id(7)).await;
+    assert!(matches!(
+        error,
+        StartupError::Storage(MetaStoreError::TrailingBytes)
+    ));
 }
 
 #[tokio::test]
@@ -688,7 +788,9 @@ async fn test_committed_bytes_layout() {
         raw_get(dir.path(), &[ALLOCATOR_KEY]),
         Some(allocator_value(3, 5))
     );
+    let tso_value = versioned(RECORD_VERSION, &TsoRecord { reserved_end: 1 });
     assert_eq!(raw_get(dir.path(), &store_raw_key(2)), Some(store_value));
+    assert_eq!(raw_get(dir.path(), &[TSO_KEY]), Some(tso_value));
     assert_eq!(raw_get(dir.path(), &[BOOTSTRAP_KEY]), Some(bootstrap_value));
     assert_eq!(
         raw_keys(dir.path(), META_CF),
@@ -696,7 +798,8 @@ async fn test_committed_bytes_layout() {
             vec![CLUSTER_KEY],
             vec![ALLOCATOR_KEY],
             vec![BOOTSTRAP_KEY],
-            store_raw_key(2)
+            store_raw_key(2),
+            vec![TSO_KEY]
         ]
     );
     assert!(raw_keys(dir.path(), DEFAULT_CF).is_empty());
