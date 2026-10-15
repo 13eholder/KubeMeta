@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,42 +10,67 @@ use kubemeta_proto::kubemeta::cas_result::Kind as CasResultKind;
 use kubemeta_proto::kubemeta::error::Kind as ErrorKind;
 use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use kubemeta_proto::kubemeta::kv_client::KvClient;
+use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
 use kubemeta_proto::kubemeta::{
     CasCondition, CasFailure, CasMutation, CasRequest, CasResponse, DeleteMutation, Error,
-    KeyInterval, KeyRange, RangeRequest, RangeResponse, RangeResult, RegionContext, RegionEpoch,
-    RequestHeader, ResultMeta,
+    GetAllStoresRequest, GetMembersRequest, InvalidArgument, KeyInterval, KeyRange, RangeRequest,
+    RangeResponse, RangeResult, RegionContext, RegionEpoch, RequestHeader, ResultMeta,
+    ScanRegionsRequest, Store,
 };
 use server::{BootstrapError, Config, start};
 use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
-const CLUSTER_ID: u64 = 1;
-const REGION_ID: u64 = 1;
-const EPOCH_VERSION: u64 = 1;
-const EPOCH_CONF_VER: u64 = 1;
+const PEER_URL: &str = "http://127.0.0.1:2381";
+const READY_DEADLINE: Duration = Duration::from_secs(20);
+const READY_POLL: Duration = Duration::from_millis(10);
+const RPC_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// 测试使用唯一目录，满足当前可信配置与 pristine data_dir 前置条件。
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
+static CLUSTER_ID_COUNTER: AtomicU64 = AtomicU64::new(0x1000);
 
 fn unique_dir(tag: &str) -> PathBuf {
     let id = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
     std::env::temp_dir().join(format!("kubemeta-it-{}-{id}-{tag}", std::process::id()))
 }
 
-fn header() -> RequestHeader {
-    RequestHeader {
-        cluster_id: CLUSTER_ID,
-    }
+fn next_cluster_id() -> u64 {
+    CLUSTER_ID_COUNTER.fetch_add(1, Ordering::SeqCst)
 }
 
-fn context() -> RegionContext {
-    RegionContext {
-        region_id: REGION_ID,
-        epoch: Some(RegionEpoch {
-            version: EPOCH_VERSION,
-            conf_ver: EPOCH_CONF_VER,
-        }),
+#[derive(Clone, Copy)]
+struct Identity {
+    cluster_id: u64,
+    region_id: u64,
+    store_id: u64,
+    epoch_version: u64,
+    epoch_conf_ver: u64,
+}
+
+impl Identity {
+    fn header(&self) -> RequestHeader {
+        RequestHeader {
+            cluster_id: self.cluster_id,
+        }
+    }
+
+    fn context(&self) -> RegionContext {
+        RegionContext {
+            region_id: self.region_id,
+            epoch: Some(RegionEpoch {
+                version: self.epoch_version,
+                conf_ver: self.epoch_conf_ver,
+            }),
+        }
+    }
+
+    fn epoch(&self) -> RegionEpoch {
+        RegionEpoch {
+            version: self.epoch_version,
+            conf_ver: self.epoch_conf_ver,
+        }
     }
 }
 
@@ -65,14 +90,15 @@ fn interval(start: &[u8], end: &[u8]) -> KeyRange {
 }
 
 fn cas(
+    id: Identity,
     key: &[u8],
     condition: ConditionKind,
     mutation: MutationKind,
     failure: CasFailure,
 ) -> CasRequest {
     CasRequest {
-        header: Some(header()),
-        context: Some(context()),
+        header: Some(id.header()),
+        context: Some(id.context()),
         key: Bytes::copy_from_slice(key),
         condition: Some(CasCondition {
             kind: Some(condition),
@@ -84,8 +110,9 @@ fn cas(
     }
 }
 
-fn create(key: &[u8], value: &[u8]) -> CasRequest {
+fn create(id: Identity, key: &[u8], value: &[u8]) -> CasRequest {
     cas(
+        id,
         key,
         ConditionKind::ModRevision(0),
         MutationKind::PutValue(Bytes::copy_from_slice(value)),
@@ -93,8 +120,9 @@ fn create(key: &[u8], value: &[u8]) -> CasRequest {
     )
 }
 
-fn update(key: &[u8], mod_revision: i64, value: &[u8]) -> CasRequest {
+fn update(id: Identity, key: &[u8], mod_revision: i64, value: &[u8]) -> CasRequest {
     cas(
+        id,
         key,
         ConditionKind::ModRevision(mod_revision),
         MutationKind::PutValue(Bytes::copy_from_slice(value)),
@@ -102,8 +130,9 @@ fn update(key: &[u8], mod_revision: i64, value: &[u8]) -> CasRequest {
     )
 }
 
-fn version_update(key: &[u8], version: i64, value: &[u8]) -> CasRequest {
+fn version_update(id: Identity, key: &[u8], version: i64, value: &[u8]) -> CasRequest {
     cas(
+        id,
         key,
         ConditionKind::Version(version),
         MutationKind::PutValue(Bytes::copy_from_slice(value)),
@@ -111,8 +140,9 @@ fn version_update(key: &[u8], version: i64, value: &[u8]) -> CasRequest {
     )
 }
 
-fn delete_at(key: &[u8], mod_revision: i64) -> CasRequest {
+fn delete_at(id: Identity, key: &[u8], mod_revision: i64) -> CasRequest {
     cas(
+        id,
         key,
         ConditionKind::ModRevision(mod_revision),
         MutationKind::Delete(DeleteMutation {}),
@@ -120,10 +150,10 @@ fn delete_at(key: &[u8], mod_revision: i64) -> CasRequest {
     )
 }
 
-fn range(key_range: KeyRange, revision: i64) -> RangeRequest {
+fn range(id: Identity, key_range: KeyRange, revision: i64) -> RangeRequest {
     RangeRequest {
-        header: Some(header()),
-        context: Some(context()),
+        header: Some(id.header()),
+        context: Some(id.context()),
         range: Some(key_range),
         revision,
         limit: 0,
@@ -157,6 +187,17 @@ fn error_kind(error: &Error) -> &ErrorKind {
         .kind
         .as_ref()
         .expect("typed error kind must be present")
+}
+
+fn argument_error(error: &Error) -> &InvalidArgument {
+    let ErrorKind::InvalidRequest(invalid) = error_kind(error) else {
+        panic!("expected an invalid request error, got {error:?}");
+    };
+    let Some(kubemeta_proto::kubemeta::invalid_request::Cause::Argument(argument)) = &invalid.cause
+    else {
+        panic!("expected an argument cause, got {invalid:?}");
+    };
+    argument
 }
 
 fn execution(response: &CasResponse) -> &ResultMeta {
@@ -198,52 +239,192 @@ async fn range_call(kv: &mut KvClient<Channel>, request: RangeRequest) -> RangeR
     kv.range(request).await.unwrap().into_inner()
 }
 
-struct TestConfig {
-    config: Config,
-    data_dir: PathBuf,
-    snap_dir: PathBuf,
+struct ServerDirs {
+    data: PathBuf,
+    snap: PathBuf,
 }
 
-fn server_config(client_listen_address: SocketAddr) -> TestConfig {
-    let data_dir = unique_dir("data");
-    let snap_dir = unique_dir("snap");
-    let client_url = format!("http://{client_listen_address}");
-    let config = Config::new(
-        client_listen_address,
-        client_url,
-        data_dir.clone(),
-        snap_dir.clone(),
-        1,
-        1,
-    );
-    TestConfig {
-        config,
-        data_dir,
-        snap_dir,
+impl ServerDirs {
+    fn new() -> Self {
+        Self {
+            data: unique_dir("data"),
+            snap: unique_dir("snap"),
+        }
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_dir_all(&self.data);
+        let _ = std::fs::remove_dir_all(&self.snap);
     }
 }
 
-async fn start_server() -> (
-    Channel,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<anyhow::Result<()>>,
-) {
-    let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let server = start(config.config).await.unwrap();
-    let address = server.client_addr();
-    assert_ne!(address.port(), 0);
-
-    let (shutdown, shutdown_receiver) = oneshot::channel();
-    let server_task = tokio::spawn(server.serve(async move {
-        let _ = shutdown_receiver.await;
-    }));
-
-    let channel = connect_channel(address).await;
-    (channel, shutdown, server_task)
+struct TestScheduler {
+    directory: PathBuf,
+    address: SocketAddr,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), scheduler::ServeError>>,
 }
 
-async fn connect_channel(address: SocketAddr) -> Channel {
-    let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
+impl TestScheduler {
+    async fn start(cluster_id: u64) -> Self {
+        let directory = unique_dir("scheduler");
+        let config = scheduler::Config::new(
+            cluster_id,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            "http://127.0.0.1:2380",
+            directory.clone(),
+            1_000,
+        )
+        .expect("scheduler config must be valid");
+        let server = scheduler::start(config)
+            .await
+            .expect("scheduler must reserve its endpoint");
+        let address = server.local_addr();
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(server.serve(async move {
+            let _ = receiver.await;
+        }));
+        Self {
+            directory,
+            address,
+            shutdown,
+            task,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    async fn stop(mut self) {
+        let _ = self.shutdown.send(());
+        if tokio::time::timeout(Duration::from_secs(10), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn scheduler_client(address: SocketAddr) -> SchedulerClient<Channel> {
+    let endpoint = Endpoint::from_shared(format!("http://{address}"))
+        .expect("scheduler endpoint must be valid");
+    SchedulerClient::new(endpoint.connect_lazy())
+}
+
+async fn probe_members(
+    client: &mut SchedulerClient<Channel>,
+    expected_cluster_id: u64,
+) -> Option<u64> {
+    let response =
+        match tokio::time::timeout(RPC_PROBE_TIMEOUT, client.get_members(GetMembersRequest {}))
+            .await
+        {
+            Ok(Ok(response)) => response.into_inner(),
+            _ => return None,
+        };
+    let header = response.header.expect("get members must carry a header");
+    assert!(header.error.is_none(), "get members must succeed");
+    assert_eq!(
+        header.cluster_id, expected_cluster_id,
+        "get members must report the generated cluster id"
+    );
+    Some(header.cluster_id)
+}
+
+async fn probe_route(client: &mut SchedulerClient<Channel>, cluster_id: u64) -> Option<Identity> {
+    let request = ScanRegionsRequest {
+        header: Some(RequestHeader { cluster_id }),
+        start_key: None,
+        end_key: None,
+        limit: 10,
+    };
+    let response = match tokio::time::timeout(RPC_PROBE_TIMEOUT, client.scan_regions(request)).await
+    {
+        Ok(Ok(response)) => response.into_inner(),
+        _ => return None,
+    };
+    let header = response.header.expect("scan regions must carry a header");
+    assert!(header.error.is_none(), "scan regions must succeed");
+    let route = response.routes.into_iter().next()?;
+    let region = route.region?;
+    let leader = route.leader?;
+    let epoch = region.epoch.expect("region must carry an epoch");
+    let peer = region.peers.first().expect("region must carry its peer");
+    assert_eq!(
+        peer.peer_id, leader.peer_id,
+        "route leader must match the region peer"
+    );
+    assert_eq!(
+        peer.store_id, leader.store_id,
+        "route leader must belong to the registered store"
+    );
+    assert_ne!(leader.peer_id, 0, "allocated peer id must be present");
+    Some(Identity {
+        cluster_id,
+        region_id: region.region_id,
+        store_id: leader.store_id,
+        epoch_version: epoch.version,
+        epoch_conf_ver: epoch.conf_ver,
+    })
+}
+
+async fn wait_until_route(scheduler: &TestScheduler, expected_cluster_id: u64) -> Identity {
+    let mut client = scheduler_client(scheduler.address);
+    let deadline = tokio::time::Instant::now() + READY_DEADLINE;
+    loop {
+        if let Some(cluster_id) = probe_members(&mut client, expected_cluster_id).await
+            && let Some(identity) = probe_route(&mut client, cluster_id).await
+        {
+            return identity;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scheduler route must become visible before the deadline"
+        );
+        tokio::time::sleep(READY_POLL).await;
+    }
+}
+
+async fn all_stores(scheduler: &TestScheduler, cluster_id: u64) -> Vec<Store> {
+    let mut client = scheduler_client(scheduler.address);
+    let response = tokio::time::timeout(
+        READY_DEADLINE,
+        client.get_all_stores(GetAllStoresRequest {
+            header: Some(RequestHeader { cluster_id }),
+        }),
+    )
+    .await
+    .expect("get all stores must complete before the deadline")
+    .expect("get all stores must succeed")
+    .into_inner();
+    let header = response.header.expect("get all stores must carry a header");
+    assert!(header.error.is_none(), "get all stores must succeed");
+    response.stores
+}
+
+fn deployment_config(
+    scheduler: &TestScheduler,
+    client_listen_address: SocketAddr,
+    client_url: String,
+) -> (Config, ServerDirs) {
+    let dirs = ServerDirs::new();
+    let config = Config::new(
+        client_listen_address,
+        client_url,
+        PEER_URL.to_owned(),
+        scheduler.endpoint(),
+        dirs.data.clone(),
+        dirs.snap.clone(),
+    );
+    (config, dirs)
+}
+
+async fn connect_endpoint(url: &str) -> Channel {
+    let endpoint = Endpoint::from_shared(url.to_owned()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(channel) = endpoint.connect().await {
@@ -256,18 +437,95 @@ async fn connect_channel(address: SocketAddr) -> Channel {
     .expect("server should become connectable before the startup deadline")
 }
 
+async fn connect_channel(address: SocketAddr) -> Channel {
+    connect_endpoint(&format!("http://{address}")).await
+}
+
+struct Deployment {
+    identity: Identity,
+    address: SocketAddr,
+    channel: Channel,
+    dirs: ServerDirs,
+    scheduler: TestScheduler,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Deployment {
+    async fn start() -> Self {
+        let cluster_id = next_cluster_id();
+        let scheduler = TestScheduler::start(cluster_id).await;
+        let (config, dirs) = deployment_config(
+            &scheduler,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            "http://127.0.0.1:0".to_owned(),
+        );
+        Self::launch(cluster_id, scheduler, config, dirs).await
+    }
+
+    async fn launch(
+        cluster_id: u64,
+        scheduler: TestScheduler,
+        config: Config,
+        dirs: ServerDirs,
+    ) -> Self {
+        let server = start(config).await.unwrap();
+        let address = server.client_addr();
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(server.serve(async move {
+            let _ = receiver.await;
+        }));
+        let identity = wait_until_route(&scheduler, cluster_id).await;
+        let channel = connect_channel(address).await;
+        Self {
+            identity,
+            address,
+            channel,
+            dirs,
+            scheduler,
+            shutdown,
+            task,
+        }
+    }
+
+    fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    fn client_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    async fn stores(&self) -> Vec<Store> {
+        all_stores(&self.scheduler, self.identity.cluster_id).await
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown.send(());
+        self.task.await.unwrap().unwrap();
+        self.scheduler.stop().await;
+        self.dirs.remove();
+    }
+}
+
 #[tokio::test]
 async fn test_bind_conflict() {
+    let cluster_id = next_cluster_id();
+    let scheduler = TestScheduler::start(cluster_id).await;
     let blocker =
         tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
             .unwrap();
     let address = blocker.local_addr().unwrap();
-    let TestConfig {
-        config,
-        data_dir,
-        snap_dir,
-    } = server_config(address);
+    let dirs = ServerDirs::new();
+    let config = Config::new(
+        address,
+        format!("http://{address}"),
+        PEER_URL.to_owned(),
+        scheduler.endpoint(),
+        dirs.data.clone(),
+        dirs.snap.clone(),
+    );
 
     let error = match start(config.clone()).await {
         Ok(_) => panic!("occupied listener address must be rejected"),
@@ -286,38 +544,164 @@ async fn test_bind_conflict() {
         ),
     };
     assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
-    assert!(!data_dir.exists());
-    assert!(!snap_dir.exists());
+    assert!(!dirs.data.exists());
+    assert!(!dirs.snap.exists());
 
     drop(blocker);
     let server = start(config).await.unwrap();
     assert_eq!(server.client_addr(), address);
+    drop(server);
+    scheduler.stop().await;
+    dirs.remove();
 }
 
 /// 端口 0 的实际监听地址只经 client_addr 现取。
 #[tokio::test]
 async fn test_client_addr_ephemeral_port() {
-    let config = server_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let server = start(config.config).await.unwrap();
+    let cluster_id = next_cluster_id();
+    let scheduler = TestScheduler::start(cluster_id).await;
+    let (config, dirs) = deployment_config(
+        &scheduler,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        "http://127.0.0.1:0".to_owned(),
+    );
+    let server = start(config).await.unwrap();
 
     let address = server.client_addr();
     assert!(address.ip().is_loopback());
     assert_ne!(address.port(), 0);
+
+    drop(server);
+    scheduler.stop().await;
+    dirs.remove();
+}
+
+#[tokio::test]
+async fn test_client_url_ephemeral_port_route() {
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+
+    let stores = deployment.stores().await;
+    assert_eq!(stores.len(), 1);
+    assert_eq!(
+        stores[0].client_url,
+        format!("http://{}", deployment.client_addr())
+    );
+
+    let mut kv = KvClient::new(connect_endpoint(&stores[0].client_url).await);
+    let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
+    assert_eq!(execution(&created).revision, 1);
+    let read = range_call(&mut kv, range(id, point(KEY), 0)).await;
+    assert_eq!(range_result(&read).kvs[0].value.as_ref(), b"v1");
+
+    deployment.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_client_url_independent_port_preserved() {
+    let cluster_id = next_cluster_id();
+    let scheduler = TestScheduler::start(cluster_id).await;
+    let blocker =
+        tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+    let advertised = format!("http://{}", blocker.local_addr().unwrap());
+    let (config, dirs) = deployment_config(
+        &scheduler,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        advertised.clone(),
+    );
+    let server = start(config).await.unwrap();
+
+    assert_ne!(format!("http://{}", server.client_addr()), advertised);
+    let stores = all_stores(&scheduler, cluster_id).await;
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0].client_url, advertised);
+
+    drop(server);
+    drop(blocker);
+    scheduler.stop().await;
+    dirs.remove();
+}
+
+#[tokio::test]
+async fn test_network_rejections() {
+    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let cases = [
+        (
+            "scheduler_endpoint",
+            "https://127.0.0.1:2380",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:2381",
+            "url scheme must be http",
+        ),
+        (
+            "client_url",
+            "http://127.0.0.1:2380",
+            "https://127.0.0.1:0",
+            "http://127.0.0.1:2381",
+            "url scheme must be http",
+        ),
+        (
+            "peer_url",
+            "http://127.0.0.1:2380",
+            "http://127.0.0.1:0",
+            "https://127.0.0.1:2381",
+            "url scheme must be http",
+        ),
+        (
+            "peer_url",
+            "http://127.0.0.1:2380",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:0",
+            "port 0 cannot be advertised as a peer url",
+        ),
+    ];
+    for (field, scheduler_endpoint, client_url, peer_url, reason) in cases {
+        let dirs = ServerDirs::new();
+        let config = Config::new(
+            listen,
+            client_url.to_owned(),
+            peer_url.to_owned(),
+            scheduler_endpoint.to_owned(),
+            dirs.data.clone(),
+            dirs.snap.clone(),
+        );
+        let error = match start(config).await {
+            Ok(_) => panic!("{field} violation must be rejected"),
+            Err(error) => error,
+        };
+        match error {
+            BootstrapError::Network {
+                field: violated,
+                reason: explanation,
+            } => {
+                assert_eq!(violated, field);
+                assert_eq!(explanation, reason);
+            }
+            other => {
+                panic!("{field} violation must fail with BootstrapError::Network, got {other:?}")
+            }
+        }
+        assert!(!dirs.data.exists(), "{field}");
+        assert!(!dirs.snap.exists(), "{field}");
+    }
 }
 
 /// 四行 CAS 模板真实执行、失败在同次 compare 内回读、
 /// revision 只随真实 keyspace change 前进；ResultMeta 身份与 write 同源。
 #[tokio::test]
 async fn test_server_cas_matrix() {
-    let (channel, shutdown, server_task) = start_server().await;
-    let mut kv = KvClient::new(channel);
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+    let mut kv = KvClient::new(deployment.channel.clone());
 
     // 1. MOD=0 Put v1 Nothing → AppliedPut，revision 1。
-    let created = cas_call(&mut kv, create(KEY, b"v1")).await;
+    let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
     assert!(created.header.as_ref().unwrap().error.is_none());
     let created_execution = *execution(&created);
-    assert_eq!(created_execution.store_id, 1);
-    assert_eq!(created_execution.region_id, REGION_ID);
+    assert_eq!(created_execution.store_id, id.store_id);
+    assert_eq!(created_execution.region_id, id.region_id);
     assert_eq!(created_execution.revision, 1);
     let term = created_execution.raft_term;
     assert!(term >= 1, "single voter must publish a real term");
@@ -334,7 +718,7 @@ async fn test_server_cas_matrix() {
     assert_eq!(current.version, 1);
 
     // 2. 再次 MOD=0 Put nothing 失败：FailedNothing，revision 仍 1。
-    let duplicate = cas_call(&mut kv, create(KEY, b"bad")).await;
+    let duplicate = cas_call(&mut kv, create(id, KEY, b"bad")).await;
     assert_eq!(execution(&duplicate).revision, 1);
     assert!(matches!(
         cas_kind(&duplicate),
@@ -342,12 +726,12 @@ async fn test_server_cas_matrix() {
     ));
 
     // 3. MOD=1 Put v2 ReadCurrent → AppliedPut，revision 2。
-    let updated = cas_call(&mut kv, update(KEY, 1, b"v2")).await;
+    let updated = cas_call(&mut kv, update(id, KEY, 1, b"v2")).await;
     assert_eq!(execution(&updated).revision, 2);
     assert!(matches!(cas_kind(&updated), CasResultKind::AppliedPut(_)));
 
     // 4. 陈旧 MOD=1 回读判定时的 current，revision 仍 2。
-    let stale = cas_call(&mut kv, update(KEY, 1, b"bad")).await;
+    let stale = cas_call(&mut kv, update(id, KEY, 1, b"bad")).await;
     assert_eq!(execution(&stale).revision, 2);
     let CasResultKind::FailedReadCurrent(failed) = cas_kind(&stale) else {
         panic!("stale compare must report the failed read");
@@ -360,11 +744,11 @@ async fn test_server_cas_matrix() {
     assert_eq!(current.mod_revision, 2);
 
     // 5. VERSION=2 Put v3 ReadCurrent → AppliedPut，revision 3。
-    let versioned = cas_call(&mut kv, version_update(KEY, 2, b"v3")).await;
+    let versioned = cas_call(&mut kv, version_update(id, KEY, 2, b"v3")).await;
     assert_eq!(execution(&versioned).revision, 3);
 
     // 6. MOD=3 Delete ReadCurrent → AppliedDelete(previous=v3)，revision 4。
-    let deleted = cas_call(&mut kv, delete_at(KEY, 3)).await;
+    let deleted = cas_call(&mut kv, delete_at(id, KEY, 3)).await;
     assert_eq!(execution(&deleted).revision, 4);
     let CasResultKind::AppliedDelete(applied) = cas_kind(&deleted) else {
         panic!("matching delete must report an applied delete");
@@ -372,7 +756,7 @@ async fn test_server_cas_matrix() {
     assert_eq!(applied.previous.as_ref().unwrap().value.as_ref(), b"v3");
 
     // 7. 删除已不存在的 key 不是 RPC 错误：compare 不成立、current absent、 revision 不前进。
-    let missing = cas_call(&mut kv, delete_at(KEY, 3)).await;
+    let missing = cas_call(&mut kv, delete_at(id, KEY, 3)).await;
     assert!(missing.header.as_ref().unwrap().error.is_none());
     assert_eq!(execution(&missing).revision, 4);
     let CasResultKind::FailedReadCurrent(failed) = cas_kind(&missing) else {
@@ -381,7 +765,7 @@ async fn test_server_cas_matrix() {
     assert!(failed.current.is_none());
 
     // 读回：H 与写一致，term 来自同一发布视图，key 确实不存在。
-    let read = range_call(&mut kv, range(point(KEY), 0)).await;
+    let read = range_call(&mut kv, range(id, point(KEY), 0)).await;
     assert_eq!(range_execution(&read).revision, 4);
     assert_eq!(range_execution(&read).raft_term, term);
     let result = range_result(&read);
@@ -389,8 +773,7 @@ async fn test_server_cas_matrix() {
     assert_eq!(result.count, 0);
     assert!(!result.more);
 
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
+    deployment.shutdown().await;
 }
 
 /// 手册 6.2：历史 R 与当前 H 分离、continue 分页不重不漏、count/projection。
@@ -400,28 +783,29 @@ async fn test_server_history_and_pagination() {
     const B: &[u8] = b"/registry/pods/default/b";
     const C: &[u8] = b"/registry/pods/default/c";
 
-    let (channel, shutdown, server_task) = start_server().await;
-    let mut kv = KvClient::new(channel);
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+    let mut kv = KvClient::new(deployment.channel.clone());
 
     assert_eq!(
-        execution(&cas_call(&mut kv, create(A, b"v1")).await).revision,
+        execution(&cas_call(&mut kv, create(id, A, b"v1")).await).revision,
         1
     );
     assert_eq!(
-        execution(&cas_call(&mut kv, update(A, 1, b"v2")).await).revision,
+        execution(&cas_call(&mut kv, update(id, A, 1, b"v2")).await).revision,
         2
     );
     assert_eq!(
-        execution(&cas_call(&mut kv, create(B, b"vB")).await).revision,
+        execution(&cas_call(&mut kv, create(id, B, b"vB")).await).revision,
         3
     );
     assert_eq!(
-        execution(&cas_call(&mut kv, create(C, b"vC")).await).revision,
+        execution(&cas_call(&mut kv, create(id, C, b"vC")).await).revision,
         4
     );
 
     // 历史 R=1 读 A：KV 历史取旧版本，execution.revision 仍是当前 H=4。
-    let historical = range_call(&mut kv, range(point(A), 1)).await;
+    let historical = range_call(&mut kv, range(id, point(A), 1)).await;
     assert!(historical.header.as_ref().unwrap().error.is_none());
     assert_eq!(range_execution(&historical).revision, 4);
     let result = range_result(&historical);
@@ -431,6 +815,7 @@ async fn test_server_history_and_pagination() {
 
     // 分页：固定 H=4、limit=1，Continue 替换 start 不改变 end。
     let mut page = range(
+        id,
         interval(b"/registry/pods/default/", b"/registry/pods/default0"),
         4,
     );
@@ -444,7 +829,7 @@ async fn test_server_history_and_pagination() {
 
     let mut continue_a = A.to_vec();
     continue_a.push(0);
-    let mut page = range(interval(&continue_a, b"/registry/pods/default0"), 4);
+    let mut page = range(id, interval(&continue_a, b"/registry/pods/default0"), 4);
     page.limit = 1;
     let second = range_call(&mut kv, page).await;
     let result = range_result(&second);
@@ -455,7 +840,7 @@ async fn test_server_history_and_pagination() {
 
     let mut continue_b = B.to_vec();
     continue_b.push(0);
-    let mut page = range(interval(&continue_b, b"/registry/pods/default0"), 4);
+    let mut page = range(id, interval(&continue_b, b"/registry/pods/default0"), 4);
     page.limit = 1;
     let third = range_call(&mut kv, page).await;
     let result = range_result(&third);
@@ -466,6 +851,7 @@ async fn test_server_history_and_pagination() {
 
     // count_only 优先于 keys_only/limit：空 kvs、总 count、more=false。
     let mut count = range(
+        id,
         interval(b"/registry/pods/default/", b"/registry/pods/default0"),
         4,
     );
@@ -480,6 +866,7 @@ async fn test_server_history_and_pagination() {
 
     // keys_only 只清空 value，保留 key 与版本元数据。
     let mut keys = range(
+        id,
         interval(b"/registry/pods/default/", b"/registry/pods/default0"),
         4,
     );
@@ -498,7 +885,11 @@ async fn test_server_history_and_pagination() {
     assert_eq!(result.kvs[2].mod_revision, 4);
 
     // 未命中不是错误：空 kvs/count 0/more false。
-    let missing = range_call(&mut kv, range(point(b"/registry/pods/default/missing"), 0)).await;
+    let missing = range_call(
+        &mut kv,
+        range(id, point(b"/registry/pods/default/missing"), 0),
+    )
+    .await;
     assert!(missing.header.as_ref().unwrap().error.is_none());
     let result = range_result(&missing);
     assert!(result.kvs.is_empty());
@@ -506,7 +897,7 @@ async fn test_server_history_and_pagination() {
     assert!(!result.more);
 
     // future R：typed requested/current，不等待也不伪装追上，无 execution/result。
-    let future = range_call(&mut kv, range(point(A), 5)).await;
+    let future = range_call(&mut kv, range(id, point(A), 5)).await;
     let ErrorKind::FutureRevision(future_error) = error_kind(range_error(&future)) else {
         panic!("future revision must be typed");
     };
@@ -515,23 +906,25 @@ async fn test_server_history_and_pagination() {
     assert!(future.execution.is_none());
     assert!(future.result.is_none());
 
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
+    deployment.shutdown().await;
 }
 
 /// 手册 6.3：header/context/epoch/cluster/Region 身份拒绝都经响应头错误，
 /// gRPC 保持 OK，拒绝无副作用。
 #[tokio::test]
 async fn test_server_envelope_rejections() {
-    let (channel, shutdown, server_task) = start_server().await;
-    let mut kv = KvClient::new(channel);
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+    let mut kv = KvClient::new(deployment.channel.clone());
 
     // cluster 不匹配：结构化 expected/actual，响应头保持服务端 cluster。
-    let mut wrong_cluster = range(point(KEY), 0);
-    wrong_cluster.header = Some(RequestHeader { cluster_id: 2 });
+    let mut wrong_cluster = range(id, point(KEY), 0);
+    wrong_cluster.header = Some(RequestHeader {
+        cluster_id: id.cluster_id + 1,
+    });
     let rejected = range_call(&mut kv, wrong_cluster).await;
     let rejected_header = rejected.header.as_ref().unwrap();
-    assert_eq!(rejected_header.cluster_id, CLUSTER_ID);
+    assert_eq!(rejected_header.cluster_id, id.cluster_id);
     let ErrorKind::InvalidRequest(invalid) = error_kind(range_error(&rejected)) else {
         panic!("cluster mismatch must be InvalidRequest");
     };
@@ -540,12 +933,14 @@ async fn test_server_envelope_rejections() {
     else {
         panic!("cluster mismatch must keep structured expected/actual");
     };
-    assert_eq!(mismatch.expected_cluster_id, CLUSTER_ID);
-    assert_eq!(mismatch.actual_cluster_id, 2);
+    assert_eq!(mismatch.expected_cluster_id, id.cluster_id);
+    assert_eq!(mismatch.actual_cluster_id, id.cluster_id + 1);
 
     // 拒绝写同样不产生副作用。
-    let mut rejected_write = create(KEY, b"x");
-    rejected_write.header = Some(RequestHeader { cluster_id: 2 });
+    let mut rejected_write = create(id, KEY, b"x");
+    rejected_write.header = Some(RequestHeader {
+        cluster_id: id.cluster_id + 1,
+    });
     assert!(
         cas_error(&cas_call(&mut kv, rejected_write).await)
             .kind
@@ -555,19 +950,19 @@ async fn test_server_envelope_rejections() {
     // 缺 header/context/epoch 都是 InvalidRequest。
     for (name, request) in [
         ("missing header", {
-            let mut request = range(point(KEY), 0);
+            let mut request = range(id, point(KEY), 0);
             request.header = None;
             request
         }),
         ("missing context", {
-            let mut request = range(point(KEY), 0);
+            let mut request = range(id, point(KEY), 0);
             request.context = None;
             request
         }),
         ("missing epoch", {
-            let mut request = range(point(KEY), 0);
+            let mut request = range(id, point(KEY), 0);
             request.context = Some(RegionContext {
-                region_id: REGION_ID,
+                region_id: id.region_id,
                 epoch: None,
             });
             request
@@ -585,15 +980,12 @@ async fn test_server_envelope_rejections() {
         assert!(rejected.result.is_none(), "{name}");
     }
 
-    // region 0/9 形状合法但未注册：RegionNotFound，没有默认 Region。
-    for region_id in [0, 9] {
-        let mut unknown = range(point(KEY), 0);
+    // region 0 与未注册 region：RegionNotFound，没有默认 Region。
+    for region_id in [0, id.region_id + 1] {
+        let mut unknown = range(id, point(KEY), 0);
         unknown.context = Some(RegionContext {
             region_id,
-            epoch: Some(RegionEpoch {
-                version: EPOCH_VERSION,
-                conf_ver: EPOCH_CONF_VER,
-            }),
+            epoch: Some(id.epoch()),
         });
         let rejected = range_call(&mut kv, unknown).await;
         let ErrorKind::RegionNotFound(not_found) = error_kind(range_error(&rejected)) else {
@@ -603,122 +995,114 @@ async fn test_server_envelope_rejections() {
     }
 
     // epoch 与不可变描述不等：typed requested/current，不降级接受。
-    let mut wrong_epoch = range(point(KEY), 0);
+    let mut wrong_epoch = range(id, point(KEY), 0);
     wrong_epoch.context = Some(RegionContext {
-        region_id: REGION_ID,
+        region_id: id.region_id,
         epoch: Some(RegionEpoch {
-            version: 2,
-            conf_ver: EPOCH_CONF_VER,
+            version: id.epoch_version + 1,
+            conf_ver: id.epoch_conf_ver,
         }),
     });
     let rejected = range_call(&mut kv, wrong_epoch).await;
     let ErrorKind::EpochMismatch(mismatch) = error_kind(range_error(&rejected)) else {
         panic!("epoch mismatch must be typed");
     };
-    assert_eq!(mismatch.region_id, REGION_ID);
+    assert_eq!(mismatch.region_id, id.region_id);
     assert_eq!(
         mismatch.requested_epoch,
         Some(RegionEpoch {
-            version: 2,
-            conf_ver: EPOCH_CONF_VER
+            version: id.epoch_version + 1,
+            conf_ver: id.epoch_conf_ver
         })
     );
-    assert_eq!(
-        mismatch.current_epoch,
-        Some(RegionEpoch {
-            version: EPOCH_VERSION,
-            conf_ver: EPOCH_CONF_VER
-        })
-    );
+    assert_eq!(mismatch.current_epoch, Some(id.epoch()));
 
     // 全部拒绝无副作用：首次合法创建仍是本组 revision 1。
-    let created = cas_call(&mut kv, create(KEY, b"v1")).await;
+    let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
     assert_eq!(execution(&created).revision, 1);
     assert_eq!(
-        range_result(&range_call(&mut kv, range(point(KEY), 0)).await).kvs[0]
+        range_result(&range_call(&mut kv, range(id, point(KEY), 0)).await).kvs[0]
             .value
             .as_ref(),
         b"v1"
     );
 
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
+    deployment.shutdown().await;
 }
 
-/// 手册 6.3：业务 shape 拒绝（空 key、负数、非法模板、无界形状）不写数据。
+/// 手册 6.3（新职责）：wire 结构拒绝（缺必需 union、数值不可表示、区间无序、无界形状）
+/// 与无法正规化为单资源视图的跨资源区间拒绝；业务形状矩阵归 Client。
 #[tokio::test]
 async fn test_server_shape_rejections() {
-    let (channel, shutdown, server_task) = start_server().await;
-    let mut kv = KvClient::new(channel);
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+    let mut kv = KvClient::new(deployment.channel.clone());
 
-    let unsupported_cas = [
-        (
-            "mod revision > 0 with nothing failure",
-            cas(
-                KEY,
-                ConditionKind::ModRevision(1),
-                MutationKind::PutValue(Bytes::from_static(b"x")),
-                CasFailure::Nothing,
-            ),
-        ),
-        (
-            "version with delete",
-            cas(
-                KEY,
-                ConditionKind::Version(1),
-                MutationKind::Delete(DeleteMutation {}),
-                CasFailure::ReadCurrent,
-            ),
-        ),
-        (
-            "mod revision 0 delete",
-            cas(
-                KEY,
-                ConditionKind::ModRevision(0),
-                MutationKind::Delete(DeleteMutation {}),
-                CasFailure::ReadCurrent,
-            ),
-        ),
-        (
-            "empty key",
-            cas(
-                b"",
-                ConditionKind::ModRevision(0),
-                MutationKind::PutValue(Bytes::from_static(b"x")),
-                CasFailure::Nothing,
-            ),
-        ),
-    ];
-    for (name, request) in unsupported_cas {
-        let rejected = cas_call(&mut kv, request).await;
-        assert!(
-            matches!(
-                error_kind(cas_error(&rejected)),
-                ErrorKind::InvalidRequest(_)
-            ),
-            "{name}"
-        );
-        assert!(rejected.execution.is_none(), "{name}");
-        assert!(rejected.result.is_none(), "{name}");
-    }
+    let missing_condition = CasRequest {
+        header: Some(id.header()),
+        context: Some(id.context()),
+        key: Bytes::from_static(KEY),
+        condition: None,
+        mutation: Some(CasMutation {
+            kind: Some(MutationKind::Delete(DeleteMutation {})),
+        }),
+        failure: CasFailure::ReadCurrent as i32,
+    };
+    let rejected = cas_call(&mut kv, missing_condition).await;
+    assert_eq!(argument_error(cas_error(&rejected)).field, "condition");
+    assert!(rejected.execution.is_none());
+    assert!(rejected.result.is_none());
 
-    let mut negative_limit = range(point(KEY), 0);
+    let missing_mutation = CasRequest {
+        header: Some(id.header()),
+        context: Some(id.context()),
+        key: Bytes::from_static(KEY),
+        condition: Some(CasCondition {
+            kind: Some(ConditionKind::ModRevision(0)),
+        }),
+        mutation: None,
+        failure: CasFailure::Nothing as i32,
+    };
+    let rejected = cas_call(&mut kv, missing_mutation).await;
+    assert_eq!(argument_error(cas_error(&rejected)).field, "mutation");
+    assert!(rejected.execution.is_none());
+    assert!(rejected.result.is_none());
+
+    let unknown_failure = CasRequest {
+        header: Some(id.header()),
+        context: Some(id.context()),
+        key: Bytes::from_static(KEY),
+        condition: Some(CasCondition {
+            kind: Some(ConditionKind::ModRevision(0)),
+        }),
+        mutation: Some(CasMutation {
+            kind: Some(MutationKind::PutValue(Bytes::from_static(b"x"))),
+        }),
+        failure: 99,
+    };
+    let rejected = cas_call(&mut kv, unknown_failure).await;
+    assert_eq!(argument_error(cas_error(&rejected)).field, "failure");
+    assert!(rejected.execution.is_none());
+    assert!(rejected.result.is_none());
+
+    let mut negative_limit = range(id, point(KEY), 0);
     negative_limit.limit = -1;
-    assert!(matches!(
-        error_kind(range_error(&range_call(&mut kv, negative_limit).await)),
-        ErrorKind::InvalidRequest(_)
-    ));
+    let rejected = range_call(&mut kv, negative_limit).await;
+    assert_eq!(argument_error(range_error(&rejected)).field, "limit");
+    assert!(rejected.execution.is_none());
+    assert!(rejected.result.is_none());
 
-    let negative_revision = range(point(KEY), -1);
-    assert!(matches!(
-        error_kind(range_error(&range_call(&mut kv, negative_revision).await)),
-        ErrorKind::InvalidRequest(_)
-    ));
+    let unordered = range(id, interval(b"/registry/pods/", b"/registry/pods/"), 0);
+    let rejected = range_call(&mut kv, unordered).await;
+    assert_eq!(
+        argument_error(range_error(&rejected)).field,
+        "range.interval"
+    );
 
     // 无界区间（absent end）不是受支持的有限形状。
     let unbounded = RangeRequest {
-        header: Some(header()),
-        context: Some(context()),
+        header: Some(id.header()),
+        context: Some(id.context()),
         range: Some(KeyRange {
             kind: Some(KeyKind::Interval(KeyInterval {
                 start_key: Bytes::from_static(b"/registry/pods/"),
@@ -730,45 +1114,58 @@ async fn test_server_shape_rejections() {
         keys_only: false,
         count_only: false,
     };
-    assert!(matches!(
-        error_kind(range_error(&range_call(&mut kv, unbounded).await)),
-        ErrorKind::InvalidRequest(_)
-    ));
+    let rejected = range_call(&mut kv, unbounded).await;
+    assert_eq!(
+        argument_error(range_error(&rejected)).field,
+        "range.interval.end_key"
+    );
 
-    // 跨资源区间（同资源边界之外）同样拒绝。
-    assert!(matches!(
-        error_kind(range_error(
-            &range_call(
-                &mut kv,
-                range(interval(b"/registry/pods/", b"/registry/secrets0"), 0)
-            )
-            .await
-        )),
-        ErrorKind::InvalidRequest(_)
-    ));
+    let missing_range = RangeRequest {
+        header: Some(id.header()),
+        context: Some(id.context()),
+        range: None,
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    };
+    let rejected = range_call(&mut kv, missing_range).await;
+    assert_eq!(argument_error(range_error(&rejected)).field, "range");
+
+    // 跨资源区间：wire 完整但无法正规化为单资源视图，以类型化领域拒绝返回。
+    let cross_resource = range(id, interval(b"/registry/pods/", b"/registry/secrets0"), 0);
+    let rejected = range_call(&mut kv, cross_resource).await;
+    let argument = argument_error(range_error(&rejected));
+    assert_eq!(argument.field, "range");
+    assert_eq!(
+        argument.reason,
+        "range cannot be normalized to a single resource view"
+    );
+    assert!(rejected.execution.is_none());
+    assert!(rejected.result.is_none());
 
     // 全部拒绝无副作用：首次合法创建仍是本组 revision 1。
-    let created = cas_call(&mut kv, create(KEY, b"v1")).await;
+    let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
     assert_eq!(execution(&created).revision, 1);
 
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
+    deployment.shutdown().await;
 }
 
 /// Region 范围门禁：[/registry/, /registry0) 之外的写/读在 admission 前
 /// 拒绝并携带真实请求形状与描述范围；拒绝不推进 revision。
 #[tokio::test]
 async fn test_server_region_bounds() {
-    let (channel, shutdown, server_task) = start_server().await;
-    let mut kv = KvClient::new(channel);
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+    let mut kv = KvClient::new(deployment.channel.clone());
 
     // 越界写：右界点、右界之后、左界之前均拒绝且无副作用。
     for key in [b"/registry0".as_slice(), b"/secrets/s", b"/regist"] {
-        let rejected = cas_call(&mut kv, create(key, b"x")).await;
+        let rejected = cas_call(&mut kv, create(id, key, b"x")).await;
         let ErrorKind::KeyOutOfRegion(out) = error_kind(cas_error(&rejected)) else {
             panic!("out-of-region write must be KeyOutOfRegion");
         };
-        assert_eq!(out.region_id, REGION_ID);
+        assert_eq!(out.region_id, id.region_id);
         assert_eq!(
             out.requested_range,
             Some(point(key)),
@@ -784,7 +1181,7 @@ async fn test_server_region_bounds() {
     }
     // 越界点读同样拒绝。
     for key in [b"/registry0".as_slice(), b"/regist"] {
-        let rejected = range_call(&mut kv, range(point(key), 0)).await;
+        let rejected = range_call(&mut kv, range(id, point(key), 0)).await;
         assert!(matches!(
             error_kind(range_error(&rejected)),
             ErrorKind::KeyOutOfRegion(_)
@@ -792,39 +1189,43 @@ async fn test_server_region_bounds() {
     }
 
     // 拒绝写不产生副作用：首个合法写 revision 1。
-    let created = cas_call(&mut kv, create(KEY, b"v1")).await;
+    let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
     assert_eq!(execution(&created).revision, 1);
 
     // 合法 CAS 更新推进 revision；期间越界写仍无副作用。
-    let updated = cas_call(&mut kv, update(KEY, 1, b"v2")).await;
+    let updated = cas_call(&mut kv, update(id, KEY, 1, b"v2")).await;
     assert_eq!(execution(&updated).revision, 2);
-    let rejected = cas_call(&mut kv, create(b"/secrets/s", b"x")).await;
+    let rejected = cas_call(&mut kv, create(id, b"/secrets/s", b"x")).await;
     assert!(matches!(
         error_kind(cas_error(&rejected)),
         ErrorKind::KeyOutOfRegion(_)
     ));
 
-    let read = range_call(&mut kv, range(point(KEY), 0)).await;
+    let read = range_call(&mut kv, range(id, point(KEY), 0)).await;
     assert_eq!(range_execution(&read).revision, 2);
     let result = range_result(&read);
     assert_eq!(result.count, 1);
     assert_eq!(result.kvs[0].value.as_ref(), b"v2");
 
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
+    deployment.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_txn_pipelined() {
-    let (channel, shutdown, server_task) = start_server().await;
-    let mut kv = KvClient::new(channel);
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+    let mut kv = KvClient::new(deployment.channel.clone());
 
     let keys = (0..16)
         .map(|i| format!("/registry/pods/default/pod-{i}").into_bytes())
         .collect::<Vec<_>>();
 
     // 预热：建立连接并完成首次 fsync，使观测比例反映稳态而非冷启动。
-    let warmed = cas_call(&mut kv, create(b"/registry/pods/default/pod-warm", b"warm")).await;
+    let warmed = cas_call(
+        &mut kv,
+        create(id, b"/registry/pods/default/pod-warm", b"warm"),
+    )
+    .await;
     assert!(matches!(cas_kind(&warmed), CasResultKind::AppliedPut(_)));
 
     let concurrent_started = std::time::Instant::now();
@@ -833,7 +1234,7 @@ async fn test_concurrent_txn_pipelined() {
         let mut kv = kv.clone();
         let key = key.clone();
         tasks.push(tokio::spawn(async move {
-            let created = cas_call(&mut kv, create(&key, b"v1")).await;
+            let created = cas_call(&mut kv, create(id, &key, b"v1")).await;
             let revision = execution(&created).revision;
             (index, revision)
         }));
@@ -856,11 +1257,11 @@ async fn test_concurrent_txn_pipelined() {
     let serial_started = std::time::Instant::now();
     for (index, key) in keys.iter().enumerate() {
         // 并发创建使各 key 的 mod_revision 唯一但不恒为 1：先读回实际值再条件更新。
-        let current = range_call(&mut kv, range(point(key), 0)).await;
+        let current = range_call(&mut kv, range(id, point(key), 0)).await;
         let mod_revision = range_result(&current).kvs[0].mod_revision;
         let updated = cas_call(
             &mut kv,
-            update(key, mod_revision, format!("v2-{index}").as_bytes()),
+            update(id, key, mod_revision, format!("v2-{index}").as_bytes()),
         )
         .await;
         assert!(matches!(cas_kind(&updated), CasResultKind::AppliedPut(_)));
@@ -875,14 +1276,14 @@ async fn test_concurrent_txn_pipelined() {
         concurrent_elapsed.as_secs_f64() / serial_elapsed.as_secs_f64()
     );
 
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
+    deployment.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_mixed_rw_consistent() {
-    let (channel, shutdown, server_task) = start_server().await;
-    let mut kv = KvClient::new(channel);
+    let deployment = Deployment::start().await;
+    let id = deployment.identity();
+    let mut kv = KvClient::new(deployment.channel.clone());
 
     let keys = (0..8)
         .map(|i| format!("/registry/pods/default/mixed-{i}").into_bytes())
@@ -893,7 +1294,7 @@ async fn test_concurrent_mixed_rw_consistent() {
         let mut kv = kv.clone();
         let key = key.clone();
         tasks.push(tokio::spawn(async move {
-            let created = cas_call(&mut kv, create(&key, b"mixed")).await;
+            let created = cas_call(&mut kv, create(id, &key, b"mixed")).await;
             assert!(matches!(cas_kind(&created), CasResultKind::AppliedPut(_)));
         }));
     }
@@ -902,7 +1303,7 @@ async fn test_concurrent_mixed_rw_consistent() {
         let key = key.clone();
         tasks.push(tokio::spawn(async move {
             // 重叠读只断言成功，不断言值。
-            let read = range_call(&mut kv, range(point(&key), 0)).await;
+            let read = range_call(&mut kv, range(id, point(&key), 0)).await;
             assert!(read.header.as_ref().unwrap().error.is_none());
         }));
     }
@@ -912,12 +1313,11 @@ async fn test_concurrent_mixed_rw_consistent() {
 
     // 写全部完成后读回，必须一致。
     for key in &keys {
-        let read = range_call(&mut kv, range(point(key), 0)).await;
+        let read = range_call(&mut kv, range(id, point(key), 0)).await;
         let result = range_result(&read);
         assert_eq!(result.kvs.len(), 1);
         assert_eq!(result.kvs[0].value.as_ref(), b"mixed");
     }
 
-    shutdown.send(()).unwrap();
-    server_task.await.unwrap().unwrap();
+    deployment.shutdown().await;
 }
