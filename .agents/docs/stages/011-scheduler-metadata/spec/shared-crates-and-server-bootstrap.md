@@ -247,7 +247,7 @@ impl Db {
 - 业务代码不查询或写入 default CF；显式 default descriptor 只用于重开时列出全部现存 CF并固定无压缩选项；
 - 构造 `WriteOptions` 并设置 `sync=true`。
 
-`rust-rocksdb` 0.25.0 在 descriptor 打开路径中自行保证引擎 default CF 存在；本项目不在其中存放业务数据，不维护其 handle 或压缩合同。版本化依据见[运行时依赖事实](../../../domain/scheduler-runtime-dependencies.md)。
+`rust-rocksdb` 0.25.0 在 descriptor 打开路径中自行保证引擎 default CF 存在；本项目不在其中存放业务数据，不维护其 handle 或压缩合同。版本化依据见[运行时依赖事实](../docs/scheduler-runtime-dependencies.md)。
 
 `column_family` 的调用方只传已声明的具名 CF；实现不重复校验名称，找不到句柄时 fail-fast：
 

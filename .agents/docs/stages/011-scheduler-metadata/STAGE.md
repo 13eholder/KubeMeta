@@ -32,7 +32,7 @@
 | [共享 crates／bootstrap Spec](./spec/shared-crates-and-server-bootstrap.md) | spec-driven-development / code-simplification / deprecation-and-migration | 已接受的目录迁移、RocksDB 边界和 bootstrap 启动合同 |
 | [设计交接](./docs/handoff.md) | 本轮交接 | 历史讨论、已解决决策和当前恢复入口 |
 | [现行系统不变量](../../architecture/invariants.md) | 仓库权威文档 | 区分 standalone Region 1 与 Scheduler 元数据装配 |
-| [运行时依赖事实](../../domain/scheduler-runtime-dependencies.md) | source-driven-development | RocksDB、url、tonic 的版本化依据 |
+| [运行时依赖事实](./docs/scheduler-runtime-dependencies.md) | source-driven-development | RocksDB、url、tonic 的版本化依据（本 Stage 实施输入；修订 1 自 domain/ 迁入） |
 
 ## ADR（实现前决策，必填）
 
@@ -83,7 +83,7 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | 规范变更 | [ADR-049](./docs/adr/ADR-049-scheduler-metadata-authority-and-layout.md) 的配置身份、单次 Peer 发号、地址不可变和 Region 1 合同 | [ADR-050](./docs/adr/ADR-050-scheduler-runtime-identity-and-persistence.md) 改为 Scheduler 持久化 cluster_id、统一批量 ID、Store 身份申请、原子换址及 Scheduler 硬状态重启 | 用户逐项裁定并要求精确到字段／函数 | ADR-050、[当前 Spec](./spec/scheduler-metadata.md)、[系统不变量](../../architecture/invariants.md) | TASK-003 按新合同冻结实现任务 |
 | 规范变更 | `proto/` 混合 schema/Rust 生成、Server 私有 RocksDB 封装、单 endpoint Bind/Listen 两阶段 | 根 `protos/`、两个共享 crates、CF 缺失 fail-fast、单 `BootstrapError`、client listener 预绑定及 peer 端点延后 | 用户要求简化构造并分离 client/peer 语义，审阅后逐项批准 | [ADR-051](./docs/adr/ADR-051-shared-crates-and-server-bootstrap.md)、[对应 Spec](./spec/shared-crates-and-server-bootstrap.md)、2026-10-15 用户批准 | TASK-006～008 按 M1 → M2 → M3 实施 |
 | 计划偏离 | TASK-006/C4 预期无 schema 变更时已提交 Go 生成物字节不变 | 冻结生成器删除 `scheduler_grpc.pb.go` 中两段已不在 schema 的历史注释；第二次生成稳定 | 基线生成物早于当前 schema 注释状态，路径迁移首次运行暴露漂移 | [TASK-006 Required Evidence](./task-contract/TASK-006.md#required-evidence)；共享 crates Spec AC-02 只要求连续生成稳定与不手改 | 无；最终生成物与当前 schema 一致 |
-| 计划偏离 | 共享 crates Spec §6.4 原规定空 CF 列表调用 `DB::open` | TASK-007 当时改为显式 LZ4 default descriptor，以满足 default handle 合同 | `rust-rocksdb` 0.25.0 的 raw open 不登记 default handle | TASK-007 Required Evidence、[版本化源码证据](../../domain/scheduler-runtime-dependencies.md#rocksdb-内建-default-cf-边界) | 已被后续 TASK-009 的具名 CF 规范取代；仅保留历史证据 |
+| 计划偏离 | 共享 crates Spec §6.4 原规定空 CF 列表调用 `DB::open` | TASK-007 当时改为显式 LZ4 default descriptor，以满足 default handle 合同 | `rust-rocksdb` 0.25.0 的 raw open 不登记 default handle | TASK-007 Required Evidence、[版本化源码证据](./docs/scheduler-runtime-dependencies.md#rocksdb-内建-default-cf-边界) | 已被后续 TASK-009 的具名 CF 规范取代；仅保留历史证据 |
 | 规范变更 | TASK-007 完成时 default 与具名 CF 使用 LZ4，Scheduler 计划使用 default CF | 用户批准业务使用具名 CF且全部 CF 无压缩；TASK-009 历史测试通过，但后续源码审查确认 `DB::open_cf` 未为各 descriptor 显式设置 None，当前实现未满足裁定 | 用户明确要求全部 CF 无压缩；reviewer 对 rust-rocksdb 0.25 打开路径的源码核对推翻原实现结论 | ADR-051 D2/D3、当前 Spec、系统不变量与模块边界 | TASK-019 接管生产纠偏，完成前阻塞 TASK-013 |
 | 规范变更 | 独立注释规范允许按详细风格新增代码注释 | 删除独立规范；`AGENTS.md` 硬规则改为代码不得新增注释，迁移代码必须原样保留已有注释 | 用户要求收敛上下文工程规则，避免新增注释 | 2026-10-15 用户明确指示；`AGENTS.md` 硬规则 | TASK-010 已完成 |
 | 计划偏离 | TASK-013/C2 字面将"尾随字节、非 canonical 字节"均归 `CorruptState` | 实现按 Spec §6/§8：定长字节非 canonical→`CorruptState`；bincode 尾随字节→`MetaStoreError::TrailingBytes`、解码失败→`MetaStoreError::Decode`（保留来源，经 `StartupError::Storage` 拒绝启动） | Contract C2 措辞与 Spec 错误层级不一致；来源优先级 Spec > Task Contract，且两者可观察行为一致（均拒绝启动） | [TASK-013 Required Evidence](./task-contract/TASK-013.md#required-evidence)、Spec §6/§8 | R1 reviewer 对抗复核 |
@@ -131,3 +131,11 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 - 上一轮 Stage：[010：代码与文档清理优化](../010-stage9-cleanup/STAGE.md)。
 - 相关活动 Stage：[007：错误处理与系统不变量](../007-error-and-invariants/STAGE.md)；设计时核对边界，历史任务归属保持。
 - 下一轮计划：无（本轮交付完成；Server 按 Scheduler 元数据装配 Region、客户端路由接入、TSO 等按既有裁定顺序另行立项）。
+
+## 修订 1（2026-10-15）
+
+- 原封版基线：jj change `nqplsylm`（docs: 封版 Stage 011 并登记技术债）。
+- 原因与范围：用户检阅裁定——`scheduler-runtime-dependencies.md` 是本 Stage 的实施输入而非可复用领域知识，自 `domain/` 迁入本 Stage `docs/`；`design/` 四篇讨论稿由用户持续修订，撤出已描述提交、恢复为工作区未提交状态（ADR-049 与设计交接对 design 的链接由工作区文件解析）。无代码、契约与 ADR 内容变更。
+- ADR：无新增；ADR-050 内引用路径随迁移修正。
+- 新增任务：无。
+- 验证与封版结果：STAGE／两份 Spec／ADR-050 引用路径同步更新，链接与索引检查复跑零断链；同日重新封版 done。

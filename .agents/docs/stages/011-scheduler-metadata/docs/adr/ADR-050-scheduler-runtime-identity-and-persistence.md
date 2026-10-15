@@ -155,6 +155,6 @@ Scheduler 重启恢复 cluster_id、AllocatorRecord、Store records 和 Bootstra
 
 - 最高优先级约束：[系统不变量](../../../../architecture/invariants.md)。
 - 错误边界：[错误处理原则与模式](../../../../conventions/error-handling.md)。
-- 依赖行为与来源：[Scheduler 运行时依赖事实](../../../../domain/scheduler-runtime-dependencies.md)。
+- 依赖行为与来源：[Scheduler 运行时依赖事实](../scheduler-runtime-dependencies.md)。
 - 精确结构、函数、RPC 与验收：[Scheduler Spec](../../spec/scheduler-metadata.md)。
 - 最终对抗审查结论：`SchedulerDesignReviewer2` AGREE；已关闭默认端口消隐、Allocator 持锁取消安全、缺失类型、消费者清单、活文档防腐及 overview 不变量冲突。

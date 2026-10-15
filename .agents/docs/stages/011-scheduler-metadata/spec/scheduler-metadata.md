@@ -67,7 +67,7 @@ StoreId、RegionId、PeerId 使用不同 Rust newtype，不能互相传递；底
 
 ## 4. 依赖、布局与模块方向
 
-工作区沿用 Rust edition 2024、Tokio 1、tonic/prost 0.14、thiserror 2、Serde、TOML 0.9.8、bincode 2.0.1、rust-rocksdb 0.25.0；新增 workspace `url = "2"`。框架事实及来源见[运行时依赖事实](../../../domain/scheduler-runtime-dependencies.md)。
+工作区沿用 Rust edition 2024、Tokio 1、tonic/prost 0.14、thiserror 2、Serde、TOML 0.9.8、bincode 2.0.1、rust-rocksdb 0.25.0；新增 workspace `url = "2"`。框架事实及来源见[运行时依赖事实](../docs/scheduler-runtime-dependencies.md)。
 
 ```text
 scheduler/src/
