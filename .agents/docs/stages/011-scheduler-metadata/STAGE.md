@@ -1,11 +1,11 @@
 # Stage 011：Scheduler 集群元数据管理与项目布局优化
 
 **类型**：feat
-**日期**：2026-10-13 — 待完成
-**状态**：in-progress
+**日期**：2026-10-13 — 2026-10-15
+**状态**：done
 **决策者**：项目用户
 
-**立项批准**：TASK-006～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 TASK-011～019，`SchedulerContractReviewer` 多轮对抗审查最终 AGREE。2026-10-15 按六批三审编排完成全部实施：TASK-011～019 均 COMPLETED（B1～B6 逐批验收），R1／R2 合并审查 AGREE；待 R3 终审与封版。
+**立项批准**：TASK-006～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 TASK-011～019，`SchedulerContractReviewer` 多轮对抗审查最终 AGREE。2026-10-15 按六批三审编排完成全部实施：TASK-011～019 均 COMPLETED（B1～B6 逐批验收），R1／R2／R3 合并审查均 AGREE，封版 done。
 
 ## MISSION（本轮目标）
 
@@ -103,7 +103,7 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | TASK-006 M1 实施验收 | 通过 | `cargo build -p kubemeta-proto`、`cargo test --workspace`（55 passed）、真实 CAS smoke（1 passed）、Go 两次生成 12 文件校验和一致、`go test ./...`、LSP/路径/文档检查均通过；详见 Contract Required Evidence |
 | TASK-007 M2 实施验收 | 通过 | `kubemeta-rocksdb` 5/5、LogStore 3/3、workspace 60 tests、CAS 1/1、生产二进制实际启动、fmt 与 LSP diagnostics 均通过；仅共享 crate 直连 `rust-rocksdb` |
 | TASK-008 M3 实施验收 | 通过 | 配置 4/4、bind conflict 1/1、client_addr 1/1、server lib 48、workspace 62 tests、CAS 1/1、生产二进制实际启动、fmt/LSP/负能力检查均通过；详见 Contract Required Evidence |
-| Scheduler 完整能力与集成验收 | 未执行 | 尚未实现；后续按新 Spec AC 验收 |
+| Scheduler 完整能力与集成验收 | 通过 | B6：17 个真实 gRPC 集成测试覆盖 Spec AC-01～AC-11 映射（两阶段生命周期、12 RPC、背压、重启恢复、并发唯一胜者），workspace 208/0；见 B6 行与 [TASK-018 Required Evidence](./task-contract/TASK-018.md#required-evidence) |
 | 布局迁移无回归 | 通过 | TASK-006～008 最终 workspace 62 tests、Go tests、两次生成稳定、真实 CAS 与两次生产二进制启动、fmt/LSP/负能力检查均通过 |
 | TASK-006～008 对抗审查 | 通过（TASK-009 前基线） | `Stage11ImplementationReviewer` 对当时代码、测试、文档、依赖源码与 Contract 证据最终 AGREE；用户随后批准的 TASK-009 由新验证结果覆盖相关 CF 结论 |
 | TASK-009 具名 CF clean cutover | 历史命令通过／实现结论撤销 | 当时共享 Db 2/2、LogStore 3/3、CAS 1/1、workspace 59 tests 通过；后续源码审查确认 `DB::open_cf` 使用默认 descriptor，不能证明全部 CF 无压缩 |
@@ -118,14 +118,16 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | B5 批次实施验收（TASK-017） | 通过 | tonic Service 31 tests（11 unary 成功/业务失败/poison、RegionHeartbeat 容量 1 背压与四类终止、Tso UNIMPLEMENTED）、`cargo test --workspace` 183/0、clippy/fmt 通过；详见 [TASK-017 Required Evidence](./task-contract/TASK-017.md#required-evidence) |
 | R2 合并对抗审查（B3+B4+B5） | 通过（AGREE） | `R2BatchReviewer` 独立复核锁序/发布原子性（TASK-016 对 metadata.rs 为纯增量）、resume_unwind 论断（唯一 panic 点在持久化前，无盘/内存不一致窗口）、scan fixture 无生产污染、流包装层边界与 epoch/term 规则；复验 workspace 测试与 clippy。5 non-blocker/suggestion（N1 allow 收窄、N2 typed poison 替换消除残余不对称、N3 无需动作、N4 边界清晰、N5 常量内插）封版时按 tech-debt 登记；N1/N2/N5 涉 TASK-018 Allowed 外文件，不扩权处理 |
 | B6 批次实施验收（TASK-018，C1–C4 代码+C5 文档） | 通过 | `cargo test --workspace` 208/0（scheduler lib 132、集成 17）、clippy/fmt、`go test` 与 generate.sh 再生成零 diff、范围恰为 Allowed；活文档 overview/module-boundaries/request-flow/error-handling 与 api-subset 现状行已更新；详见 [TASK-018 Required Evidence](./task-contract/TASK-018.md#required-evidence) |
+| R3 终审（B6 + Stage 全局） | 通过（AGREE，可封版） | `R3FinalReviewer` 复核两阶段语义/导出面/AC 映射无伪覆盖/C5 活文档与实然一致/契约表与差异表全局核对/封版门禁；独立复验 208/0、clippy、fmt、`go test`。2 项 Important 文档修正（Stage 镜像陈旧叙述四处、白名单欠列四格）已随封版提交完成；3 项 suggestion 登记 tech-debt |
+| 封版链接与索引检查 | 通过 | 2026-10-15 本次执行：Stage 011 全部 Markdown、INDEX、tech-debt、四份活文档与 api-subset 的相对链接逐条解析，零断链；INDEX 与本 Stage 状态/日期一致（done） |
 
 ## 学习摘要
 
-- 下次这样做：TODO，验收时提炼可复用经验。
-- 下次别这样做：TODO，验收时记录具体教训。
+- 下次这样做：合并审查按架构接缝切段（地基/业务核/运行时各一次），批次内 sub agent 只写文件、构建/测试由主模型落盘后串行执行——六批零返工，三次审查均一次 AGREE。
+- 下次别这样做：验收命令集在第一批就按 Spec §18 全量固定（clippy 门禁迟至 B2 才首跑，暴露 3 处存量 lint）；契约措辞与 Spec 层级不一致（TASK-013 C2 的错误分类）应在 READY 门禁消解，不留到实现后按来源优先级裁定。
 
 ## 关联
 
 - 上一轮 Stage：[010：代码与文档清理优化](../010-stage9-cleanup/STAGE.md)。
 - 相关活动 Stage：[007：错误处理与系统不变量](../007-error-and-invariants/STAGE.md)；设计时核对边界，历史任务归属保持。
-- 下一轮计划：B2（TASK-013）分派实施；TASK-013～018 按依赖逐批 READY、验收与代码批次提交；对抗审查按 R1／R2／R3 合并执行。
+- 下一轮计划：无（本轮交付完成；Server 按 Scheduler 元数据装配 Region、客户端路由接入、TSO 等按既有裁定顺序另行立项）。

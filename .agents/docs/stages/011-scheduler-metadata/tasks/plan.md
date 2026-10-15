@@ -76,4 +76,4 @@ Spec AC 映射：AC-01 → TASK-013/014/018；AC-02 → TASK-015/017/018；AC-03
 
 ## 完成检查点
 
-TASK-011～019 的 Task、Contract、依赖和 Spec AC 映射已建立并通过 reviewer 最终审查。TASK-011／012／019 已过 READY 门禁；其余在前序完成后重新核验输入。当前未运行生产构建或测试，不把设计／审查结果记为实现通过。
+TASK-011～019 已全部实施并逐批验收 COMPLETED：每批按 Contract 验收（Allowed 对照、Required Evidence、串行 Cargo／Go 生成／测试／clippy／fmt），R1／R2／R3 合并对抗审查均 AGREE；最终 workspace 208/0、clippy `-D warnings` 通过、Go 生成零漂移。封版见 [STAGE](../STAGE.md)。

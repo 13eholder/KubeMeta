@@ -1,6 +1,6 @@
 # Stage 011 任务列表
 
-TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 TASK-011～019，并通过 `SchedulerContractReviewer` 多轮对抗审查；TASK-011／012／019 为 READY，其余因真实前序未完成保持 DRAFT。生产实现尚未开始。
+TASK-001～019 全部完成并验收：TASK-006～010 为设计、共享基础设施与规则收敛历史；TASK-011～019 于 2026-10-15 按六批三审编排实施完毕，逐批验收 COMPLETED，R1／R2／R3 合并对抗审查均 AGREE；各任务 AC 勾选与验证证据以下文及对应 Contract Required Evidence 为准。
 
 ## TASK-001：确认完整能力范围与 Spec
 

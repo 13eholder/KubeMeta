@@ -45,11 +45,11 @@ Raft 状态机的读能力经 `StateMachine::reader(&self) -> ViewReader` 创建
 
 | 调用/使用方 | 允许依赖 | 范围 |
 |---|---|---|
-| service | metadata、allocator、model、error、kubemeta_proto | tonic 适配：decode/encode/错误信封、11 个 unary、RegionHeartbeat 每流一任务（mpsc 容量 1）、Tso UNIMPLEMENTED；不含业务条件与锁 |
-| allocator | metadata、model、error | 统一 ID 序列：state 锁贯穿计划→`Metadata::persist_allocator`→发布，每批 issued_end 先持久化；不持有 MetaStore |
+| service | metadata、allocator、config（CanonicalUrl）、model、error、kubemeta_proto | tonic 适配：decode/encode/错误信封、11 个 unary、RegionHeartbeat 每流一任务（mpsc 容量 1）、Tso UNIMPLEMENTED；不含业务条件与锁 |
+| allocator | metadata、meta_store（AllocatorRecord）、model、error | 统一 ID 序列：state 锁贯穿计划→`Metadata::persist_allocator`→发布，每批 issued_end 先持久化；不持有 MetaStore 实例 |
 | metadata | meta_store、model、error、config | 硬状态唯一提交/发布协调者（锁序至 published，短同步锁不跨 await）与软状态/区间查询 |
-| meta_store | kubemeta_rocksdb、model、error | `meta` CF 固定 key/version/bincode 布局；全部同步 DB 操作位于 spawn_blocking |
-| server | service、metadata、allocator、error | TcpSocket 两阶段 start/serve 与 tonic Server 收束 |
+| meta_store | kubemeta_rocksdb、config（CanonicalUrl）、model、error | `meta` CF 固定 key/version/bincode 布局；全部同步 DB 操作位于 spawn_blocking |
+| server | service、metadata、allocator、config、error、kubemeta_proto（SchedulerServer 注册） | TcpSocket 两阶段 start/serve 与 tonic Server 收束 |
 | config、model、error | 标准库与 workspace 依赖 | 不依赖 tonic/native/存储 |
 
 crate 根导出 `Config`、`CONFIG_FILE`、`ConfigError`、`ConfigLoadError`、`UrlError`、`StartupError`、`ServeError`、`Server`、`start`。禁止：service/metadata/allocator 依赖 tonic 类型或直接 RocksDB；Metadata 反向持有 Allocator；业务 CF 名称/key 布局下沉共享 crate。

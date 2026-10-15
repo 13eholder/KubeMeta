@@ -10,3 +10,9 @@
 | 2026-09-18 | check-docs 首次运行 | 历史 Stage 文档链接腐烂：004 三篇 ADR 的跨 Stage 引用少一级 `../`（6 处失效）；003 ADR-010 反向引用 004 失效；002 API-SUBSET 引用的根目录 `ref.md` 已不存在 | 历史 Stage 文档是归档快照，`scripts/check-docs.sh` 不检查其内部链接；是否回填修复由后续 doc-gardening 决定 | open |
 | 2026-09-22 | Stage 006 封版·原型收缩 | TestGate 移除后配置超时/容量隔离行为无测试覆盖；关闭收束、在途 permit 观察、DB 重开断言随关闭接口一并移除 | 用户裁定原型阶段不做故障注入/系统关闭检测/分布式正确性检测，待对外接口稳定后再实现 | open |
 | 2026-09-23 | Stage 007 TASK-004 核查 | 历史 Stage（002/003/004/006）封版文档共 12 条相对链接失效（含 2026-09-18 已登记 004 三篇 ADR 少一级 `../` 等；本次全仓扫描 625 条中仅此 12 条失效，architecture/ 与 Stage 007 为 0） | 封版历史不回写；是否统一 doc-gardening 修复仍待定，与 2026-09-18 条目同属一批 | open |
+| 2026-10-15 | Stage 011 R1 审查建议 | 测试 TempDir fixture 建目录前先幂等 `remove_dir_all` | 进程被 kill 后残留目录在 pid 复用时可能撞名（表现为测试失败，非静默通过）；meta_store/metadata/allocator/service 测试共用该形态 | open |
+| 2026-10-15 | Stage 011 R1 审查建议 | CanonicalUrl 前导零端口（如 `:080`）接受+规范化行为补显式测试用例 | 行为正确（url 规范化），当前无测试固化 | open |
+| 2026-10-15 | Stage 011 R2 N1 | 收窄 scheduler 各模块顶部 `#![allow(dead_code)]`（config/error/model/meta_store/metadata/allocator/service） | 接口已随 TASK-013～018 接线，模块级 allow 长期会掩盖真死代码；改为字段级或删除 | open |
+| 2026-10-15 | Stage 011 R2 N2 | Allocator inner JoinError 由 `resume_unwind` 改 typed poison | 需 Metadata 暴露 FatalState 访问器；触发前提（共享 crate 在 Result 之外 panic）当前不可达，无盘/内存不一致窗口（R2/R3 已核实论断） | open |
+| 2026-10-15 | Stage 011 R2 N5 | `metadata.rs` 错误消息 "scan limit must not exceed 10000" 改 `{MAX_SCAN_LIMIT}` 内插 | 常量-文案漂移风险（service.rs 已用内插） | open |
+| 2026-10-15 | Stage 011 R3 建议 | `scheduler/src/main.rs` ctrl_c 失败视作 fatal；集成测试 `connect_channel` 的 `yield_now` 忙等改 1ms sleep | 低优先：Linux 信号驱动不可用不可达；忙等仅测试期 CPU 占用 | open |
