@@ -37,6 +37,24 @@ client 端点进入 listen 后、bootstrap 完成前，TCP 握手可能进入内
 
 `region_id` 不是配置项：生产 Region ID 由 `bootstrap` 启动编排固定为 1，测试在共享前自己逐项 `add_region`；一个描述恰好对应一个 LogStore、StateMachine、Raft 与 Peer，共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 或 permit。启动前数据目录须不存在或为空、身份合法，由操作者保证；无恢复语义（见[系统不变量](invariants.md)受信部署前提）。
 
+## Scheduler 独立启动与请求流
+
+Scheduler 与 Server 是两个独立进程形态；Server 保持上文单阶段 bind+listen 合同，Scheduler 采用用户裁定的 TcpSocket 两阶段，两者不混用。
+
+```text
+scheduler main：Config::load → start(config)
+→ reserve(listen_address)：按地址族 TcpSocket::new_v4/new_v6 + bind，读取实际地址
+  （bind 失败不创建 data_dir/DB；端口 0 取实际端口）
+→ Metadata::open(&config, Arc<FatalState>)（首次打开原子写 cluster+allocator；重开全量校验）
+→ Allocator::new(metadata, persisted, id_window) → Scheduler::new
+→ 返回 Server{socket, local_addr, scheduler, fatal}    未 listen，connect 被拒
+→ serve：socket.listen(1024)（失败 → ServeError::Listen）→ 注册 kubemeta.scheduler.SchedulerServer
+   shutdown = 外部信号（main 为 ctrl_c）或 fatal watch 任一触发
+   收束后：FatalState 有首错 → Fatal；tonic 返回错误 → Serve；两者皆无 → Ok(())
+```
+
+请求路径：unary 入口先 `ensure_serving`（poisoned → `tonic::Status::unavailable`）；GetMembers 只豁免 header/cluster 校验，不豁免 fatal 门禁。decode（含 cluster_id 比对与字段校验）后经 Metadata/Allocator 执行；业务错误一律编码进 `ResponseHeader.error` 信封、gRPC OK。RegionHeartbeat 每条流一个任务、mpsc 容量 1、逐输入同序响应；fatal、输入关闭/错误、输出关闭均终止流且无永久任务。Tso 立即 UNIMPLEMENTED。硬状态写入先同步落盘（共享 Db `meta` CF）再在 published 写锁内一次发布；软状态（统计/runtime）重启清空。
+
 ## 请求头与路由前提
 
 数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`。service 的 `command_meta` 依次验证：header 存在且 cluster_id 与共享 `StoreMeta` 严格相等（不符 → `InvalidRequest.cluster_id_mismatch`，永久拒绝）、context 与 epoch 存在、业务形状合法（非法 → `InvalidRequest`）。Router 精确匹配 region_id：未注册/0 → `RegionNotFound`；命中后请求 epoch 与不可变描述（初始 (1,1)）严格相等，不等 → `EpochMismatch`（不缓存、不回写描述）。不存在 `0` 号默认 Region。已解析 Peer 再核对 route.region_id 与自身一致（不一致 → `RegionMismatch`），随后在 admission 前执行范围门禁（见写/读路径）；本轮 /registry/ 范围包含健康检查 key /registry/health，不包含 compact_rev_key。

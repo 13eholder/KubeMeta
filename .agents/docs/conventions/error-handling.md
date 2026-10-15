@@ -33,6 +33,15 @@ pub enum ConfigLoadError {
 }
 ```
 
+## Scheduler 启动、服务与 fatal 生命周期
+
+`scheduler` crate 的错误合同（`scheduler/src/error.rs`，与 Server 的 `BootstrapError` 体系相互独立）：
+
+- 启动：`StartupError` 覆盖配置/目录/DB 打开（含 `Metadata::open` 的损坏拒绝，来源为 `CorruptState` 或 `MetaStoreError`）与 TcpSocket bind；bind 失败不产生任何持久副作用。
+- 服务：`ServeError{Listen(std::io::Error), Serve(tonic::transport::Error), Fatal(Arc<FatalError>)}`；serve 收束优先级固定 Fatal → Serve → 外部 shutdown 才 Ok；start 不接收 shutdown。
+- 硬写失败 poison：MetaStore 同步写返回错误时写入结果未知，当前实例经 `FatalState` 保留首错（并发 poison 不覆盖、迟订阅可见）并停止服务——失败批次不发布内存状态，元数据 RPC/流统一返回 `tonic::Status::unavailable`（传输层语义，不经业务信封）。
+- 业务错误仍走 `ResponseHeader.error` 类型化信封（gRPC OK），与 Server 数据面同一裁定；`CorruptState` 仅启动期出现，运行期编码层损坏归 `MetaStoreError`（Decode/TrailingBytes 等变体保留来源）。
+
 ## 请求、复制与回调的结果确定性
 
 - 写入按 permit/admission、成功入队后的回执等待、应用结果区分。当前单 voter 普通 Txn 的 OpenRaft 回执内层拒绝发生在追加前，编码为 `NotAdmitted`（确定未生效，可安全重试）；该结论只对当前路径成立，不推广到多节点 `ForwardToLeader` 的所有路径。外层 receiver 丢失或 admission 后超时编码为 `OutcomeUnknown{Timeout|ReplyLost}`（不可区分已提交与否，不能盲目重试）。admission 成功后 permit 与 receiver 的转交不可引入提前释放容量的 await。

@@ -12,7 +12,7 @@
 | KV（native Kv） | Range、CompareAndMutate | `RangeCommand`、`TxnCommand` | 原生 RPC 与单节点业务路径已接通 |
 | KV | Compact | `CompactCommand`（类型预留） | 服务端无 RPC；不实现，`compact_rev_key` 不放行 |
 | Watch / Lease / Maintenance | K8s 实际使用的消息子集 | 无 Command | 服务端无 RPC；仅 Go 兼容侧消息/ABI 源码声明（client/go，源码级，不可用入口明确 panic） |
-| Scheduler | 13 RPC | 无 | 仅 schema（kubemeta/scheduler.proto），无 handler/运行 |
+| Scheduler | 13 RPC | 无 Command | 12 个元数据 RPC 已实现并由 `scheduler` 二进制独立运行（业务错误走 ResponseHeader 信封）；Tso 保留 schema、立即 UNIMPLEMENTED |
 | Cluster / Auth | 不使用 | 不定义 Command | 不属于目标子集 |
 
 KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Delete 只作为 CompareAndMutate 的 mutation 出现。

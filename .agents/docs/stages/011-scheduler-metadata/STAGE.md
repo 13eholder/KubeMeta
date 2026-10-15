@@ -5,7 +5,7 @@
 **状态**：in-progress
 **决策者**：项目用户
 
-**立项批准**：TASK-006～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 TASK-011～019；`SchedulerContractReviewer` 多轮对抗审查最终 AGREE。2026-10-15 B1 批次（TASK-011／012／019）已实施并验收 COMPLETED；TASK-013～018 按依赖推进，实现按六批三审编排（见 [Plan](./tasks/plan.md) 评审合并安排）。
+**立项批准**：TASK-006～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 TASK-011～019，`SchedulerContractReviewer` 多轮对抗审查最终 AGREE。2026-10-15 按六批三审编排完成全部实施：TASK-011～019 均 COMPLETED（B1～B6 逐批验收），R1／R2 合并审查 AGREE；待 R3 终审与封版。
 
 ## MISSION（本轮目标）
 
@@ -65,7 +65,7 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | TASK-015 | [TASK-015](./task-contract/TASK-015.md) | COMPLETED | B4 验收：8 tests（恢复/每批持久/扩窗饱和/32 并发无重叠/取消安全/issued proof）、workspace 152/0；deviation none（JoinError 裁量见 Required Evidence，R2 复核） |
 | TASK-016 | [TASK-016](./task-contract/TASK-016.md) | COMPLETED | B4 验收：9 场景 tests（心跳/epoch 规则/并发 term/查询扫描/重开清空）、workspace 152/0；deviation none（scan fixture 注入裁量见 Required Evidence，R2 复核） |
 | TASK-017 | [TASK-017](./task-contract/TASK-017.md) | COMPLETED | B5 验收：31 tests（decode/encode/unary 信封/流同序与背压/四类终止/poisoned UNAVAILABLE/Tso UNIMPLEMENTED）、workspace 183/0；deviation none（三项裁量见 Required Evidence，R2 复核） |
-| TASK-018 | [TASK-018](./task-contract/TASK-018.md) | DRAFT | 内容已 AGREE；须 TASK-017 COMPLETED |
+| TASK-018 | [TASK-018](./task-contract/TASK-018.md) | COMPLETED | B6 验收：单元 8 + 真实 gRPC 集成 17 tests（两阶段生命周期/Fatal 优先级/12 RPC/背压/重启恢复/并发唯一胜者）、workspace 208/0、Go 回归与再生成零漂移；C5 活文档由主模型更新；deviation none |
 | TASK-019 | [TASK-019](./task-contract/TASK-019.md) | COMPLETED | B1 验收：descriptor 打开源码审查、db 2/2、LogStore 回归无调用方修改；`DBCompressionType::None` 符号事实已回写文档；deviation none |
 
 ## 实然文档（我们实际做成了什么样）
@@ -116,6 +116,8 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | B3 批次实施验收（TASK-014） | 通过 | Metadata 恢复/PutStore/Bootstrap/取消/poison 17 tests（含 8 任务并发 URL 唯一胜者、4 任务并发 Bootstrap 唯一胜者、外层取消后 inner 提交完成、重开磁盘一致）、`cargo test --workspace` 134/0、clippy/fmt 通过；详见 [TASK-014 Required Evidence](./task-contract/TASK-014.md#required-evidence) |
 | B4 批次实施验收（TASK-015／016） | 通过 | Allocator+软状态 17 项新测试（含 32 任务并发区间不重叠、外层取消后 detached 提交完成、epoch/term 单调、scan limit/more 边界）、`cargo test --workspace` 152/0、clippy/fmt 通过（主模型修正 1 处 unused 绑定）；详见各 Contract Required Evidence |
 | B5 批次实施验收（TASK-017） | 通过 | tonic Service 31 tests（11 unary 成功/业务失败/poison、RegionHeartbeat 容量 1 背压与四类终止、Tso UNIMPLEMENTED）、`cargo test --workspace` 183/0、clippy/fmt 通过；详见 [TASK-017 Required Evidence](./task-contract/TASK-017.md#required-evidence) |
+| R2 合并对抗审查（B3+B4+B5） | 通过（AGREE） | `R2BatchReviewer` 独立复核锁序/发布原子性（TASK-016 对 metadata.rs 为纯增量）、resume_unwind 论断（唯一 panic 点在持久化前，无盘/内存不一致窗口）、scan fixture 无生产污染、流包装层边界与 epoch/term 规则；复验 workspace 测试与 clippy。5 non-blocker/suggestion（N1 allow 收窄、N2 typed poison 替换消除残余不对称、N3 无需动作、N4 边界清晰、N5 常量内插）封版时按 tech-debt 登记；N1/N2/N5 涉 TASK-018 Allowed 外文件，不扩权处理 |
+| B6 批次实施验收（TASK-018，C1–C4 代码+C5 文档） | 通过 | `cargo test --workspace` 208/0（scheduler lib 132、集成 17）、clippy/fmt、`go test` 与 generate.sh 再生成零 diff、范围恰为 Allowed；活文档 overview/module-boundaries/request-flow/error-handling 与 api-subset 现状行已更新；详见 [TASK-018 Required Evidence](./task-contract/TASK-018.md#required-evidence) |
 
 ## 学习摘要
 

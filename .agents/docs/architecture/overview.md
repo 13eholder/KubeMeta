@@ -29,6 +29,8 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 
 `config` 与 `server` 为横向模块：config 只做 Serde schema 解析（`deny_unknown_fields`），client 监听地址与通告 URL 是两个独立字段；server 持有已监听的 client listener 并驱动 gRPC 服务。进程启动编排（固定描述 → client 端点 bind+listen → 存储启动 → Server 组装）位于顶层 `bootstrap` 模块，crate 根只 re-export `start`。
 
+`scheduler` crate 是独立于 `server` 的单节点元数据服务，顶层模块为 `config`（RawConfig/Config/CanonicalUrl）、`model`（ID newtype 与领域记录）、`error`（Url/Config/ConfigLoad/MetaStore/CorruptState/Startup/Serve/Request/Operation 错误与 FatalState）、`meta_store`（`meta` CF 硬状态布局与同步提交）、`metadata`（硬状态提交/发布与软状态查询的唯一协调者）、`allocator`（统一 ID 序列）、`service`（tonic 适配）、`server`（TcpSocket 两阶段与 tonic Server）。crate 根只导出 `Config`、`CONFIG_FILE`、`ConfigError`、`ConfigLoadError`、`UrlError`、`StartupError`、`ServeError`、`Server`、`start`。调用链为 `service → metadata → meta_store → kubemeta_rocksdb::Db` 与 `service → allocator → metadata`；锁序 `Allocator.state → Metadata.commit → Metadata.published`。
+
 ## 调用方向与模块依赖
 
 业务调用主链为 `service → node（内部 Router）→ peer → raft → mvcc`；完整依赖白名单见[模块边界](module-boundaries.md)。
@@ -55,3 +57,4 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 - fresh-start 前提：启动前数据目录须不存在或为空，由操作者保证；无快照恢复和重启恢复语义，非空目录启动不支持，失败形态未定义（见[系统不变量](invariants.md)受信部署前提）。
 - 请求由自研原生客户端显式指定非零 Region；Region 缺失/0/未注册 → `RegionNotFound`，越界 key → `KeyOutOfRegion`，均为 `ResponseHeader.error` 类型化信封、gRPC 返回 OK。Peer 在 admission 前守住所属有限区间：点查要求 start <= key < end，区间要求完整包含；拒绝时不裁剪、不转发、不推进 revision。
 - 显式未覆盖：多节点 Raft RPC、日志复制与选举故障处理、成员变更、多 Region 调度、性能优化；Compact、Watch、LeaseGrant、Status 的业务实现，详见 [API 子集](api-subset.md)。
+- Scheduler 是可独立运行的单节点元数据进程：`start` 只按地址族 bind TcpSocket（bind 失败不创建 data_dir/DB；成功后依次 Metadata::open、Allocator::new、Scheduler 构造，尚未 listen），`serve` 才 listen(1024) 并注册真实 SchedulerServer；收束按 Fatal → tonic Serve 失败 → 外部 shutdown 优先级返回。硬状态（cluster/allocator/Store/Bootstrap）经共享 RocksDB `meta` CF 同步落盘后才发布内存；软状态（心跳统计/Region runtime）重启清空。12 个元数据 RPC 已实现，Tso 立即 UNIMPLEMENTED。Server 数据面按 Scheduler 元数据装配 Region 的接入仍未实现，两种装配形态仍互斥（见[系统不变量](invariants.md)）。

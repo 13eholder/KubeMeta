@@ -2,9 +2,10 @@
 
 ## Status
 
-DRAFT
+COMPLETED
 
-内容已由 `SchedulerContractReviewer` 最终 AGREE；TASK-017 未完成，保持 DRAFT。
+2026-10-15 前置 TASK-017 COMPLETED（R2 AGREE），经 READY 门禁转 READY；C5 活文档按用户指令由主模型执行。
+2026-10-15 B6 主模型验收通过（V1～V6 证据见下）；deviation none。
 
 ## Task
 
@@ -143,10 +144,15 @@ DRAFT
 
 ## Required Evidence
 
-- 修改／新增／删除文件、公共出口和私有 helper 列表。
-- V1～V6 命令、RPC/重启/并发结果，以及 Listen/Serve/Fatal/硬写失败的源码与资源生命周期证据。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- 修改/新增/删除：新增 `scheduler/src/server.rs`（`Server{socket,local_addr,scheduler,fatal}`、`pub async fn start(Config)`、`Server::local_addr/serve<F>`、私有 `reserve`）；`scheduler/src/lib.rs` 最终模块图与出口（仅 Config、CONFIG_FILE、ConfigError、ConfigLoadError、UrlError、StartupError、ServeError、Server、start），删除 `run` 无 shim；`scheduler/src/main.rs` 重写为 Config::load → start → serve(ctrl_c) + source 链输出；`scheduler/config/config.toml` 既有 5 字段已满足 RawConfig，无内容改动（非 deviation）；新增 `scheduler/tests/unit/server.rs`（8 tests）与 `scheduler/tests/scheduler.rs`（17 个真实 tonic client + 真实临时 RocksDB 集成测试）。
+- V1 通过：bind 冲突 → `StartupError::Io(AddrInUse)` 且 data_dir 不存在；IPv4/IPv6/端口 0 取实际地址；start 后 serve 前 connect 被拒且同址重绑被拒；仅 serve 后可连。
+- V2 通过：真实 client 两阶段生命周期（serve 前 connect 失败 → serve 后 GetMembers 成功 → 外部 shutdown 返 Ok → 端点释放可重绑）；`test_serve_fatal`（无外部信号仅 poison 即收束 Fatal、首错 `Arc::ptr_eq`）与 `test_serve_fatal_priority`（Fatal 优先于外部 shutdown）；流断开后无遗留任务；Listen/Serve 映射经源码路径审查（不可稳定触发的 I/O 失败不伪造运行结果）。
+- V3 通过：12 个元数据 RPC 真实 gRPC 全覆盖（GetMembers/IsBootstrapped/AllocId/PutStore/GetStore/GetAllStores/StoreHeartbeat/Bootstrap/GetRegion/GetRegionById/ScanRegions/RegionHeartbeat 流）；背压 32 条不读后逐条同序送达、term 单调 1..=64；Tso `Code::Unimplemented`。
+- V4 通过：重启恢复 cluster/allocator（下一批 first_id=5）/store/bootstrap，静态路由 leader/term 为空、新心跳生效；cluster mismatch → `StartupError::CorruptState` 且目录保持，正确配置可再启动。
+- V5 通过：16 并发 AllocId 铺满 `[1,137)` 无重叠无空洞；同 URL 竞争恰一胜者（败者 AddressOccupied 携胜者）；并发 Bootstrap 恰一胜者、完整相同重试幂等；4×64 重叠读 flag=true ⇒ Region 必可见；幂等/换址/信封/limit 边界覆盖 Spec AC-01～AC-11 映射；硬写失败传播链（write_sync→MetaStoreError→poison 不发布→ServeError::Fatal→main source 链）经源码与资源生命周期审查。
+- V6 通过（主模型）：`cargo test --workspace` 208/0（scheduler lib 132=124+8、集成 17）、`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0、fmt 通过、`go test ./...` 通过且 generate.sh 再生成零 diff、`jj diff` 恰为 Allowed 代码文件集、新增注释为零；C5 活文档（overview/module-boundaries/request-flow/error-handling 与 api-subset 现状行）由主模型更新；不执行二进制 smoke（按合同）。
+- Contract deviation：none。裁量：① config.toml 无需改动（C3 为"按需补配置"）；② AllocId 耗尽在真实 gRPC 下需预置近 `u64::MAX` 前沿，不可由全新目录稳定构造，按合同 §17 由既有单测覆盖。
+- 上游假设冲突：none。
 
 ## Stop Conditions
 

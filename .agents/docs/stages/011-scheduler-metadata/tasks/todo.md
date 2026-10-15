@@ -292,12 +292,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 **描述：** 实现两阶段 TcpSocket 生命周期、启动装配、FatalState 关闭、薄二进制与真实 gRPC 集成验收，并同步当前架构文档。
 
 **验收条件**：
-- [ ] AC-01：start 先按地址族 bind TcpSocket、再打开 Metadata／Allocator；bind 失败无新持久状态，start 成功尚未 listen。
-- [ ] AC-02：serve 的 listen、tonic、外部 shutdown 和 fatal 结果分别映射 Listen／Serve／Ok／Fatal，流与服务共同终止。
-- [ ] AC-03：crate 根只导出 Config、Server、start 和具名错误；main 只加载配置、运行服务并报告 source 链。
-- [ ] AC-04：真实 RocksDB／tonic 集成覆盖 Spec AC-01～AC-11，当前架构／请求流／错误文档与实然一致。
+- [x] AC-01：start 先按地址族 bind TcpSocket、再打开 Metadata／Allocator；bind 失败无新持久状态，start 成功尚未 listen。
+- [x] AC-02：serve 的 listen、tonic、外部 shutdown 和 fatal 结果分别映射 Listen／Serve／Ok／Fatal，流与服务共同终止。
+- [x] AC-03：crate 根只导出 Config、Server、start 和具名错误；main 只加载配置、运行服务并报告 source 链。
+- [x] AC-04：真实 RocksDB／tonic 集成覆盖 Spec AC-01～AC-11，当前架构／请求流／错误文档与实然一致。
 
-**验证：** 见 [TASK-018 Contract](../task-contract/TASK-018.md) 的 V1～V6。
+**验证：** V1～V6 全部通过（V6 与 C5 文档由主模型执行），命令、RPC/重启/并发结果与源码证据见 [TASK-018 Contract](../task-contract/TASK-018.md) Required Evidence。
 
 **依赖项：** TASK-017。
 

@@ -39,6 +39,21 @@ Raft 状态机的读能力经 `StateMachine::reader(&self) -> ViewReader` 创建
 
 `SharedStorage` 定义于 raft 的内部 `log_store` 子模块，经 raft 根导出供 node 持有；各 Region 的 LogStore 复用同一数据库，底层引擎是共享机制 crate 的 `kubemeta_rocksdb::Db`。共享 crate `kubemeta-rocksdb` 拥有打开、全部 CF 禁用压缩、同步批量写、pinned 点查与迭代机制，是 workspace 内唯一直接依赖 `rust-rocksdb` 的 package；server 与 scheduler 只经 `kubemeta_rocksdb::Db` 消费该机制，业务 CF 名称、key 布局与编码分别留在 server/scheduler，不能下沉到共享 crate。
 
+## scheduler crate 模块边界
+
+`scheduler` 是独立元数据服务 crate，顶层模块依赖白名单：
+
+| 调用/使用方 | 允许依赖 | 范围 |
+|---|---|---|
+| service | metadata、allocator、model、error、kubemeta_proto | tonic 适配：decode/encode/错误信封、11 个 unary、RegionHeartbeat 每流一任务（mpsc 容量 1）、Tso UNIMPLEMENTED；不含业务条件与锁 |
+| allocator | metadata、model、error | 统一 ID 序列：state 锁贯穿计划→`Metadata::persist_allocator`→发布，每批 issued_end 先持久化；不持有 MetaStore |
+| metadata | meta_store、model、error、config | 硬状态唯一提交/发布协调者（锁序至 published，短同步锁不跨 await）与软状态/区间查询 |
+| meta_store | kubemeta_rocksdb、model、error | `meta` CF 固定 key/version/bincode 布局；全部同步 DB 操作位于 spawn_blocking |
+| server | service、metadata、allocator、error | TcpSocket 两阶段 start/serve 与 tonic Server 收束 |
+| config、model、error | 标准库与 workspace 依赖 | 不依赖 tonic/native/存储 |
+
+crate 根导出 `Config`、`CONFIG_FILE`、`ConfigError`、`ConfigLoadError`、`UrlError`、`StartupError`、`ServeError`、`Server`、`start`。禁止：service/metadata/allocator 依赖 tonic 类型或直接 RocksDB；Metadata 反向持有 Allocator；业务 CF 名称/key 布局下沉共享 crate。
+
 ## client/go 顶层产物边界
 
 Go module `client`（`client/go/`）分三个子域，依赖方向单向：`client/v3`（含 `client/v3/kubernetes` 包装）与 `internal/compat` 都只依赖生成层 `api/**`（kubernetes 包装除 `client/v3` 根类型外还消费 `api/v3/mvccpb` 结果类型）；`internal/compat` 禁止 import `client/v3`（防 facade↔compat 循环）。`api/**/*.pb.go` 全部由 `generate.sh` 从 `protos/` 唯一源生成（native 现代插件 + compat gofast），不手改生成物；`api/v3/v3rpc/rpctypes` 是维护的兼容代码（etcd 派生，来源与许可见 [docs/proto.md](../../../docs/proto.md)），不属生成物。网络运行入口（New/连接/自动路由/重试）未实现，不可用入口明确 panic；纯参数构造/正规化/结果与错误适配是真实实现。
