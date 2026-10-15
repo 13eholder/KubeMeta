@@ -1,7 +1,7 @@
 # API 子集：Kubernetes v1.35.5 实际使用的 etcd v3.6.5 调用面
 
 **子集依据**：Kubernetes 源码、Sonobuoy、density 测试、etcd-proxy 请求日志。
-**最后核实**：2026-10-12
+**最后核实**：2026-10-16
 
 ## 目标范围与当前状态
 
@@ -19,13 +19,17 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
 
 ## 当前请求头与错误边界
 
-- 数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`；cluster_id 与节点 `StoreMeta` 严格相等，不符为 `InvalidRequest.cluster_id_mismatch`（参数类、永久拒绝，不透明切集群）；RegionContext 或其 epoch 缺失为 `InvalidRequest`（参数类，不重试）；Region 命中后请求 epoch 与不可变描述（初始 (1,1)）数值不严格相等才是 `EpochMismatch`（可修正元数据后重试）；无默认 Region/epoch 兜底。
-- 验证顺序：header 存在且 CID 匹配 → context/epoch 存在 → 业务形状 → Region 精确匹配（未注册/0 → `RegionNotFound`）→ epoch 严格相等 → Peer 范围门禁。
-- 业务错误（含上述拒绝）放 `ResponseHeader.error` 类型化信封且 gRPC 返回 OK，不携带 execution/result；只有 transport/codec 失败才是 `tonic::Status`。读等待/屏障失败 → `ReadUnavailable`；写未入队或 Raft 追加前确定拒绝 → `NotAdmitted`（确定未生效）；admission 后超时/回执丢失 → `OutcomeUnknown{Timeout|ReplyLost}`（结果未知，不可重放）；未来 revision → `FutureRevision`；越界 key（含 compact_rev_key 等 /registry/ 外单点）→ `KeyOutOfRegion`，admission 前拒绝、不产生写入副作用。
-- Peer 在 admission 前守住所属 Region 的有限区间 [/registry/, /registry0)；本轮不实现 Compact，也不为特殊 key 添加绕过。
+- 校验职责：业务形状矩阵由自研 Go Client 独占——空 key、负 revision/limit/compare、资源范围支持形状、CAS 四模板与不支持选项在发出数据 RPC 前拒绝；服务端不重复该校验，只保留 wire 解码（必需字段/oneof 完整性、未知 enum、区间 `end <= start`、数值可表示性）与无法正规化为单资源视图的类型化领域拒绝 `UnrepresentableRange`。
+- 直接原生请求带负 revision 不在服务端拒绝面：revision 原样透传，MVCC 查询返回空结果（成功信封）；与 revision `0` 表示读最新、超过已应用 revision 返回 `FutureRevision` 的语义并列。负值拒绝对应 Go Client 独占矩阵。
+- 数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`；cluster_id 与节点 `StoreMeta` 严格相等，不符为 `InvalidRequest.cluster_id_mismatch`（参数类、永久拒绝，不透明切集群）；RegionContext 或其 epoch 缺失为 `InvalidRequest`（参数类，不重试）；Region 命中后请求 epoch 与不可变描述（Scheduler 装配固定 `(1,1)`）数值不严格相等才是 `EpochMismatch`（可修正元数据后重试）；无默认 Region/epoch 兜底。
+- 验证顺序：header 存在且 CID 匹配 → context/epoch 存在 → wire 必需字段与 oneof、数值可表示（失败 → `InvalidRequest`）→ Region 精确匹配（未注册/0 → `RegionNotFound`）→ epoch 严格相等 → Peer 范围门禁。
+- 业务错误（含上述拒绝）放 `ResponseHeader.error` 类型化信封且 gRPC 返回 OK，不携带 execution/result；只有 transport/codec 失败才是 `tonic::Status`。读等待/屏障失败 → `ReadUnavailable`；写未入队或 Raft 追加前确定拒绝 → `NotAdmitted`（确定未生效）；admission 后超时/回执丢失 → `OutcomeUnknown{Timeout|ReplyLost}`（结果未知，不可重放）；未来 revision → `FutureRevision`；越界 key（含 compact_rev_key 等 /registry/ 外单点）→ `KeyOutOfRegion`，admission 前拒绝、不产生写入副作用；无法正规化为单资源视图 → `UnrepresentableRange`（wire 完整且整体落在 Region 范围内的跨资源区间不假定可执行）。
+- Peer 在 admission 前守住所属 Region 的有限区间 [/registry/, /registry0)（Scheduler 装配固定该范围）；本轮不实现 Compact，也不为特殊 key 添加绕过。
 - 当前仅支持空数据目录启动，无恢复语义；完整请求路径见[请求生命周期](request-flow.md)。
 
 ## KV 约束要点
+
+以下形状是自研 Go Client 独占的业务形状矩阵：不满足者由客户端在发出数据 RPC 前拒绝，服务端不重复校验。
 
 - **Range**：`sort_order=NONE`、`sort_target=KEY`、`serializable=false`（所有读 linearizable）、min/max mod/create revision 必须为 0、key 非空、limit/revision 非负。
 - **Txn**：所有写收敛为单点 CAS。`compare` 必选且只有一个，result 只能 EQUAL，target 只能 MOD 或 VERSION；success 只有一个同 key 的 Put 或单点 Delete；failure 为空或一个同 key 最新值 Range。四种合法形状：
@@ -37,7 +41,7 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
   | Delete | `ModRevision(key) == n`（n > 0） | 单点 Delete | 回读同 key 最新值 |
   | Version Compare | `Version(key) == v` | Put | 回读同 key 最新值 |
 
-  拒绝：嵌套 Txn、范围删除、多 success/failure operation、`prev_kv`、`ignore_value`、`ignore_lease`。
+  客户端拒绝：嵌套 Txn、范围删除、多 success/failure operation、`prev_kv`、`ignore_value`、`ignore_lease`、跨资源范围与无界范围；资源范围算法与既有 Rust 资源根、prefix-end、分页续点和 namespace 子范围一致。不在四模板内的 Txn 同由客户端拒绝。
 - **Compact**：revision > 0，`physical=false`。
 
 ## Watch / Lease / Maintenance 约束要点
@@ -48,4 +52,4 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
 
 ## 转换层边界
 
-proto/tonic 只在 service 边界：`TryFrom<native::RangeRequest/CasRequest>` 转换失败返回类型化 `native::Error`（InvalidRequest 信封），不再以 `tonic::Status` 表达业务失败。Command 模块不 import proto/tonic。Go 兼容侧的纯正规化/结果/错误适配在 `client/go/internal/compat`（只消费生成 DTO，不 import client/v3），分类确定性优先、再映射 etcd sentinel。
+proto/tonic 只在 service 边界：`TryFrom<native::RangeRequest/CasRequest>` 的拒绝面为缺失必需字段/oneof、未知 enum、区间 `end <= start` 与数值不可表示（返回类型化 `native::Error`，InvalidRequest 信封），以及无法正规化为单资源视图的 `UnrepresentableRange` 领域拒绝；业务失败不以 `tonic::Status` 表达。Command 模块不 import proto/tonic。Go 兼容侧的纯参数正规化、结果解码与错误适配在 `client/go/internal/compat`：拆为不依赖身份的参数正规化与路由发现后的身份绑定两阶段（只消费生成 DTO，不 import client/v3），分类确定性优先、再映射 etcd sentinel。

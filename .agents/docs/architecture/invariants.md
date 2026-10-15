@@ -1,7 +1,7 @@
 # 系统不变量与错误边界
 
-**裁定日期**：2026-09-23；2026-10-11 补充 region_id／peer_id 身份边界；2026-10-15 补充共享 RocksDB CF 装配边界。
-**适用范围**：当前单节点、单 voter 的 Multiple-Raft 骨架。
+**最后核实**：2026-10-16
+**适用范围**：当前单节点、单 Store、单 voter 的 Multiple-Raft 骨架。
 
 ## 优先级与分类
 
@@ -10,9 +10,9 @@
 - **不变量破坏**：受信的系统内部装配或状态出现不允许的形态，必须 fail-fast，不以可恢复的 `Result` 交由调用方继续处理。
 - **请求失败**：外部请求未满足路由条件，或者 Peer 检测到 Region 不匹配，返回可由调用方捕获的类型化错误，不以 fail-fast 代替。
 - **运行失败**：目录、数据库、Raft 初始化等操作真实失败时，传播错误并保留原因；不能因为其发生在受信装配流程中就当作不变量破坏。
-- **受信前提**：部署方负责满足；不是系统已经验证的保证，也不因本文引入新的启动校验或恢复承诺。
+- **受信前提**：由部署方负责满足；系统不为其引入额外的启动校验或恢复路径。
 
-fail-fast 指不把不变量破坏降级为可继续处理的错误；不规定各构建模式下的进程退出机制。
+fail-fast 指不把不变量破坏降级为可继续处理的错误；进程退出机制随构建模式决定。
 
 ## Store 描述与 Peer 登记
 
@@ -21,15 +21,15 @@ fail-fast 指不把不变量破坏降级为可继续处理的错误；不规定�
 - 重复添加同一 Region、重复登记同一 Region 的 Peer、非法 Region ID、非法或重叠的描述，均是内部装配不变量破坏，必须 fail-fast。
 - `Router::register` 的登记唯一性和 `StoreMeta::add_region` 的描述唯一性遵循同一规则；不能将其中一个实现为可继续服务的拒绝分支。
 - 描述已发布后的代码不得修改 Region 身份或范围；已登记的 Peer 必须对应其 Store 的描述。
-- region_id 与 peer_id 是不同身份，不得交叉比较或互相代替。受信元数据中的 peer_id 与实际选中/已登记 Peer 的 peer_id 必须一致；不一致说明元数据或内部装配违反不变量，必须在发现处 fail-fast，不返回普通请求错误。现行 Peer 尚无独立 peer_id 字段；独立副本身份引入时必须落实该一致性门禁。
+- region_id 与 peer_id 是不同身份，不得交叉比较或互相代替。peer_id 是 Region 副本在 Raft 中的身份（OpenRaft NodeId 与唯一 voter）；store_id 只标识承载节点，不作为 NodeId 或 voter 成员。Region 描述中的 peer_id、Peer 持有的 peer_id 与 Raft metrics 报告的身份必须三方一致；该门禁在 Peer 构造、start 成功返回前与 Router 登记前三个阶段执行，任一错配说明元数据或内部装配违反不变量，必须在发现处 fail-fast，不返回普通请求错误。
 
-节点装配顺序：先在尚未共享的 `StoreMeta` 中建立 Region 描述，再移入共享 `GlobalCtx`，之后由调用方依次执行 `NodeStorage::create_peer(region_id)`、`Peer::start()`、`NodeStorage::add_peer`。create_peer 只为已描述 Region 构造 Peer，不隐式启动或等待就绪；start 成功后才登记。`create_peer` 收到未描述的 Region ID 是内部装配违反前提，应 fail-fast；真实 Raft 创建/就绪失败分别经 create_peer/start 返回带来源的运行错误，不因前提断言而吞没。
+节点装配顺序：先在尚未共享的 `StoreMeta` 中建立完整 Region 描述（含 peer_id），再移入共享 `GlobalCtx`，之后由调用方依次执行 `NodeStorage::create_peer(region_id)`、`Peer::start()`、`NodeStorage::add_peer`。create_peer 只为已描述 Region 构造 Peer（peer_id 取自描述），不隐式启动或等待就绪；start 以该 peer_id 初始化唯一 voter，成功后才登记。`create_peer` 收到未描述的 Region ID 是内部装配违反前提，应 fail-fast；真实 Raft 创建/就绪失败分别经 create_peer/start 返回带来源的运行错误，不因前提断言而吞没。
 
 ## 请求 Region 与 Peer 错误
 
 自研客户端显式指定 Region。请求指定的 Region 未注册（含缺失、`0`）时，Router 精确匹配失败，返回可捕获的 `RegionNotFound`（`ResponseHeader.error` 信封，gRPC OK）；这不表示 Store 描述或登记不变量已被破坏。
 
-Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可捕获的 `RegionMismatch`；仅比较 region_id，不比较 peer_id，副本身份不一致按上一节 fail-fast。当前 Router 按同一 `meta.region_id` 查找 Peer 并传递该 `meta`，正常派发不会自行制造此错误；Peer 的请求错误出口保留。
+Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可捕获的 `RegionMismatch`；仅比较 region_id，不比较 peer_id，副本 peer_id 一致性按上一节的三方门禁 fail-fast。当前 Router 按同一 `meta.region_id` 查找 Peer 并传递该 `meta`，正常派发不会自行制造此错误；Peer 的请求错误出口保留。
 
 ## 读屏障与发布视图
 
@@ -40,7 +40,7 @@ Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可捕获
 ## MVCC 命令与业务结果
 
 - 每个写事务最多产生一个 keyspace change；revision 使用 `i64`，与 keyspace change 一一对应，仅随 keyspace change 推进。Txn compare 失败和对不存在 key 的删除按业务结果处理，不作为系统错误，也不推进业务 revision。
-- 当前受支持的 Txn 在 Command 转换时确定为只操作一个 key；MVCC 不重复校验该约束。revision 数值上限不校验。
+- 单个 Txn 只作用于一个 key：非法的业务形状组合由客户端在发出数据 RPC 前独占拒绝，服务端不重复矩阵校验；无法正规化为单资源视图的请求以类型化领域拒绝 `UnrepresentableRange` 返回，不假定可执行、不降级为默认命令。MVCC 不重复校验单 key 约束；revision 数值上限不校验。
 - `State`/`KeyIndex` 完全隐藏在 `mvcc/` 内部，模块根导出 `MvccStateMachine`（独占 writer）与 `MvccView`（不可变读取视图）。MVCC 无发布职责，完整 `AppliedView` 由 raft 层发布。
 
 ## Raft 日志落盘与回调
@@ -53,7 +53,13 @@ Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可捕获
 
 ## 受信部署前提
 
-当前运行范围是单节点、单 voter。生产装配存在两种受信形态：standalone Server 固定一个 Region，region_id 为 1，范围为 `[/registry/, /registry0)`；经 Scheduler 元数据装配的部署以 Bootstrap／RegionHeartbeat 发布的 Region 描述为准，region_id 为统一 Allocator 已消费并完成全局 claim 的任意有效值（非 0、非 `u64::MAX`），不得改写为 1。两种装配形态不得在同一部署混用；两者都保持单 Store、单 voter 和有限固定范围。
+当前运行范围是单节点、单 Store、单 voter。生产装配只有一种受信形态：Server 经 Scheduler 元数据装配。cluster_id 来自 Scheduler 的 GetMembers；store_id、region_id、peer_id 由 Scheduler 统一 Allocator 分配并完成全局 claim，region_id 取分配到的任意有效值（非 0、非 `u64::MAX`），不得固定或改写为 1。Region 范围固定 `[/registry/, /registry0)`，epoch 固定 `(1,1)`。生产路径不保留固定 Region 装配与自动退回固定 Region 1 的分支；固定元数据的显式装配只存在于 crate 内单元测试。
+
+启动分两阶段：先 bind client socket 但不 listen（端口冲突先于任何 Scheduler 副作用暴露），随后执行 Scheduler 发现/分配/注册/Bootstrap、建立完整且共享后不可变的 `StoreMeta`、create/start/add Peer，从真实 Peer 状态产生首次 RegionHeartbeat 并等待成功 ACK，收到 ACK 后才 listen 并对外服务 KV。Scheduler 已有 Bootstrap 记录说明本次装配与既有元数据冲突，是违反不变量，立即 panic!，不猜测恢复身份、不覆写已获胜记录。peer_url 只是须与 client_url 不同的合法登记字段：不建立 Peer listener、不发 Raft 网络 RPC。
+
+心跳监督：心跳内容来自真实运行状态（Region/peer 身份与 Raft 进度取自 Peer/Raft 快照，Store 容量类数据来自 Server 与配置层面），两条流都必须消费响应；运行期断流以固定 1 秒退避重连，连续失败 5 次即 panic!，由 Server 观测后传播到进程终止，数据面不继续以陈旧状态静默服务。
+
+校验职责：数据面是可信自研客户端的原生调用面。业务参数正确性——空 key、负 revision/limit/compare、资源范围支持形状、CAS 四模板与不支持选项——由客户端在发出数据 RPC 前建立，其协议合同见 [API 子集](api-subset.md)。服务端保留执行安全层面的门禁：wire 必需字段与数值可表示性、cluster、Region、epoch、当前 Region 全范围、CAS compare、admission、读屏障与 FutureRevision；这些门禁依赖接收方实时状态，客户端检查不能替代。
 
 Store 启动前数据目录不存在或为空，由部署方保证；非空 Store 数据目录启动不支持，失败形态未定义。MVCC 为内存状态，重启不恢复业务数据，日志落盘仅为 Raft 持久化。Scheduler 自身元数据目录的恢复合同不改变这些 Store/Raft/MVCC 前提。
 
