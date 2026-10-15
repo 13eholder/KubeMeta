@@ -14,6 +14,7 @@ use super::*;
 use crate::config::Config;
 use crate::error::{FatalState, HardStateOperation, MetaStoreError};
 use crate::meta_store::AllocatorRecord;
+use crate::tso::TsoAllocator;
 use crate::model::IssuedId;
 
 const CLUSTER: u64 = 7;
@@ -51,6 +52,7 @@ struct Fixture {
     scheduler: Scheduler,
     metadata: Arc<Metadata>,
     allocator: Arc<Allocator>,
+    tso: Arc<TsoAllocator>,
     fatal: Arc<FatalState>,
 }
 
@@ -75,14 +77,21 @@ async fn open_with(dir: &Path, record: AllocatorRecord) -> Fixture {
     )
     .unwrap();
     let fatal = FatalState::new();
-    let (metadata, _initial) = Metadata::open(&config, Arc::clone(&fatal)).await.unwrap();
+    let (metadata, _initial, tso_record) =
+        Metadata::open(&config, Arc::clone(&fatal)).await.unwrap();
     metadata.persist_allocator(record).await.unwrap();
     let allocator = Allocator::new(Arc::clone(&metadata), record, config.id_window()).unwrap();
-    let scheduler = Scheduler::new(Arc::clone(&metadata), Arc::clone(&allocator));
+    let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record).unwrap();
+    let scheduler = Scheduler::new(
+        Arc::clone(&metadata),
+        Arc::clone(&allocator),
+        Arc::clone(&tso),
+    );
     Fixture {
         scheduler,
         metadata,
         allocator,
+        tso,
         fatal,
     }
 }
@@ -327,6 +336,27 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::task::yield_now().await;
     }
     panic!("condition was not reached");
+}
+
+fn tso_request(cluster: u64, count: u32, peek: bool, min_revision: i64) -> native::TsoRequest {
+    native::TsoRequest {
+        header: request_header(cluster),
+        count,
+        peek,
+        min_revision,
+    }
+}
+
+async fn recv_tso_response(
+    rx: &mut mpsc::Receiver<Result<native::TsoResponse, Status>>,
+) -> Result<native::TsoResponse, Status> {
+    for _ in 0..100_000 {
+        match rx.try_recv() {
+            Ok(message) => return message,
+            Err(_) => tokio::task::yield_now().await,
+        }
+    }
+    panic!("TSO response was not produced");
 }
 
 #[test]
@@ -2142,4 +2172,257 @@ async fn test_region_heartbeat_output_close_terminates_stream() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn test_tso_stream_responses_match_input_order() {
+    let dir = TempDir::new("tso-order");
+    let fixture = open(dir.path()).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let handle = tokio::spawn(run_tso_stream(
+        Arc::clone(&fixture.metadata),
+        fixture.metadata.subscribe_fatal(),
+        Arc::clone(&fixture.tso),
+        ReceiverStream::new(input_rx),
+        tx,
+    ));
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER + 1, 1, false, 0)))
+        .await
+        .unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    assert_eq!(
+        cluster_mismatch(&response_error(response.header)),
+        (CLUSTER, CLUSTER + 1)
+    );
+    assert_eq!(
+        (
+            response.first_revision,
+            response.count,
+            response.current_revision
+        ),
+        (0, 0, 0)
+    );
+
+    let mut missing_header = tso_request(CLUSTER, 1, false, 0);
+    missing_header.header = None;
+    input_tx.send(Ok(missing_header)).await.unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    assert_eq!(argument_field(&response_error(response.header)), "header");
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, 1, true, 0)))
+        .await
+        .unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    assert_eq!(argument_field(&response_error(response.header)), "count");
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, 0, false, 0)))
+        .await
+        .unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    assert_eq!(argument_field(&response_error(response.header)), "count");
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, 0, true, -1)))
+        .await
+        .unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    assert_eq!(
+        argument_field(&response_error(response.header)),
+        "min_revision"
+    );
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, 0, true, 0)))
+        .await
+        .unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    success_header(response.header);
+    assert_eq!(
+        (
+            response.first_revision,
+            response.count,
+            response.current_revision
+        ),
+        (0, 0, 1)
+    );
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, 0, true, 5)))
+        .await
+        .unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    success_header(response.header);
+    assert_eq!(
+        (
+            response.first_revision,
+            response.count,
+            response.current_revision
+        ),
+        (0, 0, 5)
+    );
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, u32::MAX, false, 5)))
+        .await
+        .unwrap();
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    success_header(response.header);
+    assert_eq!(
+        (
+            response.first_revision,
+            response.count,
+            response.current_revision
+        ),
+        (6, u32::MAX, 5 + i64::from(u32::MAX))
+    );
+
+    drop(input_tx);
+    wait_until(|| handle.is_finished()).await;
+    handle.await.unwrap();
+    assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn test_tso_stream_bounded_output() {
+    let dir = TempDir::new("tso-bounded-output");
+    let fixture = open(dir.path()).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let handle = tokio::spawn(run_tso_stream(
+        Arc::clone(&fixture.metadata),
+        fixture.metadata.subscribe_fatal(),
+        Arc::clone(&fixture.tso),
+        ReceiverStream::new(input_rx),
+        tx.clone(),
+    ));
+
+    for min_revision in 1..=3 {
+        input_tx
+            .send(Ok(tso_request(CLUSTER, 0, true, min_revision)))
+            .await
+            .unwrap();
+    }
+    wait_until(|| tx.capacity() == 0 && input_tx.capacity() == 0).await;
+    assert_eq!(rx.len(), 1);
+
+    for expected_revision in 1..=3 {
+        let response = recv_tso_response(&mut rx).await.unwrap();
+        success_header(response.header);
+        assert_eq!(response.current_revision, expected_revision);
+    }
+
+    drop(input_tx);
+    wait_until(|| handle.is_finished()).await;
+    handle.await.unwrap();
+    drop(tx);
+    assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn test_tso_stream_output_close_does_not_reclaim_allocated_revision() {
+    let dir = TempDir::new("tso-output-close");
+    let fixture = open(dir.path()).await;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let handle = tokio::spawn(run_tso_stream(
+        Arc::clone(&fixture.metadata),
+        fixture.metadata.subscribe_fatal(),
+        Arc::clone(&fixture.tso),
+        ReceiverStream::new(input_rx),
+        tx,
+    ));
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, 1, false, 0)))
+        .await
+        .unwrap();
+    wait_until(|| handle.is_finished()).await;
+    handle.await.unwrap();
+    assert_eq!(fixture.tso.peek(0).await.unwrap(), 2);
+    assert!(
+        input_tx
+            .send(Ok(tso_request(CLUSTER, 1, false, 0)))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_tso_stream_task_panic_reports_fatal_without_waiter() {
+    let dir = TempDir::new("tso-task-panic");
+    let fixture = open(dir.path()).await;
+    let task = tokio::spawn(async {
+        panic!("TSO stream task failed");
+    });
+    supervise_tso_task(Arc::clone(&fixture.metadata), task);
+
+    wait_until(|| fixture.fatal.error().is_some()).await;
+    let error = fixture.fatal.error().unwrap();
+    assert!(error.to_string().contains("Tso"));
+    assert!(fixture.metadata.ensure_serving().is_err());
+}
+
+#[tokio::test]
+async fn test_tso_stream_fatal_terminates_idle_stream() {
+    let dir = TempDir::new("tso-fatal-idle");
+    let fixture = open(dir.path()).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (_input_tx, input_rx) = mpsc::channel(1);
+    let handle = tokio::spawn(run_tso_stream(
+        Arc::clone(&fixture.metadata),
+        fixture.metadata.subscribe_fatal(),
+        Arc::clone(&fixture.tso),
+        ReceiverStream::new(input_rx),
+        tx,
+    ));
+
+    fixture
+        .fatal
+        .poison(HardStateOperation::Tso, MetaStoreError::TrailingBytes);
+    wait_until(|| handle.is_finished()).await;
+    handle.await.unwrap();
+    assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn test_tso_stream_fatal_unblocks_backpressured_error() {
+    let dir = TempDir::new("tso-fatal-backpressure");
+    let fixture = open(dir.path()).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let handle = tokio::spawn(run_tso_stream(
+        Arc::clone(&fixture.metadata),
+        fixture.metadata.subscribe_fatal(),
+        Arc::clone(&fixture.tso),
+        ReceiverStream::new(input_rx),
+        tx.clone(),
+    ));
+
+    input_tx
+        .send(Ok(tso_request(CLUSTER, 0, true, 0)))
+        .await
+        .unwrap();
+    input_tx
+        .send(Err(Status::internal("transport failed")))
+        .await
+        .unwrap();
+    wait_until(|| tx.capacity() == 0 && input_tx.capacity() == 1).await;
+    fixture
+        .fatal
+        .poison(HardStateOperation::Tso, MetaStoreError::TrailingBytes);
+    wait_until(|| handle.is_finished()).await;
+    handle.await.unwrap();
+
+    assert_eq!(rx.len(), 1);
+    let response = recv_tso_response(&mut rx).await.unwrap();
+    success_header(response.header);
+    assert_eq!(response.current_revision, 1);
+    drop(tx);
+    assert!(rx.recv().await.is_none());
 }

@@ -10,15 +10,17 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::sync::{Semaphore, oneshot};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 
 use crate::command::{
-    CommandMeta, KeyRange, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, RegionEpoch,
-    TxnCommand, TxnOutcome,
+    CommandMeta, KeyRange, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
 };
 use crate::node::{GlobalCtx, HeartbeatSnapshot, RegionMeta, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_single_voter};
+use crate::scheduler::TsoClient;
+
+mod execution;
+use execution::PeerExecution;
 
 /// 写提议结果未知的真实分类；在发生处捕获。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +81,6 @@ pub enum PeerError {
     KeyOutOfRegion,
 }
 
-/// Region 执行句柄；admission permit per-Region，clone 共享。
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
@@ -87,7 +88,7 @@ pub(crate) struct Peer {
     /// 共享节点上下文。
     ctx: Arc<GlobalCtx>,
     raft_group: RaftGroup,
-    permits: Arc<Semaphore>,
+    execution: Arc<PeerExecution>,
 }
 
 impl Peer {
@@ -98,14 +99,18 @@ impl Peer {
         region_id: u64,
         ctx: Arc<GlobalCtx>,
         raft_group: RaftGroup,
+        tso: TsoClient,
     ) -> Self {
-        let permits = Arc::new(Semaphore::new(ctx.config.node.admission_permits));
+        let execution = Arc::new(PeerExecution::new(
+            ctx.config.node.admission_permits,
+            tso,
+        ));
         let peer = Self {
             region_id,
             peer_id,
             ctx,
             raft_group,
-            permits,
+            execution,
         };
         // 实例 Region 必须已在共享 StoreMeta 中描述；缺失属于装配
         // 不变量破坏，直接 fail-fast。
@@ -234,67 +239,9 @@ impl Peer {
         }
         self.ensure_point_in_region(&command.key)?;
 
-        let permit = tokio::select! {
-            biased;
-            result = Arc::clone(&self.permits).acquire_owned() => {
-                result.map_err(|_| PeerError::Unavailable {
-                    diagnostic: Some("admission permit semaphore is closed".into()),
-                })?
-            }
-            _ = sleep_until(deadline) => {
-                return Err(PeerError::Unavailable {
-                    diagnostic: Some("deadline expired awaiting admission permit".into()),
-                });
-            }
-        };
-
-        let receiver = tokio::select! {
-            biased;
-            result = self.raft_group.raft().client_write_ff(RaftCommand::Txn(command)) => {
-                result.map_err(|error| PeerError::Unavailable {
-                    diagnostic: Some(error.to_string().into()),
-                })?
-            }
-            _ = sleep_until(deadline) => {
-                return Err(PeerError::Unavailable {
-                    diagnostic: Some("deadline expired awaiting raft admission".into()),
-                });
-            }
-        };
-
-        // client_write_ff 成功后到 spawn 之间不能出现任何 await。这时提案
-        // 已进入 Raft 队列、回执通道已建立，但 permit 还没转给完成任务；
-        // 若在这个窗口请求任务被取消，permit 会被直接归还，而队列里的
-        // 提案仍在占用 admission 容量——上限失真。转交由纯同步代码完成。
-        let (handoff, handoff_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            // 三分支：回执通道丢失不可区分已提交与否；内层拒绝可安全重试——
-            // 单 voter 普通 Txn 下拒绝发生在追加前，未入队。
-            let response = match receiver.await {
-                Err(_) => Err(PeerError::OutcomeUnknown {
-                    cause: OutcomeUnknownCause::ReplyLost,
-                }),
-                Ok(Err(rejected)) => Err(PeerError::Unavailable {
-                    diagnostic: Some(rejected.to_string().into()),
-                }),
-                Ok(Ok(response)) => match response.data {
-                    RaftOutcome::Txn(outcome) => Ok(outcome),
-                    RaftOutcome::None => panic!("txn entry must produce a txn outcome"),
-                },
-            };
-            let _ = handoff.send(response);
-            drop(permit);
-        });
-
-        tokio::select! {
-            biased;
-            result = handoff_rx => result.map_err(|_| PeerError::OutcomeUnknown {
-                cause: OutcomeUnknownCause::ReplyLost,
-            })?,
-            _ = sleep_until(deadline) => Err(PeerError::OutcomeUnknown {
-                cause: OutcomeUnknownCause::Timeout,
-            }),
-        }
+        self.execution
+            .txn(self.raft_group.clone(), deadline, command)
+            .await
     }
 
     /// 读路径：屏障在独立完成任务内执行，不受请求 deadline 约束；
@@ -314,64 +261,9 @@ impl Peer {
         }
         self.ensure_range_in_region(command.range().full())?;
 
-        let permit = tokio::select! {
-            biased;
-            result = Arc::clone(&self.permits).acquire_owned() => {
-                result.map_err(|_| PeerError::Unavailable {
-                    diagnostic: Some("admission permit semaphore is closed".into()),
-                })?
-            }
-            _ = sleep_until(deadline) => {
-                return Err(PeerError::Unavailable {
-                    diagnostic: Some("deadline expired awaiting admission permit".into()),
-                });
-            }
-        };
-
-        let raft = self.raft_group.raft().clone();
-        let (handoff, handoff_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let barrier = raft.ensure_linearizable().await;
-            // 请求方已消失则整体 drop：屏障已终结，permit 到此归还。
-            let _ = handoff.send((barrier, permit));
-        });
-
-        let (barrier, permit) = tokio::select! {
-            biased;
-            result = handoff_rx => result.map_err(|_| PeerError::Unavailable {
-                diagnostic: Some("linearizable read task ended before handoff".into()),
-            })?,
-            _ = sleep_until(deadline) => {
-                return Err(PeerError::Unavailable {
-                    diagnostic: Some("deadline expired awaiting linearizable read barrier".into()),
-                });
-            }
-        };
-
-        let read_log_id = barrier.map_err(|error| PeerError::Unavailable {
-            diagnostic: Some(error.to_string().into()),
-        })?;
-        let view = self.raft_group.reader().load();
-        let applied = view.last_applied();
-        // ensure_linearizable 只保证读请求已排到该日志位置；本地状态机是否
-        // 已应用需另行校验，所以先加载已发布视图再校验。必须比较
-        // 完整 LogId（leader 身份 + index）：同 index 不同 leader 是另一任期的
-        // 日志，不算覆盖。落后即一致性破坏，fail-fast。
-        assert!(
-            read_log_id.is_none_or(|barrier| applied.is_some_and(|log| log >= barrier)),
-            "published view must not lag behind the linearizable read barrier"
-        );
-        if command.option().at_revision > view.revision() {
-            return Err(PeerError::FutureRevision {
-                requested_revision: command.option().at_revision,
-                current_revision: view.revision(),
-            });
-        }
-
-        let outcome = view.range(&command);
-        // permit 覆盖同步扫描：扫描完成在此归还。
-        drop(permit);
-        Ok(outcome)
+        self.execution
+            .range(self.raft_group.clone(), deadline, command)
+            .await
     }
 }
 

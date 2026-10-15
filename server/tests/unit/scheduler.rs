@@ -1,5 +1,9 @@
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,6 +25,18 @@ const PEER: u64 = 8;
 
 fn header(cluster_id: u64, error: Option<native::Error>) -> Option<native::ResponseHeader> {
     Some(native::ResponseHeader { cluster_id, error })
+}
+
+struct TestWake;
+
+impl Wake for TestWake {
+    fn wake(self: Arc<Self>) {}
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    let waker = Waker::from(Arc::new(TestWake));
+    let mut context = Context::from_waker(&waker);
+    future.poll(&mut context)
 }
 
 fn tso_response(
@@ -291,6 +307,114 @@ fn test_tso_peek_response_requires_zero_range_and_current_minimum() {
             "TSO peek current revision is below the minimum"
         ))
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_tso_cancelled_exchange_discards_stream_before_next_allocate_and_peek() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    client.get_members().await.unwrap();
+    let tso = client.tso_client();
+    let clone = tso.clone();
+
+    let warmup_count = NonZeroU32::new(2).expect("warmup count must be positive");
+    let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let warmup = tso
+        .allocate(warmup_count, 0, warmup_deadline)
+        .await
+        .unwrap();
+
+    let cancelled_count = NonZeroU32::new(5).expect("cancelled count must be positive");
+    let cancelled_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut cancelled_allocate = Box::pin(tso.allocate(
+        cancelled_count,
+        warmup.current_revision,
+        cancelled_deadline,
+    ));
+    assert!(matches!(
+        poll_once(cancelled_allocate.as_mut()),
+        Poll::Pending
+    ));
+    drop(cancelled_allocate);
+
+    let next_count = NonZeroU32::new(3).expect("next count must be positive");
+    let next_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let next = clone
+        .allocate(next_count, warmup.current_revision, next_deadline)
+        .await
+        .unwrap();
+    assert!(next.first_revision > warmup.current_revision);
+    assert_eq!(next.count, next_count);
+    assert_eq!(
+        next.current_revision,
+        next.first_revision + i64::from(next_count.get() - 1)
+    );
+    assert!(tokio::time::Instant::now() <= next_deadline);
+
+    let peek_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        clone
+            .peek(next.current_revision, peek_deadline)
+            .await
+            .unwrap(),
+        next.current_revision
+    );
+    assert!(tokio::time::Instant::now() <= peek_deadline);
+
+    let cancelled_peek_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut cancelled_peek = Box::pin(clone.peek(
+        next.current_revision,
+        cancelled_peek_deadline,
+    ));
+    assert!(matches!(poll_once(cancelled_peek.as_mut()), Poll::Pending));
+    drop(cancelled_peek);
+
+    let after_cancel_count = NonZeroU32::new(4).expect("allocation count must be positive");
+    let after_cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let after_cancel = tso
+        .allocate(after_cancel_count, next.current_revision, after_cancel_deadline)
+        .await
+        .unwrap();
+    assert!(after_cancel.first_revision > next.current_revision);
+    assert_eq!(after_cancel.count, after_cancel_count);
+    assert_eq!(
+        after_cancel.current_revision,
+        after_cancel.first_revision + i64::from(after_cancel_count.get() - 1)
+    );
+    assert!(tokio::time::Instant::now() <= after_cancel_deadline);
+
+    let final_peek_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        tso.peek(after_cancel.current_revision, final_peek_deadline)
+            .await
+            .unwrap(),
+        after_cancel.current_revision
+    );
+    assert!(tokio::time::Instant::now() <= final_peek_deadline);
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_tso_network_retries_obey_the_original_deadline() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    client.get_members().await.unwrap();
+    let tso = client.tso_client();
+    scheduler.stop().await;
+
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(250);
+    let outer_deadline = deadline + Duration::from_millis(100);
+    let result = tokio::time::timeout_at(outer_deadline, tso.peek(0, deadline)).await;
+    let error = match result {
+        Ok(Ok(_)) => panic!("a stopped Scheduler must not answer TSO"),
+        Ok(Err(error)) => error,
+        Err(_) => panic!("TSO retries must remain within the original deadline"),
+    };
+    assert!(error.is_retryable());
+    assert!(tokio::time::Instant::now() <= outer_deadline);
 }
 
 #[test]

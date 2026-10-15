@@ -59,6 +59,25 @@ fn point(
 }
 
 #[tokio::test]
+async fn test_apply_blank_publishes_last_applied() {
+    let mut machine = StateMachine::new();
+    let reader = machine.reader();
+
+    let results = machine
+        .apply(vec![entry(1, EntryPayload::Blank)])
+        .await
+        .unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0], RaftOutcome::None));
+    assert_eq!(
+        reader.load().last_applied(),
+        Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 1))
+    );
+}
+
+
+#[tokio::test]
 async fn test_apply_batch() {
     let mut machine = StateMachine::new();
     let reader = machine.reader();

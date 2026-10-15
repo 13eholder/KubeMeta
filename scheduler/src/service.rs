@@ -15,6 +15,7 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::allocator::Allocator;
 use crate::config::CanonicalUrl;
 use crate::error::{FatalError, OperationError, RequestError};
+use crate::tso::TsoAllocator;
 use crate::metadata::Metadata;
 use crate::model::{
     BootstrapInput, BootstrapRecord, ClusterId, IdRange, MetaId, PeerId, PeerProgressRecord,
@@ -28,13 +29,19 @@ pub(crate) const MAX_ALLOC_COUNT: u32 = 10_000;
 pub struct Scheduler {
     metadata: Arc<Metadata>,
     allocator: Arc<Allocator>,
+    tso: Arc<TsoAllocator>,
 }
 
 impl Scheduler {
-    pub(crate) fn new(metadata: Arc<Metadata>, allocator: Arc<Allocator>) -> Self {
+    pub(crate) fn new(
+        metadata: Arc<Metadata>,
+        allocator: Arc<Allocator>,
+        tso: Arc<TsoAllocator>,
+    ) -> Self {
         Self {
             metadata,
             allocator,
+            tso,
         }
     }
 }
@@ -257,9 +264,22 @@ impl SchedulerService for Scheduler {
 
     async fn tso(
         &self,
-        _request: Request<Streaming<native::TsoRequest>>,
+        request: Request<Streaming<native::TsoRequest>>,
     ) -> Result<Response<Self::TsoStream>, Status> {
-        Err(Status::unimplemented("tso is not implemented"))
+        let metadata = Arc::clone(&self.metadata);
+        ensure_serving(&metadata)?;
+        let fatal = metadata.subscribe_fatal();
+        let tso = Arc::clone(&self.tso);
+        let (tx, rx) = mpsc::channel(1);
+        let task = tokio::spawn(run_tso_stream(
+            Arc::clone(&metadata),
+            fatal,
+            tso,
+            request.into_inner(),
+            tx,
+        ));
+        supervise_tso_task(metadata, task);
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn get_region(
@@ -355,6 +375,155 @@ async fn run_region_heartbeat<I>(
         if tx.send(Ok(response)).await.is_err() {
             break;
         }
+    }
+}
+
+async fn run_tso_stream<I>(
+    metadata: Arc<Metadata>,
+    mut fatal: watch::Receiver<bool>,
+    tso: Arc<TsoAllocator>,
+    mut input: I,
+    tx: mpsc::Sender<Result<native::TsoResponse, Status>>,
+) where
+    I: Stream<Item = Result<native::TsoRequest, Status>> + Unpin,
+{
+    loop {
+        let message = tokio::select! {
+            _ = fatal.wait_for(|poisoned| *poisoned) => break,
+            message = input.next() => message,
+        };
+        let request = match message {
+            Some(Ok(request)) => request,
+            Some(Err(status)) => {
+                send_tso_status(&mut fatal, &tx, status).await;
+                break;
+            }
+            None => break,
+        };
+        let response = tso_response(&metadata, &tso, request).await;
+        match response {
+            Err(status) => {
+                send_tso_status(&mut fatal, &tx, status).await;
+                break;
+            }
+            Ok(response) => {
+                let sent = tokio::select! {
+                    _ = fatal.wait_for(|poisoned| *poisoned) => false,
+                    result = tx.send(Ok(response)) => result.is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn send_tso_status(
+    fatal: &mut watch::Receiver<bool>,
+    tx: &mpsc::Sender<Result<native::TsoResponse, Status>>,
+    status: Status,
+) {
+    tokio::select! {
+        biased;
+        _ = tx.send(Err(status)) => {}
+        _ = fatal.wait_for(|poisoned| *poisoned) => {}
+    }
+}
+
+fn supervise_tso_task(metadata: Arc<Metadata>, task: tokio::task::JoinHandle<()>) {
+    tokio::spawn(async move {
+        if let Err(source) = task.await {
+            let _ = metadata.report_tso_task_failure(source);
+        }
+    });
+}
+
+enum TsoRequestMode {
+    Peek { min_revision: i64 },
+    Allocate { count: NonZeroU32, min_revision: i64 },
+}
+
+fn decode_tso_request(
+    request: native::TsoRequest,
+    cluster_id: ClusterId,
+) -> Result<TsoRequestMode, RequestError> {
+    request_cluster(request.header, cluster_id)?;
+    if request.min_revision < 0 {
+        return Err(RequestError::InvalidArgument {
+            field: "min_revision",
+            reason: "minimum revision must be non-negative".to_owned(),
+        });
+    }
+    if request.peek {
+        if request.count != 0 {
+            return Err(RequestError::InvalidArgument {
+                field: "count",
+                reason: "peek count must be zero".to_owned(),
+            });
+        }
+        return Ok(TsoRequestMode::Peek {
+            min_revision: request.min_revision,
+        });
+    }
+    let Some(count) = NonZeroU32::new(request.count) else {
+        return Err(RequestError::InvalidArgument {
+            field: "count",
+            reason: "allocation count must be non-zero".to_owned(),
+        });
+    };
+    Ok(TsoRequestMode::Allocate {
+        count,
+        min_revision: request.min_revision,
+    })
+}
+
+async fn tso_response(
+    metadata: &Metadata,
+    tso: &Arc<TsoAllocator>,
+    request: native::TsoRequest,
+) -> Result<native::TsoResponse, Status> {
+    let cluster_id = metadata.cluster_id();
+    if let Err(error) = metadata.ensure_serving() {
+        return Err(unavailable(error));
+    }
+    let mode = match decode_tso_request(request, cluster_id) {
+        Ok(mode) => mode,
+        Err(error) => return Ok(tso_error(cluster_id, error)),
+    };
+    match mode {
+        TsoRequestMode::Peek { min_revision } => match tso.peek(min_revision).await {
+            Ok(current_revision) => Ok(native::TsoResponse {
+                header: Some(response_header(cluster_id, None)),
+                first_revision: 0,
+                count: 0,
+                current_revision,
+            }),
+            Err(OperationError::Request(error)) => Ok(tso_error(cluster_id, error)),
+            Err(OperationError::Fatal(error)) => Err(unavailable(error)),
+        },
+        TsoRequestMode::Allocate {
+            count,
+            min_revision,
+        } => match tso.allocate(count, min_revision).await {
+            Ok(allocation) => Ok(native::TsoResponse {
+                header: Some(response_header(cluster_id, None)),
+                first_revision: allocation.first_revision,
+                count: allocation.count.get(),
+                current_revision: allocation.current_revision,
+            }),
+            Err(OperationError::Request(error)) => Ok(tso_error(cluster_id, error)),
+            Err(OperationError::Fatal(error)) => Err(unavailable(error)),
+        },
+    }
+}
+
+fn tso_error(cluster_id: ClusterId, error: RequestError) -> native::TsoResponse {
+    native::TsoResponse {
+        header: Some(error_header(cluster_id, error)),
+        first_revision: 0,
+        count: 0,
+        current_revision: 0,
     }
 }
 

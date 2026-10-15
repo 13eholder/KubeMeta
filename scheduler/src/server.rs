@@ -11,6 +11,7 @@ use crate::allocator::Allocator;
 use crate::config::Config;
 use crate::error::{FatalState, ServeError, StartupError};
 use crate::metadata::Metadata;
+use crate::tso::TsoAllocator;
 use crate::service::Scheduler;
 
 pub struct Server {
@@ -57,12 +58,13 @@ pub async fn start(config: Config) -> Result<Server, StartupError> {
     let socket = reserve(config.listen_address())?;
     let local_addr = socket.local_addr()?;
     let fatal = FatalState::new();
-    let (metadata, persisted) = Metadata::open(&config, Arc::clone(&fatal)).await?;
+    let (metadata, persisted, tso_record) = Metadata::open(&config, Arc::clone(&fatal)).await?;
     let allocator = Allocator::new(Arc::clone(&metadata), persisted, config.id_window())?;
+    let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record)?;
     Ok(Server {
         socket,
         local_addr,
-        scheduler: Scheduler::new(metadata, allocator),
+        scheduler: Scheduler::new(metadata, allocator, tso),
         fatal,
     })
 }
