@@ -37,3 +37,5 @@ Server 保留 cluster、Region、epoch、当前 Region 全范围门禁，以及 
 ## 后果
 
 原型每次整套启动丢弃旧业务数据和元数据，ID 只在新的集群会话内唯一。部署入口管理自身目录与子进程；独立二进制/library 不擅自删除调用者目录。数据面仍是可信自研 Client 的原生调用面，业务参数正确性由 Client 建立，wire 解码和执行安全由 Server 建立。
+
+实际后果（2026-10-17 封版补充）：D1～D5 已全部落地——devstart 整套冷启动、两阶段启动（bind 不 listen、首次 RegionHeartbeat ACK 后 listen）、Scheduler 分配三类 ID 贯穿 Raft NodeId/心跳 leader/执行响应、compat 两阶段与客户端独占校验矩阵；Spec AC-01～AC-13 有本次端到端证据（Stage 012 验证结果表）。落地中新增的边界事实：Store 心跳容量数据暂无配置来源（上报 0/0），Region 心跳 DTO 需携带 proto 必需的静态区间字段，均登记技术债与差异表。
