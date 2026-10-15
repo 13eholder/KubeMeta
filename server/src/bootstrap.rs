@@ -7,45 +7,175 @@ pub(crate) mod node;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 
 use crate::config::{Config, NetworkConfig};
 use crate::node::{RegionMeta, StoreMeta};
 use crate::raft::RaftStartError;
-use crate::server::Server;
+use crate::scheduler::{
+    BootstrapInput, Client, ControlPlaneOperation, Epoch, Error as SchedulerError,
+};
+use crate::server::{HeartbeatConfig, Server};
 
-/// 生产固定 Region 1 的范围 [/registry/, /registry0)，覆盖 Kubernetes 存储前缀。
-const REGION_ID: u64 = 1;
 const REGION_START: &[u8] = b"/registry/";
 const REGION_END: &[u8] = b"/registry0";
+const STORE_ID_COUNT: u32 = 1;
+const REGION_ID_COUNT: u32 = 2;
 
-/// 启动固定生产节点：先绑定 client 端点，再装配持久资源与 Region。
+/// 启动生产节点：先绑定 client 端点，再经 Scheduler 发现/分配/注册/Bootstrap
+/// 动态装配身份与 Region，最后组装持有未 listen socket 的 [`Server`]。
 pub async fn start(config: Config) -> Result<Server, BootstrapError> {
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
-    store_meta.add_region(
-        REGION_ID,
-        RegionMeta::interval(
-            Bytes::from_static(REGION_START),
-            Bytes::from_static(REGION_END),
-        ),
-    );
+    if let Some((field, reason)) = network_violation(&config.network, &config.scheduler.endpoint) {
+        return Err(BootstrapError::Network { field, reason });
+    }
+    let address = config.network.client_listen_address;
+    let socket = bind_client_socket(&config.network)
+        .map_err(|source| BootstrapError::BindClient { address, source })?;
+    let local_addr = socket
+        .local_addr()
+        .map_err(|source| BootstrapError::BindClient { address, source })?;
+    let client_url = advertised_client_url(&config.network, local_addr);
 
-    let client_listener = bind_client_listener(&config.network).await?;
+    let mut scheduler = Client::connect(&config.scheduler.endpoint).map_err(|source| {
+        BootstrapError::Scheduler {
+            operation: ControlPlaneOperation::Discover,
+            source,
+        }
+    })?;
+    scheduler
+        .get_members()
+        .await
+        .map_err(|source| BootstrapError::Scheduler {
+            operation: ControlPlaneOperation::Discover,
+            source,
+        })?;
+    let store_ids =
+        scheduler
+            .alloc_id(STORE_ID_COUNT)
+            .await
+            .map_err(|source| BootstrapError::Scheduler {
+                operation: ControlPlaneOperation::AllocId,
+                source,
+            })?;
+    let store_id = store_ids.first_id;
+    scheduler
+        .put_store(store_id, &client_url, &config.network.peer_url)
+        .await
+        .map_err(|source| BootstrapError::Scheduler {
+            operation: ControlPlaneOperation::PutStore,
+            source,
+        })?;
+    let region_ids = scheduler
+        .alloc_id(REGION_ID_COUNT)
+        .await
+        .map_err(|source| BootstrapError::Scheduler {
+            operation: ControlPlaneOperation::AllocId,
+            source,
+        })?;
+    let region_id = region_ids.first_id;
+    let peer_id = region_ids.first_id + u64::from(region_ids.count) - 1;
+    let descriptor = RegionMeta::interval(
+        Bytes::from_static(REGION_START),
+        Bytes::from_static(REGION_END),
+        peer_id,
+    );
+    let bootstrap = BootstrapInput {
+        store_id,
+        region_id,
+        peer_id,
+        start_key: Bytes::from_static(REGION_START),
+        end_key: Bytes::from_static(REGION_END),
+        epoch: Epoch {
+            version: descriptor.epoch.version,
+            conf_ver: descriptor.epoch.conf_ver,
+        },
+    };
+    if let Err(error) = scheduler.bootstrap(&bootstrap).await {
+        if error.is_already_bootstrapped() {
+            panic!(
+                "scheduler already holds a bootstrap record; refusing to reuse or rewrite existing metadata: {error}"
+            );
+        }
+        return Err(BootstrapError::Scheduler {
+            operation: ControlPlaneOperation::Bootstrap,
+            source: error,
+        });
+    }
+
+    let mut store_meta = StoreMeta::new(scheduler.cluster_id(), store_id);
+    store_meta.add_region(region_id, descriptor);
+    let heartbeats = HeartbeatConfig::new(
+        Duration::from_millis(config.scheduler.store_heartbeat_interval_ms),
+        Duration::from_millis(config.scheduler.region_heartbeat_interval_ms),
+    );
     let node = node::bootstrap_node(config, store_meta).await?;
-    Ok(Server::new(client_listener, node))
+    Ok(Server::new(socket, local_addr, node, scheduler, heartbeats))
 }
 
-/// 一次 `TcpListener::bind` 同时完成 bind/listen；成功前不触碰
-/// data/snap 目录，实际地址随时经 `TcpListener::local_addr()` 查询。
-async fn bind_client_listener(network: &NetworkConfig) -> Result<TcpListener, BootstrapError> {
-    TcpListener::bind(network.client_listen_address)
-        .await
-        .map_err(|source| BootstrapError::BindClient {
-            address: network.client_listen_address,
-            source,
-        })
+/// 只执行 `TcpSocket::bind`，不调用 listen，先于任何 Scheduler 副作用。
+fn bind_client_socket(network: &NetworkConfig) -> std::io::Result<TcpSocket> {
+    let socket = match network.client_listen_address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.bind(network.client_listen_address)?;
+    Ok(socket)
+}
+
+fn network_violation(
+    network: &NetworkConfig,
+    scheduler_endpoint: &str,
+) -> Option<(&'static str, &'static str)> {
+    if matches!(url_port(&network.peer_url), Some("0")) {
+        return Some(("peer_url", "port 0 cannot be advertised as a peer url"));
+    }
+    let schemes = [
+        ("scheduler_endpoint", scheduler_endpoint),
+        ("client_url", network.client_url.as_str()),
+        ("peer_url", network.peer_url.as_str()),
+    ];
+    for (field, url) in schemes {
+        if !matches!(url.split_once("://"), Some(("http", _rest))) {
+            return Some((field, "url scheme must be http"));
+        }
+    }
+    None
+}
+
+fn advertised_client_url(network: &NetworkConfig, local_addr: SocketAddr) -> String {
+    if network.client_listen_address.port() != 0
+        || !matches!(url_port(&network.client_url), Some("0"))
+    {
+        return network.client_url.clone();
+    }
+    replace_zero_port(&network.client_url, local_addr.port())
+}
+
+fn replace_zero_port(url: &str, port: u16) -> String {
+    let (scheme, rest) = url
+        .split_once("://")
+        .expect("client url carries an http scheme");
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    let host = authority
+        .strip_suffix(":0")
+        .expect("client url advertises port 0");
+    format!("{scheme}://{host}:{port}{suffix}")
+}
+
+fn url_port(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (_, tail) = rest.split_once(']')?;
+        return tail.strip_prefix(':');
+    }
+    let (_, port) = authority.rsplit_once(':')?;
+    Some(port)
 }
 
 /// 启动失败：保留 client bind、目录、数据库或具体 Region 的实际来源。
@@ -78,4 +208,25 @@ pub enum BootstrapError {
 
     #[error("region {region_id} startup timed out")]
     RegionTimeout { region_id: u64 },
+
+    #[error("invalid network config {field}: {reason}")]
+    Network {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("scheduler {operation} failed")]
+    Scheduler {
+        operation: ControlPlaneOperation,
+        #[source]
+        source: SchedulerError,
+    },
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/bootstrap/test_support.rs"]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+#[path = "../tests/unit/bootstrap.rs"]
+mod tests;

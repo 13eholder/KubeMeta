@@ -1734,6 +1734,7 @@ dependencies = [
  "kubemeta-rocksdb",
  "openraft",
  "prost",
+ "scheduler",
  "serde",
  "thiserror 2.0.20",
  "tokio",

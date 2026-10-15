@@ -1,0 +1,322 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use bytes::Bytes;
+use kubemeta_proto::kubemeta as native;
+use tokio::net::TcpListener;
+use tonic::Status;
+
+use super::test_support::SchedulerHarness;
+use super::{
+    Client, ClientPolicy, Epoch, Error, RegionHeartbeatInput, discovery_cluster,
+    encode_region_heartbeat, envelope, validate_region_heartbeat, validate_store_heartbeat,
+};
+
+const CLUSTER: u64 = 41;
+const STORE: u64 = 6;
+const REGION: u64 = 7;
+const PEER: u64 = 8;
+
+fn header(cluster_id: u64, error: Option<native::Error>) -> Option<native::ResponseHeader> {
+    Some(native::ResponseHeader { cluster_id, error })
+}
+
+fn invalid_request() -> native::Error {
+    native::Error {
+        message: String::from("invalid request"),
+        kind: Some(native::error::Kind::InvalidRequest(
+            native::InvalidRequest { cause: None },
+        )),
+    }
+}
+
+fn already_bootstrapped() -> native::Error {
+    native::Error {
+        message: String::from("bootstrap already recorded"),
+        kind: Some(native::error::Kind::AlreadyBootstrapped(
+            native::AlreadyBootstrapped {
+                store_id: STORE,
+                region_id: REGION,
+                peer_id: PEER,
+            },
+        )),
+    }
+}
+
+fn region_input(leader_id: Option<u64>) -> RegionHeartbeatInput {
+    RegionHeartbeatInput {
+        region_id: REGION,
+        store_id: STORE,
+        start_key: Bytes::from_static(b"/registry/"),
+        end_key: Bytes::from_static(b"/registry0"),
+        peer_id: PEER,
+        epoch: Epoch {
+            version: 1,
+            conf_ver: 1,
+        },
+        leader_id,
+        leader_term: 3,
+        watermark: 17,
+        leader_last_log_index: Some(42),
+    }
+}
+
+#[test]
+fn test_client_policy_matches_spec_budget() {
+    let policy = ClientPolicy::default();
+    assert_eq!(policy.total_budget, Duration::from_secs(10));
+    assert_eq!(policy.rpc_deadline, Duration::from_secs(2));
+    assert_eq!(policy.retry_backoff, Duration::from_millis(50));
+}
+
+#[tokio::test]
+async fn test_get_members_retries_until_scheduler_listens() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve_after(Duration::from_millis(150));
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    let started = tokio::time::Instant::now();
+    client.get_members().await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(client.cluster_id(), CLUSTER);
+    assert!(elapsed >= Duration::from_millis(150));
+    assert!(elapsed < Duration::from_secs(5));
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_get_members_gives_up_when_the_budget_is_exhausted() {
+    let scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    let policy = ClientPolicy {
+        total_budget: Duration::from_millis(300),
+        rpc_deadline: Duration::from_millis(100),
+        retry_backoff: Duration::from_millis(20),
+    };
+    let mut client = Client::connect_with(&scheduler.endpoint(), policy).unwrap();
+    let started = tokio::time::Instant::now();
+    let error = match client.get_members().await {
+        Ok(()) => panic!("discovery must fail while the scheduler is not serving"),
+        Err(error) => error,
+    };
+    let elapsed = started.elapsed();
+    assert!(error.is_retryable());
+    assert!(elapsed >= policy.total_budget - policy.retry_backoff);
+    assert!(elapsed < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn test_response_timeout_is_reported_as_deadline_exceeded() {
+    let silent = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("silent listener must bind");
+    let address = silent.local_addr().expect("silent listener address");
+    let policy = ClientPolicy {
+        total_budget: Duration::from_millis(60),
+        rpc_deadline: Duration::from_millis(50),
+        retry_backoff: Duration::from_millis(20),
+    };
+    let mut client = Client::connect_with(&format!("http://{address}"), policy).unwrap();
+    let error = match client.get_members().await {
+        Ok(()) => panic!("a silent endpoint must not answer discovery"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::DeadlineExceeded));
+}
+
+#[test]
+fn test_retry_classification() {
+    assert!(Error::DeadlineExceeded.is_retryable());
+    assert!(Error::Transport(Status::unavailable("scheduler down")).is_retryable());
+    assert!(Error::Transport(Status::unknown("connection refused")).is_retryable());
+    assert!(!Error::Transport(Status::invalid_argument("bad request")).is_retryable());
+    assert!(!Error::Business(Box::new(invalid_request())).is_retryable());
+    assert!(!Error::Protocol("response header is missing").is_retryable());
+
+    let endpoint = match Client::connect("http://127.0.0.1:2379 x") {
+        Ok(_) => panic!("an invalid endpoint must not build a client"),
+        Err(error) => error,
+    };
+    assert!(matches!(endpoint, Error::Endpoint(_)));
+    assert!(!endpoint.is_retryable());
+}
+
+#[test]
+fn test_already_bootstrapped_is_recognized() {
+    assert!(Error::Business(Box::new(already_bootstrapped())).is_already_bootstrapped());
+    assert!(!Error::Business(Box::new(invalid_request())).is_already_bootstrapped());
+    assert!(!Error::DeadlineExceeded.is_already_bootstrapped());
+}
+
+#[test]
+fn test_envelope_requires_header_cluster_and_no_business_error() {
+    assert!(envelope(header(CLUSTER, None).as_ref(), CLUSTER).is_ok());
+    assert!(matches!(
+        envelope(None, CLUSTER),
+        Err(Error::Protocol("response header is missing"))
+    ));
+    assert!(matches!(
+        envelope(header(CLUSTER + 1, None).as_ref(), CLUSTER),
+        Err(Error::Protocol("response cluster id does not match"))
+    ));
+    assert!(matches!(
+        envelope(header(CLUSTER, Some(invalid_request())).as_ref(), CLUSTER),
+        Err(Error::Business(_))
+    ));
+}
+
+#[test]
+fn test_discovery_requires_a_non_zero_cluster() {
+    assert_eq!(
+        discovery_cluster(header(CLUSTER, None).as_ref()).unwrap(),
+        CLUSTER
+    );
+    assert!(matches!(
+        discovery_cluster(header(0, None).as_ref()),
+        Err(Error::Protocol("discovery reported a zero cluster id"))
+    ));
+    assert!(matches!(
+        discovery_cluster(header(CLUSTER, Some(invalid_request())).as_ref()),
+        Err(Error::Business(_))
+    ));
+}
+
+#[test]
+fn test_store_heartbeat_ack_requires_up_state_and_representable_time() {
+    let acknowledged = native::StoreHeartbeatResponse {
+        header: header(CLUSTER, None),
+        scheduler_time_unix_ms: 1_700_000_000_000,
+        store_state: native::StoreState::Up as i32,
+    };
+    assert!(validate_store_heartbeat(&acknowledged, CLUSTER).is_ok());
+
+    let unspecified = native::StoreHeartbeatResponse {
+        store_state: native::StoreState::Unspecified as i32,
+        ..acknowledged.clone()
+    };
+    assert!(matches!(
+        validate_store_heartbeat(&unspecified, CLUSTER),
+        Err(Error::Protocol(
+            "store heartbeat did not report an up store"
+        ))
+    ));
+
+    let negative_time = native::StoreHeartbeatResponse {
+        scheduler_time_unix_ms: -1,
+        ..acknowledged.clone()
+    };
+    assert!(matches!(
+        validate_store_heartbeat(&negative_time, CLUSTER),
+        Err(Error::Protocol("store heartbeat time is not representable"))
+    ));
+
+    let missing_header = native::StoreHeartbeatResponse {
+        header: None,
+        ..acknowledged
+    };
+    assert!(matches!(
+        validate_store_heartbeat(&missing_header, CLUSTER),
+        Err(Error::Protocol("response header is missing"))
+    ));
+}
+
+#[test]
+fn test_region_heartbeat_ack_requires_matching_region_and_cluster() {
+    let acknowledged = native::RegionHeartbeatResponse {
+        header: header(CLUSTER, None),
+        region_id: REGION,
+    };
+    assert!(validate_region_heartbeat(&acknowledged, CLUSTER, REGION).is_ok());
+    assert!(matches!(
+        validate_region_heartbeat(&acknowledged, CLUSTER, REGION + 1),
+        Err(Error::Protocol(
+            "region heartbeat response region id does not match"
+        ))
+    ));
+    assert!(matches!(
+        validate_region_heartbeat(&acknowledged, CLUSTER + 1, REGION),
+        Err(Error::Protocol("response cluster id does not match"))
+    ));
+
+    let rejected = native::RegionHeartbeatResponse {
+        header: header(CLUSTER, Some(invalid_request())),
+        region_id: REGION,
+    };
+    assert!(matches!(
+        validate_region_heartbeat(&rejected, CLUSTER, REGION),
+        Err(Error::Business(_))
+    ));
+}
+
+#[test]
+fn test_region_heartbeat_encoding_carries_single_voter_state() {
+    assert!(matches!(
+        encode_region_heartbeat(&region_input(None), CLUSTER),
+        Err(Error::Protocol(
+            "region heartbeat requires an elected leader"
+        ))
+    ));
+
+    let encoded = encode_region_heartbeat(&region_input(Some(PEER)), CLUSTER).unwrap();
+    assert_eq!(
+        encoded.header,
+        Some(native::RequestHeader {
+            cluster_id: CLUSTER
+        })
+    );
+    assert_eq!(encoded.leader_term, 3);
+    assert_eq!(encoded.watermark, 17);
+    assert_eq!(encoded.compact_revision, 0);
+    assert_eq!(encoded.leader_last_log_index, Some(42));
+    assert_eq!(
+        encoded.leader,
+        Some(native::Peer {
+            peer_id: PEER,
+            store_id: STORE,
+        })
+    );
+    assert_eq!(
+        encoded.progress,
+        vec![native::PeerProgress {
+            peer_id: PEER,
+            matched_index: Some(42),
+        }]
+    );
+    let region = encoded.region.expect("encoding carries the region");
+    assert_eq!(region.region_id, REGION);
+    assert_eq!(
+        region.epoch,
+        Some(native::RegionEpoch {
+            version: 1,
+            conf_ver: 1,
+        })
+    );
+    assert_eq!(
+        region.peers,
+        vec![native::Peer {
+            peer_id: PEER,
+            store_id: STORE,
+        }]
+    );
+    let range = region.range.expect("encoding carries the range");
+    assert_eq!(range.start_key, Bytes::from_static(b"/registry/"));
+    assert_eq!(range.end_key, Bytes::from_static(b"/registry0"));
+}
+
+#[tokio::test]
+async fn test_region_heartbeat_stream_rejects_a_foreign_region_input() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    client.get_members().await.unwrap();
+    let mut stream = client.region_heartbeat(REGION).await.unwrap();
+    let foreign = RegionHeartbeatInput {
+        region_id: REGION + 1,
+        ..region_input(Some(PEER))
+    };
+    assert!(matches!(
+        stream.exchange(&foreign).await,
+        Err(Error::Protocol(
+            "region heartbeat input does not match the stream region"
+        ))
+    ));
+    scheduler.stop().await;
+}

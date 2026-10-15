@@ -21,3 +21,6 @@ openraft.workspace = true
 bincode.workspace = true
 kubemeta-rocksdb.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+scheduler = { path = "../scheduler" }
