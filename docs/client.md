@@ -91,6 +91,14 @@ module 内唯一的纯适配点，只消费生成 DTO、`rpctypes` 与标准 gRP
 | `OutcomeUnknown`（ReplyLost） | gRPC `Unknown`，说明可能已生效 |
 | 其余/不相容信封 | gRPC `Unknown` 兜底，不编造原因 |
 
+
+## revision 语义（TSO 切换后）
+
+- 号码与读屏障全部由服务端完成：Go 客户端不取号、不感知 TSO，`KV.Get`/`Txn.Commit` 的行为不变。
+- 指定 `revision = R`（正数）读取历史快照：分页全程固定该 R，`Continue` 只移动起点；后续页的响应头 revision 可能更大（为当前值 C），不改变快照内容。
+- `revision = 0` 读最新；请求的 R 超过服务端当前 C 时得到 `ErrFutureRev`（不可重试）。
+- 响应头 `Header.Revision` 是服务端本次读的当前值 C；KV 内 `CreateRevision`/`ModRevision` 是各自数据的实际写入版本，因发号稀疏可以不相邻，不与 C 混同。
+
 ## 依赖边界
 
 ```text

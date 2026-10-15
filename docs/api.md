@@ -32,7 +32,7 @@ KubeMeta 对外提供 Kubernetes 实际使用的 etcd v3.6.5 API 子集：KV 读
 | `range.kind` | `PointKey(key)` 或 `Interval{start_key, end_key}` 二选一，必填 | `InvalidRequest`（field: range） |
 | 区间 `end_key` | 必填：无上界的区间请求被拒绝（不支持无界扫描）；且 `start_key < end_key` | `InvalidRequest`（field: range.interval） |
 | `limit` | `i64` 到 `usize` 可表示 | `InvalidRequest`（field: limit） |
-| `revision` | `0` 表示读最新；大于当前已应用 revision 返回 `FutureRevision`；负值不在服务端拒绝面，原样透传并返回空结果 | `FutureRevision` |
+| `revision` | `0` 表示读最新（目标为服务端本次新鲜 peek 的当前值 C）；正数 R ≤ C 为历史快照目标，分页全程固定该 R；R > C 返回 `FutureRevision`；负值不在服务端拒绝面，原样透传并返回空结果。成功响应头 revision 为 C，KV 的 create/mod revision 为各自实际数据版本，三者不混同 | `FutureRevision` |
 | `keys_only` / `count_only` | 任意组合可用 | — |
 
 ## CompareAndMutate 参数要求

@@ -1,6 +1,6 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
-**最后核实**：2026-10-16
+**最后核实**：2026-10-17
 
 ## 启动装配顺序
 
@@ -21,14 +21,17 @@ main：Config::load（生产唯一解析点）→ start(config)
    GetMembers 与 AllocId 的超时重试按新申请处理（允许 ID 跳号）；
    PutStore 与 Bootstrap 复用同一完整请求与已保存的三类 ID，不重新 AllocId，Bootstrap 共 3 次尝试且全部在预算内
 → 构造完整 StoreMeta（动态 cluster_id/store_id、Region 描述含 peer_id、范围 [/registry/, /registry0)、epoch (1,1)）
-→ bootstrap_node(config, store_meta)：创建数据/快照目录 → SharedStorage::open（每节点一次）
-   → 移入 Arc<GlobalCtx>（config + store_meta，共享后不可变）→ NodeStorage::new（空 Router）
+→ bootstrap_node(config, store_meta, tso)：tso 为发现成功后由控制面 Client 派生的 TSO 窄句柄
+   （复用已绑定 Channel/cluster_id/重试策略；原 Client 仍交给 Server 心跳使用）
+   创建数据/快照目录 → SharedStorage::open（每节点一次）
+   → 移入 Arc<GlobalCtx>（config + store_meta，共享后不可变）→ NodeStorage::new（空 Router，私有持有 tso）
    为每个已描述 Region 先提交独立 Tokio task（提交前记录该组固定 10 秒 deadline），全部提交后按完成顺序观察：
      task 内 bootstrap_region 显式编排（创建与启动共用原组 deadline）：
        ├─ node.create_peer(region_id)（只创建；peer_id 取自 Region 描述）
        │  ├─ raft::create_raft(peer_id, region_id, &storage)（内部构造 LogStore/StateMachine/reader/固定配置/NetworkFactory
        │  │  → Raft::new，返回封装同源 Raft/reader 的 RaftGroup）
-       │  └─ Peer::new(region_id, ctx, raft_group)（不初始化单 voter；构造时核对三方身份一致）
+       │  └─ Peer::new(peer_id, region_id, ctx, raft_group, tso)（不初始化单 voter；构造时核对三方身份一致；
+       │     NodeStorage 在 create_peer 时按 Region 克隆注入 tso，句柄不进 GlobalCtx）
        ├─ peer.start() → raft::start_single_voter(&group, peer_id)
        │  （以 peer_id 初始化唯一 voter → wait leader → ensure_linearizable；成功返回前复核三方身份一致）
        └─ add_peer 经 Router::register 登记（start 成功后，登记前检查期限并复核三方身份一致）
@@ -63,15 +66,16 @@ Scheduler 与 Server 是两个独立进程形态，启动共用同一 TcpSocket 
 scheduler main：Config::load → start(config)
 → reserve(listen_address)：按地址族 TcpSocket::new_v4/new_v6 + bind，读取实际地址
   （bind 失败不创建 data_dir/DB；端口 0 取实际端口）
-→ Metadata::open(&config, Arc<FatalState>)（首次打开原子写 cluster+allocator；重开全量校验）
-→ Allocator::new(metadata, persisted, id_window) → Scheduler::new
+→ Metadata::open(&config, Arc<FatalState>)（返回 Metadata、Allocator 持久状态与 TSO 记录三元组；
+   首次打开原子写 cluster+allocator+初始 TSO 上界 1；重开全量校验）
+→ Allocator::new(metadata, persisted, id_window) → TsoAllocator::new(metadata, tso_record) → Scheduler::new
 → 返回 Server{socket, local_addr, scheduler, fatal}    未 listen，connect 被拒
 → serve：socket.listen(1024)（失败 → ServeError::Listen）→ 注册 kubemeta.scheduler.SchedulerServer
    shutdown = 外部信号（main 为 ctrl_c）或 fatal watch 任一触发
    收束后：FatalState 有首错 → Fatal；tonic 返回错误 → Serve；两者皆无 → Ok(())
 ```
 
-请求路径：unary 入口先 `ensure_serving`（poisoned → `tonic::Status::unavailable`）；GetMembers 只豁免 header/cluster 校验，不豁免 fatal 门禁。decode（含 cluster_id 比对与字段校验）后经 Metadata/Allocator 执行；业务错误一律编码进 `ResponseHeader.error` 信封、gRPC OK。RegionHeartbeat 每条流一个任务、mpsc 容量 1、逐输入同序响应；fatal、输入关闭/错误、输出关闭均终止流且无永久任务。Tso 立即 UNIMPLEMENTED。硬状态写入先同步落盘（共享 Db `meta` CF）再在 published 写锁内一次发布；软状态（统计/runtime）重启清空。Bootstrap 提交后 GetRegion/ScanRegions 即可返回该 Region 的路由，但 leader 要等 Store 首次 RegionHeartbeat 上报并校验通过后才出现；此前返回的路由无 leader，Go Client 在预算内等待。
+请求路径：unary 入口先 `ensure_serving`（poisoned → `tonic::Status::unavailable`）；GetMembers 只豁免 header/cluster 校验，不豁免 fatal 门禁。decode（含 cluster_id 比对与字段校验）后经 Metadata/Allocator 执行；业务错误一律编码进 `ResponseHeader.error` 信封、gRPC OK。RegionHeartbeat 每条流一个任务、mpsc 容量 1、逐输入同序响应；fatal、输入关闭/错误、输出关闭均终止流且无永久任务。Tso 双向流同样逐请求同序响应：peek 要求 count=0、分配要求非零 count、min_revision 非负，模式非法走 InvalidRequest 信封不改状态、流继续；发号计算溢出 panic 经流任务监督上报 fatal；流任务的 panic 由独立监督任务经 `Metadata::report_tso_task_failure` 上报，不依赖等待方存活。硬状态写入（含 TSO 上界扩窗）先同步落盘（共享 Db `meta` CF）再在 published 写锁内一次发布；软状态（统计/runtime）重启清空。Bootstrap 提交后 GetRegion/ScanRegions 即可返回该 Region 的路由，但 leader 要等 Store 首次 RegionHeartbeat 上报并校验通过后才出现；此前返回的路由无 leader，Go Client 在预算内等待。
 
 ## Go Client 发现与请求路径
 
@@ -99,38 +103,50 @@ gRPC task
             ├─ 核对 route.region_id == self.region_id                 不一致 → RegionMismatch
             ├─ ensure_point_in_region(command.key)   越界 → KeyOutOfRegion（admission 前拒绝，不占 permit）
             ├─ permits.acquire_owned（select! 与 sleep_until(deadline) 竞争）   超时 → NotAdmitted（未入队）
-            ├─ client_write_ff                                  失败/超时 → NotAdmitted（未入队）
+            ├─ 入同 Region 共享写队列（PeerExecution）：批次只为当前已等待写取号，
+            │   下界 = max(各成员已观察 F, 当前视图 F)；按 TSO 返回区间固定槽位、次序 admission
+            │   TSO 失败/超时（admission 前）→ NotAdmitted；诊断入 Unavailable
+            ├─ client_write_ff(RaftCommand::Txn{revision, command})   失败/超时 → NotAdmitted（未入队）
             └─ admission 成功 → permit+receiver 立即移入 tokio::spawn 的完成任务（中间不得有任何 await）
                └─ 请求任务等待转交结果：
                    超时 / 结果丢失          → OutcomeUnknown{Timeout|ReplyLost}（不可区分已提交与否）
                    Ok(Err(ClientWriteError)) → NotAdmitted（当前单 voter 普通 Txn 的追加前拒绝，可安全重试）
-                   Ok(Ok(response))          → TxnOutcome（RaftOutcome::Txn 解包）
+                   Ok(Ok(Txn))               → TxnOutcome（RaftOutcome::Txn 解包）
+                   Ok(Ok(RevisionReject))    → 仅此回执允许换号重提：首次外至多 3 次，同一逻辑请求
+                                              持原 permit、共享原 deadline 重新入队；耗尽/取消/过期 → NotAdmitted
+                   Ok(Ok(Advance/None))      → 控制日志结果，不作为 Txn 回执
 ```
 
 - admission 成功后到 spawn 之间不得插入任何 await（取消窗口内 receiver 已存在而 permit 仍归请求任务，任何 await 点的取消都会破坏有界性）。
-- 完成任务持有 permit 直至回执终结并交付结果；openraft 异常不 resolve 则 permit 不释放（fail-stop）。
-- deadline 只约束等待段（permit/admission/回执三段共享），不约束同步执行段。各等待段使用 `select! { biased; ... }`，结果分支在定时器分支之前；同次轮询结果已就绪时优先处理结果，deadline 不是同步执行的硬截止时间。
+- 完成任务持有 permit 直至回执终结并交付结果；openraft 异常不 resolve 则 permit 不释放（fail-stop）。替换提案不重新申请自己仍持有的 permit。
+- deadline 只约束等待段（permit/取号/admission/回执共享同一次绝对期限），不约束同步执行段。各等待段使用 `select! { biased; ... }`，结果分支在定时器分支之前；同次轮询结果已就绪时优先处理结果，deadline 不是同步执行的硬截止时间。前次尝试已确定拒绝、正在等待下一轮号码时，结果分类仍是确定未生效（NotAdmitted 语义），不误报未知。
 
 ## 读路径（Range）
 
 ```text
 service::range → NodeStorage::range → Router::range → Peer::range
 └─ 核对 region_id → ensure_range_in_region(command.range().full())   越界 → KeyOutOfRegion
-└─ 完成任务：ensure_linearizable（不受请求 deadline 约束）→ 屏障结果连同 permit 转交请求任务
-└─ 请求任务：select! 与 sleep_until(deadline) 竞争等待转交 → load 快照（校验视图 / range）同步扫描 → 扫描完成后归还 permit
+└─ 入同 Region 共享读批（PeerExecution）：peek 发出前冻结批次（后到读进新批），
+   批次下界 = max(各成员已观察 F, 当前视图 F)；新鲜 peek 返回 C
+└─ 目标判定：latest(0) → 目标 C；正数 R：R ≤ C → 目标 R，R > C → FutureRevision；负数 → 原生空读
+└─ 加载完整 AppliedView：F ≥ 目标 → 直接扫描；F 不足 → 提交 Advance(目标) 覆盖整批，
+   回执后重载视图并核验完整 LogId 与 F 达标（承诺缺失 → fail-fast）→ 扫描
+└─ 扫描（显式目标过滤，响应头 revision = C）→ permit 归还（持到屏障真实终结并覆盖扫描全程）
 ```
 
-范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待转交超时或屏障失败 → `ReadUnavailable`；permit 由完成任务持有至屏障真实终结，随后覆盖同步扫描全程——请求超时/取消只停止等待，不提前归还容量（与写路径同一原则：openraft 不检查等待方存活，先发出的屏障请求仍在途）。请求方已消失时完成任务整体 drop，屏障已终结、permit 就地归还。请求任务经 raft 的 `ViewReader` 加载完整 `AppliedView`，按完整 `LogId`（leader 身份与 index）确认其应用进度不落后于读屏障水位——落后是系统一致性不变量破坏，直接 fail-fast，不返回陈旧数据；随后扫描其中的 `MvccView`。service 不直连 MVCC reader。revision 按组独立，不能跨组比较。
+范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待/屏障失败 → `ReadUnavailable`；请求超时/取消只停止等待，不提前归还容量；批次成员各自保持原 deadline 与取消状态，一人终止不取消仍有效成员，必要时剩余预算内重组批次。已发出 peek 不复用给后到读；分配响应不能冒充新读 peek；取消不回滚已提交的 Advance。扫描只使用同一完整 `AppliedView` 中的 `MvccView`，按固定目标做历史过滤；分页固定原快照目标，不随后续响应头漂移。service 不直连 MVCC reader。revision 全局发号、Region 间共享同一序列；F 与 MVCC 视图按组独立。
 
 ## apply 行为表（raft/state_machine.rs）
 
-| EntryPayload | MVCC | applied/membership | 结果 |
+| EntryPayload | MVCC | applied/membership/watermark | 结果 |
 |---|---|---|---|
 | Blank | 不动 | applied 前进 | `RaftOutcome::None` |
 | Membership(m) | 不动 | membership 更新；applied 前进 | `RaftOutcome::None` |
-| Normal(RaftCommand::Txn) | `apply_txn`；term 由 raft 层补填 | applied 前进 | `RaftOutcome::Txn(outcome)` |
+| Normal(RaftCommand::Txn{revision}) | r>F：`apply_txn` 消费显式 r（空操作不建版本）；term 由 raft 层补填 | applied 前进；F=r | `RaftOutcome::Txn(outcome)` |
+| Normal(RaftCommand::Txn{revision}) | r≤F：不求值 compare、不改 MVCC | applied 前进；F 不变 | `RaftOutcome::RevisionReject{watermark}` |
+| Normal(RaftCommand::Advance{revision}) | 不动 | applied 前进；F=max(F,T) | `RaftOutcome::Advance{watermark}` |
 
-Normal 臂类型穷尽，无非法变体分支。raft 层在批次末无条件经 ArcSwap 发布包含 MVCC 视图、last-applied 与 membership 的完整 `AppliedView`，发布先于 apply 返回；MVCC 自身不负责发布。revision 只随 keyspace change 推进，与完整视图发布条件分离。
+Normal 臂类型穷尽，无非法变体分支。raft 层在批次末无条件经 ArcSwap 发布包含 MVCC 视图、last-applied、membership 与 watermark 的完整 `AppliedView`，发布先于 apply 返回；MVCC 自身不负责发布、不发号。revision 由 Scheduler TSO 全局发号、可以稀疏；有效命令（含空操作）以携带的 r 推进 F。
 
 ## 响应头组装
 

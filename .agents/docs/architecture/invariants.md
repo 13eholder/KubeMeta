@@ -1,6 +1,6 @@
 # 系统不变量与错误边界
 
-**最后核实**：2026-10-16
+**最后核实**：2026-10-17
 **适用范围**：当前单节点、单 Store、单 voter 的 Multiple-Raft 骨架。
 
 ## 优先级与分类
@@ -31,17 +31,27 @@ fail-fast 指不把不变量破坏降级为可继续处理的错误；进程退�
 
 Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可捕获的 `RegionMismatch`；仅比较 region_id，不比较 peer_id，副本 peer_id 一致性按上一节的三方门禁 fail-fast。当前 Router 按同一 `meta.region_id` 查找 Peer 并传递该 `meta`，正常派发不会自行制造此错误；Peer 的请求错误出口保留。
 
+## 全局 revision 发号
+
+业务 revision 唯一由 Scheduler 的 TSO 发号：有符号 `i64`，与元数据 ID 分配相互独立。Scheduler 维护逻辑当前值 C 与同步持久化的包含端点上界 H，保持 C≤H；扩容窗口先落盘持久化，再发布内存状态并应答。新建 Scheduler 的 C=1，首次取号从 2 开始；正常重开设置 C=H，剩余窗口废弃。上界持久化独立于 Store 的恢复能力，只保证已发号码不复用。
+
+分配 count=n 时以 B=max(C, min_revision) 为下界，返回区间 [B+1, B+n] 并将 C 推进到 B+n；peek 将 C 推进到 max(C, min_revision)，不额外加一。候选号码超出 `i64` 表示范围时在计算时 fail-fast，发生在持久化提交、内存发布和响应之前；不使用回绕、饱和或普通耗尽错误代替。预留余量可以用更宽中间计算截断到 `i64::MAX`。
+
+号码一经发出不可回收：调用方取消、响应丢失、窗口重开造成的空洞是合法状态，revision 与数据修改次数解耦。Server 只经注入的窄网络句柄取号，任何路径不得回退本地发号、复用缓存 peek 或以旧视图继续提供线性读。
+
 ## 读屏障与发布视图
 
-同一 Region 的线性读在 `ensure_linearizable` 成功后加载完整 `AppliedView`，其 `last_applied` 不得落后于读屏障返回的 `read_log_id`；只有确认水位满足后才允许扫描同一视图中的 MVCC 数据。Raft 状态机在 apply 批次末发布包含 MVCC 视图、应用进度和 membership 的完整视图，发布必须先于 apply 返回；Blank、Membership 和未改变 keyspace 的 Txn 也须推进并发布应用进度。比较的是 Raft 应用进度（完整 `LogId`，含 leader 身份与 index），不是 MVCC revision，且不得跨 Region 比较。
+Region 水位 F 由 Raft 状态机唯一拥有，初始为 0：有效 Txn 携带的 r>F，apply 后 F=r；有效但无数据变更的执行同样以 r 推进 F；Advance(T) 将 F 更新为 max(F,T)，T≤F 是正常成功空操作。F、MVCC 视图、完整 LogId 和 membership 在同一 `AppliedView` 中发布，发布先于 apply 返回；Blank、Membership 与水位日志也须推进并发布应用进度。Raft 应用进度的比较使用完整 `LogId`（含 leader 身份与 index），不得跨 Region 比较。
 
-读屏障失败或等待超时属于可返回的运行/请求失败，不得降级为旧视图读取；屏障成功后发布视图落后于其水位则是系统一致性不变量破坏，必须 fail-fast，不得返回旧数据。
+线性读的目标由本次新鲜 peek 返回的 C（最新读）或调用方指定的正 R≤C（历史读）确定；R>C 是可捕获的 `FutureRevision`。读取必须先确认同一完整 `AppliedView` 的 F 满足目标，不足时提交真实 Advance 并在其应用后的视图上扫描；扫描按固定目标做历史过滤，分页固定原快照，不随后续响应头漂移。空库的最新读同样以本次 peek 的 C 为目标并在 F<C 时执行 Advance；仅在 C=1 时对应 Advance(1) 与响应 revision 1，废号使 C>1 时空库响应头仍为 C。peek 只允许发出前已入批的读共享结果，后到读进入新批次。
+
+读屏障失败或等待超时属于可返回的运行/请求失败，不得降级为旧视图读取；屏障已成功却无法观察到承诺的完整视图时，是系统一致性不变量破坏，必须 fail-fast，不得返回旧数据。目标水位尚未追上是正常等待，不是不变量破坏。
 
 ## MVCC 命令与业务结果
 
-- 每个写事务最多产生一个 keyspace change；revision 使用 `i64`，与 keyspace change 一一对应，仅随 keyspace change 推进。Txn compare 失败和对不存在 key 的删除按业务结果处理，不作为系统错误，也不推进业务 revision。
-- 单个 Txn 只作用于一个 key：非法的业务形状组合由客户端在发出数据 RPC 前独占拒绝，服务端不重复矩阵校验；无法正规化为单资源视图的请求以类型化领域拒绝 `UnrepresentableRange` 返回，不假定可执行、不降级为默认命令。MVCC 不重复校验单 key 约束；revision 数值上限不校验。
-- `State`/`KeyIndex` 完全隐藏在 `mvcc/` 内部，模块根导出 `MvccStateMachine`（独占 writer）与 `MvccView`（不可变读取视图）。MVCC 无发布职责，完整 `AppliedView` 由 raft 层发布。
+- 每个有效写事务最多产生一个 keyspace change，消费提案携带的显式 r 作为写版本；revision 使用 `i64`，号码来自 Scheduler 全局发号，可以稀疏。Txn compare 失败和对不存在 key 的删除是有效业务执行：不创建 MVCC 版本，但同样以 r 推进 Region 水位 F 并在响应中返回 r。携带 r≤F 的 Txn 是 `RevisionReject`：不求值 compare、不修改 MVCC、不推进 F，日志应用进度照常推进。
+- 单个 Txn 只作用于一个 key：非法的业务形状组合由客户端在发出数据 RPC 前独占拒绝，服务端不重复矩阵校验；无法正规化为单资源视图的请求以类型化领域拒绝 `UnrepresentableRange` 返回，不假定可执行、不降级为默认命令。MVCC 不重复校验单 key 约束，也不校验 revision 数值上限；溢出在 Scheduler 计算时 fail-fast，MVCC 不重复该检查。
+- MVCC 不发号、不感知 Raft term 或网络；`State`/`KeyIndex` 完全隐藏在 `mvcc/` 内部，模块根导出 `MvccStateMachine`（独占 writer）与 `MvccView`（不可变读取视图）。MVCC 无发布职责，完整 `AppliedView`（含水印）由 raft 层发布。
 
 ## Raft 日志落盘与回调
 

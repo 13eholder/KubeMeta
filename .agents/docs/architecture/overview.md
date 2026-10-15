@@ -1,6 +1,6 @@
 # 架构总览：分层与依赖方向
 
-**最后核实**：2026-10-16
+**最后核实**：2026-10-17
 
 ## 定位
 
@@ -54,9 +54,9 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 
 ## 运行形态
 
-- 单节点、单 voter 的 Multiple-Raft 骨架：唯一 `StoreMeta`（cluster/store 身份 + Region 描述）与唯一 `Config` 经 `Arc<GlobalCtx>` 共享；各组共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 与 admission permit；revision 按组独立，不能跨组比较。Raft log store 落 RocksDB，MVCC 是内存状态。
+- 单节点、单 voter 的 Multiple-Raft 骨架：唯一 `StoreMeta`（cluster/store 身份 + Region 描述）与唯一 `Config` 经 `Arc<GlobalCtx>` 共享；各组共享 DB 与 GlobalCtx，不共享 MVCC writer 与 admission permit；业务 revision 由 Scheduler TSO 全局发号（号码可以稀疏，跨 Region 共享同一序列），Region 水位 F 与 MVCC 视图按组独立。Raft log store 落 RocksDB，MVCC 是内存状态。
 - 生产装配只有 Scheduler 一种形态（以[系统不变量](invariants.md)为准）：cluster_id 取自 Scheduler 的 GetMembers，store_id、region_id 与 peer_id 由统一 Allocator 分配，Region 范围固定 `[/registry/, /registry0)`、epoch `(1,1)`，单 Store、单 voter；启动分两阶段（先 bind 不 listen → 首次 RegionHeartbeat ACK 后 listen），peer_url 只登记不监听。固定元数据的显式装配只用于 crate 内单元测试。启动流程与请求路径见[请求生命周期](request-flow.md)。
 - fresh-start 前提：启动前数据目录须不存在或为空，由操作者保证；每次部署由冷启动入口创建新集群会话（新的非零 cluster_id 与专用目录），旧客户端不能透明绑定新集群；无快照恢复和重启恢复语义，非空目录启动不支持，失败形态未定义（见[系统不变量](invariants.md)受信部署前提）。
 - 请求由自研客户端显式指定非零 Region；Region 缺失/0/未注册 → `RegionNotFound`，越界 key → `KeyOutOfRegion`，均为 `ResponseHeader.error` 类型化信封、gRPC 返回 OK。Peer 在 admission 前守住所属有限区间：点查要求 start <= key < end，区间要求完整包含；拒绝时不裁剪、不转发、不推进 revision。
 - 显式未覆盖：多节点 Raft RPC 与 Peer transport（peer_url 仅登记）、日志复制与选举故障处理、成员变更、多 Region 调度、性能优化；Compact、Watch、LeaseGrant、Status 的业务实现，详见 [API 子集](api-subset.md)。
-- Scheduler 是可独立运行的单节点元数据进程：`start` 只按地址族 bind TcpSocket（bind 失败不创建 data_dir/DB；成功后依次 Metadata::open、Allocator::new、Scheduler 构造，尚未 listen），`serve` 才 listen(1024) 并注册真实 SchedulerServer；收束按 Fatal → tonic Serve 失败 → 外部 shutdown 优先级返回。硬状态（cluster/allocator/Store/Bootstrap）经共享 RocksDB `meta` CF 同步落盘后才发布内存；软状态（心跳统计/Region runtime）重启清空。12 个元数据 RPC 已实现，Tso 立即 UNIMPLEMENTED。Server 数据面经该 Scheduler 完成动态身份装配，Go Client 经 Scheduler 发现路由到 Store；装配形态见[系统不变量](invariants.md)受信部署前提。
+- Scheduler 是可独立运行的单节点元数据进程：`start` 只按地址族 bind TcpSocket（bind 失败不创建 data_dir/DB；成功后依次 Metadata::open 三元组、Allocator::new、TsoAllocator::new、Scheduler 构造，尚未 listen），`serve` 才 listen(1024) 并注册真实 SchedulerServer；收束按 Fatal → tonic Serve 失败 → 外部 shutdown 优先级返回。硬状态（cluster/allocator/Store/Bootstrap/TSO 上界）经共享 RocksDB `meta` CF 同步落盘后才发布内存；软状态（心跳统计/Region runtime）重启清空。12 个元数据 RPC 与 Tso 双向流已实现：全局 revision 发号先落盘上界再应答，正常重开从上界继续。Server 数据面经该 Scheduler 完成动态身份装配并持有 TSO 窄句柄取号，Go Client 经 Scheduler 发现路由到 Store；装配形态见[系统不变量](invariants.md)受信部署前提。
