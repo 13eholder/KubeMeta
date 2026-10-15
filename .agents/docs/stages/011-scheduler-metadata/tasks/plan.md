@@ -2,7 +2,7 @@
 
 ## 概述
 
-Stage 011 为 `in-progress`。TASK-006～010 已完成；Scheduler 业务实现与共享存储纠偏拆为 TASK-011～019，`SchedulerContractReviewer` 多轮复审最终 AGREE。TASK-011／012／019 为 READY，其余内容已同意但依赖未满足，生产实现尚未开始。
+Stage 011 为 `in-progress`。TASK-006～010 已完成；Scheduler 业务实现与共享存储纠偏拆为 TASK-011～019，`SchedulerContractReviewer` 多轮复审最终 AGREE。B1 批次（TASK-011／012／019）已实施并验收 COMPLETED；TASK-013～018 按依赖推进。
 
 ## 适用架构决策
 
@@ -48,15 +48,15 @@ reviewer 输入为区间内全部 Contract 的 Required Evidence、实际 diff �
 
 ## Scheduler 实现状态
 
-- [ ] TASK-011：协议与消费者单版本迁移。
-- [ ] TASK-012：配置、模型、错误和 FatalState。
+- [x] TASK-011：协议与消费者单版本迁移。
+- [x] TASK-012：配置、模型、错误和 FatalState。
 - [ ] TASK-013：MetaStore 持久化与恢复。
 - [ ] TASK-014：Metadata 硬状态提交。
 - [ ] TASK-015：统一 ID Allocator。
 - [ ] TASK-016：心跳软状态与 Region 查询。
 - [ ] TASK-017：tonic Service 与流背压。
 - [ ] TASK-018：TcpSocket 两阶段运行时与端到端服务。
-- [ ] TASK-019：纠正共享 Db 全 CF 无压缩 descriptor 打开与重开。
+- [x] TASK-019：纠正共享 Db 全 CF 无压缩 descriptor 打开与重开。
 
 Spec AC 映射：AC-01 → TASK-013/014/018；AC-02 → TASK-015/017/018；AC-03 → TASK-012/014/017/018；AC-04 → TASK-014/017/018；AC-05 → TASK-014/016/017/018；AC-06/07 → TASK-016/017/018；AC-08 → TASK-017/018；AC-09 → TASK-013/014/017/018；AC-10 → TASK-011/018；AC-11 → TASK-013/014/016/018。TASK-019 是 TASK-013 的共享存储前置，不新增 Scheduler 产品 AC。
 

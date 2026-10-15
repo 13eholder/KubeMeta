@@ -24,7 +24,7 @@
 
 适用 `rust-rocksdb` 0.25.0 与其锁定的 `rust-librocksdb-sys` 0.21.0+9.1.1／RocksDB 9.1.1。`DB::open_cf_descriptors` 在非空 descriptor 列表缺少 default 时会以 `Options::default()` 自动补入引擎 default CF。
 
-共享 `Db::open` 为引擎 default CF 和业务调用方给出的每个具名 CF 显式提供 `CompressionType::None` descriptor，再一次调用 `DB::open_cf_descriptors`。业务模块只使用具名 CF；显式列出 default 仅用于满足 RocksDB 重开时“必须打开全部现存 CF”的要求并固定无压缩选项。共享 crate 不对调用方名称做重复校验。升级 wrapper 或底层 RocksDB 后必须重新核对全部 CF 打开合同。
+共享 `Db::open` 为引擎 default CF 和业务调用方给出的每个具名 CF 显式提供 `DBCompressionType::None` descriptor，再一次调用 `DB::open_cf_descriptors`。业务模块只使用具名 CF；显式列出 default 仅用于满足 RocksDB 重开时“必须打开全部现存 CF”的要求并固定无压缩选项。共享 crate 不对调用方名称做重复校验。升级 wrapper 或底层 RocksDB 后必须重新核对全部 CF 打开合同。
 
 来源与核实方法：
 

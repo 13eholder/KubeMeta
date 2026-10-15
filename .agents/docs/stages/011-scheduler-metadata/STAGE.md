@@ -5,7 +5,7 @@
 **状态**：in-progress
 **决策者**：项目用户
 
-**立项批准**：TASK-006～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 TASK-011～019；`SchedulerContractReviewer` 多轮对抗审查最终 AGREE。TASK-011／012／019 为 READY，其余因真实前序未完成保持 DRAFT；Scheduler 生产实现尚未开始。
+**立项批准**：TASK-006～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 TASK-011～019；`SchedulerContractReviewer` 多轮对抗审查最终 AGREE。2026-10-15 B1 批次（TASK-011／012／019）已实施并验收 COMPLETED；TASK-013～018 按依赖推进，实现按六批三审编排（见 [Plan](./tasks/plan.md) 评审合并安排）。
 
 ## MISSION（本轮目标）
 
@@ -58,15 +58,15 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | TASK-006 | [TASK-006](./task-contract/TASK-006.md) | COMPLETED | V1～V5 通过：Rust workspace 55 tests、真实 CAS smoke、Go 两次生成稳定与 `go test ./...`；生成器清除两段既有注释漂移，无 wire/API 变化 |
 | TASK-007 | [TASK-007](./task-contract/TASK-007.md) | COMPLETED | V1～V5 通过：共享 Db 5 tests、LogStore 3 tests、workspace 60 tests、真实 CAS 与生产 Server 启动 smoke；default descriptor 机制按锁定源码修正 |
 | TASK-008 | [TASK-008](./task-contract/TASK-008.md) | COMPLETED | V1～V6 通过：配置 4 tests、bind/client_addr、server lib 48、workspace 62、真实 CAS 与生产二进制启动；旧 API 与假 Peer 能力检查为零 |
-| TASK-011 | [TASK-011](./task-contract/TASK-011.md) | READY | `SchedulerContractReviewer` 最终 AGREE；前置已满足 |
-| TASK-012 | [TASK-012](./task-contract/TASK-012.md) | READY | `SchedulerContractReviewer` 最终 AGREE；前置已满足 |
+| TASK-011 | [TASK-011](./task-contract/TASK-011.md) | COMPLETED | B1 验收：workspace 构建、90 tests、Go 生成两连稳定、旧引用清零、fmt 通过；deviation none |
+| TASK-012 | [TASK-012](./task-contract/TASK-012.md) | COMPLETED | B1 验收：config/model/error 31 tests、fmt 通过；暂置 `#![allow(dead_code)]` 待 TASK-013～017 接入后移除；deviation none |
 | TASK-013 | [TASK-013](./task-contract/TASK-013.md) | DRAFT | 内容已 AGREE；须 TASK-012／019 COMPLETED |
 | TASK-014 | [TASK-014](./task-contract/TASK-014.md) | DRAFT | 内容已 AGREE；须 TASK-013 COMPLETED |
 | TASK-015 | [TASK-015](./task-contract/TASK-015.md) | DRAFT | 内容已 AGREE；须 TASK-014 COMPLETED |
 | TASK-016 | [TASK-016](./task-contract/TASK-016.md) | DRAFT | 内容已 AGREE；须 TASK-014 COMPLETED |
 | TASK-017 | [TASK-017](./task-contract/TASK-017.md) | DRAFT | 内容已 AGREE；须 TASK-011／015／016 COMPLETED |
 | TASK-018 | [TASK-018](./task-contract/TASK-018.md) | DRAFT | 内容已 AGREE；须 TASK-017 COMPLETED |
-| TASK-019 | [TASK-019](./task-contract/TASK-019.md) | READY | `SchedulerContractReviewer` 最终 AGREE；前置裁定已满足 |
+| TASK-019 | [TASK-019](./task-contract/TASK-019.md) | COMPLETED | B1 验收：descriptor 打开源码审查、db 2/2、LogStore 回归无调用方修改；`DBCompressionType::None` 符号事实已回写文档；deviation none |
 
 ## 实然文档（我们实际做成了什么样）
 
@@ -106,8 +106,9 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | TASK-006～008 对抗审查 | 通过（TASK-009 前基线） | `Stage11ImplementationReviewer` 对当时代码、测试、文档、依赖源码与 Contract 证据最终 AGREE；用户随后批准的 TASK-009 由新验证结果覆盖相关 CF 结论 |
 | TASK-009 具名 CF clean cutover | 历史命令通过／实现结论撤销 | 当时共享 Db 2/2、LogStore 3/3、CAS 1/1、workspace 59 tests 通过；后续源码审查确认 `DB::open_cf` 使用默认 descriptor，不能证明全部 CF 无压缩 |
 | TASK-010 注释规则收敛 | 通过 | 独立注释规范已删除，`AGENTS.md` 硬规则已写入，旧文件路径引用扫描为零 |
-| TASK-019 共享 Db descriptor 纠偏 | 未执行 | Contract 已建立；完成 default+named 显式 None descriptor 与现有重开测试前，Scheduler MetaStore 不得实施 |
+| TASK-019 共享 Db descriptor 纠偏 | 通过 | B1 批次验收：`DB::open_cf_descriptors` 显式 None descriptor、db 2/2（含重开读回）、LogStore 回归无调用方修改；详见 [TASK-019 Required Evidence](./task-contract/TASK-019.md#required-evidence) |
 | Scheduler TASK-011～019 Task Contract 审查 | 通过 | `SchedulerContractReviewer` 三轮对抗审查后最终 AGREE，无剩余 blocker/non-blocker；TASK-011／012／019 READY，其余只因真实依赖未完成保持 DRAFT；未运行生产代码校验 |
+| B1 批次实施验收（TASK-011／012／019） | 通过 | `cargo build --workspace`、`cargo test --workspace` 90/0、`cargo fmt --all -- --check`、Go 两次生成 sha256 全等、`go test ./...`、旧类型/字段 grep 清零、无新增注释；详见各 Contract Required Evidence |
 
 ## 学习摘要
 
@@ -118,4 +119,4 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 
 - 上一轮 Stage：[010：代码与文档清理优化](../010-stage9-cleanup/STAGE.md)。
 - 相关活动 Stage：[007：错误处理与系统不变量](../007-error-and-invariants/STAGE.md)；设计时核对边界，历史任务归属保持。
-- 下一轮计划：等待用户决定是否按 READY TASK-011／012／019 开始实施；其余 Contract 按依赖完成后重新核验输入并执行 READY 门禁。
+- 下一轮计划：B2（TASK-013）分派实施；TASK-013～018 按依赖逐批 READY、验收与代码批次提交；对抗审查按 R1／R2／R3 合并执行。

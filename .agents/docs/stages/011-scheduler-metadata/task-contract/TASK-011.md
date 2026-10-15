@@ -2,9 +2,10 @@
 
 ## Status
 
-READY
+COMPLETED
 
 2026-10-15 `SchedulerContractReviewer` 多轮复审最终 AGREE；前置依赖已满足。
+2026-10-15 B1 主模型串行验收通过（V1～V5 证据见下）。
 
 ## Task
 
@@ -144,10 +145,14 @@ READY
 
 ## Required Evidence
 
-- 修改／生成文件和消费者符号列表。
-- V1～V5 命令与结果。
-- Contract deviation，或 `none`。
-- 与真实代码冲突的上游假设，或 `none`。
+- 修改／生成文件与符号：`protos/kubemeta/{meta,error,scheduler}.proto`（`Interval` 替代 `RegionRange`、`Store` 字段 2 更名 `client_url` 并新增 `peer_url=3`、`BootstrapRequest` 删 `store=2` 加 `reserved 2/"store"` 与 `store_id=4`、`PutStoreResponse.store=2`、`Error.kind` 增 `store_not_found=13`／`id_exhausted=14`、新增 `StoreNotFound`／`IdExhausted` 消息）；`server/src/service.rs::region_description` 返回 `Option<native::Interval>`；`server/tests/unit/service.rs`、`server/tests/unit/service/kv.rs`、`server/tests/server.rs` 断言迁移；`client/go/api/kubemeta/{meta,error,scheduler}.pb.go` 由 `generate.sh` 重生成。
+- V1 通过：`cargo build --workspace` EXIT=0（Rust 全量生成成功）；proto diff 逐字段核对与 Spec §3 一致，13 个 RPC 与编号未动，`AllocId` 字段号保持。
+- V2 通过：`RegionRange`／`Store.address`／Bootstrap Store 字段在 protos、server、scheduler、crates 及 client/go 非生成源码中 grep 零命中；重生成后生成物同步清零。
+- V3 通过：`cargo test --workspace` 90 passed／0 failed（server lib 48、`server/tests/server.rs` 9 含数据面回归，`KeyInterval` 行为不变）。
+- V4 通过：`client/go` 连续两次 `generate.sh` 后 12 个生成文件 sha256 全等；`go test ./...` 全部 ok；`internal/compat/**` 无 diff，未知 kind 保守分类保持。
+- V5 通过：`jj diff --stat` 恰为 C1／C3／C4 文件集；无手改生成物、alias、shim、Scheduler 业务；新增注释为零；`cargo fmt --all -- --check` 通过。
+- Contract deviation：none。执行者两处边界内判断：`Store.address` 按 Spec §3.1 属字段 2 更名复用，未加 `reserved "address"`；`AllocId` 字段号以 Spec §3.2 为准，未采用 ADR-049 早期草案。
+- 与真实代码冲突的上游假设：none（`server/src/config.rs::client_url` 为 Server 自身配置字段，与 proto `Store.client_url` 无关，未触碰）。
 
 ## Stop Conditions
 

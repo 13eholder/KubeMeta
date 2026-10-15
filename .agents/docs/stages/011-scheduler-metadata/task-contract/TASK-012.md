@@ -2,9 +2,10 @@
 
 ## Status
 
-READY
+COMPLETED
 
 2026-10-15 `SchedulerContractReviewer` 多轮复审最终 AGREE；前置依赖已满足。
+2026-10-15 B1 主模型串行验收通过（V1～V5 证据见下）。
 
 ## Task
 
@@ -136,10 +137,14 @@ READY
 
 ## Required Evidence
 
-- 修改／新增文件、导出和 crate 内接口列表。
-- V1～V5 命令与结果。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- 修改／新增：根 `Cargo.toml` 增 `url = "2"`（`Cargo.lock` 随之更新）；`scheduler/Cargo.toml` 增 bytes／serde／bincode／tokio／tonic／thiserror／toml／url；`scheduler/src/lib.rs` 声明并导出 config／error／model 公开项；新增 `scheduler/src/{config,model,error}.rs`、`scheduler/config/config.toml`、`scheduler/tests/unit/{config,model,error}.rs`（31 tests）；`run()` 原样保留。
+- V1 通过：`cargo build --workspace` EXIT=0；model 无 native/tonic 依赖（源码核对）。
+- V2 通过：config 17 tests（TOML 缺项／未知字段／零值／URL 接受与规范化／8 类拒绝形状）。
+- V3 通过：model 8 tests（ID 边界、跨类型不可混用、排序、记录相等；不测 trivial getter）。
+- V4 通过：error 6 tests（首错保留、并发 poison 同一实例、watch 信号、迟订阅可见、服务门禁）。
+- V5 通过：`cargo test --workspace` 90 passed／0 failed；`cargo fmt --all -- --check` 通过（主模型执行 fmt 修正后复验 31/31）；无存储／RPC／网络代码、无生产测试钩子、新增注释为零。
+- Contract deviation：none。必要 crate 内新增（未改已列接口名或可见性）：`model::InvalidId`（`try_from` 错误出口）、`IdRange::new`（字段保持私有）、私有 `Config::from_toml` 与 `checked_cluster_id`／`validate_explicit_port`／`raw_authority` helper；三模块顶部暂置 `#![allow(dead_code)]`（冻结接口在本任务无消费者，沿用 `server/src/command.rs` 既有做法，TASK-013～017 接入后移除）。
+- 与真实代码冲突的上游假设：Spec §4 布局注释把配置错误归 `config.rs`，与 Contract C4 的 `error.rs` 口径不一致，按 Contract 实施；`UrlError::{MissingHost,ZoneIdNotAllowed}` 在 url 2.5.8 下被 `Url::parse` 先拒绝而不可达，按 Spec 保留为防御分支；`ClusterId` 仅拒绝 0，`u64::MAX` 合法。
 
 ## Stop Conditions
 

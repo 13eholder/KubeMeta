@@ -180,13 +180,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 
 **描述：** 按最终 Spec 一次性修改三份 native proto，重新生成 Rust／Go 产物并迁移 Server 消费者；不保留旧消息、字段别名或兼容 re-export。
 
-**验收条件**：
-- [ ] AC-01：Store、Interval、BootstrapRequest、PutStoreResponse、StoreNotFound 和 IdExhausted 的 schema 与字段号／reserved 合同精确落地。
-- [ ] AC-02：Rust 全量生成成功，Server 的有限 Region 区间与错误转换消费者全部迁移，无旧 `RegionRange`／`Store.address` 路径。
-- [ ] AC-03：Go 冻结生成连续两次稳定，compat 对新增错误 kind 保持保守分类，不增加猜测性重试。
-- [ ] AC-04：13 个 Scheduler RPC 与编号保持；Tso schema 保留；无手工生成物、旧 DTO、alias 或 shim。
+- [x] AC-01：Store、Interval、BootstrapRequest、PutStoreResponse、StoreNotFound 和 IdExhausted 的 schema 与字段号／reserved 合同精确落地。
+- [x] AC-02：Rust 全量生成成功，Server 的有限 Region 区间与错误转换消费者全部迁移，无旧 `RegionRange`／`Store.address` 路径。
+- [x] AC-03：Go 冻结生成连续两次稳定，compat 对新增错误 kind 保持保守分类，不增加猜测性重试。
+- [x] AC-04：13 个 Scheduler RPC 与编号保持；Tso schema 保留；无手工生成物、旧 DTO、alias 或 shim。
 
-**验证：** 见 [TASK-011 Contract](../task-contract/TASK-011.md) 的 V1～V5。
+**验证：** V1～V5 全部通过，命令与结果见 [TASK-011 Contract](../task-contract/TASK-011.md) Required Evidence。
 
 **依赖项：** TASK-009。
 
@@ -197,12 +196,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 **描述：** 建立 Scheduler 依赖、配置／URL 边界、ID 与运行时模型、错误层和 FatalState，为持久化及 RPC 切片提供冻结的 crate 内接口。
 
 **验收条件**：
-- [ ] AC-01：Cargo 依赖、RawConfig／Config、默认窗口、配置文件与加载错误符合 Spec，公开配置字段保持封装。
-- [ ] AC-02：CanonicalUrl 完整实现显式端口、规范化与拒绝合同，无 DNS 或别名推断。
-- [ ] AC-03：ID newtype、Store／Region／Bootstrap／扫描模型字段、构造和相等语义完整，跨 ID 类型不能隐式转换。
-- [ ] AC-04：公开与内部错误、FatalState 首错保留／信号／服务门禁完整；不引入 anyhow、存储 trait 或测试注入钩子。
+- [x] AC-01：Cargo 依赖、RawConfig／Config、默认窗口、配置文件与加载错误符合 Spec，公开配置字段保持封装。
+- [x] AC-02：CanonicalUrl 完整实现显式端口、规范化与拒绝合同，无 DNS 或别名推断。
+- [x] AC-03：ID newtype、Store／Region／Bootstrap／扫描模型字段、构造和相等语义完整，跨 ID 类型不能隐式转换。
+- [x] AC-04：公开与内部错误、FatalState 首错保留／信号／服务门禁完整；不引入 anyhow、存储 trait 或测试注入钩子。
 
-**验证：** 见 [TASK-012 Contract](../task-contract/TASK-012.md) 的 V1～V5。
+**验证：** V1～V5 全部通过，命令与结果见 [TASK-012 Contract](../task-contract/TASK-012.md) Required Evidence。
 
 **依赖项：** TASK-009。
 
@@ -306,14 +305,14 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 
 ## TASK-019：纠正共享 Db 全 CF 无压缩打开
 
-**描述：** 在 Scheduler MetaStore 实施前修正共享 Db：一次 descriptor 打开引擎 default 与全部具名 CF，全部显式 `CompressionType::None`，保持调用方常量不校验并支持数据库重开。
+**描述：** 在 Scheduler MetaStore 实施前修正共享 Db：一次 descriptor 打开引擎 default 与全部具名 CF，全部显式无压缩（`DBCompressionType::None`），保持调用方常量不校验并支持数据库重开。
 
 **验收条件**：
-- [ ] AC-01：`Db::open` 使用 `DB::open_cf_descriptors`，default 与全部具名 CF 均显式无压缩；旧 `DB::open_cf` 和 LZ4 helper 不存在。
-- [ ] AC-02：业务仍只通过具名 CF 读写；共享层不增加空/default/重复名称校验，write_sync 与现有调用方接口不变。
-- [ ] AC-03：真实 RocksDB 完成写入、关闭、同一 CF 集合重开和读回；现有 Server LogStore 行为不变。
+- [x] AC-01：`Db::open` 使用 `DB::open_cf_descriptors`，default 与全部具名 CF 均显式无压缩；旧 `DB::open_cf` 和 LZ4 helper 不存在。
+- [x] AC-02：业务仍只通过具名 CF 读写；共享层不增加空/default/重复名称校验，write_sync 与现有调用方接口不变。
+- [x] AC-03：真实 RocksDB 完成写入、关闭、同一 CF 集合重开和读回；现有 Server LogStore 行为不变。
 
-**验证：** 见 [TASK-019 Contract](../task-contract/TASK-019.md) 的 V1～V4。
+**验证：** V1～V4 全部通过，命令与结果见 [TASK-019 Contract](../task-contract/TASK-019.md) Required Evidence。
 
 **依赖项：** TASK-009 的用户裁定；现有源码尚未满足该裁定。
 

@@ -2,9 +2,10 @@
 
 ## Status
 
-READY
+COMPLETED
 
 2026-10-15 `SchedulerContractReviewer` 多轮复审最终 AGREE；前置裁定已满足。
+2026-10-15 B1 主模型串行验收通过（V1～V4 证据见下）。
 
 ## Task
 
@@ -105,10 +106,13 @@ READY
 
 ## Required Evidence
 
-- 修改符号和私有 helper 列表。
-- V1～V4 命令与结果。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- 修改符号：仅 `crates/kubemeta-rocksdb/src/lib.rs`——`Db::open` 改为一次 `DB::open_cf_descriptors`；新增私有 `no_compression_descriptors`（default 在首位的 descriptor 列表）与 `no_compression_options`（`DBCompressionType::None`）；`tests/db.rs` 未改动（公共签名未变）。
+- V1 通过：crate 内 `DB::open_cf(`／LZ4 残留为零，`open_cf_descriptors` 唯一调用点；`cargo build --workspace` EXIT=0。
+- V2 通过：`cargo test -p kubemeta-rocksdb` 2 passed（具名 CF 写入、CF 隔离、关闭重开读回、未声明 handle fail-fast）。
+- V3 通过：`cargo test --workspace` 90 passed／0 failed（Server LogStore 回归含于 server lib 48）；公共签名与调用方零修改。
+- V4 通过：`jj diff --stat` 仅 `crates/kubemeta-rocksdb/src/lib.rs`；无名称校验、key schema 变更或新增注释。
+- Contract deviation：none。
+- 上游假设冲突：Contract／Spec／domain 文档写作 `CompressionType::None`，rust-rocksdb 0.25.0 实际导出符号为 `DBCompressionType::None`（同一语义）；相关文档措辞已由主模型同日修正。
 
 ## Stop Conditions
 

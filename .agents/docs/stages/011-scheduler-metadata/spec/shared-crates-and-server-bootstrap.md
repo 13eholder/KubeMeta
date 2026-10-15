@@ -243,7 +243,7 @@ impl Db {
 
 - 业务调用方必须传入固定的非空具名 CF 列表，不声明或使用 `default`；该约束由调用方常量和装配保证，共享 crate 不重复校验；
 - DB Options 开启 `create_if_missing(true)` 与 `create_missing_column_families(true)`；
-- 为引擎 default CF 和调用方给出的全部具名 CF 构造 `CompressionType::None` descriptor，并一次调用 `DB::open_cf_descriptors`；
+- 为引擎 default CF 和调用方给出的全部具名 CF 构造 `DBCompressionType::None` descriptor，并一次调用 `DB::open_cf_descriptors`；
 - 业务代码不查询或写入 default CF；显式 default descriptor 只用于重开时列出全部现存 CF并固定无压缩选项；
 - 构造 `WriteOptions` 并设置 `sync=true`。
 
