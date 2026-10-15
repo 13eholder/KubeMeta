@@ -143,6 +143,16 @@ fn error_kind(error: &native::Error) -> &native::error::Kind {
         .expect("typed error kind must be present")
 }
 
+fn argument(error: &native::Error) -> (&str, &str) {
+    let Some(native::error::Kind::InvalidRequest(invalid)) = &error.kind else {
+        panic!("expected InvalidRequest");
+    };
+    let Some(native::invalid_request::Cause::Argument(argument)) = &invalid.cause else {
+        panic!("expected InvalidRequest.argument");
+    };
+    (argument.field.as_str(), argument.reason.as_str())
+}
+
 fn cas_kind(response: &native::CasResponse) -> &native::cas_result::Kind {
     response
         .result
@@ -171,12 +181,13 @@ async fn store() -> KvStore {
     // bootstrap 打开真实 RocksDB 并装配真实 Raft；单测用唯一临时
     // 目录与非零身份，共享前自行添加与生产一致的固定描述。
     let config = crate::node::test_support::configs();
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
     store_meta.add_region(
         1,
         RegionMeta::interval(
             Bytes::from_static(b"/registry/pods/"),
             Bytes::from_static(b"/registry/pods0"),
+            1,
         ),
     );
     let node = bootstrap_node(config, store_meta).await.unwrap();
@@ -365,61 +376,28 @@ async fn test_kv_range_error_kinds() {
     assert!(future.execution.is_none());
     assert!(future.result.is_none());
 
-    // 跨资源区间不是受支持形状。
+    // 跨资源区间 wire 完整且落在 Region 范围内，但无法正规化为单资源视图。
     let cross = call_range(
         &store,
         range(interval(b"/registry/pods/", b"/registry/secrets0"), 0),
     )
     .await;
-    assert!(matches!(
-        error_kind(error(cross.header.as_ref().unwrap())),
-        native::error::Kind::InvalidRequest(_)
-    ));
+    assert_eq!(
+        argument(error(cross.header.as_ref().unwrap())),
+        (
+            "range",
+            "range cannot be normalized to a single resource view"
+        )
+    );
     assert!(cross.execution.is_none());
     assert!(cross.result.is_none());
 }
 
 #[tokio::test]
-async fn test_kv_cas_shape_rejections() {
+async fn test_kv_cas_wire_rejections() {
     let store = store().await;
 
-    let unsupported = [
-        (
-            "mod revision > 0 with nothing failure",
-            cas(
-                KEY,
-                Some(ConditionKind::ModRevision(1)),
-                put(b"x"),
-                native::CasFailure::Nothing,
-            ),
-        ),
-        (
-            "version with delete",
-            cas(
-                KEY,
-                Some(ConditionKind::Version(1)),
-                delete(),
-                native::CasFailure::ReadCurrent,
-            ),
-        ),
-        (
-            "mod revision 0 delete",
-            cas(
-                KEY,
-                Some(ConditionKind::ModRevision(0)),
-                delete(),
-                native::CasFailure::ReadCurrent,
-            ),
-        ),
-        (
-            "negative mod revision",
-            cas(
-                KEY,
-                Some(ConditionKind::ModRevision(-1)),
-                put(b"x"),
-                native::CasFailure::ReadCurrent,
-            ),
-        ),
+    let missing = [
         (
             "missing condition",
             cas(KEY, None, put(b"x"), native::CasFailure::ReadCurrent),
@@ -442,18 +420,9 @@ async fn test_kv_cas_shape_rejections() {
                 native::CasFailure::Unspecified,
             ),
         ),
-        (
-            "empty key",
-            cas(
-                b"",
-                Some(ConditionKind::ModRevision(0)),
-                put(b"x"),
-                native::CasFailure::Nothing,
-            ),
-        ),
     ];
 
-    for (name, request) in unsupported {
+    for (name, request) in missing {
         let response = call_cas(&store, request).await;
         let header = response.header.as_ref().unwrap();
         assert!(
@@ -466,6 +435,16 @@ async fn test_kv_cas_shape_rejections() {
         assert!(response.execution.is_none(), "{name}");
         assert!(response.result.is_none(), "{name}");
     }
+
+    let response = call_cas(
+        &store,
+        cas(KEY, None, put(b"x"), native::CasFailure::ReadCurrent),
+    )
+    .await;
+    assert_eq!(
+        argument(error(response.header.as_ref().unwrap())),
+        ("condition", "cas condition kind is required")
+    );
 
     // 全部拒绝无副作用：首次合法创建仍是本组 revision 1。
     assert_eq!(
@@ -576,12 +555,13 @@ async fn test_multiple_regions_response_identity() {
     const KEY2: &[u8] = b"/registry/services/default/svc-a";
 
     let config = crate::node::test_support::configs();
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
     store_meta.add_region(
         1,
         RegionMeta::interval(
             Bytes::from_static(b"/registry/pods/"),
             Bytes::from_static(b"/registry/pods0"),
+            1,
         ),
     );
     store_meta.add_region(
@@ -589,6 +569,7 @@ async fn test_multiple_regions_response_identity() {
         RegionMeta::interval(
             Bytes::from_static(b"/registry/services/"),
             Bytes::from_static(b"/registry/services0"),
+            2,
         ),
     );
     let node = bootstrap_node(config, store_meta).await.unwrap();

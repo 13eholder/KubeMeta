@@ -10,6 +10,7 @@ fn store_meta() -> StoreMeta {
         RegionMeta::interval(
             Bytes::from_static(b"/registry/"),
             Bytes::from_static(b"/registry0"),
+            1,
         ),
     );
     store_meta

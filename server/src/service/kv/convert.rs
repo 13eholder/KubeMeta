@@ -38,12 +38,6 @@ impl TryFrom<native::RangeRequest> for RangeCommand {
             None => return Err(invalid_argument("range", "range kind is required")),
         };
 
-        // 空 key 用结构化 field "key" 定位（与 CAS 一致）；其余区间边界/形状
-        // 诊断保持 "range*"。
-        if key.is_empty() {
-            return Err(invalid_argument("key", "range key must not be empty"));
-        }
-
         RangeCommand::new(
             key,
             end,
@@ -62,19 +56,13 @@ impl TryFrom<native::CasRequest> for TxnCommand {
     type Error = native::Error;
 
     fn try_from(request: native::CasRequest) -> Result<Self, Self::Error> {
-        if request.key.is_empty() {
-            return Err(invalid_argument("key", "cas key must not be empty"));
-        }
-
         let option = match request.condition.and_then(|condition| condition.kind) {
-            Some(ConditionKind::ModRevision(revision)) if revision >= 0 => {
-                TxnOption::IfModRevision(revision)
-            }
-            Some(ConditionKind::Version(version)) if version >= 0 => TxnOption::IfVersion(version),
-            _ => {
+            Some(ConditionKind::ModRevision(revision)) => TxnOption::IfModRevision(revision),
+            Some(ConditionKind::Version(version)) => TxnOption::IfVersion(version),
+            None => {
                 return Err(invalid_argument(
                     "condition",
-                    "cas condition must be a non-negative mod revision or version",
+                    "cas condition kind is required",
                 ));
             }
         };
@@ -102,25 +90,6 @@ impl TryFrom<native::CasRequest> for TxnCommand {
                 ));
             }
         };
-
-        // 唯一受支持的四行矩阵；其余 union 可表达的组合同样拒绝。
-        let supported_shape = match (&option, &success, failure) {
-            (TxnOption::IfModRevision(0), TxnSuccess::Put(_), TxnFailure::Nothing) => true,
-            (TxnOption::IfModRevision(_), TxnSuccess::Put(_), TxnFailure::ReadCurrent) => true,
-            (
-                TxnOption::IfModRevision(revision),
-                TxnSuccess::Delete(_),
-                TxnFailure::ReadCurrent,
-            ) => *revision > 0,
-            (TxnOption::IfVersion(_), TxnSuccess::Put(_), TxnFailure::ReadCurrent) => true,
-            _ => false,
-        };
-        if !supported_shape {
-            return Err(invalid_argument(
-                "cas",
-                "cas request does not match a supported mutation shape",
-            ));
-        }
 
         Ok(Self {
             key: request.key,

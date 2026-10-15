@@ -73,7 +73,7 @@ fn assert_invalid_cas(mutate: impl FnOnce(&mut native::CasRequest)) {
     mutate(&mut request);
     let error = TxnCommand::try_from(request).unwrap_err();
     let Some(native::error::Kind::InvalidRequest(_)) = error.kind else {
-        panic!("unsupported cas shape must be InvalidRequest");
+        panic!("cas wire rejection must be InvalidRequest");
     };
 }
 
@@ -115,15 +115,9 @@ fn test_range_supported() {
 }
 
 #[test]
-fn test_range_unsupported() {
+fn test_range_wire_rejections() {
     let invalid = [
         ("missing kind", native::KeyRange { kind: None }, "range"),
-        ("empty point key", point(b""), "key"),
-        (
-            "empty interval key",
-            interval(b"", Some(b"/registry/pods/x")),
-            "key",
-        ),
         (
             "unbounded interval",
             interval(b"/registry/pods/", None),
@@ -146,21 +140,6 @@ fn test_range_unsupported() {
             "range.interval",
         ),
         (
-            "cross resource",
-            interval(b"/registry/pods/", Some(b"/registry/secrets0")),
-            "range",
-        ),
-        (
-            "registry root",
-            interval(b"/registry/", Some(b"/registry0")),
-            "range",
-        ),
-        (
-            "special key range",
-            interval(b"compact_rev_key", Some(b"compact_rev_kez")),
-            "range",
-        ),
-        (
             "sentinel end below start",
             interval(b"/registry/", Some(&[0])),
             "range.interval",
@@ -172,20 +151,48 @@ fn test_range_unsupported() {
         assert_eq!(invalid_argument(error).0, field, "{name}");
     }
 
-    // 负数 limit/revision 拒绝，不静默变成不限/最新。
     let mut negative_limit = range_request(point(b"/registry/pods/default/a"));
     negative_limit.limit = -1;
     assert_eq!(
         invalid_argument(RangeCommand::try_from(negative_limit).unwrap_err()).0,
         "limit"
     );
+}
 
-    let mut negative_revision = range_request(point(b"/registry/pods/default/a"));
-    negative_revision.revision = -1;
-    assert_eq!(
-        invalid_argument(RangeCommand::try_from(negative_revision).unwrap_err()).0,
-        "range"
-    );
+#[test]
+fn test_range_unrepresentable() {
+    let invalid = [
+        (
+            "cross resource",
+            interval(b"/registry/pods/", Some(b"/registry/secrets0")),
+        ),
+        (
+            "registry root",
+            interval(b"/registry/", Some(b"/registry0")),
+        ),
+        (
+            "special key range",
+            interval(b"compact_rev_key", Some(b"compact_rev_kez")),
+        ),
+    ];
+
+    for (name, range) in invalid {
+        let (field, reason) =
+            invalid_argument(RangeCommand::try_from(range_request(range)).unwrap_err());
+        assert_eq!(field, "range", "{name}");
+        assert_eq!(
+            reason, "range cannot be normalized to a single resource view",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn test_range_negative_revision_not_rejected() {
+    let mut request = range_request(point(b"/registry/pods/default/a"));
+    request.revision = -1;
+    let command = RangeCommand::try_from(request).unwrap();
+    assert_eq!(command.option().at_revision, -1);
 }
 
 #[test]
@@ -270,47 +277,8 @@ fn test_cas_supported_shapes() {
 }
 
 #[test]
-fn test_cas_unsupported_shapes() {
-    // ModRevision>0 只支持 Put/ReadCurrent 与 Delete/ReadCurrent。
-    assert_invalid_cas(|request| {
-        request.failure = native::CasFailure::Nothing as i32;
-    });
-    assert_invalid_cas(|request| {
-        request.mutation = Some(native::CasMutation {
-            kind: Some(MutationKind::Delete(native::DeleteMutation {})),
-        });
-        request.failure = native::CasFailure::Nothing as i32;
-    });
-    // Delete 需要 ModRevision>0。
-    assert_invalid_cas(|request| {
-        request.condition = Some(native::CasCondition {
-            kind: Some(ConditionKind::ModRevision(0)),
-        });
-        request.mutation = Some(native::CasMutation {
-            kind: Some(MutationKind::Delete(native::DeleteMutation {})),
-        });
-    });
-    // Version 只支持 Put。
-    assert_invalid_cas(|request| {
-        request.condition = Some(native::CasCondition {
-            kind: Some(ConditionKind::Version(3)),
-        });
-        request.mutation = Some(native::CasMutation {
-            kind: Some(MutationKind::Delete(native::DeleteMutation {})),
-        });
-    });
-    // 期望值必须非负且类型匹配。
-    assert_invalid_cas(|request| {
-        request.condition = Some(native::CasCondition {
-            kind: Some(ConditionKind::ModRevision(-1)),
-        });
-    });
-    assert_invalid_cas(|request| {
-        request.condition = Some(native::CasCondition {
-            kind: Some(ConditionKind::Version(-1)),
-        });
-    });
-    // 缺失 condition/mutation oneof、空 key、未知 failure。
+fn test_cas_wire_rejections() {
+    // 缺失 condition/mutation oneof、变体为空与未知 failure。
     assert_invalid_cas(|request| request.condition = None);
     assert_invalid_cas(|request| {
         request.condition = Some(native::CasCondition { kind: None });
@@ -319,7 +287,6 @@ fn test_cas_unsupported_shapes() {
     assert_invalid_cas(|request| {
         request.mutation = Some(native::CasMutation { kind: None });
     });
-    assert_invalid_cas(|request| request.key.clear());
     assert_invalid_cas(|request| {
         request.failure = native::CasFailure::Unspecified as i32;
     });
@@ -332,4 +299,39 @@ fn test_cas_unsupported_shapes() {
         invalid_argument(TxnCommand::try_from(request).unwrap_err()).0,
         "condition"
     );
+
+    let mut request = valid_update();
+    request.mutation = None;
+    assert_eq!(
+        invalid_argument(TxnCommand::try_from(request).unwrap_err()).0,
+        "mutation"
+    );
+
+    let mut request = valid_update();
+    request.failure = 7;
+    assert_eq!(
+        invalid_argument(TxnCommand::try_from(request).unwrap_err()).0,
+        "failure"
+    );
+}
+
+#[test]
+fn test_cas_negative_compare_not_rejected() {
+    let request = cas_request(
+        b"k",
+        Some(ConditionKind::ModRevision(-1)),
+        Some(MutationKind::PutValue(Bytes::from_static(b"x"))),
+        native::CasFailure::ReadCurrent,
+    );
+    let command = TxnCommand::try_from(request).unwrap();
+    assert_eq!(command.option, TxnOption::IfModRevision(-1));
+
+    let request = cas_request(
+        b"k",
+        Some(ConditionKind::Version(-1)),
+        Some(MutationKind::PutValue(Bytes::from_static(b"x"))),
+        native::CasFailure::ReadCurrent,
+    );
+    let command = TxnCommand::try_from(request).unwrap();
+    assert_eq!(command.option, TxnOption::IfVersion(-1));
 }

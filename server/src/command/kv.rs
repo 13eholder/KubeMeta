@@ -4,14 +4,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeError {
-    #[error("range key must not be empty")]
-    EmptyKey,
-    #[error("range revision must not be negative")]
-    NegativeRevision,
-    #[error("range bounds must be ordered")]
-    InvalidBounds,
-    #[error("range must stay within one Kubernetes resource")]
-    UnsupportedRange,
+    #[error("range cannot be normalized to a single resource view")]
+    UnrepresentableRange,
 }
 
 /// Kubernetes 不使用嵌套事务，成功分支只执行单点 put/delete，
@@ -125,9 +119,6 @@ impl ValidatedRange {
             });
         }
 
-        if key >= range_end {
-            return Err(RangeError::InvalidBounds);
-        }
         // 形态2：[/registry/pods, /registry/podt)，不带尾'/'的资源根LIST；
         // 合成带尾'/'的资源前缀后等价于该资源内无上界的完整扫描。
         if let Some(resource) = normalize_resource_root(&key, &range_end) {
@@ -146,7 +137,7 @@ impl ValidatedRange {
 
         let (resource, _) = split_key(&key);
         if !is_resource_prefix(resource) {
-            return Err(RangeError::UnsupportedRange);
+            return Err(RangeError::UnrepresentableRange);
         }
         let resource_len = resource.len();
         let resource = key.slice(..resource_len);
@@ -161,7 +152,7 @@ impl ValidatedRange {
             // namespace范围的range_end落在同一资源内，取资源内suffix上界。
             range_end
                 .strip_prefix(resource.as_ref())
-                .ok_or(RangeError::UnsupportedRange)?;
+                .ok_or(RangeError::UnrepresentableRange)?;
             Some(range_end.slice(resource_len..))
         };
         Ok(Self {
@@ -196,12 +187,6 @@ impl RangeCommand {
         range_end: Bytes,
         option: RangeOption,
     ) -> Result<Self, RangeError> {
-        if key.is_empty() {
-            return Err(RangeError::EmptyKey);
-        }
-        if option.at_revision < 0 {
-            return Err(RangeError::NegativeRevision);
-        }
         Ok(Self {
             range: ValidatedRange::new(key, range_end)?,
             option,
