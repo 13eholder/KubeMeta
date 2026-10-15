@@ -1,13 +1,13 @@
 # 错误处理原则与模式
 
 **范围**：当前 KubeMeta 单节点、单 voter Multiple-Raft 骨架；覆盖内部装配、外部请求、启动/运行失败与存储适配。
-**最后核实**：2026-10-12
+**最后核实**：2026-10-15
 
 ## 先按失败性质决定行动
 
 | 失败性质 | 处理模式 | 实例与边界 |
 |---|---|---|
-| 内部不变量破坏 | 在发现处 fail-fast，不返回普通可恢复 `Result` 并继续服务 | 重复/非法/重叠 Region 描述、重复 Peer 登记、为未描述 Region 创建 Peer；同组线性读屏障成功后完整已发布应用水位落后；落盘成功回调先于同步写入或回调重复/遗漏 |
+| 内部不变量破坏 | 在发现处 fail-fast，不返回普通可恢复 `Result` 并继续服务 | 重复/非法/重叠 Region 描述、重复 Peer 登记、为未描述 Region 创建 Peer；共享 Db 打开后具名 CF handle 缺失；同组线性读屏障成功后完整已发布应用水位落后；落盘成功回调先于同步写入或回调重复/遗漏 |
 | 外部请求失败 | 返回可捕获的类型化请求错误，在服务边界编码为 `ResponseHeader.error` 信封（gRPC OK） | 未注册 Region（含 0）→ `RegionNotFound`；路由 Region 与 Peer 不匹配 → `RegionMismatch`；越界 key → `KeyOutOfRegion`——均**不是**不变量 panic |
 | 真实运行失败 | 尽快返回实际可达的错误与诊断，不以不变量 panic 代替 | 配置读/解析、目录创建、DB 打开/编解码、Raft 初始化/就绪、网络绑定；库函数立即返回，启动入口立即停止启动并报告可得来源链。直接 DB 打开可保留原始错误；经 OpenRaft storage trait 的 DB 故障只保留其 `StorageError`/`AnyError` 诊断快照 |
 | 业务正常结果 | 保持业务返回值，不生成系统错误 | Txn compare 失败、删除不存在的 key 不推进业务 revision；未来 revision 数值上限不在当前范围 |
@@ -16,10 +16,10 @@ fail-fast 指不能继续处理被破坏的不变量，不规定每种构建模�
 
 ## 类型与来源边界
 
-1. **最小类型化包装**：库导出 `Config::load` 与 crate 根 `start` 返回可分类错误，按实际可达的底层 Rust 类型包装。`ConfigLoadError` 用显式 Display 与 from/source 保存 `std::io::Error` 或 `toml::de::Error`；`StartupError` 透明聚合网络预留 `io::Error` 与 `BootstrapError`；`RaftStartError` 透明包装 OpenRaft 返回类型。非透明包装的 source 指向所持来源；transparent 委托内部 Display 和 source，不为包装层自动增加 source 节点。若几个操作同样返回 `std::io::Error`，**不因阶段不同而增加公开变体**；仅当调用方确有不同处置动作时另议阶段信息。
+1. **最小类型化包装**：库导出 `Config::load` 与 crate 根 `start` 返回可分类错误，按实际可达的底层 Rust 类型包装。`ConfigLoadError` 用显式 Display 与 from/source 保存 `std::io::Error` 或 `toml::de::Error`；启动只有一个 `BootstrapError`，变体按实际来源分类：`BindClient`/`PrepareDirectory` 保存 `std::io::Error` 并各带监听地址/目录路径上下文，`RocksDb` 保存 `kubemeta_rocksdb::Error`，`Region`/`RegionTimeout` 携带 region_id；`RaftStartError` 透明包装 OpenRaft 返回类型。非透明包装的 source 指向所持来源；transparent 委托内部 Display 和 source，不为包装层自动增加 source 节点。若几个操作同样返回 `std::io::Error`，**不因阶段不同而增加公开变体**；仅当调用方确有不同处置动作时另议阶段信息。
 2. 不从错误字符串、布尔标志或错误链 downcast 推导公开类别；不把不同原始错误统一装入 `Box<dyn Error>`/`anyhow::Error`，迫使调用方 downcast 才能常规分类。多个底层类型需要一个返回类型时，使用最小类型化枚举或必要组合层；无新增操作上下文时优先透明包装，不为每个纯转发函数创造同义错误层。`anyhow` 用于最后只需报告、不再按类别决策的出口：`Server::serve` 返回 `anyhow::Result`，是最终报告出口。
-3. **第三方来源有边界**：直接 `SharedStorage::open` 的 DB 打开失败保留原始 `rust_rocksdb::Error`；`RaftLogStore` 内保留 `LogStoreError` 的 DB/codec 来源，OpenRaft storage trait 出口按规定转换为 `StorageError`。OpenRaft `AnyError` 只保存类型名/文本等诊断快照，不持有可 downcast 的原始 RocksDB 错误对象，DB source 经该出口不可还原；`RaftStartError` 接到这类失败时透明包装 OpenRaft 返回的错误和可得诊断。
-4. **现行启动错误归属**：`server::reserve -> io::Error`；raft 的 `create_raft` 返回 RaftGroup 或配置校验与 `Raft::new` 的实际来源，`start_single_voter` 返回 initialize、Leader 等待和线性读就绪的实际来源，两者均使用 `RaftStartError`。`NodeStorage::create_peer` 只创建组、构造 Peer，直接传递创建错误，不调用 `Peer::start`；调用方独立调用 `Peer::start`，由其直接传递 `start_single_voter` 的错误，不增加同义错误层。`node::bootstrap` 显式编排创建 → 启动 → 登记，将两步失败统一组合为 `Region { region_id, source }`，并以 `BootstrapError` 组合目录/DB 来源与 `RegionTimeout { region_id }`；crate 根 `start` 只用 `StartupError` 聚合网络预留和存储启动错误。`RegionTimeout` 仅表示本地单组启动 deadline 到期，不伪造底层 source，也不覆盖已观察到的原生失败。公共错误签名需要的来源类型由 crate 根最小导出，下层不得依赖 `StartupError`。
+3. **第三方来源有边界**：直接 `SharedStorage::open` 的 DB 打开失败保留原始 `kubemeta_rocksdb::Error`；共享机制 crate `kubemeta-rocksdb` 的打开/点查/迭代/同步写失败同样保留该原始错误；`RaftLogStore` 内保留 `LogStoreError` 的 DB/codec 来源，OpenRaft storage trait 出口按规定转换为 `StorageError`。OpenRaft `AnyError` 只保存类型名/文本等诊断快照，不持有可 downcast 的原始 RocksDB 错误对象，DB source 经该出口不可还原；`RaftStartError` 接到这类失败时透明包装 OpenRaft 返回的错误和可得诊断。
+4. **现行启动错误归属**：`bootstrap` 编排 client bind 与存储启动，bind 失败归 `BindClient { address, source }`，目录创建失败归 `PrepareDirectory { path, source }`，DB 打开失败归 `RocksDb`；raft 的 `create_raft` 返回 RaftGroup 或配置校验与 `Raft::new` 的实际来源，`start_single_voter` 返回 initialize、Leader 等待和线性读就绪的实际来源，两者均使用 `RaftStartError`。`NodeStorage::create_peer` 只创建组、构造 Peer，直接传递创建错误，不调用 `Peer::start`；调用方独立调用 `Peer::start`，由其直接传递 `start_single_voter` 的错误，不增加同义错误层。`bootstrap_region` 显式编排创建 → 启动 → 登记，将两步失败统一组合为 `Region { region_id, source }`；`BootstrapError` 是唯一启动错误，由 crate 根 re-export，`start` 不再叠加聚合错误层。`RegionTimeout { region_id }` 仅表示本地单组启动 deadline 到期，不伪造底层 source，也不覆盖已观察到的原生失败。`ConfigLoadError` 保持独立，因为配置读取/解析发生在 bootstrap 之前。公共错误签名需要的来源类型由 crate 根最小导出。
 
 薄包装形态示例；已落地类型以 `server/src/lib.rs` 与 `config.rs` 的实际定义为准：
 

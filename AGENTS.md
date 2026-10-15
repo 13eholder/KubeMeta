@@ -13,25 +13,26 @@
 - **版本管理以 Jujutsu（JJ）为主，采用 Git 后端兼容 Git**：版本管理操作使用 `jj`，远端同步使用 `jj git`；Git 仅用于必要的只读兼容工具，不混用 Git 写操作 → [JJ 使用范式](.agents/docs/domain/jujutsu.md)
 - 开发文档统一存放 `.agents/docs/`；Stage 的结构、门禁与封版流程遵循 `stage` 技能。
 - 调研第三方库源码或文章后，将影响系统设计、正确性或排障的可复用结论沉淀到 `.agents/docs/domain/`，记录版本、条件与可追溯证据。
+- **代码中不得新增注释；迁移代码时必须原样保留已有注释。**
+- **只处理当前Stage的文档和任务,修改不追溯过往**
 
 ## 知识库地图
 
-| 我要…                                  | 去哪看                                                                                 |
-| -------------------------------------- | -------------------------------------------------------------------------------------- |
-| 判断不变量与错误边界                   | [architecture/invariants.md](.agents/docs/architecture/invariants.md)                  |
-| 选择错误处理模式与导出错误类型         | [conventions/error-handling.md](.agents/docs/conventions/error-handling.md)            |
-| 了解分层与依赖方向                     | [architecture/overview.md](.agents/docs/architecture/overview.md)                      |
-| 改模块边界、加模块                     | [architecture/module-boundaries.md](.agents/docs/architecture/module-boundaries.md)    |
-| 确认某 RPC/字段是否支持                | [architecture/api-subset.md](.agents/docs/architecture/api-subset.md)                  |
-| 追踪一次请求的完整路径                 | [architecture/request-flow.md](.agents/docs/architecture/request-flow.md)              |
-| 修改 Raft 调用、取消、读屏障或存储适配 | [domain/openraft.md](.agents/docs/domain/openraft.md) 中对应主题；按需读取，不全量加载 |
-| 写测试 / 确认测试边界                 | [conventions/testing.md](.agents/docs/conventions/testing.md)                        |
-| 写注释                               | [conventions/comments.md](.agents/docs/conventions/comments.md)                      |
-| 编写提交信息                         | [conventions/commits.md](.agents/docs/conventions/commits.md)                        |
-| 查看版本状态 / 拆分提交 / 整理历史 / 恢复改动 | [domain/jujutsu.md](.agents/docs/domain/jujutsu.md) |
-| 委派 sub agent                         | [conventions/delegation.md](.agents/docs/conventions/delegation.md)                    |
-| 查某轮变更的决策与差异                 | [stages/INDEX.md](.agents/docs/stages/INDEX.md) → 对应 STAGE.md                        |
-| 查技术债 / 待定决策                    | [stages/tech-debt-tracker.md](.agents/docs/stages/tech-debt-tracker.md)                |
+| 我要…                                         | 去哪看                                                                                 |
+| --------------------------------------------- | -------------------------------------------------------------------------------------- |
+| 判断不变量与错误边界                          | [architecture/invariants.md](.agents/docs/architecture/invariants.md)                  |
+| 选择错误处理模式与导出错误类型                | [conventions/error-handling.md](.agents/docs/conventions/error-handling.md)            |
+| 了解分层与依赖方向                            | [architecture/overview.md](.agents/docs/architecture/overview.md)                      |
+| 改模块边界、加模块                            | [architecture/module-boundaries.md](.agents/docs/architecture/module-boundaries.md)    |
+| 确认某 RPC/字段是否支持                       | [architecture/api-subset.md](.agents/docs/architecture/api-subset.md)                  |
+| 追踪一次请求的完整路径                        | [architecture/request-flow.md](.agents/docs/architecture/request-flow.md)              |
+| 修改 Raft 调用、取消、读屏障或存储适配        | [domain/openraft.md](.agents/docs/domain/openraft.md) 中对应主题；按需读取，不全量加载 |
+| 写测试 / 确认测试边界                         | [conventions/testing.md](.agents/docs/conventions/testing.md)                          |
+| 编写提交信息                                  | [conventions/commits.md](.agents/docs/conventions/commits.md)                          |
+| 查看版本状态 / 拆分提交 / 整理历史 / 恢复改动 | [domain/jujutsu.md](.agents/docs/domain/jujutsu.md)                                    |
+| 委派 sub agent                                | [conventions/delegation.md](.agents/docs/conventions/delegation.md)                    |
+| 查某轮变更的决策与差异                        | [stages/INDEX.md](.agents/docs/stages/INDEX.md) → 对应 STAGE.md                        |
+| 查技术债 / 待定决策                           | [stages/tech-debt-tracker.md](.agents/docs/stages/tech-debt-tracker.md)                |
 
 ## 分工
 

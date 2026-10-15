@@ -1,12 +1,12 @@
 # 模块边界：封装单元与依赖禁令
 
-**最后核实**：2026-10-12
+**最后核实**：2026-10-15
 
 ## 核心规则
 
 - 顶层业务模块（如 service、node、peer、raft、mvcc、command）是封装边界；通过模块根的声明或 re-export 明确对外出口。
 - 内部子模块由所属顶层模块管理，可以按内部职责协作；禁止其他顶层模块经内部子模块路径依赖其实现。
-- 可见性默认 `pub(crate)`，但它只表示 Rust 可见范围，不自动授予对外 API 身份；当前 crate 对外入口经 `lib.rs` 导出 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`StartupError`、`BootstrapError`、`RaftStartError`、`Server`。
+- 可见性默认 `pub(crate)`，但它只表示 Rust 可见范围，不自动授予对外 API 身份；当前 crate 对外入口经 `lib.rs` 导出 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`BootstrapError`、`RaftStartError`、`Server`。
 - 返回值及其公开字段/方法也是出口契约的一部分；允许消费不透明返回值，不因此允许访问其私有实现或扩大导出面。
 - 封装同时限定功能、错误暴露与处理责任；读取内部实现的任务授权不改变代码依赖边界。
 
@@ -21,13 +21,15 @@
 | raft | mvcc、command | 内部构造单组 LogStore、StateMachine/ViewReader、固定配置与 NetworkFactory，以 RaftGroup 封装同源 Raft/reader；提供单 voter 初始化和就绪等待；驱动状态机、发布完整视图、组装含 term 的 outcome |
 | mvcc | command | 纯领域数据与执行，不依赖 raft 或协议层 |
 | command、config | 无其他顶层业务模块 | 领域类型或配置 schema |
-| crate 根普通启动编排 | config、node、server | 构造固定生产描述并编排网络预留、`node::bootstrap` 与既有 `Server`；不直接构造 LogStore、StateMachine 或 Peer |
-| server（网络与 gRPC 服务） | node、service | 预留 socket，接收已就绪的 NodeStorage 并负责 listen/serve；不准备目录/DB、不调用存储 bootstrap |
-| node（节点装配与派发） | config、peer、raft、command | 上下文、共享资源准备、存储启动协调及内部 Router 派发；基于既有描述经 `create_peer` 只构造 Peer，由调用方独立 start，再由 `add_peer` 登记；不承担网络或 Raft 内部配置与组件拼装 |
+| bootstrap（启动编排） | config、node、peer、raft、server | 构造固定生产 Region 描述，先一次 bind+listen client 端点，再准备目录/共享存储并协调并发 Region 启动，最后组装已监听 Server；经 node/raft 根出口消费装配与存储能力，经 peer 根出口消费 `Peer` 执行单 Region create → start；不直接构造 LogStore、StateMachine 或 Peer |
+| server（网络与 gRPC 服务） | node、service | 持有已监听的 client listener，注册原生 Kv 服务并驱动 serve；不准备目录/DB、不绑定端口、不调用存储 bootstrap |
+| node（节点装配与派发） | config、peer、raft、command | 经 `GlobalCtx` 提供节点共享上下文与 Region 描述；基于既有描述经 `create_peer` 只构造 Peer，由调用方独立 start，再由 `add_peer` 登记；内部 Router 派发请求；不承担目录/DB 准备、网络绑定或 Raft 内部组件拼装 |
 
 装配层不享有任意跨层访问权，只能消费白名单模块的对外出口；新增依赖需先明确职责并获批准，再更新白名单。测试装配依赖须在具体任务中明确，不据此扩大生产依赖。
 
-node 保留 `node.rs` 作为模块根与 `NodeStorage` 定义；`node/global_ctx.rs` 管理 `GlobalCtx`、`StoreMeta`、`RegionMeta` 及描述校验，`node/bootstrap.rs` 管理共享资源准备、并发启动及 `BootstrapError`，`node/router.rs` 管理注册表和请求派发。模块根导出 `GlobalCtx`、`StoreMeta`、`RegionMeta`、`bootstrap` 与 `BootstrapError`；其他顶层模块只经这些根出口消费能力，不依赖内部子模块路径。
+node 保留 `node.rs` 作为模块根与 `NodeStorage` 定义；`node/global_ctx.rs` 管理 `GlobalCtx`、`StoreMeta`、`RegionMeta` 及描述校验，`node/router.rs` 管理注册表和请求派发。模块根导出 `GlobalCtx`、`StoreMeta`、`RegionMeta`；其他顶层模块只经这些根出口消费能力，不依赖内部子模块路径。
+
+启动编排是顶层 `bootstrap` 模块：`bootstrap.rs` 持有唯一 `BootstrapError`、生产固定 Region 描述与总体顺序（先 bind client 端点，再节点装配，最后组装 Server），`bootstrap/node.rs` 管理目录、共享存储打开与并发 Region 启动协调，`bootstrap/region.rs` 管理单 Region 的 create → start → add。crate 根只 re-export `start` 与 `BootstrapError`，自身没有编排函数体。
 
 Router 及其供 node 调用的方法使用 `pub(super)`，不从 node 根导出；内部只依赖 peer、command 和节点共享上下文，按请求只读 `command_timeout_ms`，不调用节点装配。
 
@@ -35,11 +37,11 @@ Raft 状态机的读能力经 `StateMachine::reader(&self) -> ViewReader` 创建
 
 `Peer::new(region_id, ctx, raft_group)` 只构造执行句柄；`Peer::start` 从共享上下文读取 store_id，经 `raft::start_single_voter` 完成初始化、Leader 等待和线性读就绪。`NodeStorage::create_peer` 只创建组和 Peer，不调用 start、不等待就绪、不登记；调用方必须独立 start 后再 add_peer。start 无重试或幂等处理，重复初始化保留 OpenRaft 原生失败。
 
-`SharedStorage` 定义于 raft 的内部 `log_store` 子模块，经 raft 根导出供 node 持有；各 Region 的 LogStore 复用同一数据库。
+`SharedStorage` 定义于 raft 的内部 `log_store` 子模块，经 raft 根导出供 node 持有；各 Region 的 LogStore 复用同一数据库，底层引擎是共享机制 crate 的 `kubemeta_rocksdb::Db`。共享 crate `kubemeta-rocksdb` 拥有打开、全部 CF 禁用压缩、同步批量写、pinned 点查与迭代机制，是 workspace 内唯一直接依赖 `rust-rocksdb` 的 package；server 与 scheduler 只经 `kubemeta_rocksdb::Db` 消费该机制，业务 CF 名称、key 布局与编码分别留在 server/scheduler，不能下沉到共享 crate。
 
 ## client/go 顶层产物边界
 
-Go module `client`（`client/go/`）分三个子域，依赖方向单向：`client/v3`（含 `client/v3/kubernetes` 包装）与 `internal/compat` 都只依赖生成层 `api/**`（kubernetes 包装除 `client/v3` 根类型外还消费 `api/v3/mvccpb` 结果类型）；`internal/compat` 禁止 import `client/v3`（防 facade↔compat 循环）。`api/**/*.pb.go` 全部由 `generate.sh` 从 `proto/protos/` 唯一源生成（native 现代插件 + compat gofast），不手改生成物；`api/v3/v3rpc/rpctypes` 是维护的兼容代码（etcd 派生，来源与许可见 [docs/proto.md](../../../docs/proto.md)），不属生成物。网络运行入口（New/连接/自动路由/重试）未实现，不可用入口明确 panic；纯参数构造/正规化/结果与错误适配是真实实现。
+Go module `client`（`client/go/`）分三个子域，依赖方向单向：`client/v3`（含 `client/v3/kubernetes` 包装）与 `internal/compat` 都只依赖生成层 `api/**`（kubernetes 包装除 `client/v3` 根类型外还消费 `api/v3/mvccpb` 结果类型）；`internal/compat` 禁止 import `client/v3`（防 facade↔compat 循环）。`api/**/*.pb.go` 全部由 `generate.sh` 从 `protos/` 唯一源生成（native 现代插件 + compat gofast），不手改生成物；`api/v3/v3rpc/rpctypes` 是维护的兼容代码（etcd 派生，来源与许可见 [docs/proto.md](../../../docs/proto.md)），不属生成物。网络运行入口（New/连接/自动路由/重试）未实现，不可用入口明确 panic；纯参数构造/正规化/结果与错误适配是真实实现。
 
 ```rust
 // service/kv.rs：请求经节点入口执行，领域命令来自 command。
@@ -60,6 +62,7 @@ mvcc    → proto/tonic          状态机不感知 RPC 层
 mvcc    → 具体 Raft 库          mvcc 不依赖 openraft；apply 由 raft 层驱动
 mvcc    → raft 概念            mvcc 不感知 raft_term（见下方裁定案例）
 state/key_index → service      mvcc 内部实现对上层完全隐藏
+server、scheduler → rust-rocksdb  共享 RocksDB 机制的唯一直接依赖方是 kubemeta-rocksdb
 ```
 
 对应出口示例：`mvcc.rs` 隐藏内部模块，只导出 writer 与不可变读取视图：
@@ -101,6 +104,6 @@ RaftOutcome::Txn(TxnOutcome { revision, raft_term: entry.log_id.leader_id.term, 
 - 共享 `PeerError` 经 peer/router/node 传递；不要求每个透传层额外包装一套错误类型。
 - `service` 将内部错误编码为类型化 native `Error` 放入 `ResponseHeader.error`（gRPC OK，错误响应不携带 execution/result）；proto 业务形状校验失败同样走 `InvalidRequest` 信封；只有 transport/codec 失败才返回 `tonic::Status`。
 - raft/openraft 原生请求错误在 Peer 边界收敛，不直接漏给 service；config 暴露 `ConfigLoadError`，按类型保留配置文件读取的 `std::io::Error` 或 TOML 解析的 `toml::de::Error`。
-- 现行启动错误归属链（`reserve` → `io::Error`；`RaftStartError`；`BootstrapError` 组合 `Region { region_id, source }` 与 `RegionTimeout`；`StartupError` 聚合）见[错误处理约定](../conventions/error-handling.md)；公共错误类型由 crate 根最小导出，`StartupError` 不向下传播。
+- 现行启动错误归属：client bind、目录创建、DB 打开与 Region 启动/超时统一归唯一 `BootstrapError` 的五个具名变体（`BindClient`/`PrepareDirectory`/`RocksDb`/`Region`/`RegionTimeout`），`RaftStartError` 是 Region 变体的来源；归属细节见[错误处理约定](../conventions/error-handling.md)。公共错误类型由 crate 根最小导出。
 - 写结果三分支：成功 → outcome；未入队/原生确定拒绝 → `NotAdmitted`；admission 后超时/回执丢失 → `OutcomeUnknown`（不可区分已提交与否）。读等待/屏障失败 → `ReadUnavailable`。
 - Go 兼容映射：`client/go/internal/compat` 先按类型化 kind 做确定性分类（NoEffect/ReadOnly/Unknown × None/RefreshMetadata/Temporary），再把明确变体映射为 etcd sentinel/status；未知或不相容错误保守处理，不重放未知写。

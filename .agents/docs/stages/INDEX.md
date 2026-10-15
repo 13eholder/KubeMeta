@@ -11,3 +11,4 @@
 | 008 | unit-test-relocation | refactor | done | server（src 全部内联测试模块 → tests/unit） | 2026-10-07 — 2026-10-07 |
 | 009 | native-interface-co-design | refactor | done | server, proto, client/go（已创建）, scheduler（仅 schema） | 2026-10-11 — 2026-10-12 |
 | 010 | stage9-cleanup | refactor | done | server, proto, client/go, .agents/docs | 2026-10-12 — 2026-10-12 |
+| 011 | scheduler-metadata | feat | in-progress | scheduler, server, crates, protos, client/go；项目布局与 Server bootstrap | 2026-10-13 — 待完成 |

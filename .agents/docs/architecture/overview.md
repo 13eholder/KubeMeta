@@ -1,6 +1,6 @@
 # 架构总览：分层与依赖方向
 
-**最后核实**：2026-10-12
+**最后核实**：2026-10-15
 
 ## 定位
 
@@ -27,7 +27,7 @@ mvcc           确定性内存状态机：MvccStateMachine（唯一 writer）/ M
 command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnCommand/RangeCommand、TxnResult
 ```
 
-`config` 与 `server` 为横向模块：config 只做 Serde schema 解析（`deny_unknown_fields`）；server 承载网络资源与 gRPC 服务（reserve 只预留不 listen，serve 才监听）。进程启动编排（固定描述 → 端口预留 → 存储启动 → Server 组装）位于 crate 根普通函数 `start`。
+`config` 与 `server` 为横向模块：config 只做 Serde schema 解析（`deny_unknown_fields`），client 监听地址与通告 URL 是两个独立字段；server 持有已监听的 client listener 并驱动 gRPC 服务。进程启动编排（固定描述 → client 端点 bind+listen → 存储启动 → Server 组装）位于顶层 `bootstrap` 模块，crate 根只 re-export `start`。
 
 ## 调用方向与模块依赖
 
@@ -43,14 +43,15 @@ command        贯穿各层的领域契约：RaftCommand/RaftOutcome、TxnComman
 ## 文件布局约定
 
 - 采用 `模块名.rs + 模块名/`，不使用 `mod.rs`。
-- `lib.rs` 声明顶层模块并导出 crate 对外入口（`Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`StartupError`、`BootstrapError`、`RaftStartError`、`Server`）；顶层模块对 crate 内的能力默认使用 `pub(crate)`。
-- `node.rs` 保留 `NodeStorage` 和对外出口；`node/global_ctx.rs` 保存共享上下文与描述校验，`node/bootstrap.rs` 保存启动编排，`node/router.rs` 保存内部注册和派发。外部经 node 根使用上下文类型与启动入口，不访问内部子模块；Router 不导出。
+- `lib.rs` 声明顶层模块并导出 crate 对外入口（`Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`BootstrapError`、`RaftStartError`、`Server`）；顶层模块对 crate 内的能力默认使用 `pub(crate)`。
+- `node.rs` 保留 `NodeStorage` 和对外出口；`node/global_ctx.rs` 保存共享上下文与描述校验，`node/router.rs` 保存内部注册和派发。外部经 node 根使用上下文类型，不访问内部子模块；Router 不导出。
+- 启动编排独立为顶层 `bootstrap` 模块：`bootstrap.rs` 保存总体顺序与唯一 `BootstrapError`，`bootstrap/node.rs` 保存目录、共享存储与并发 Region 启动协调，`bootstrap/region.rs` 保存单 Region 的 create → start → add。
 - 单元测试文件不在 src，位于 `server/tests/unit/` 并镜像 src 相对路径；规则见[测试规范](../conventions/testing.md)。
 
 ## 运行形态
 
 - 单节点、单 voter 的 Multiple-Raft 骨架：唯一 `StoreMeta`（cluster/store 身份 + Region 描述）与唯一 `Config` 经 `Arc<GlobalCtx>` 共享；各组共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 与 admission permit；revision 按组独立，不能跨组比较。Raft log store 落 RocksDB，MVCC 是内存状态。
-- 生产固定 Region 1（范围 [/registry/, /registry0)）；测试可用同一管理 API 装配多个不重叠组。启动流程与请求路径见[请求生命周期](request-flow.md)。
+- 生产装配的 Region 形态以[系统不变量](invariants.md)为准：standalone Server 固定 Region 1（范围 `[/registry/, /registry0)`）；经 Scheduler 元数据装配的部署使用元数据发布的任意有效 Region ID。测试可用同一管理 API 装配多个不重叠组。启动流程与请求路径见[请求生命周期](request-flow.md)。
 - fresh-start 前提：启动前数据目录须不存在或为空，由操作者保证；无快照恢复和重启恢复语义，非空目录启动不支持，失败形态未定义（见[系统不变量](invariants.md)受信部署前提）。
 - 请求由自研原生客户端显式指定非零 Region；Region 缺失/0/未注册 → `RegionNotFound`，越界 key → `KeyOutOfRegion`，均为 `ResponseHeader.error` 类型化信封、gRPC 返回 OK。Peer 在 admission 前守住所属有限区间：点查要求 start <= key < end，区间要求完整包含；拒绝时不裁剪、不转发、不推进 revision。
 - 显式未覆盖：多节点 Raft RPC、日志复制与选举故障处理、成员变更、多 Region 调度、性能优化；Compact、Watch、LeaseGrant、Status 的业务实现，详见 [API 子集](api-subset.md)。
