@@ -63,6 +63,7 @@ async fn bootstrap_regions(node: Arc<NodeStorage>) -> Result<(), BootstrapError>
 }
 
 /// 创建单个目录；失败保留精确路径与原始 I/O 来源。
+#[allow(clippy::result_large_err)]
 fn prepare_directory(path: &Path) -> Result<(), BootstrapError> {
     std::fs::create_dir_all(path).map_err(|source| BootstrapError::PrepareDirectory {
         path: path.to_path_buf(),

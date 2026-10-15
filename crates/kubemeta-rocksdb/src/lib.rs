@@ -56,10 +56,12 @@ impl Db {
         column_family: &ColumnFamily,
         options: ReadOptions,
         mode: IteratorMode<'a>,
-    ) -> impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), Error>> + 'a {
+    ) -> impl Iterator<Item = CfEntry> + 'a {
         self.db.iterator_cf_opt(column_family, options, mode)
     }
 }
+
+type CfEntry = Result<(Box<[u8]>, Box<[u8]>), Error>;
 
 fn no_compression_descriptors(column_families: &[&'static str]) -> Vec<ColumnFamilyDescriptor> {
     std::iter::once(DEFAULT_COLUMN_FAMILY_NAME)

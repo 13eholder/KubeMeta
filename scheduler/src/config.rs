@@ -41,7 +41,7 @@ pub struct Config {
 impl Config {
     pub fn load() -> Result<Self, ConfigLoadError> {
         let contents = fs::read_to_string(CONFIG_FILE)?;
-        Ok(Self::from_toml(&contents)?)
+        Self::from_toml(&contents)
     }
 
     pub fn new(
