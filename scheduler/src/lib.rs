@@ -1,6 +1,7 @@
 mod config;
 mod error;
 mod meta_store;
+mod metadata;
 mod model;
 
 pub use config::{CONFIG_FILE, Config};
