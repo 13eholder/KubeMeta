@@ -54,7 +54,7 @@ reviewer 输入为区间内全部 Contract 的 Required Evidence、实际 diff �
 - [x] TASK-014：Metadata 硬状态提交。
 - [x] TASK-015：统一 ID Allocator。
 - [x] TASK-016：心跳软状态与 Region 查询。
-- [ ] TASK-017：tonic Service 与流背压。
+- [x] TASK-017：tonic Service 与流背压。
 - [ ] TASK-018：TcpSocket 两阶段运行时与端到端服务。
 - [x] TASK-019：纠正共享 Db 全 CF 无压缩 descriptor 打开与重开。
 

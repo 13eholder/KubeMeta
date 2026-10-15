@@ -276,12 +276,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 **描述：** 实现协议适配、11 个 unary RPC、RegionHeartbeat 双向流和 Tso 未实现出口，业务错误统一放响应信封。
 
 **验收条件**：
-- [ ] AC-01：全部 decode/encode/error helper 与字段级错误映射符合 Spec，Metadata／Allocator 不依赖 tonic 类型。
-- [ ] AC-02：GetMembers 与其余 unary RPC 的 header、cluster、成功载荷和业务错误信封完整，poisoned runtime 统一 UNAVAILABLE。
-- [ ] AC-03：RegionHeartbeat 每流一个任务、容量 1、逐输入同序响应和背压；fatal、transport、关闭均终止且无永久任务。
-- [ ] AC-04：Tso 立即返回 UNIMPLEMENTED；不实现调度指令、重试、生命周期状态或无界队列。
+- [x] AC-01：全部 decode/encode/error helper 与字段级错误映射符合 Spec，Metadata／Allocator 不依赖 tonic 类型。
+- [x] AC-02：GetMembers 与其余 unary RPC 的 header、cluster、成功载荷和业务错误信封完整，poisoned runtime 统一 UNAVAILABLE。
+- [x] AC-03：RegionHeartbeat 每流一个任务、容量 1、逐输入同序响应和背压；fatal、transport、关闭均终止且无永久任务。
+- [x] AC-04：Tso 立即返回 UNIMPLEMENTED；不实现调度指令、重试、生命周期状态或无界队列。
 
-**验证：** 见 [TASK-017 Contract](../task-contract/TASK-017.md) 的 V1～V5。
+**验证：** V1～V5 全部通过，命令与结果见 [TASK-017 Contract](../task-contract/TASK-017.md) Required Evidence。
 
 **依赖项：** TASK-011、TASK-015、TASK-016。
 

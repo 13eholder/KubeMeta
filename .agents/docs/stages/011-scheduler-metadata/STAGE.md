@@ -64,7 +64,7 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | TASK-014 | [TASK-014](./task-contract/TASK-014.md) | COMPLETED | B3 验收：17 新测试（恢复/PutStore/Bootstrap/取消/poison 含并发与重开）、workspace 134/0、clippy/fmt 通过；deviation none |
 | TASK-015 | [TASK-015](./task-contract/TASK-015.md) | COMPLETED | B4 验收：8 tests（恢复/每批持久/扩窗饱和/32 并发无重叠/取消安全/issued proof）、workspace 152/0；deviation none（JoinError 裁量见 Required Evidence，R2 复核） |
 | TASK-016 | [TASK-016](./task-contract/TASK-016.md) | COMPLETED | B4 验收：9 场景 tests（心跳/epoch 规则/并发 term/查询扫描/重开清空）、workspace 152/0；deviation none（scan fixture 注入裁量见 Required Evidence，R2 复核） |
-| TASK-017 | [TASK-017](./task-contract/TASK-017.md) | DRAFT | 内容已 AGREE；须 TASK-011／015／016 COMPLETED |
+| TASK-017 | [TASK-017](./task-contract/TASK-017.md) | COMPLETED | B5 验收：31 tests（decode/encode/unary 信封/流同序与背压/四类终止/poisoned UNAVAILABLE/Tso UNIMPLEMENTED）、workspace 183/0；deviation none（三项裁量见 Required Evidence，R2 复核） |
 | TASK-018 | [TASK-018](./task-contract/TASK-018.md) | DRAFT | 内容已 AGREE；须 TASK-017 COMPLETED |
 | TASK-019 | [TASK-019](./task-contract/TASK-019.md) | COMPLETED | B1 验收：descriptor 打开源码审查、db 2/2、LogStore 回归无调用方修改；`DBCompressionType::None` 符号事实已回写文档；deviation none |
 
@@ -115,6 +115,7 @@ ADR-050／Scheduler Spec 与 ADR-051／共享 crates／bootstrap Spec 均已接�
 | R1 合并对抗审查（B1+B2） | 通过（AGREE） | `R1BatchReviewer` 独立复核 deviation ① 裁定（成立）、proto 字段号逐项、MetaStore 布局/不变量/blocking/错误链、FatalState 并发语义、CanonicalUrl 合同、负能力、测试质量与范围合规；复验 scheduler 58/0 与 clippy。2 non-blocker（V4 措辞已修正；CorruptState 断言强度可接受）与 2 suggestion（TempDir 幂等清理、前导零端口用例）封版时登记 tech-debt |
 | B3 批次实施验收（TASK-014） | 通过 | Metadata 恢复/PutStore/Bootstrap/取消/poison 17 tests（含 8 任务并发 URL 唯一胜者、4 任务并发 Bootstrap 唯一胜者、外层取消后 inner 提交完成、重开磁盘一致）、`cargo test --workspace` 134/0、clippy/fmt 通过；详见 [TASK-014 Required Evidence](./task-contract/TASK-014.md#required-evidence) |
 | B4 批次实施验收（TASK-015／016） | 通过 | Allocator+软状态 17 项新测试（含 32 任务并发区间不重叠、外层取消后 detached 提交完成、epoch/term 单调、scan limit/more 边界）、`cargo test --workspace` 152/0、clippy/fmt 通过（主模型修正 1 处 unused 绑定）；详见各 Contract Required Evidence |
+| B5 批次实施验收（TASK-017） | 通过 | tonic Service 31 tests（11 unary 成功/业务失败/poison、RegionHeartbeat 容量 1 背压与四类终止、Tso UNIMPLEMENTED）、`cargo test --workspace` 183/0、clippy/fmt 通过；详见 [TASK-017 Required Evidence](./task-contract/TASK-017.md#required-evidence) |
 
 ## 学习摘要
 

@@ -2,9 +2,10 @@
 
 ## Status
 
-DRAFT
+COMPLETED
 
-内容已由 `SchedulerContractReviewer` 最终 AGREE；TASK-011／015／016 未完成，保持 DRAFT。
+2026-10-15 前置 TASK-011／015／016 COMPLETED，经 READY 门禁转 READY。
+2026-10-15 B5 主模型验收通过（V1～V5 证据见下）；deviation none。
 
 ## Task
 
@@ -134,10 +135,14 @@ DRAFT
 
 ## Required Evidence
 
-- trait 方法、helper、测试场景和关联类型列表。
-- V1～V5 命令与结果。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- trait 方法与 helper：`Scheduler{metadata,allocator}`（`#[derive(Clone)]`，`pub(crate) new`）实现生成 trait 11 个 unary + `region_heartbeat`（`RegionHeartbeatStream=Pin<Box<dyn Stream...>>`，每流一任务、mpsc(1)、同序响应）+ `tso`（立即 UNIMPLEMENTED）；Spec §13 helper 全量（request_cluster/response_header/request_error/decode_*/encode_*）与私有 `run_region_heartbeat/ensure_serving/unavailable/invalid_argument/cluster_id_mismatch/error_header/decode_meta_id/decode_peer_id/decode_url/scheduler_time_unix_ms/encode_epoch/encode_peer/encode_region` 及 11 个错误信封构造；`MAX_ALLOC_COUNT=10_000` 全仓唯一定义于 service.rs。`scheduler/tests/unit/service.rs` 31 tests（真实 RocksDB+Metadata+Allocator fixture，`wait_until` 确定性等待无 sleep）。
+- V1 通过：decode/encode/error 11 项测试（ID 0/MAX、count 0/10001/u32::MAX、错误 field/kind 逐字段、错误信封无成功载荷）。
+- V2 通过：缺 header 10 RPC→field="header"、cluster mismatch→expected/actual、poisoned 11 RPC（含 GetMembers）→`Code::Unavailable`；成功与 StoreNotFound/AddressOccupied/IdExhausted/AlreadyBootstrapped/available_bytes/limit 业务失败信封全覆盖。
+- V3 通过：GetMembers 单成员 id=1+leader_member_id=1；Bootstrap 注册/逐字节幂等/三 ID 冲突；all_stores 升序；静态路由 leader absent→heartbeat 后 leader+term。
+- V4 通过：4 条输入（含错误）逐条同序；容量 1 背压（`rx.len()==1` 且第三条未消费，消费后恢复）；fatal（空闲/活跃）、input 关闭、input Err、output 关闭四种终止均以 JoinHandle 完成断言无永久任务。
+- V5 通过：Tso UNIMPLEMENTED；grep 无 socket/DB/业务锁/retry/注释；`Cargo.toml` 零 diff；`jj diff --stat` 恰为 Allowed 三文件。主模型复验：`cargo test --workspace` 183/0（scheduler lib 124=93+31）、clippy `-D warnings` EXIT=0、fmt 通过、新增注释为零。
+- Contract deviation：none。执行者裁量（供 R2 复核）：① `run_region_heartbeat` 为泛型私有 helper（生产传 `tonic::Streaming`，单测用真实 `mpsc::ReceiverStream` 驱动同一循环；scheduler 无 tonic-prost/http-body dev 依赖且 Cargo.toml 不在 Allowed；transport 层由 TASK-018 真实客户端集成覆盖）。② `EpochMismatch.region_id` 无来源，proto3 缺省 0。③ `decode_scan_bounds` 仅拒 limit==0，>10000 上限由 `Metadata::scan_regions` 独占（不复制业务常量）。
+- 上游假设冲突：none。
 
 ## Stop Conditions
 
