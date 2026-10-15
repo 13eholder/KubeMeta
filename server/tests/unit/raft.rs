@@ -16,7 +16,7 @@ use crate::peer::Peer;
 
 /// 屏障按完整 LogId 比较：旧 leader 的高 index 视图仍须 fail-fast。
 #[tokio::test]
-#[should_panic(expected = "published view must not lag behind the linearizable read barrier")]
+#[should_panic(expected = "read execution ended without a result")]
 async fn test_read_barrier_rejects_stale_leader_view() {
     let config = configs();
     let mut store_meta = StoreMeta::new(1, 1);
@@ -29,8 +29,9 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         ),
     );
     let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut group = raft_group().await;
-    let live = Peer::new(1, 1, Arc::clone(&ctx), group.clone());
+    let live = Peer::new(1, 1, Arc::clone(&ctx), group.clone(), fixture.client());
     live.start().await.unwrap();
     let route = CommandMeta {
         region_id: 1,
@@ -65,7 +66,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         .await
         .unwrap();
 
-    let peer = Peer::new(1, 1, ctx, group);
+    let peer = Peer::new(1, 1, ctx, group, fixture.client());
     peer.range(
         route,
         Instant::now() + Duration::from_secs(60),

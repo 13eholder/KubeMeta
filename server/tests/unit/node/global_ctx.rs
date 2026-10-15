@@ -105,8 +105,9 @@ async fn test_region_descriptors_invalid() {
         store_meta: meta,
     });
     let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let raft_group = create_raft(7, 7, &storage).await.unwrap();
-    let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group);
+    let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group, fixture.client());
     peer.start().await.unwrap();
 
     let write = peer
@@ -151,4 +152,5 @@ async fn test_region_descriptors_invalid() {
             actual_region_id: 7,
         }
     );
+    fixture.close().await;
 }

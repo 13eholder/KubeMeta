@@ -131,7 +131,7 @@ impl TsoClient {
             let rpc_deadline = std::cmp::min(deadline, now + self.shared.rpc_deadline);
             let result = match timeout_at(
                 rpc_deadline,
-                exchange_once(&self.shared.inner, &mut stream, request.clone()),
+                exchange_once(&self.shared.inner, &mut stream, request),
             )
             .await
             {

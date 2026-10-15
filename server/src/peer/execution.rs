@@ -51,16 +51,15 @@ impl ReadCallerLifetime {
 impl Drop for ReadCallerLifetime {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        if !self.completed {
-            if let Some(cancellations) = self
+        if !self.completed
+            && let Some(cancellations) = self
                 .cancellation
                 .lock()
                 .expect("read cancellation lock poisoned")
                 .as_ref()
-            {
-                cancellations
-                    .send_modify(|generation| *generation = generation.wrapping_add(1));
-            }
+        {
+            cancellations
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 }
@@ -107,13 +106,7 @@ impl PeerExecution {
             stage: stage_tx.clone(),
             stage_rx: stage_rx.clone(),
         };
-        tokio::select! {
-            biased;
-            _ = self.writes.enqueue(job, raft.clone(), self.tso.clone()) => {}
-            _ = sleep_until(deadline) => {
-                return Err(unavailable("deadline expired awaiting write queue"));
-            }
-        }
+        self.writes.enqueue(job, raft.clone(), self.tso.clone());
 
         tokio::select! {
             biased;
@@ -196,7 +189,7 @@ struct WriteQueueState {
 }
 
 struct WriteCoordinator {
-    state: Mutex<WriteQueueState>,
+    state: StdMutex<WriteQueueState>,
     cancellations: watch::Sender<u64>,
     cancellation_rx: watch::Receiver<u64>,
 }
@@ -205,7 +198,7 @@ impl WriteCoordinator {
     fn new() -> Self {
         let (cancellations, cancellation_rx) = watch::channel(0);
         Self {
-            state: Mutex::new(WriteQueueState {
+            state: StdMutex::new(WriteQueueState {
                 pending: VecDeque::new(),
                 running: false,
             }),
@@ -214,13 +207,18 @@ impl WriteCoordinator {
         }
     }
 
-    async fn enqueue(
+    fn enqueue(
         self: &Arc<Self>,
         job: WriteJob,
         raft: RaftGroup,
         tso: TsoClient,
     ) {
-        let mut state = self.state.lock().await;
+        let mut state = self.state.lock().expect("write queue lock poisoned");
+        if Instant::now() >= job.deadline {
+            drop(state);
+            finish_write(job, Err(unavailable("deadline expired awaiting write queue")));
+            return;
+        }
         state.pending.push_back(job);
         if !state.running {
             state.running = true;
@@ -241,7 +239,7 @@ async fn run_write_queue(
 ) {
     loop {
         let mut pending = {
-            let mut state = coordinator.state.lock().await;
+            let mut state = coordinator.state.lock().expect("write queue lock poisoned");
             if state.pending.is_empty() {
                 state.running = false;
                 return;
@@ -358,9 +356,11 @@ async fn run_write_batch(
                                     job.replacements += 1;
                                     job.observed_watermark =
                                         completion_raft.reader().load().watermark();
-                                    completion_coordinator
-                                        .enqueue(job, completion_raft, completion_tso)
-                                        .await;
+                                    completion_coordinator.enqueue(
+                                        job,
+                                        completion_raft,
+                                        completion_tso,
+                                    );
                                 }
                             }
                             RaftOutcome::Advance { .. } | RaftOutcome::None => {
@@ -506,7 +506,8 @@ async fn wait_after_write_deadline(
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
-        match *stage_rx.borrow() {
+        let stage = *stage_rx.borrow();
+        match stage {
             WriteStage::Waiting => {
                 let canceled = stage_tx.send_if_modified(|stage| {
                     if *stage == WriteStage::Waiting {
@@ -521,14 +522,18 @@ async fn wait_after_write_deadline(
                 }
             }
             WriteStage::Admitting => {
-                tokio::select! {
+                let result = tokio::select! {
                     biased;
-                    result = &mut *reply_rx => return reply_result(result, *stage_rx.borrow()),
+                    result = &mut *reply_rx => Some(result),
                     changed = stage_rx.changed() => {
                         if changed.is_err() {
-                            return Err(write_reply_lost(*stage_rx.borrow()));
+                            return Err(write_reply_lost(stage));
                         }
+                        None
                     }
+                };
+                if let Some(result) = result {
+                    return reply_result(result, *stage_rx.borrow());
                 }
             }
             WriteStage::InFlight => {
@@ -730,53 +735,53 @@ async fn process_read_batch(
             .filter(|revision| *revision > 0)
             .max();
     }
-    if let Some(required_revision) = required_revision {
-        if view.watermark() < required_revision {
-            let receiver = match raft
-                .raft()
-                .client_write_ff(RaftCommand::Advance {
-                    revision: required_revision,
-                })
-                .await
-            {
-                Ok(receiver) => receiver,
-                Err(error) => {
-                    finish_barrier_failed_reads(eligible, error.to_string());
-                    return;
-                }
-            };
-            let response = match receiver.await {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) => {
-                    finish_barrier_failed_reads(eligible, error.to_string());
-                    return;
-                }
-                Err(_) => {
-                    finish_barrier_failed_reads(eligible, "advance reply lost".to_owned());
-                    return;
-                }
-            };
-            let log_id = response.log_id;
-            let watermark = match response.data {
-                RaftOutcome::Advance { watermark } => watermark,
-                RaftOutcome::Txn(_) | RaftOutcome::RevisionReject { .. } | RaftOutcome::None => {
-                    panic!("advance entry must produce an advance outcome")
-                }
-            };
-            assert!(
-                watermark >= required_revision,
-                "successful advance outcome must cover its requested revision"
-            );
-            view = raft.reader().load();
-            assert!(
-                view.last_applied().is_some_and(|log| log >= log_id),
-                "published view must include the complete advance LogId"
-            );
-            assert!(
-                view.watermark() >= required_revision,
-                "published view must cover the successful advance target"
-            );
-        }
+    if let Some(required_revision) = required_revision
+        && view.watermark() < required_revision
+    {
+        let receiver = match raft
+            .raft()
+            .client_write_ff(RaftCommand::Advance {
+                revision: required_revision,
+            })
+            .await
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                finish_barrier_failed_reads(eligible, error.to_string());
+                return;
+            }
+        };
+        let response = match receiver.await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                finish_barrier_failed_reads(eligible, error.to_string());
+                return;
+            }
+            Err(_) => {
+                finish_barrier_failed_reads(eligible, "advance reply lost".to_owned());
+                return;
+            }
+        };
+        let log_id = response.log_id;
+        let watermark = match response.data {
+            RaftOutcome::Advance { watermark } => watermark,
+            RaftOutcome::Txn(_) | RaftOutcome::RevisionReject { .. } | RaftOutcome::None => {
+                panic!("advance entry must produce an advance outcome")
+            }
+        };
+        assert!(
+            watermark >= required_revision,
+            "successful advance outcome must cover its requested revision"
+        );
+        view = raft.reader().load();
+        assert!(
+            view.last_applied().is_some_and(|log| log >= log_id),
+            "published view must include the complete advance LogId"
+        );
+        assert!(
+            view.watermark() >= required_revision,
+            "published view must cover the successful advance target"
+        );
     }
     for job in eligible {
         if !read_job_live(&job) {

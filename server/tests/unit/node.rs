@@ -29,9 +29,9 @@ fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<GlobalCtx> {
     Arc::new(GlobalCtx { config, store_meta })
 }
 
-fn node_with_context(ctx: Arc<GlobalCtx>) -> Arc<NodeStorage> {
+fn node_with_context(ctx: Arc<GlobalCtx>, tso: crate::scheduler::TsoClient) -> Arc<NodeStorage> {
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    Arc::new(NodeStorage::new(ctx, storage))
+    Arc::new(NodeStorage::new(ctx, storage, tso))
 }
 
 fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
@@ -49,7 +49,8 @@ fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
 #[tokio::test]
 async fn test_reinitialized_region_returns_native_start_error() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
-    let node = node_with_context(ctx);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(ctx, fixture.client());
     // 创建与启动独立：首次启动后，仍可创建同 Region 的句柄；
     // 再次初始化的原生拒绝由 Peer::start 返回，而非 create_peer。
     let first = node.create_peer(1).await.unwrap();
@@ -63,6 +64,7 @@ async fn test_reinitialized_region_returns_native_start_error() {
         initialize.api_error(),
         Some(openraft::error::InitializeError::NotAllowed(_))
     ));
+    fixture.close().await;
 }
 
 /// 创建/启动/登记分离：空节点与已创建未登记均不可路由，
@@ -80,8 +82,9 @@ async fn test_peer_registration_visibility() {
         ),
     );
     let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    let node = NodeStorage::new(Arc::clone(&ctx), storage);
+    let node = NodeStorage::new(Arc::clone(&ctx), storage, fixture.client());
 
     // 未描述的 Region 不能创建：fail-fast 发生在创建 Raft/触碰 DB 之前，
     // 捕获 panic 后同一节点仍可继续装配。
@@ -123,11 +126,9 @@ async fn test_peer_registration_visibility() {
         .unwrap();
     assert_eq!(read.result.kvs.len(), 1);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
+    fixture.close().await;
 }
 
-/// 两组隔离：同一 StoreMeta 两个不重叠 Region 共享一个上下文与
-/// DB，空节点逐项创建/启动/登记；两组 revision 各自独立，
-/// 错投在 admission 前拒绝且无副作用。
 #[tokio::test]
 async fn test_multiple_regions_isolated() {
     let config = test_support::configs();
@@ -149,8 +150,9 @@ async fn test_multiple_regions_isolated() {
         ),
     );
     let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
-    let node = NodeStorage::new(Arc::clone(&ctx), storage);
+    let node = NodeStorage::new(Arc::clone(&ctx), storage, fixture.client());
 
     // 逐项创建/启动/登记：组内状态独立，日志存储共享同一 DB。
     let peer1 = node.create_peer(1).await.unwrap();
@@ -160,7 +162,6 @@ async fn test_multiple_regions_isolated() {
     peer2.start().await.unwrap();
     node.add_peer(&peer2);
 
-    // 两组首笔 revision 均为 1，交叉写各自 +1：共享 revision 会得到 2 与 4。
     let a1 = node
         .txn(
             route(1),
@@ -169,7 +170,6 @@ async fn test_multiple_regions_isolated() {
         .await
         .unwrap();
     assert!(matches!(a1.result, TxnResult::AppliedPut(_)));
-    assert_eq!(a1.revision, 1);
     let b1 = node
         .txn(
             route(2),
@@ -180,7 +180,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert_eq!(b1.revision, 1);
+    assert!(a1.revision < b1.revision);
     let b2 = node
         .txn(
             route(2),
@@ -191,7 +191,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert_eq!(b2.revision, 2);
+    assert!(b1.revision < b2.revision);
     let a2 = node
         .txn(
             route(1),
@@ -199,7 +199,8 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert_eq!(a2.revision, 2);
+    assert!(b2.revision < a2.revision);
+    assert!(a2.revision > a1.revision + 1);
 
     // 错投：路由与 key 属于不同 Region，在 admission 前拒绝。
     assert_eq!(
@@ -234,7 +235,6 @@ async fn test_multiple_regions_isolated() {
         PeerError::RegionNotFound { region_id: 9 }
     );
 
-    // 各组只看到自己的 key、自己的 revision：错投与 miss 无副作用。
     let pods = node
         .range(
             route(1),
@@ -247,7 +247,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert_eq!(pods.revision, 2);
+    assert_eq!(pods.revision, a2.revision);
     assert_eq!(pods.result.kvs.len(), 2);
     assert_eq!(
         pods.result.kvs[0].key.as_ref(),
@@ -271,7 +271,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert_eq!(services.revision, 2);
+    assert_eq!(services.revision, a2.revision);
     assert_eq!(services.result.kvs.len(), 2);
     assert_eq!(
         services.result.kvs[0].key.as_ref(),
@@ -281,13 +281,21 @@ async fn test_multiple_regions_isolated() {
         services.result.kvs[0].value.as_deref(),
         Some(b"vs1".as_slice())
     );
+    assert_eq!(
+        services.result.kvs[1].key.as_ref(),
+        b"/registry/services/default/s2".as_slice()
+    );
+    assert_eq!(services.result.kvs[1].value.as_deref(), Some(b"vs2".as_slice()));
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_heartbeat_snapshot_reflects_registered_peer() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
-    let node = node_with_context(ctx);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(ctx, fixture.client());
     let peer = node.create_peer(1).await.unwrap();
+
     node.add_peer(&peer);
 
     let before = node.heartbeat_snapshot(1);
@@ -316,21 +324,24 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
         .unwrap();
     let progressed = node.heartbeat_snapshot(1);
     assert_eq!(progressed.leader_term, second.raft_term);
-    assert_eq!(progressed.watermark, after.watermark + 1);
+    assert!(progressed.watermark > after.watermark);
     assert!(progressed.leader_last_log_index > after.leader_last_log_index);
+    fixture.close().await;
 }
 
 #[tokio::test]
 #[should_panic(expected = "region 1 is not registered")]
 async fn test_heartbeat_snapshot_unregistered_region() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
-    let node = node_with_context(ctx);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(ctx, fixture.client());
     let _ = node.heartbeat_snapshot(1);
 }
 
 #[tokio::test]
 #[should_panic(expected = "peer identity mismatch")]
 async fn test_add_peer_rejects_identity_mismatch() {
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut described = StoreMeta::new(1, 1);
     described.add_region(
         1,
@@ -344,7 +355,13 @@ async fn test_add_peer_rejects_identity_mismatch() {
         config: test_support::configs(),
         store_meta: described,
     });
-    let peer = Peer::new(1, 1, peer_ctx, test_support::raft_group().await);
+    let peer = Peer::new(
+        1,
+        1,
+        peer_ctx,
+        test_support::raft_group().await,
+        fixture.client(),
+    );
 
     let mut mismatched = StoreMeta::new(1, 1);
     mismatched.add_region(
@@ -360,6 +377,6 @@ async fn test_add_peer_rejects_identity_mismatch() {
         store_meta: mismatched,
     });
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    let node = NodeStorage::new(ctx, storage);
+    let node = NodeStorage::new(ctx, storage, fixture.client());
     node.add_peer(&peer);
 }

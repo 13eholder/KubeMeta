@@ -2,8 +2,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -27,15 +26,8 @@ fn header(cluster_id: u64, error: Option<native::Error>) -> Option<native::Respo
     Some(native::ResponseHeader { cluster_id, error })
 }
 
-struct TestWake;
-
-impl Wake for TestWake {
-    fn wake(self: Arc<Self>) {}
-}
-
 fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-    let waker = Waker::from(Arc::new(TestWake));
-    let mut context = Context::from_waker(&waker);
+    let mut context = Context::from_waker(Waker::noop());
     future.poll(&mut context)
 }
 

@@ -32,15 +32,21 @@ pub(crate) struct NodeStorage {
     storage: SharedStorage,
     ctx: Arc<GlobalCtx>,
     router: Arc<Router>,
+    tso: crate::scheduler::TsoClient,
 }
 
 impl NodeStorage {
-    pub(crate) fn new(ctx: Arc<GlobalCtx>, storage: SharedStorage) -> Self {
+    pub(crate) fn new(
+        ctx: Arc<GlobalCtx>,
+        storage: SharedStorage,
+        tso: crate::scheduler::TsoClient,
+    ) -> Self {
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
         Self {
             storage,
             ctx,
             router,
+            tso,
         }
     }
 
@@ -55,6 +61,7 @@ impl NodeStorage {
             region_id,
             Arc::clone(&self.ctx),
             raft_group,
+            self.tso.clone(),
         ))
     }
 
@@ -96,8 +103,10 @@ pub(crate) mod test_support {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
 
     use crate::config::Config;
+    use crate::scheduler::TsoClient;
 
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -123,6 +132,88 @@ pub(crate) mod test_support {
     pub(crate) async fn raft_group() -> crate::raft::RaftGroup {
         let storage = crate::raft::SharedStorage::open(&unique_dir("raft")).unwrap();
         super::create_raft(1, 1, &storage).await.unwrap()
+    }
+
+    pub(crate) struct TsoFixture {
+        client: TsoClient,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        task: Option<tokio::task::JoinHandle<Result<(), ::scheduler::ServeError>>>,
+        directory: PathBuf,
+    }
+
+    impl TsoFixture {
+        pub(crate) fn client(&self) -> TsoClient {
+            self.client.clone()
+        }
+
+        pub(crate) async fn close(mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(mut task) = self.task.take()
+                && tokio::time::timeout(Duration::from_secs(10), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    impl Drop for TsoFixture {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    pub(crate) async fn tso_fixture(cluster_id: u64) -> TsoFixture {
+        let directory = unique_dir("scheduler");
+        let config = ::scheduler::Config::new(
+            cluster_id,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            "http://127.0.0.1:2380",
+            directory.clone(),
+            1_000,
+        )
+        .expect("scheduler config must be valid");
+        let server = ::scheduler::start(config)
+            .await
+            .expect("scheduler must reserve its endpoint");
+        let address = server.local_addr();
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let cleanup_dir = directory.clone();
+        let task = tokio::spawn(async move {
+            let result = server
+                .serve(async move {
+                    let _ = receiver.await;
+                })
+                .await;
+            let _ = std::fs::remove_dir_all(cleanup_dir);
+            result
+        });
+
+        let endpoint = format!("http://{address}");
+        let mut client = crate::scheduler::Client::connect(&endpoint)
+            .expect("scheduler endpoint must be valid");
+        client
+            .get_members()
+            .await
+            .expect("scheduler discovery must succeed");
+
+        TsoFixture {
+            client: client.tso_client(),
+            shutdown: Some(shutdown),
+            task: Some(task),
+            directory,
+        }
     }
 }
 

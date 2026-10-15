@@ -590,7 +590,7 @@ async fn test_client_url_ephemeral_port_route() {
 
     let mut kv = KvClient::new(connect_endpoint(&stores[0].client_url).await);
     let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
-    assert_eq!(execution(&created).revision, 1);
+    assert!(execution(&created).revision > 1);
     let read = range_call(&mut kv, range(id, point(KEY), 0)).await;
     assert_eq!(range_result(&read).kvs[0].value.as_ref(), b"v1");
 
@@ -688,21 +688,19 @@ async fn test_network_rejections() {
     }
 }
 
-/// 四行 CAS 模板真实执行、失败在同次 compare 内回读、
-/// revision 只随真实 keyspace change 前进；ResultMeta 身份与 write 同源。
 #[tokio::test]
 async fn test_server_cas_matrix() {
     let deployment = Deployment::start().await;
     let id = deployment.identity();
     let mut kv = KvClient::new(deployment.channel.clone());
 
-    // 1. MOD=0 Put v1 Nothing → AppliedPut，revision 1。
     let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
     assert!(created.header.as_ref().unwrap().error.is_none());
     let created_execution = *execution(&created);
+    let created_revision = created_execution.revision;
     assert_eq!(created_execution.store_id, id.store_id);
     assert_eq!(created_execution.region_id, id.region_id);
-    assert_eq!(created_execution.revision, 1);
+    assert!(created_revision > 1);
     let term = created_execution.raft_term;
     assert!(term >= 1, "single voter must publish a real term");
     let CasResultKind::AppliedPut(applied) = cas_kind(&created) else {
@@ -713,26 +711,26 @@ async fn test_server_cas_matrix() {
         .as_ref()
         .expect("applied put must carry the written record");
     assert_eq!(current.value.as_ref(), b"v1");
-    assert_eq!(current.create_revision, 1);
-    assert_eq!(current.mod_revision, 1);
+    assert_eq!(current.create_revision, created_revision);
+    assert_eq!(current.mod_revision, created_revision);
     assert_eq!(current.version, 1);
 
-    // 2. 再次 MOD=0 Put nothing 失败：FailedNothing，revision 仍 1。
     let duplicate = cas_call(&mut kv, create(id, KEY, b"bad")).await;
-    assert_eq!(execution(&duplicate).revision, 1);
+    let duplicate_revision = execution(&duplicate).revision;
+    assert!(duplicate_revision > created_revision);
     assert!(matches!(
         cas_kind(&duplicate),
         CasResultKind::FailedNothing(_)
     ));
 
-    // 3. MOD=1 Put v2 ReadCurrent → AppliedPut，revision 2。
-    let updated = cas_call(&mut kv, update(id, KEY, 1, b"v2")).await;
-    assert_eq!(execution(&updated).revision, 2);
+    let updated = cas_call(&mut kv, update(id, KEY, created_revision, b"v2")).await;
+    let updated_revision = execution(&updated).revision;
+    assert!(updated_revision > duplicate_revision);
     assert!(matches!(cas_kind(&updated), CasResultKind::AppliedPut(_)));
 
-    // 4. 陈旧 MOD=1 回读判定时的 current，revision 仍 2。
-    let stale = cas_call(&mut kv, update(id, KEY, 1, b"bad")).await;
-    assert_eq!(execution(&stale).revision, 2);
+    let stale = cas_call(&mut kv, update(id, KEY, created_revision, b"bad")).await;
+    let stale_revision = execution(&stale).revision;
+    assert!(stale_revision > updated_revision);
     let CasResultKind::FailedReadCurrent(failed) = cas_kind(&stale) else {
         panic!("stale compare must report the failed read");
     };
@@ -741,32 +739,31 @@ async fn test_server_cas_matrix() {
         .as_ref()
         .expect("failed read must carry the current record");
     assert_eq!(current.value.as_ref(), b"v2");
-    assert_eq!(current.mod_revision, 2);
+    assert_eq!(current.mod_revision, updated_revision);
 
-    // 5. VERSION=2 Put v3 ReadCurrent → AppliedPut，revision 3。
     let versioned = cas_call(&mut kv, version_update(id, KEY, 2, b"v3")).await;
-    assert_eq!(execution(&versioned).revision, 3);
+    let versioned_revision = execution(&versioned).revision;
+    assert!(versioned_revision > stale_revision);
 
-    // 6. MOD=3 Delete ReadCurrent → AppliedDelete(previous=v3)，revision 4。
-    let deleted = cas_call(&mut kv, delete_at(id, KEY, 3)).await;
-    assert_eq!(execution(&deleted).revision, 4);
+    let deleted = cas_call(&mut kv, delete_at(id, KEY, versioned_revision)).await;
+    let deleted_revision = execution(&deleted).revision;
+    assert!(deleted_revision > versioned_revision);
     let CasResultKind::AppliedDelete(applied) = cas_kind(&deleted) else {
         panic!("matching delete must report an applied delete");
     };
     assert_eq!(applied.previous.as_ref().unwrap().value.as_ref(), b"v3");
 
-    // 7. 删除已不存在的 key 不是 RPC 错误：compare 不成立、current absent、 revision 不前进。
-    let missing = cas_call(&mut kv, delete_at(id, KEY, 3)).await;
+    let missing = cas_call(&mut kv, delete_at(id, KEY, versioned_revision)).await;
     assert!(missing.header.as_ref().unwrap().error.is_none());
-    assert_eq!(execution(&missing).revision, 4);
+    let missing_revision = execution(&missing).revision;
+    assert!(missing_revision > deleted_revision);
     let CasResultKind::FailedReadCurrent(failed) = cas_kind(&missing) else {
         panic!("missing delete target must report the failed read");
     };
     assert!(failed.current.is_none());
 
-    // 读回：H 与写一致，term 来自同一发布视图，key 确实不存在。
     let read = range_call(&mut kv, range(id, point(KEY), 0)).await;
-    assert_eq!(range_execution(&read).revision, 4);
+    assert_eq!(range_execution(&read).revision, missing_revision);
     assert_eq!(range_execution(&read).raft_term, term);
     let result = range_result(&read);
     assert!(result.kvs.is_empty());
@@ -776,7 +773,6 @@ async fn test_server_cas_matrix() {
     deployment.shutdown().await;
 }
 
-/// 手册 6.2：历史 R 与当前 H 分离、continue 分页不重不漏、count/projection。
 #[tokio::test]
 async fn test_server_history_and_pagination() {
     const A: &[u8] = b"/registry/pods/default/a";
@@ -787,38 +783,41 @@ async fn test_server_history_and_pagination() {
     let id = deployment.identity();
     let mut kv = KvClient::new(deployment.channel.clone());
 
-    assert_eq!(
-        execution(&cas_call(&mut kv, create(id, A, b"v1")).await).revision,
-        1
-    );
-    assert_eq!(
-        execution(&cas_call(&mut kv, update(id, A, 1, b"v2")).await).revision,
-        2
-    );
-    assert_eq!(
-        execution(&cas_call(&mut kv, create(id, B, b"vB")).await).revision,
-        3
-    );
-    assert_eq!(
-        execution(&cas_call(&mut kv, create(id, C, b"vC")).await).revision,
-        4
-    );
+    let a_created = cas_call(&mut kv, create(id, A, b"v1")).await;
+    let a_created_revision = execution(&a_created).revision;
+    assert!(a_created_revision > 1);
+    let a_updated = cas_call(
+        &mut kv,
+        update(id, A, a_created_revision, b"v2"),
+    )
+    .await;
+    let a_updated_revision = execution(&a_updated).revision;
+    assert!(a_updated_revision > a_created_revision);
+    let b_created = cas_call(&mut kv, create(id, B, b"vB")).await;
+    let b_created_revision = execution(&b_created).revision;
+    assert!(b_created_revision > a_updated_revision);
+    let c_created = cas_call(&mut kv, create(id, C, b"vC")).await;
+    let current_revision = execution(&c_created).revision;
+    assert!(current_revision > b_created_revision);
 
-    // 历史 R=1 读 A：KV 历史取旧版本，execution.revision 仍是当前 H=4。
-    let historical = range_call(&mut kv, range(id, point(A), 1)).await;
+    let historical = range_call(
+        &mut kv,
+        range(id, point(A), a_created_revision),
+    )
+    .await;
     assert!(historical.header.as_ref().unwrap().error.is_none());
-    assert_eq!(range_execution(&historical).revision, 4);
+    assert_eq!(range_execution(&historical).revision, current_revision);
     let result = range_result(&historical);
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.kvs[0].value.as_ref(), b"v1");
-    assert_eq!(result.kvs[0].mod_revision, 1);
+    assert_eq!(result.kvs[0].mod_revision, a_created_revision);
 
-    // 分页：固定 H=4、limit=1，Continue 替换 start 不改变 end。
     let mut page = range(
         id,
         interval(b"/registry/pods/default/", b"/registry/pods/default0"),
-        4,
+        current_revision,
     );
+
     page.limit = 1;
     let first = range_call(&mut kv, page).await;
     let result = range_result(&first);
@@ -829,7 +828,11 @@ async fn test_server_history_and_pagination() {
 
     let mut continue_a = A.to_vec();
     continue_a.push(0);
-    let mut page = range(id, interval(&continue_a, b"/registry/pods/default0"), 4);
+    let mut page = range(
+        id,
+        interval(&continue_a, b"/registry/pods/default0"),
+        current_revision,
+    );
     page.limit = 1;
     let second = range_call(&mut kv, page).await;
     let result = range_result(&second);
@@ -840,7 +843,11 @@ async fn test_server_history_and_pagination() {
 
     let mut continue_b = B.to_vec();
     continue_b.push(0);
-    let mut page = range(id, interval(&continue_b, b"/registry/pods/default0"), 4);
+    let mut page = range(
+        id,
+        interval(&continue_b, b"/registry/pods/default0"),
+        current_revision,
+    );
     page.limit = 1;
     let third = range_call(&mut kv, page).await;
     let result = range_result(&third);
@@ -853,8 +860,9 @@ async fn test_server_history_and_pagination() {
     let mut count = range(
         id,
         interval(b"/registry/pods/default/", b"/registry/pods/default0"),
-        4,
+        current_revision,
     );
+
     count.count_only = true;
     count.keys_only = true;
     count.limit = 1;
@@ -868,21 +876,22 @@ async fn test_server_history_and_pagination() {
     let mut keys = range(
         id,
         interval(b"/registry/pods/default/", b"/registry/pods/default0"),
-        4,
+        current_revision,
     );
     keys.keys_only = true;
+
     let keys = range_call(&mut kv, keys).await;
     let result = range_result(&keys);
     assert_eq!(result.kvs.len(), 3);
     assert!(result.kvs.iter().all(|kv| kv.value.is_empty()));
     assert_eq!(result.kvs[0].key.as_ref(), A);
-    assert_eq!(result.kvs[0].create_revision, 1);
-    assert_eq!(result.kvs[0].mod_revision, 2);
+    assert_eq!(result.kvs[0].create_revision, a_created_revision);
+    assert_eq!(result.kvs[0].mod_revision, a_updated_revision);
     assert_eq!(result.kvs[0].version, 2);
     assert_eq!(result.kvs[1].key.as_ref(), B);
-    assert_eq!(result.kvs[1].mod_revision, 3);
+    assert_eq!(result.kvs[1].mod_revision, b_created_revision);
     assert_eq!(result.kvs[2].key.as_ref(), C);
-    assert_eq!(result.kvs[2].mod_revision, 4);
+    assert_eq!(result.kvs[2].mod_revision, current_revision);
 
     // 未命中不是错误：空 kvs/count 0/more false。
     let missing = range_call(
@@ -897,12 +906,16 @@ async fn test_server_history_and_pagination() {
     assert!(!result.more);
 
     // future R：typed requested/current，不等待也不伪装追上，无 execution/result。
-    let future = range_call(&mut kv, range(id, point(A), 5)).await;
+    let future = range_call(
+        &mut kv,
+        range(id, point(A), current_revision + 1),
+    )
+    .await;
     let ErrorKind::FutureRevision(future_error) = error_kind(range_error(&future)) else {
         panic!("future revision must be typed");
     };
-    assert_eq!(future_error.requested_revision, 5);
-    assert_eq!(future_error.current_revision, 4);
+    assert_eq!(future_error.requested_revision, current_revision + 1);
+    assert_eq!(future_error.current_revision, current_revision);
     assert!(future.execution.is_none());
     assert!(future.result.is_none());
 
@@ -1017,9 +1030,8 @@ async fn test_server_envelope_rejections() {
     );
     assert_eq!(mismatch.current_epoch, Some(id.epoch()));
 
-    // 全部拒绝无副作用：首次合法创建仍是本组 revision 1。
     let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
-    assert_eq!(execution(&created).revision, 1);
+    assert!(execution(&created).revision > 1);
     assert_eq!(
         range_result(&range_call(&mut kv, range(id, point(KEY), 0)).await).kvs[0]
             .value
@@ -1144,9 +1156,8 @@ async fn test_server_shape_rejections() {
     assert!(rejected.execution.is_none());
     assert!(rejected.result.is_none());
 
-    // 全部拒绝无副作用：首次合法创建仍是本组 revision 1。
     let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
-    assert_eq!(execution(&created).revision, 1);
+    assert!(execution(&created).revision > 1);
 
     deployment.shutdown().await;
 }
@@ -1188,13 +1199,14 @@ async fn test_server_region_bounds() {
         ));
     }
 
-    // 拒绝写不产生副作用：首个合法写 revision 1。
     let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
-    assert_eq!(execution(&created).revision, 1);
+    let created_revision = execution(&created).revision;
+    assert!(created_revision > 1);
 
     // 合法 CAS 更新推进 revision；期间越界写仍无副作用。
-    let updated = cas_call(&mut kv, update(id, KEY, 1, b"v2")).await;
-    assert_eq!(execution(&updated).revision, 2);
+    let updated = cas_call(&mut kv, update(id, KEY, created_revision, b"v2")).await;
+    let updated_revision = execution(&updated).revision;
+    assert!(updated_revision > created_revision);
     let rejected = cas_call(&mut kv, create(id, b"/secrets/s", b"x")).await;
     assert!(matches!(
         error_kind(cas_error(&rejected)),
@@ -1202,7 +1214,7 @@ async fn test_server_region_bounds() {
     ));
 
     let read = range_call(&mut kv, range(id, point(KEY), 0)).await;
-    assert_eq!(range_execution(&read).revision, 2);
+    assert_eq!(range_execution(&read).revision, updated_revision);
     let result = range_result(&read);
     assert_eq!(result.count, 1);
     assert_eq!(result.kvs[0].value.as_ref(), b"v2");

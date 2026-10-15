@@ -319,6 +319,10 @@ func TestDecodeCasResponse(t *testing.T) {
 		if del == nil || del.Deleted != 0 {
 			t.Fatalf("response = %v, want delete with deleted 0", out.Responses[0].GetResponse())
 		}
+		if out.Header.Revision != execution.Revision {
+			t.Fatalf("header revision = %d, want the applied operation revision %d", out.Header.Revision, execution.Revision)
+		}
+		assertHeaderFacts(t, out.Header, del.Header)
 	})
 
 	t.Run("failed nothing has no responses", func(t *testing.T) {

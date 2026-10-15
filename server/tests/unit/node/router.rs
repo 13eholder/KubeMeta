@@ -58,8 +58,9 @@ fn point_range(key: &[u8]) -> RangeCommand {
 #[tokio::test]
 async fn test_duplicate_region_preserves_peer() {
     let ctx = ctx();
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let raft_group = raft_group().await;
-    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group);
+    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group, fixture.client());
     peer.start().await.unwrap();
     let router = Router::new(Arc::clone(&ctx));
     router.register(peer.clone());
@@ -88,6 +89,7 @@ async fn test_duplicate_region_preserves_peer() {
         .await
         .unwrap_err();
     assert_eq!(missing, PeerError::RegionNotFound { region_id: 9 });
+    fixture.close().await;
 }
 
 /// epoch 与不可变描述严格相等：更低/更高的请求值都不接受，拒绝不改变
@@ -95,8 +97,9 @@ async fn test_duplicate_region_preserves_peer() {
 #[tokio::test]
 async fn test_router_epoch_mismatch_rejected() {
     let ctx = ctx();
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let raft_group = raft_group().await;
-    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group);
+    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group, fixture.client());
     peer.start().await.unwrap();
     let router = Router::new(Arc::clone(&ctx));
     router.register(peer.clone());
@@ -133,7 +136,6 @@ async fn test_router_epoch_mismatch_rejected() {
         );
     }
 
-    // 拒绝不回写描述，也不产生写入：命中描述后首笔 revision 为 1。
     assert_eq!(
         ctx.store_meta.regions().get(&1).map(|region| region.epoch),
         Some(RegionEpoch::initial())
@@ -143,5 +145,6 @@ async fn test_router_epoch_mismatch_rejected() {
         .await
         .unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
-    assert_eq!(write.revision, 1);
+    assert!(write.revision > 1);
+    fixture.close().await;
 }

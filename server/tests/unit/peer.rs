@@ -297,6 +297,7 @@ async fn test_peer_dropped_read_member_does_not_cancel_batch_member() {
         Poll::Ready(())
     })
     .await;
+    tokio::task::yield_now().await;
     drop(abandoned);
     let result = surviving.await.unwrap();
     assert_eq!(result.revision, 1);
@@ -547,17 +548,19 @@ async fn test_peer_start_rejects_identity_mismatch() {
 async fn test_peer_start_initializes_voter_with_peer_id() {
     let (peer, fixture) = peer_with_identity(42).await;
     peer.start().await.unwrap();
-    let metrics = peer.raft_group.raft().metrics();
-    let metrics = metrics.borrow();
-    assert_eq!(metrics.id, 42);
-    assert_eq!(metrics.current_leader, Some(42));
-    assert_eq!(
-        metrics
-            .membership_config
-            .voter_ids()
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([42])
-    );
+    {
+        let metrics = peer.raft_group.raft().metrics();
+        let metrics = metrics.borrow();
+        assert_eq!(metrics.id, 42);
+        assert_eq!(metrics.current_leader, Some(42));
+        assert_eq!(
+            metrics
+                .membership_config
+                .voter_ids()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([42])
+        );
+    }
     fixture.close().await;
 }
 
@@ -575,16 +578,18 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
         .unwrap();
 
     let snapshot = peer.heartbeat_snapshot();
-    let metrics = peer.raft_group.raft().metrics();
-    let metrics = metrics.borrow();
-    assert_eq!(snapshot.region_id, 1);
-    assert_eq!(snapshot.peer_id, 42);
-    assert_eq!(snapshot.epoch, RegionEpoch::initial());
-    assert_eq!(snapshot.leader_id, Some(42));
-    assert_eq!(snapshot.leader_id, metrics.current_leader);
-    assert_eq!(snapshot.leader_term, metrics.current_term);
-    assert_eq!(snapshot.leader_term, write.raft_term);
-    assert_eq!(snapshot.leader_last_log_index, metrics.last_log_index);
+    {
+        let metrics = peer.raft_group.raft().metrics();
+        let metrics = metrics.borrow();
+        assert_eq!(snapshot.region_id, 1);
+        assert_eq!(snapshot.peer_id, 42);
+        assert_eq!(snapshot.epoch, RegionEpoch::initial());
+        assert_eq!(snapshot.leader_id, Some(42));
+        assert_eq!(snapshot.leader_id, metrics.current_leader);
+        assert_eq!(snapshot.leader_term, metrics.current_term);
+        assert_eq!(snapshot.leader_term, write.raft_term);
+        assert_eq!(snapshot.leader_last_log_index, metrics.last_log_index);
+    }
     let applied = peer.raft_group.reader().load().last_applied().unwrap();
     assert_eq!(snapshot.watermark, applied.index as i64);
     fixture.close().await;

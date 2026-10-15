@@ -52,6 +52,7 @@ pub async fn start(config: Config) -> Result<Server, BootstrapError> {
             operation: ControlPlaneOperation::Discover,
             source,
         })?;
+    let tso = scheduler.tso_client();
     let store_ids =
         scheduler
             .alloc_id(STORE_ID_COUNT)
@@ -111,7 +112,7 @@ pub async fn start(config: Config) -> Result<Server, BootstrapError> {
         Duration::from_millis(config.scheduler.store_heartbeat_interval_ms),
         Duration::from_millis(config.scheduler.region_heartbeat_interval_ms),
     );
-    let node = node::bootstrap_node(config, store_meta).await?;
+    let node = node::bootstrap_node(config, store_meta, tso).await?;
     Ok(Server::new(socket, local_addr, node, scheduler, heartbeats))
 }
 

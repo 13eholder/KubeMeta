@@ -21,12 +21,13 @@ const REGION_START_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) async fn bootstrap_node(
     config: Config,
     store_meta: StoreMeta,
+    tso: crate::scheduler::TsoClient,
 ) -> Result<Arc<NodeStorage>, BootstrapError> {
     prepare_directory(&config.storage.data_dir)?;
     prepare_directory(&config.storage.snap_dir)?;
     let storage = SharedStorage::open(&config.storage.data_dir).map_err(BootstrapError::RocksDb)?;
     let ctx = Arc::new(GlobalCtx { config, store_meta });
-    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage));
+    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, tso));
     bootstrap_regions(Arc::clone(&node)).await?;
     Ok(node)
 }

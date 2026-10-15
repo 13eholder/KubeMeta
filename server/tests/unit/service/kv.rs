@@ -177,9 +177,7 @@ fn range_result(response: &native::RangeResponse) -> &native::RangeResult {
         .expect("success response must carry a result")
 }
 
-async fn store() -> KvStore {
-    // bootstrap 打开真实 RocksDB 并装配真实 Raft；单测用唯一临时
-    // 目录与非零身份，共享前自行添加与生产一致的固定描述。
+async fn store() -> (KvStore, crate::node::test_support::TsoFixture) {
     let config = crate::node::test_support::configs();
     let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
     store_meta.add_region(
@@ -190,20 +188,24 @@ async fn store() -> KvStore {
             1,
         ),
     );
-    let node = bootstrap_node(config, store_meta).await.unwrap();
-    KvStore::new(node)
+    let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
+    let node = bootstrap_node(config, store_meta, fixture.client())
+        .await
+        .unwrap();
+    (KvStore::new(node), fixture)
 }
 
 #[tokio::test]
 async fn test_kv_create_update_delete() {
-    let store = store().await;
+    let (store, fixture) = store().await;
 
     let created = call_cas(&store, create(KEY, b"v1")).await;
     assert!(created.header.as_ref().unwrap().error.is_none());
     let created_execution = *execution(&created);
+    let created_revision = created_execution.revision;
     assert_eq!(created_execution.store_id, 1);
     assert_eq!(created_execution.region_id, 1);
-    assert_eq!(created_execution.revision, 1);
+    assert!(created_revision > 1);
     let term = created_execution.raft_term;
     let CasResultKind::AppliedPut(applied) = cas_kind(&created) else {
         panic!("create must report an applied put");
@@ -213,33 +215,35 @@ async fn test_kv_create_update_delete() {
         .as_ref()
         .expect("applied put must carry the written record");
     assert_eq!(current.value, b"v1".as_slice());
-    assert_eq!(current.create_revision, 1);
-    assert_eq!(current.mod_revision, 1);
+    assert_eq!(current.create_revision, created_revision);
+    assert_eq!(current.mod_revision, created_revision);
     assert_eq!(current.version, 1);
 
-    let updated = call_cas(&store, update(KEY, 1, b"v2")).await;
+    let updated = call_cas(&store, update(KEY, created_revision, b"v2")).await;
     let updated_execution = *execution(&updated);
-    assert_eq!(updated_execution.revision, 2);
+    let updated_revision = updated_execution.revision;
+    assert!(updated_revision > created_revision);
     assert_eq!(updated_execution.raft_term, term);
     let CasResultKind::AppliedPut(applied) = cas_kind(&updated) else {
         panic!("update must report an applied put");
     };
     let current = applied.current.as_ref().unwrap();
     assert_eq!(current.value, b"v2".as_slice());
-    assert_eq!(current.mod_revision, 2);
+    assert_eq!(current.mod_revision, updated_revision);
     assert_eq!(current.version, 2);
 
     let read = call_range(&store, range(point(KEY), 0)).await;
     assert!(read.header.as_ref().unwrap().error.is_none());
-    assert_eq!(read.execution.as_ref().unwrap().revision, 2);
+    assert_eq!(read.execution.as_ref().unwrap().revision, updated_revision);
     let result = range_result(&read);
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.count, 1);
     assert!(!result.more);
     assert_eq!(result.kvs[0].value, b"v2".as_slice());
 
-    let deleted = call_cas(&store, delete_at(KEY, 2)).await;
-    assert_eq!(execution(&deleted).revision, 3);
+    let deleted = call_cas(&store, delete_at(KEY, updated_revision)).await;
+    let deleted_revision = execution(&deleted).revision;
+    assert!(deleted_revision > updated_revision);
     let CasResultKind::AppliedDelete(applied) = cas_kind(&deleted) else {
         panic!("delete must report an applied delete");
     };
@@ -249,35 +253,43 @@ async fn test_kv_create_update_delete() {
         "previous comes from the same compare"
     );
 
-    // 删除已不存在的 key：compare 不成立，current absent，revision 不前进。
-    let missing = call_cas(&store, delete_at(KEY, 2)).await;
-    assert_eq!(execution(&missing).revision, 3);
+    let missing = call_cas(&store, delete_at(KEY, updated_revision)).await;
+    let missing_revision = execution(&missing).revision;
+    assert!(missing_revision > deleted_revision);
     let CasResultKind::FailedReadCurrent(failed) = cas_kind(&missing) else {
         panic!("stale delete must report the failed read");
     };
     assert!(failed.current.is_none());
 
     let read = call_range(&store, range(point(KEY), 0)).await;
-    assert_eq!(read.execution.as_ref().unwrap().revision, 3);
+    assert_eq!(read.execution.as_ref().unwrap().revision, missing_revision);
     let result = range_result(&read);
     assert!(result.kvs.is_empty());
     assert_eq!(result.count, 0);
     assert!(!result.more);
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_kv_range_projection_and_limit() {
-    let store = store().await;
+    let (store, fixture) = store().await;
     let first = call_cas(&store, create(KEY, b"v1")).await;
-    assert_eq!(execution(&first).revision, 1);
+    let first_revision = execution(&first).revision;
     let second = call_cas(&store, create(KEY_B, b"v2")).await;
-    assert_eq!(execution(&second).revision, 2);
+    let second_revision = execution(&second).revision;
+    assert!(second_revision > first_revision);
 
     // limit 不改变 count；more 表示仍有未返回项。
-    let mut limited = range(interval(b"/registry/pods/", b"/registry/pods0"), 2);
+    let mut limited = range(
+        interval(b"/registry/pods/", b"/registry/pods0"),
+        second_revision,
+    );
     limited.limit = 1;
     let limited = call_range(&store, limited).await;
-    assert_eq!(limited.execution.as_ref().unwrap().revision, 2);
+    assert_eq!(
+        limited.execution.as_ref().unwrap().revision,
+        second_revision
+    );
     let result = range_result(&limited);
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.kvs[0].key, KEY);
@@ -285,7 +297,10 @@ async fn test_kv_range_projection_and_limit() {
     assert!(result.more);
 
     // count_only 优先于 keys_only/limit：空 kvs、总 count、more=false。
-    let mut count = range(interval(b"/registry/pods/", b"/registry/pods0"), 2);
+    let mut count = range(
+        interval(b"/registry/pods/", b"/registry/pods0"),
+        second_revision,
+    );
     count.count_only = true;
     count.keys_only = true;
     count.limit = 1;
@@ -296,30 +311,32 @@ async fn test_kv_range_projection_and_limit() {
     assert!(!result.more);
 
     // keys_only 只清空 value，保留 key 与版本元数据。
-    let mut keys = range(interval(b"/registry/pods/", b"/registry/pods0"), 2);
+    let mut keys = range(
+        interval(b"/registry/pods/", b"/registry/pods0"),
+        second_revision,
+    );
     keys.keys_only = true;
     let keys = call_range(&store, keys).await;
     let result = range_result(&keys);
     assert_eq!(result.kvs.len(), 2);
     assert!(result.kvs.iter().all(|kv| kv.value.is_empty()));
     assert_eq!(result.kvs[0].key, KEY);
-    assert_eq!(result.kvs[0].create_revision, 1);
-    assert_eq!(result.kvs[0].mod_revision, 1);
+    assert_eq!(result.kvs[0].create_revision, first_revision);
+    assert_eq!(result.kvs[0].mod_revision, first_revision);
     assert_eq!(result.kvs[0].version, 1);
     assert_eq!(result.kvs[1].key, KEY_B);
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_kv_failed_read_current_reports_current() {
-    let store = store().await;
-    assert_eq!(
-        execution(&call_cas(&store, create(KEY, b"v1")).await).revision,
-        1
-    );
+    let (store, fixture) = store().await;
+    let created = call_cas(&store, create(KEY, b"v1")).await;
+    let created_revision = execution(&created).revision;
 
-    let failed = call_cas(&store, update(KEY, 10, b"v2")).await;
+    let failed = call_cas(&store, update(KEY, created_revision + 1, b"v2")).await;
     let failed_execution = *execution(&failed);
-    assert_eq!(failed_execution.revision, 1);
+    assert!(failed_execution.revision > created_revision);
     let CasResultKind::FailedReadCurrent(failed) = cas_kind(&failed) else {
         panic!("stale compare must report the failed read");
     };
@@ -328,51 +345,55 @@ async fn test_kv_failed_read_current_reports_current() {
         .as_ref()
         .expect("failed read must report the current record");
     assert_eq!(current.value, b"v1".as_slice());
-    assert_eq!(current.mod_revision, 1);
+    assert_eq!(current.mod_revision, created_revision);
 
     // 拒绝不改变数据。
     let read = call_range(&store, range(point(KEY), 0)).await;
     assert_eq!(range_result(&read).kvs[0].value, b"v1".as_slice());
-    assert_eq!(read.execution.as_ref().unwrap().revision, 1);
+    assert_eq!(
+        read.execution.as_ref().unwrap().revision,
+        failed_execution.revision
+    );
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_kv_version_condition() {
-    let store = store().await;
-    assert_eq!(
-        execution(&call_cas(&store, create(KEY, b"v1")).await).revision,
-        1
-    );
+    let (store, fixture) = store().await;
+    let created = call_cas(&store, create(KEY, b"v1")).await;
+    let created_revision = execution(&created).revision;
 
     let updated = call_cas(&store, version_update(KEY, 1, b"v2")).await;
-    assert_eq!(execution(&updated).revision, 2);
+    let updated_revision = execution(&updated).revision;
+    assert!(updated_revision > created_revision);
     let CasResultKind::AppliedPut(applied) = cas_kind(&updated) else {
         panic!("version match must apply put");
     };
     assert_eq!(applied.current.as_ref().unwrap().version, 2);
 
     let stale = call_cas(&store, version_update(KEY, 1, b"v3")).await;
-    assert_eq!(execution(&stale).revision, 2);
+    assert!(execution(&stale).revision > updated_revision);
     let CasResultKind::FailedReadCurrent(stale) = cas_kind(&stale) else {
         panic!("stale version must report the failed read");
     };
     let current = stale.current.as_ref().unwrap();
     assert_eq!(current.value, b"v2".as_slice());
     assert_eq!(current.version, 2);
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_kv_range_error_kinds() {
-    let store = store().await;
+    let (store, fixture) = store().await;
 
     // 空视图的 future revision：typed requested/current，无 execution/result。
-    let future = call_range(&store, range(point(KEY), 1)).await;
+    let future = call_range(&store, range(point(KEY), 2)).await;
     let future_header = future.header.as_ref().unwrap();
     let native::error::Kind::FutureRevision(future_error) = error_kind(error(future_header)) else {
         panic!("future revision must be typed");
     };
-    assert_eq!(future_error.requested_revision, 1);
-    assert_eq!(future_error.current_revision, 0);
+    assert_eq!(future_error.requested_revision, 2);
+    assert_eq!(future_error.current_revision, 1);
     assert!(future.execution.is_none());
     assert!(future.result.is_none());
 
@@ -391,11 +412,12 @@ async fn test_kv_range_error_kinds() {
     );
     assert!(cross.execution.is_none());
     assert!(cross.result.is_none());
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_kv_cas_wire_rejections() {
-    let store = store().await;
+    let (store, fixture) = store().await;
 
     let missing = [
         (
@@ -446,16 +468,14 @@ async fn test_kv_cas_wire_rejections() {
         ("condition", "cas condition kind is required")
     );
 
-    // 全部拒绝无副作用：首次合法创建仍是本组 revision 1。
-    assert_eq!(
-        execution(&call_cas(&store, create(KEY, b"v1")).await).revision,
-        1
-    );
+    let created = call_cas(&store, create(KEY, b"v1")).await;
+    assert!(execution(&created).revision > 1);
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_kv_envelope_rejections() {
-    let store = store().await;
+    let (store, fixture) = store().await;
 
     // cluster 不匹配：结构化 expected/actual，响应头保持服务端 cluster。
     let mut wrong_cluster = range(point(KEY), 0);
@@ -540,16 +560,11 @@ async fn test_kv_envelope_rejections() {
         );
     }
 
-    // 全部拒绝无副作用：首次合法创建仍是本组 revision 1。
-    assert_eq!(
-        execution(&call_cas(&store, create(KEY, b"v1")).await).revision,
-        1
-    );
+    let created = call_cas(&store, create(KEY, b"v1")).await;
+    assert!(execution(&created).revision > 1);
+    fixture.close().await;
 }
 
-/// 两组响应身份：共享 StoreMeta 的两个不重叠 Region 经真实 bootstrap
-/// 装配；身份取自 StoreMeta 与实际执行组，两组 revision 独立，
-/// 错投在 admission 前拒绝且无副作用。
 #[tokio::test]
 async fn test_multiple_regions_response_identity() {
     const KEY2: &[u8] = b"/registry/services/default/svc-a";
@@ -572,49 +587,59 @@ async fn test_multiple_regions_response_identity() {
             2,
         ),
     );
-    let node = bootstrap_node(config, store_meta).await.unwrap();
+    let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
+    let node = bootstrap_node(config, store_meta, fixture.client())
+        .await
+        .unwrap();
     let store = KvStore::new(node.clone());
 
-    // Region 2 首笔：revision 1；身份来自 StoreMeta 与实际执行组。
     let mut create_region2 = create(KEY2, b"v1");
     create_region2.context = Some(context(2));
     let created = call_cas(&store, create_region2).await;
     let created_execution = *execution(&created);
+    let region2_created_revision = created_execution.revision;
     assert_eq!(created_execution.store_id, 1);
     assert_eq!(created_execution.region_id, 2);
-    assert_eq!(created_execution.revision, 1);
+    assert!(region2_created_revision > 1);
 
-    // Region 1 首笔 revision 同为 1：两组 revision 独立。
     let pod = call_cas(&store, create(KEY, b"v1")).await;
+    let region1_created_revision = execution(&pod).revision;
     assert_eq!(execution(&pod).region_id, 1);
-    assert_eq!(execution(&pod).revision, 1);
+    assert!(region1_created_revision > region2_created_revision);
 
-    // Region 1 合法 CAS 更新推进本组 revision。
-    let updated = call_cas(&store, update(KEY, 1, b"v2")).await;
+    let updated = call_cas(
+        &store,
+        update(KEY, region1_created_revision, b"v2"),
+    )
+    .await;
+    let region1_updated_revision = execution(&updated).revision;
     assert_eq!(execution(&updated).region_id, 1);
-    assert_eq!(execution(&updated).revision, 2);
+    assert!(region1_updated_revision > region1_created_revision);
 
-    // Region 2 条件失败：ReadCurrent 回读，revision 不前进。
     let mut stale = update(KEY2, 0, b"v2");
     stale.context = Some(context(2));
     let stale = call_cas(&store, stale).await;
-    assert_eq!(execution(&stale).region_id, 2);
-    assert_eq!(execution(&stale).revision, 1);
+    let stale_execution = *execution(&stale);
+    let region2_failed_revision = stale_execution.revision;
+    assert_eq!(stale_execution.region_id, 2);
+    assert!(region2_failed_revision > region2_created_revision + 1);
+    assert!(region2_failed_revision > region1_updated_revision);
     let CasResultKind::FailedReadCurrent(stale) = cas_kind(&stale) else {
         panic!("stale compare must report the failed read");
     };
     assert_eq!(stale.current.as_ref().unwrap().value, b"v1".as_slice());
 
-    // Region 2 区间读：身份与数据均来自本组。
     let mut services_range = range(interval(b"/registry/services/", b"/registry/services0"), 0);
     services_range.context = Some(context(2));
     let services = call_range(&store, services_range).await;
     assert_eq!(services.execution.as_ref().unwrap().region_id, 2);
-    assert_eq!(services.execution.as_ref().unwrap().revision, 1);
+    assert_eq!(
+        services.execution.as_ref().unwrap().revision,
+        region2_failed_revision
+    );
     assert_eq!(range_result(&services).count, 1);
     assert_eq!(range_result(&services).kvs[0].key, KEY2);
 
-    // 错投：Region 2 头携带 Region 1 的 key，admission 前拒绝并给出真实范围。
     let mut misdirected = create(KEY, b"x");
     misdirected.context = Some(context(2));
     let misdirected = call_cas(&store, misdirected).await;
@@ -632,19 +657,27 @@ async fn test_multiple_regions_response_identity() {
         })
     );
 
-    // 无副作用：Region 1 revision 仍为 2、值 v2；Region 2 仍只有一笔。
     let pod_after = call_range(&store, range(point(KEY), 0)).await;
     assert_eq!(pod_after.execution.as_ref().unwrap().region_id, 1);
-    assert_eq!(pod_after.execution.as_ref().unwrap().revision, 2);
+    assert_eq!(
+        pod_after.execution.as_ref().unwrap().revision,
+        region2_failed_revision
+    );
     assert_eq!(range_result(&pod_after).kvs[0].value, b"v2".as_slice());
+    assert_eq!(
+        range_result(&pod_after).kvs[0].mod_revision,
+        region1_updated_revision
+    );
     let mut services_after = range(interval(b"/registry/services/", b"/registry/services0"), 0);
     services_after.context = Some(context(2));
     services_after.count_only = true;
     let services_after = call_range(&store, services_after).await;
-    assert_eq!(services_after.execution.as_ref().unwrap().revision, 1);
+    assert_eq!(
+        services_after.execution.as_ref().unwrap().revision,
+        region2_failed_revision
+    );
     assert_eq!(range_result(&services_after).count, 1);
 
-    // 未描述 Region：精确匹配 miss。
     let mut unknown = range(point(KEY), 0);
     unknown.context = Some(context(9));
     let unknown = call_range(&store, unknown).await;
@@ -654,4 +687,5 @@ async fn test_multiple_regions_response_identity() {
         panic!("unregistered region must be RegionNotFound");
     };
     assert_eq!(not_found.region_id, 9);
+    fixture.close().await;
 }

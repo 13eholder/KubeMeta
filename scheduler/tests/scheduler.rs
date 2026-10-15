@@ -14,7 +14,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Status};
 
 const CLUSTER: u64 = 11;
 const ADVERTISE: &str = "http://127.0.0.1:2380";
@@ -230,13 +229,6 @@ impl Client {
         response
     }
 
-    async fn tso(&mut self) -> Status {
-        let (_input, requests) = mpsc::channel::<native::TsoRequest>(1);
-        self.inner
-            .tso(ReceiverStream::new(requests))
-            .await
-            .expect_err("tso is not implemented")
-    }
 }
 
 async fn next_heartbeat(
@@ -1093,21 +1085,6 @@ async fn test_region_heartbeat_disconnect() {
     running.stop().await.unwrap();
 }
 
-#[tokio::test]
-async fn test_tso_unimplemented() {
-    let dir = TempDir::new("tso");
-    let running = launch(config(dir.path())).await;
-    let mut client = Client::connect(running.address).await;
-
-    let status = client.tso().await;
-    assert_eq!(status.code(), Code::Unimplemented);
-    assert!(status.message().contains("tso"));
-
-    let response = client.members().await;
-    success(response.header);
-
-    running.stop().await.unwrap();
-}
 
 #[tokio::test]
 async fn test_two_phase_lifecycle() {
