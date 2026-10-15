@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
@@ -15,15 +16,17 @@ use crate::meta_store::{
     AllocatorRecord, LoadedMetadata, MetaStore, PersistedBootstrapV1, PersistedStoreV1,
 };
 use crate::model::{
-    BootstrapInput, BootstrapRecord, ClusterId, IdKind, IssuedId, MetaId, PeerId,
-    PeerProgressRecord, PeerRecord, RegionEpoch, RegionId, RegionRecord, SCHEDULER_MEMBER_ID,
-    SchedulerMemberRecord, StoreId, StoreRecord, StoreStats,
+    BootstrapInput, BootstrapRecord, ClusterId, HeartbeatOutcome, IdKind, IssuedId, MetaId, PeerId,
+    PeerProgressRecord, PeerRecord, RegionEpoch, RegionHeartbeat, RegionId, RegionRecord,
+    RegionRoute, SCHEDULER_MEMBER_ID, ScanQuery, ScanResult, SchedulerMemberRecord, StoreId,
+    StoreRecord, StoreStats,
 };
 
 const BOOTSTRAP_START_KEY: &[u8] = b"/registry/";
 const BOOTSTRAP_END_KEY: &[u8] = b"/registry0";
 const BOOTSTRAP_EPOCH_VERSION: u64 = 1;
 const BOOTSTRAP_EPOCH_CONF_VER: u64 = 1;
+const MAX_SCAN_LIMIT: u32 = 10_000;
 
 pub(crate) struct Metadata {
     cluster_id: ClusterId,
@@ -120,6 +123,13 @@ impl RegionView {
             )));
         }
         Ok(())
+    }
+
+    fn entry(&self, id: &RegionId) -> &RegionEntry {
+        match self.by_id.get(id) {
+            Some(entry) => entry,
+            None => panic!("region index is published without a region record"),
+        }
     }
 }
 
@@ -240,6 +250,178 @@ impl Metadata {
             .values()
             .map(|entry| entry.record.clone())
             .collect()
+    }
+
+    pub(crate) fn store_heartbeat(
+        &self,
+        id: StoreId,
+        stats: StoreStats,
+    ) -> Result<(), RequestError> {
+        let mut published = self.published.write().unwrap();
+        let Some(entry) = published.stores.by_id.get_mut(&id) else {
+            return Err(RequestError::StoreNotFound(id));
+        };
+        if stats.available_bytes > stats.capacity_bytes {
+            return Err(RequestError::InvalidArgument {
+                field: "available_bytes",
+                reason: "available bytes must not exceed capacity bytes".to_string(),
+            });
+        }
+        entry.heartbeat = Some(stats);
+        Ok(())
+    }
+
+    pub(crate) fn region_heartbeat(
+        &self,
+        heartbeat: RegionHeartbeat,
+    ) -> Result<HeartbeatOutcome, RequestError> {
+        let mut published = self.published.write().unwrap();
+        let leader_store = heartbeat.leader.store_id;
+        let registered = published.stores.by_id.contains_key(&leader_store);
+        let Some(entry) = published.regions.by_id.get_mut(&heartbeat.region.id) else {
+            return Err(RequestError::RegionNotFound(Some(heartbeat.region.id)));
+        };
+        let record = &entry.record;
+        let requested = heartbeat.region.epoch;
+        if heartbeat.region.start_key != record.start_key
+            || heartbeat.region.end_key != record.end_key
+            || heartbeat.region.peers != record.peers
+        {
+            return Err(RequestError::InvalidArgument {
+                field: "region",
+                reason: "heartbeat region does not match the static region record".to_string(),
+            });
+        }
+        if !record.peers.contains(&heartbeat.leader) {
+            return Err(RequestError::InvalidArgument {
+                field: "region.leader",
+                reason: "leader must be one of the region peers".to_string(),
+            });
+        }
+        if !registered {
+            return Err(RequestError::InvalidArgument {
+                field: "region.leader",
+                reason: "leader store is not registered".to_string(),
+            });
+        }
+        if heartbeat.leader_term == 0 {
+            return Err(RequestError::InvalidArgument {
+                field: "leader_term",
+                reason: "leader term must be positive".to_string(),
+            });
+        }
+        if heartbeat.watermark < 0 {
+            return Err(RequestError::InvalidArgument {
+                field: "watermark",
+                reason: "watermark must not be negative".to_string(),
+            });
+        }
+        if heartbeat.compact_revision < 0 {
+            return Err(RequestError::InvalidArgument {
+                field: "compact_revision",
+                reason: "compact revision must not be negative".to_string(),
+            });
+        }
+        let peers: HashSet<PeerId> = record.peers.iter().map(|peer| peer.id).collect();
+        let mut progressed = HashSet::with_capacity(heartbeat.progress.len());
+        for progress in &heartbeat.progress {
+            if !peers.contains(&progress.peer_id) {
+                return Err(RequestError::InvalidArgument {
+                    field: "progress",
+                    reason: "progress references an unknown peer".to_string(),
+                });
+            }
+            if !progressed.insert(progress.peer_id) {
+                return Err(RequestError::InvalidArgument {
+                    field: "progress",
+                    reason: "progress peers must be unique".to_string(),
+                });
+            }
+        }
+        let current = record.epoch;
+        if requested.version > current.version || requested.conf_ver > current.conf_ver {
+            return Err(RequestError::EpochMismatch { requested, current });
+        }
+        if requested.version < current.version || requested.conf_ver < current.conf_ver {
+            return Ok(HeartbeatOutcome::StaleDropped);
+        }
+        if let Some(runtime) = &entry.runtime
+            && heartbeat.leader_term < runtime.leader_term
+        {
+            return Ok(HeartbeatOutcome::StaleDropped);
+        }
+        entry.runtime = Some(RegionRuntime {
+            leader: heartbeat.leader,
+            leader_term: heartbeat.leader_term,
+            watermark: heartbeat.watermark,
+            compact_revision: heartbeat.compact_revision,
+            leader_last_log_index: heartbeat.leader_last_log_index,
+            progress: heartbeat.progress,
+        });
+        Ok(HeartbeatOutcome::Applied)
+    }
+
+    pub(crate) fn get_region(&self, key: &[u8]) -> Result<RegionRoute, RequestError> {
+        if key.is_empty() {
+            return Err(RequestError::InvalidArgument {
+                field: "key",
+                reason: "region lookup key must not be empty".to_string(),
+            });
+        }
+        let published = self.published.read().unwrap();
+        let regions = &published.regions;
+        let bounds = (Bound::Unbounded, Bound::Included(key));
+        let mut probe = regions.by_start.range::<[u8], _>(bounds);
+        let Some((_, id)) = probe.next_back() else {
+            return Err(RequestError::RegionNotFound(None));
+        };
+        let entry = regions.entry(id);
+        if entry.record.end_key.as_ref() <= key {
+            return Err(RequestError::RegionNotFound(None));
+        }
+        Ok(route(entry))
+    }
+
+    pub(crate) fn get_region_by_id(&self, id: RegionId) -> Result<RegionRoute, RequestError> {
+        let published = self.published.read().unwrap();
+        let Some(entry) = published.regions.by_id.get(&id) else {
+            return Err(RequestError::RegionNotFound(Some(id)));
+        };
+        Ok(route(entry))
+    }
+
+    pub(crate) fn scan_regions(&self, query: ScanQuery) -> Result<ScanResult, RequestError> {
+        if query.limit.get() > MAX_SCAN_LIMIT {
+            return Err(RequestError::InvalidArgument {
+                field: "limit",
+                reason: "scan limit must not exceed 10000".to_string(),
+            });
+        }
+        if let (Some(start), Some(end)) = (query.start.as_ref(), query.end.as_ref())
+            && start >= end
+        {
+            return Err(RequestError::InvalidArgument {
+                field: "end",
+                reason: "scan start must be less than scan end".to_string(),
+            });
+        }
+        let published = self.published.read().unwrap();
+        let regions = &published.regions;
+        let limit = query.limit.get() as usize;
+        let mut routes = Vec::new();
+        let mut more = false;
+        for id in regions.by_start.values() {
+            let entry = regions.entry(id);
+            if !intersects(&entry.record, &query) {
+                continue;
+            }
+            if routes.len() == limit {
+                more = true;
+                break;
+            }
+            routes.push(route(entry));
+        }
+        Ok(ScanResult { routes, more })
     }
 
     async fn bootstrap_committed(
@@ -505,6 +687,30 @@ fn check_url_availability(
         }
     }
     Ok(())
+}
+
+fn route(entry: &RegionEntry) -> RegionRoute {
+    let (leader, leader_term) = match &entry.runtime {
+        Some(runtime) => (Some(runtime.leader.clone()), Some(runtime.leader_term)),
+        None => (None, None),
+    };
+    RegionRoute {
+        region: entry.record.clone(),
+        leader,
+        leader_term,
+    }
+}
+
+fn intersects(record: &RegionRecord, query: &ScanQuery) -> bool {
+    let after_start = match &query.start {
+        Some(start) => record.end_key.as_ref() > start.as_ref(),
+        None => true,
+    };
+    let before_end = match &query.end {
+        Some(end) => record.start_key.as_ref() < end.as_ref(),
+        None => true,
+    };
+    after_start && before_end
 }
 
 fn restore(loaded: LoadedMetadata) -> Result<PublishedMetadata, CorruptState> {

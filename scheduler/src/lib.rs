@@ -1,3 +1,4 @@
+mod allocator;
 mod config;
 mod error;
 mod meta_store;

@@ -1,9 +1,11 @@
 use std::fs;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
 use super::*;
 
@@ -995,4 +997,568 @@ async fn test_persist_allocator_serializes_with_put_store() {
         }
     );
     assert_eq!(metadata.all_stores(), vec![record]);
+}
+
+fn store_stats(capacity: u64, available: u64) -> StoreStats {
+    StoreStats {
+        capacity_bytes: capacity,
+        available_bytes: available,
+        replica_count: 1,
+        observed_at: Instant::now(),
+    }
+}
+
+fn epoch(version: u64, conf_ver: u64) -> RegionEpoch {
+    RegionEpoch { version, conf_ver }
+}
+
+fn heartbeat_input(region: u64, peer_value: u64, store: u64) -> RegionHeartbeat {
+    RegionHeartbeat {
+        region: region_record(region, peer_value, store),
+        leader: PeerRecord {
+            id: peer_id(peer_value),
+            store_id: store_id(store),
+        },
+        leader_term: 1,
+        watermark: 1,
+        compact_revision: 0,
+        leader_last_log_index: Some(1),
+        progress: vec![PeerProgressRecord {
+            peer_id: peer_id(peer_value),
+            matched_index: Some(1),
+        }],
+    }
+}
+
+fn scan_query(start: Option<&[u8]>, end: Option<&[u8]>, limit: u32) -> ScanQuery {
+    ScanQuery {
+        start: start.map(Bytes::copy_from_slice),
+        end: end.map(Bytes::copy_from_slice),
+        limit: NonZeroU32::new(limit).unwrap(),
+    }
+}
+
+fn request_error<T: std::fmt::Debug>(result: Result<T, RequestError>) -> RequestError {
+    match result {
+        Ok(value) => panic!("expected a request error, got {value:?}"),
+        Err(error) => error,
+    }
+}
+
+fn assert_invalid_argument(error: RequestError, field: &str) {
+    match error {
+        RequestError::InvalidArgument { field: actual, .. } => assert_eq!(actual, field),
+        other => panic!("expected invalid argument for {field}, got {other:?}"),
+    }
+}
+
+fn route_ids(result: &ScanResult) -> Vec<RegionId> {
+    let mut ids = Vec::new();
+    for route in &result.routes {
+        ids.push(route.region.id);
+    }
+    ids
+}
+
+fn add_region_fixture(metadata: &Metadata, record: RegionRecord) {
+    let mut published = metadata.published.write().unwrap();
+    let region_claim = record.id.meta_id();
+    published.claims.insert(region_claim, IdKind::Region);
+    for peer in &record.peers {
+        let peer_claim = peer.id.meta_id();
+        published.claims.insert(peer_claim, IdKind::Peer);
+    }
+    published.regions.insert(record).unwrap();
+}
+
+async fn open_bootstrapped(dir: &Path) -> Arc<Metadata> {
+    let (metadata, _fatal, _allocator) = open_issued(dir).await;
+    metadata
+        .put_store(issued(2), client(2), peer(2))
+        .await
+        .unwrap();
+    metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap();
+    metadata
+}
+
+#[tokio::test]
+async fn test_store_heartbeat_updates_statistics_only() {
+    let dir = TempDir::new("store-heartbeat");
+    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    metadata
+        .put_store(issued(2), client(2), peer(2))
+        .await
+        .unwrap();
+
+    let stats = store_stats(10, 5);
+    let error = request_error(metadata.store_heartbeat(store_id(9), stats));
+    match error {
+        RequestError::StoreNotFound(id) => assert_eq!(id, store_id(9)),
+        other => panic!("expected store not found, got {other:?}"),
+    }
+    assert_eq!(metadata.all_stores(), vec![store_record(2)]);
+
+    let stats = store_stats(100, 101);
+    let error = request_error(metadata.store_heartbeat(store_id(2), stats));
+    assert_invalid_argument(error, "available_bytes");
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.stores.by_id.get(&store_id(2)).unwrap();
+        assert!(entry.heartbeat.is_none());
+    }
+
+    let stats = store_stats(1_000, 400);
+    let result = metadata.store_heartbeat(store_id(2), stats);
+    assert!(result.is_ok());
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.stores.by_id.get(&store_id(2)).unwrap();
+        assert_eq!(entry.heartbeat, Some(stats));
+        assert_eq!(published.claims.len(), 1);
+        assert!(published.regions.by_id.is_empty());
+    }
+
+    let updated = store_stats(2_000, 1_500);
+    let result = metadata.store_heartbeat(store_id(2), updated);
+    assert!(result.is_ok());
+    assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
+    assert_eq!(metadata.all_stores(), vec![store_record(2)]);
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.stores.by_id.get(&store_id(2)).unwrap();
+        assert_eq!(entry.heartbeat, Some(updated));
+    }
+    drop(metadata);
+
+    let (metadata, allocator) = reopen(dir.path()).await;
+    assert_eq!(
+        allocator,
+        AllocatorRecord {
+            issued_end: ISSUED_END,
+            reserved_end: ISSUED_END
+        }
+    );
+    assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.stores.by_id.get(&store_id(2)).unwrap();
+        assert!(entry.heartbeat.is_none());
+        assert_eq!(published.claims.len(), 1);
+        assert!(published.regions.by_id.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_region_heartbeat_updates_runtime() {
+    let dir = TempDir::new("region-heartbeat-apply");
+    let metadata = open_bootstrapped(dir.path()).await;
+
+    let route = metadata.get_region_by_id(region_id(3)).unwrap();
+    assert_eq!(route.region, region_record(3, 4, 2));
+    assert!(route.leader.is_none());
+    assert!(route.leader_term.is_none());
+
+    let unknown = heartbeat_input(9, 5, 2);
+    match metadata.region_heartbeat(unknown) {
+        Err(RequestError::RegionNotFound(Some(id))) => assert_eq!(id, region_id(9)),
+        other => panic!("expected region not found, got {other:?}"),
+    }
+
+    let heartbeat = heartbeat_input(3, 4, 2);
+    let outcome = metadata.region_heartbeat(heartbeat).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+
+    let route = metadata.get_region_by_id(region_id(3)).unwrap();
+    let leader = route.leader.unwrap();
+    assert_eq!(leader.id, peer_id(4));
+    assert_eq!(leader.store_id, store_id(2));
+    assert_eq!(route.leader_term, Some(1));
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+        let runtime = entry.runtime.as_ref().unwrap();
+        assert_eq!(runtime.watermark, 1);
+        assert_eq!(runtime.compact_revision, 0);
+        assert_eq!(runtime.leader_last_log_index, Some(1));
+        assert_eq!(runtime.progress.len(), 1);
+    }
+
+    let mut refreshed = heartbeat_input(3, 4, 2);
+    refreshed.leader_term = 2;
+    refreshed.watermark = 9;
+    refreshed.compact_revision = 3;
+    refreshed.leader_last_log_index = None;
+    refreshed.progress = Vec::new();
+    let outcome = metadata.region_heartbeat(refreshed).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+        assert_eq!(entry.record, region_record(3, 4, 2));
+        let runtime = entry.runtime.as_ref().unwrap();
+        assert_eq!(runtime.leader_term, 2);
+        assert_eq!(runtime.watermark, 9);
+        assert_eq!(runtime.compact_revision, 3);
+        assert!(runtime.leader_last_log_index.is_none());
+        assert!(runtime.progress.is_empty());
+    }
+    let route = metadata.get_region(b"/registry/a").unwrap();
+    assert_eq!(route.leader_term, Some(2));
+}
+
+#[tokio::test]
+async fn test_region_heartbeat_rejects_mismatched_region() {
+    let dir = TempDir::new("region-heartbeat-mismatch");
+    let metadata = open_bootstrapped(dir.path()).await;
+
+    let mut cases: Vec<(RegionHeartbeat, &str)> = Vec::new();
+    let mut case = heartbeat_input(3, 4, 2);
+    case.region.start_key = Bytes::from_static(b"/registry0");
+    cases.push((case, "region"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.region.end_key = Bytes::from_static(b"/registry1");
+    cases.push((case, "region"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.region.peers = Vec::new();
+    cases.push((case, "region"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.leader = PeerRecord {
+        id: peer_id(9),
+        store_id: store_id(2),
+    };
+    cases.push((case, "region.leader"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.leader_term = 0;
+    cases.push((case, "leader_term"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.watermark = -1;
+    cases.push((case, "watermark"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.compact_revision = -1;
+    cases.push((case, "compact_revision"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.progress = vec![PeerProgressRecord {
+        peer_id: peer_id(9),
+        matched_index: None,
+    }];
+    cases.push((case, "progress"));
+    let mut case = heartbeat_input(3, 4, 2);
+    case.progress.push(PeerProgressRecord {
+        peer_id: peer_id(4),
+        matched_index: Some(2),
+    });
+    cases.push((case, "progress"));
+
+    for (case, field) in cases {
+        let error = request_error(metadata.region_heartbeat(case));
+        assert_invalid_argument(error, field);
+    }
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+        assert_eq!(entry.record, region_record(3, 4, 2));
+        assert!(entry.runtime.is_none());
+    }
+    drop(metadata);
+
+    let (metadata, _allocator) = reopen(dir.path()).await;
+    let published = metadata.published.read().unwrap();
+    let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+    assert_eq!(entry.record, region_record(3, 4, 2));
+    assert!(entry.runtime.is_none());
+}
+
+#[tokio::test]
+async fn test_region_heartbeat_epoch_and_term_monotonicity() {
+    let dir = TempDir::new("region-heartbeat-epoch");
+    let metadata = open_bootstrapped(dir.path()).await;
+
+    let mut applied = heartbeat_input(3, 4, 2);
+    applied.leader_term = 5;
+    applied.watermark = 40;
+    let outcome = metadata.region_heartbeat(applied).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+
+    for (version, conf_ver) in [(2u64, 1u64), (1, 2), (2, 2)] {
+        let mut case = heartbeat_input(3, 4, 2);
+        case.region.epoch = epoch(version, conf_ver);
+        match metadata.region_heartbeat(case) {
+            Err(RequestError::EpochMismatch { requested, current }) => {
+                assert_eq!(requested, epoch(version, conf_ver));
+                assert_eq!(current, epoch(1, 1));
+            }
+            other => panic!("expected epoch mismatch, got {other:?}"),
+        }
+    }
+
+    for (version, conf_ver) in [(0u64, 0u64), (1, 0), (0, 1)] {
+        let mut case = heartbeat_input(3, 4, 2);
+        case.region.epoch = epoch(version, conf_ver);
+        case.leader_term = 9;
+        let outcome = metadata.region_heartbeat(case).unwrap();
+        assert_eq!(outcome, HeartbeatOutcome::StaleDropped);
+    }
+
+    let mut regressed = heartbeat_input(3, 4, 2);
+    regressed.leader_term = 4;
+    regressed.watermark = 99;
+    let outcome = metadata.region_heartbeat(regressed).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::StaleDropped);
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+        let runtime = entry.runtime.as_ref().unwrap();
+        assert_eq!(runtime.leader_term, 5);
+        assert_eq!(runtime.watermark, 40);
+    }
+
+    let mut equal = heartbeat_input(3, 4, 2);
+    equal.leader_term = 5;
+    equal.watermark = 41;
+    let outcome = metadata.region_heartbeat(equal).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+
+    let mut advanced = heartbeat_input(3, 4, 2);
+    advanced.leader_term = 6;
+    let outcome = metadata.region_heartbeat(advanced).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+        let runtime = entry.runtime.as_ref().unwrap();
+        assert_eq!(runtime.leader_term, 6);
+        assert_eq!(runtime.watermark, 1);
+    }
+    drop(metadata);
+
+    let (metadata, _allocator) = reopen(dir.path()).await;
+    let published = metadata.published.read().unwrap();
+    let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+    assert!(entry.runtime.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_region_heartbeat_concurrent_terms_never_regress() {
+    let dir = TempDir::new("region-heartbeat-concurrent");
+    let metadata = open_bootstrapped(dir.path()).await;
+    let mut tasks = Vec::new();
+    for term in 1..=8u64 {
+        let metadata = Arc::clone(&metadata);
+        tasks.push(tokio::spawn(async move {
+            let mut heartbeat = heartbeat_input(3, 4, 2);
+            heartbeat.leader_term = term;
+            metadata.region_heartbeat(heartbeat)
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let published = metadata.published.read().unwrap();
+    let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+    let runtime = entry.runtime.as_ref().unwrap();
+    assert_eq!(runtime.leader_term, 8);
+}
+
+#[tokio::test]
+async fn test_get_region_routes_finite_intervals() {
+    let dir = TempDir::new("get-region");
+    let metadata = open_bootstrapped(dir.path()).await;
+
+    let error = request_error(metadata.get_region(b""));
+    assert_invalid_argument(error, "key");
+
+    let misses: [&[u8]; 5] = [b"/", b"/r", b"/registry0", b"/registry0a", b"/s"];
+    for key in misses {
+        let error = request_error(metadata.get_region(key));
+        match error {
+            RequestError::RegionNotFound(None) => {}
+            other => panic!("expected a region miss for {key:?}, got {other:?}"),
+        }
+    }
+
+    let route = metadata.get_region(b"/registry/").unwrap();
+    assert_eq!(route.region, region_record(3, 4, 2));
+    assert!(route.leader.is_none());
+    assert!(route.leader_term.is_none());
+
+    let route = metadata.get_region(b"/registry/z").unwrap();
+    assert_eq!(route.region, region_record(3, 4, 2));
+
+    let heartbeat = heartbeat_input(3, 4, 2);
+    let outcome = metadata.region_heartbeat(heartbeat).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+    let route = metadata.get_region(b"/registry/z").unwrap();
+    let leader = route.leader.unwrap();
+    assert_eq!(leader.id, peer_id(4));
+    assert_eq!(route.leader_term, Some(1));
+}
+
+#[tokio::test]
+async fn test_get_region_by_id_routes_static_region() {
+    let dir = TempDir::new("get-region-by-id");
+    let metadata = open_bootstrapped(dir.path()).await;
+
+    let error = request_error(metadata.get_region_by_id(region_id(9)));
+    match error {
+        RequestError::RegionNotFound(Some(id)) => assert_eq!(id, region_id(9)),
+        other => panic!("expected region not found, got {other:?}"),
+    }
+
+    let route = metadata.get_region_by_id(region_id(3)).unwrap();
+    assert_eq!(route.region, region_record(3, 4, 2));
+    assert!(route.leader.is_none());
+    assert!(route.leader_term.is_none());
+}
+
+#[tokio::test]
+async fn test_scan_regions_filters_sorts_limits_and_more() {
+    let dir = TempDir::new("scan-regions");
+    let metadata = open_bootstrapped(dir.path()).await;
+    let second = RegionRecord {
+        id: region_id(5),
+        start_key: Bytes::from_static(b"/registry0"),
+        end_key: Bytes::from_static(b"/registry1"),
+        epoch: epoch(1, 1),
+        peers: vec![PeerRecord {
+            id: peer_id(6),
+            store_id: store_id(2),
+        }],
+    };
+    let third = RegionRecord {
+        id: region_id(7),
+        start_key: Bytes::from_static(b"/registry1"),
+        end_key: Bytes::from_static(b"/registry2"),
+        epoch: epoch(1, 1),
+        peers: vec![PeerRecord {
+            id: peer_id(8),
+            store_id: store_id(2),
+        }],
+    };
+    add_region_fixture(&metadata, second);
+    add_region_fixture(&metadata, third);
+
+    let everything = vec![region_id(3), region_id(5), region_id(7)];
+    let head = vec![region_id(3)];
+    let tail = vec![region_id(5), region_id(7)];
+
+    let query = scan_query(None, None, 10);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), everything);
+    assert!(!result.more);
+    let static_route = &result.routes[0];
+    assert!(static_route.leader.is_none());
+    assert!(static_route.leader_term.is_none());
+
+    let first_two = vec![region_id(3), region_id(5)];
+    let query = scan_query(None, None, 2);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), first_two);
+    assert!(result.more);
+
+    let first = vec![region_id(3)];
+    let query = scan_query(None, None, 1);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), first);
+    assert!(result.more);
+
+    let query = scan_query(None, None, 3);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), everything);
+    assert!(!result.more);
+
+    let first_tail = vec![region_id(5)];
+    let query = scan_query(Some(b"/registry0"), Some(b"/registry2"), 1);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), first_tail);
+    assert!(result.more);
+
+    let query = scan_query(Some(b"/registry0"), None, 1);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), first_tail);
+    assert!(result.more);
+
+    let query = scan_query(Some(b"/registry0"), Some(b"/registry2"), 2);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), tail);
+    assert!(!result.more);
+
+    let query = scan_query(None, None, 10_000);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), everything);
+
+    let query = scan_query(Some(b"/registry0"), Some(b"/registry2"), 10);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), tail);
+    assert!(!result.more);
+
+    let query = scan_query(Some(b"/registry/"), Some(b"/registry0"), 10);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), head);
+    assert!(!result.more);
+
+    let query = scan_query(Some(b"/a"), Some(b"/b"), 10);
+    let result = metadata.scan_regions(query).unwrap();
+    assert!(result.routes.is_empty());
+    assert!(!result.more);
+
+    let last = vec![region_id(7)];
+    let query = scan_query(Some(b"/registry1"), None, 10);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), last);
+    assert!(!result.more);
+
+    let query = scan_query(None, Some(b"/registry0"), 10);
+    let result = metadata.scan_regions(query).unwrap();
+    assert_eq!(route_ids(&result), head);
+    assert!(!result.more);
+
+    let query = scan_query(None, None, 10_001);
+    let error = request_error(metadata.scan_regions(query));
+    assert_invalid_argument(error, "limit");
+
+    let query = scan_query(Some(b"/registry1"), Some(b"/registry1"), 10);
+    let error = request_error(metadata.scan_regions(query));
+    assert_invalid_argument(error, "end");
+
+    let query = scan_query(Some(b"/registry2"), Some(b"/registry1"), 10);
+    let error = request_error(metadata.scan_regions(query));
+    assert_invalid_argument(error, "end");
+}
+
+#[tokio::test]
+async fn test_soft_state_clears_on_reopen() {
+    let dir = TempDir::new("soft-state-reopen");
+    let metadata = open_bootstrapped(dir.path()).await;
+
+    let stats = store_stats(1_000, 200);
+    let result = metadata.store_heartbeat(store_id(2), stats);
+    assert!(result.is_ok());
+    let mut heartbeat = heartbeat_input(3, 4, 2);
+    heartbeat.leader_term = 3;
+    heartbeat.watermark = 12;
+    let outcome = metadata.region_heartbeat(heartbeat).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+    {
+        let published = metadata.published.read().unwrap();
+        let store = published.stores.by_id.get(&store_id(2)).unwrap();
+        assert_eq!(store.heartbeat, Some(stats));
+        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+        assert!(entry.runtime.is_some());
+    }
+    drop(metadata);
+
+    let (metadata, _allocator) = reopen(dir.path()).await;
+    assert!(metadata.is_bootstrapped());
+    assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
+    {
+        let published = metadata.published.read().unwrap();
+        let store = published.stores.by_id.get(&store_id(2)).unwrap();
+        assert!(store.heartbeat.is_none());
+        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
+        assert_eq!(entry.record, region_record(3, 4, 2));
+        assert!(entry.runtime.is_none());
+    }
+    let route = metadata.get_region(b"/registry/a").unwrap();
+    assert!(route.leader.is_none());
+    assert!(route.leader_term.is_none());
 }
