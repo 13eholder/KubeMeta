@@ -1,10 +1,12 @@
 [network]
 client_listen_address = "127.0.0.1:2379"
 client_url = "http://127.0.0.1:2379"
+peer_url = "http://127.0.0.1:2381"
+
+[scheduler]
+endpoint = "http://127.0.0.1:2380"
 
 [node]
-cluster_id = 1
-member_id = 1
 command_timeout_ms = 3000
 admission_permits = 128
 

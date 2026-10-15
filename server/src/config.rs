@@ -1,6 +1,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -22,6 +23,7 @@ pub enum ConfigLoadError {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub(crate) network: NetworkConfig,
+    pub(crate) scheduler: SchedulerConfig,
     pub(crate) node: NodeConfig,
     pub(crate) storage: StorageConfig,
 }
@@ -31,13 +33,30 @@ pub struct Config {
 pub(crate) struct NetworkConfig {
     pub(crate) client_listen_address: SocketAddr,
     pub(crate) client_url: String,
+    pub(crate) peer_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SchedulerConfig {
+    pub(crate) endpoint: String,
+    #[serde(default = "default_store_heartbeat_interval_ms")]
+    pub(crate) store_heartbeat_interval_ms: u64,
+    #[serde(default = "default_region_heartbeat_interval_ms")]
+    pub(crate) region_heartbeat_interval_ms: u64,
+}
+
+fn default_store_heartbeat_interval_ms() -> u64 {
+    10_000
+}
+
+fn default_region_heartbeat_interval_ms() -> u64 {
+    60_000
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NodeConfig {
-    pub(crate) cluster_id: u64,
-    pub(crate) member_id: u64,
     /// 命令等待期限（毫秒）：permit 等待、admission、回执等待三段共享。
     #[serde(default = "default_command_timeout_ms")]
     pub(crate) command_timeout_ms: u64,
@@ -73,24 +92,34 @@ impl Config {
     pub fn new(
         client_listen_address: SocketAddr,
         client_url: String,
+        peer_url: String,
+        scheduler_endpoint: String,
         data_dir: PathBuf,
         snap_dir: PathBuf,
-        cluster_id: u64,
-        member_id: u64,
     ) -> Self {
         Self {
             network: NetworkConfig {
                 client_listen_address,
                 client_url,
+                peer_url,
+            },
+            scheduler: SchedulerConfig {
+                endpoint: scheduler_endpoint,
+                store_heartbeat_interval_ms: default_store_heartbeat_interval_ms(),
+                region_heartbeat_interval_ms: default_region_heartbeat_interval_ms(),
             },
             node: NodeConfig {
-                cluster_id,
-                member_id,
                 command_timeout_ms: default_command_timeout_ms(),
                 admission_permits: default_admission_permits(),
             },
             storage: StorageConfig { data_dir, snap_dir },
         }
+    }
+
+    pub fn with_heartbeat_intervals(mut self, store: Duration, region: Duration) -> Self {
+        self.scheduler.store_heartbeat_interval_ms = store.as_millis() as u64;
+        self.scheduler.region_heartbeat_interval_ms = region.as_millis() as u64;
+        self
     }
 
     /// 解析 TOML 内容；语法与 schema 错误按原生解析错误返回。

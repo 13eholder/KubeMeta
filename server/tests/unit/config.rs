@@ -1,4 +1,31 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
 use super::*;
+
+const VALID_TOML: &str = r#"
+            [network]
+            client_listen_address = "127.0.0.1:2379"
+            client_url = "http://127.0.0.1:2379"
+            peer_url = "http://127.0.0.1:2381"
+            [scheduler]
+            endpoint = "http://127.0.0.1:2380"
+            [node]
+            [storage]
+            data_dir = "/tmp/kube-meta/data"
+            snap_dir = "/tmp/kube-meta/snapshots"
+        "#;
+
+fn new_config() -> Config {
+    Config::new(
+        "127.0.0.1:2379".parse().unwrap(),
+        "http://127.0.0.1:2379".to_string(),
+        "http://127.0.0.1:2381".to_string(),
+        "http://127.0.0.1:2380".to_string(),
+        PathBuf::from("/tmp/kube-meta/data"),
+        PathBuf::from("/tmp/kube-meta/snapshots"),
+    )
+}
 
 #[test]
 fn test_config_client_endpoint_fields() {
@@ -6,9 +33,10 @@ fn test_config_client_endpoint_fields() {
             [network]
             client_listen_address = "127.0.0.1:2379"
             client_url = "http://10.0.0.1:12379"
+            peer_url = "http://10.0.0.1:12381"
+            [scheduler]
+            endpoint = "http://10.0.0.1:12380"
             [node]
-            cluster_id = 1
-            member_id = 1
             [storage]
             data_dir = "/tmp/kube-meta/data"
             snap_dir = "/tmp/kube-meta/snapshots"
@@ -20,6 +48,8 @@ fn test_config_client_endpoint_fields() {
     );
     // 监听地址与通告 URL 相互独立，均原样保存。
     assert_eq!(config.network.client_url, "http://10.0.0.1:12379");
+    assert_eq!(config.network.peer_url, "http://10.0.0.1:12381");
+    assert_eq!(config.scheduler.endpoint, "http://10.0.0.1:12380");
 }
 
 #[test]
@@ -28,9 +58,9 @@ fn test_config_listen_address_rejected() {
             [network]
             listen_address = "127.0.0.1:2379"
             client_url = "http://127.0.0.1:2379"
-            [node]
-            cluster_id = 1
-            member_id = 1
+            peer_url = "http://127.0.0.1:2381"
+            [scheduler]
+            endpoint = "http://127.0.0.1:2380"
             [storage]
             data_dir = "/tmp/kube-meta/data"
             snap_dir = "/tmp/kube-meta/snapshots"
@@ -40,24 +70,13 @@ fn test_config_listen_address_rejected() {
 
 #[test]
 fn test_config_unknown_fields() {
-    let valid = r#"
-            [network]
-            client_listen_address = "127.0.0.1:2379"
-            client_url = "http://127.0.0.1:2379"
-            [node]
-            cluster_id = 1
-            member_id = 1
-            [storage]
-            data_dir = "/tmp/kube-meta/data"
-            snap_dir = "/tmp/kube-meta/snapshots"
-        "#;
-    Config::from_toml(valid).unwrap();
+    Config::from_toml(VALID_TOML).unwrap();
 
-    let unknown_table = format!("{valid}\n[extra]\nvalue = 1\n");
+    let unknown_table = format!("{VALID_TOML}\n[extra]\nvalue = 1\n");
     assert!(Config::from_toml(&unknown_table).is_err());
 
-    for table in ["network", "node", "storage"] {
-        let unknown = valid.replacen(
+    for table in ["network", "scheduler", "node", "storage"] {
+        let unknown = VALID_TOML.replacen(
             &format!("[{table}]"),
             &format!("[{table}]\nunknown = true"),
             1,
@@ -67,19 +86,55 @@ fn test_config_unknown_fields() {
 }
 
 #[test]
+fn test_config_removed_identity_fields_rejected() {
+    for field in ["cluster_id", "member_id"] {
+        let legacy = VALID_TOML.replacen("[node]", &format!("[node]\n{field} = 1"), 1);
+        assert!(Config::from_toml(&legacy).is_err());
+    }
+}
+
+#[test]
+fn test_scheduler_heartbeat_intervals_default() {
+    let config = Config::from_toml(VALID_TOML).unwrap();
+    assert_eq!(config.scheduler.store_heartbeat_interval_ms, 10_000);
+    assert_eq!(config.scheduler.region_heartbeat_interval_ms, 60_000);
+}
+
+#[test]
 fn test_node_absent_fields_default() {
-    let contents = r#"
-            [network]
-            client_listen_address = "127.0.0.1:2379"
-            client_url = "http://127.0.0.1:2379"
-            [node]
-            cluster_id = 1
-            member_id = 1
-            [storage]
-            data_dir = "/tmp/kube-meta/data"
-            snap_dir = "/tmp/kube-meta/snapshots"
-        "#;
-    let config = Config::from_toml(contents).unwrap();
+    let config = Config::from_toml(VALID_TOML).unwrap();
     assert_eq!(config.node.command_timeout_ms, 3000);
     assert_eq!(config.node.admission_permits, 128);
+}
+
+#[test]
+fn test_config_new_fields() {
+    let config = new_config();
+    assert_eq!(
+        config.network.client_listen_address,
+        "127.0.0.1:2379".parse().unwrap()
+    );
+    assert_eq!(config.network.client_url, "http://127.0.0.1:2379");
+    assert_eq!(config.network.peer_url, "http://127.0.0.1:2381");
+    assert_eq!(config.scheduler.endpoint, "http://127.0.0.1:2380");
+    assert_eq!(config.scheduler.store_heartbeat_interval_ms, 10_000);
+    assert_eq!(config.scheduler.region_heartbeat_interval_ms, 60_000);
+    assert_eq!(config.node.command_timeout_ms, 3000);
+    assert_eq!(config.node.admission_permits, 128);
+    assert_eq!(
+        config.storage.data_dir,
+        PathBuf::from("/tmp/kube-meta/data")
+    );
+    assert_eq!(
+        config.storage.snap_dir,
+        PathBuf::from("/tmp/kube-meta/snapshots")
+    );
+}
+
+#[test]
+fn test_config_heartbeat_intervals_override() {
+    let config =
+        new_config().with_heartbeat_intervals(Duration::from_millis(1500), Duration::from_secs(5));
+    assert_eq!(config.scheduler.store_heartbeat_interval_ms, 1500);
+    assert_eq!(config.scheduler.region_heartbeat_interval_ms, 5000);
 }
