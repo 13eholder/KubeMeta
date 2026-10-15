@@ -15,3 +15,4 @@
 | 011 | scheduler-metadata | feat | done | scheduler, server, crates, protos, client/go；项目布局与 Server bootstrap | 2026-10-13 — 2026-10-15 |
 | 012 | scheduler-integration | feat | done | server, client/go, scripts；冷启动、动态身份与命令校验迁移 | 2026-10-16 — 2026-10-17 |
 | 013 | tso-integration | feat | done | scheduler、server、client/go；全局 TSO、Region 水位与读写切换 | 2026-10-17 — 2026-10-17 |
+| 014 | multi-node-raft-snapshot | feat | draft | server、raft、scheduler、protos、client/go；多节点 Raft、快照与启动成形 | 2026-10-18 — 待完成 |
