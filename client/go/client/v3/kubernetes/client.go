@@ -11,8 +11,8 @@ import (
 // Ctx/Endpoints/Close 以及 KV/Watcher/Lease/Maintenance/Cluster 字段与提升方法；
 // 公开的 Kubernetes 字段是实际被调用的包装，可由调用者替换。
 //
-// 底层 clientv3.New 仍是明确不可用入口（panic），因此本轮没有成功构造的 Client，
-// 包装方法不因此变成可运行的网络执行。
+// 底层 clientv3.New 经 Scheduler 发现绑定集群与路由，包装方法经嵌入的 KV 调用面
+// 执行真实网络调用（Get/List/Count 与乐观写删等返回远端结果）。
 type Client struct {
 	*clientv3.Client
 	Kubernetes Interface
@@ -21,9 +21,9 @@ type Client struct {
 // 包装客户端本身实现 Interface，保证 New 成功时的自赋值条件成立。
 var _ Interface = (*Client)(nil)
 
-// New 保持签名不变：底层 clientv3.New 当前是明确不可用入口（panic），本轮不会
-// 返回成功构造的客户端；未来底层可用时把 Kubernetes 字段指向自己，使包装方法经
-// 公开字段被调用。这里不提前用空接口或部分初始化冒充可用构造。
+// New 保持签名不变：经 clientv3.New 完成 Scheduler 发现与集群绑定后，把
+// Kubernetes 字段指向自己，使包装方法经公开字段被调用；这里不提前用空接口或
+// 部分初始化冒充可用构造。
 func New(cfg clientv3.Config) (*Client, error) {
 	client, err := clientv3.New(cfg)
 	if err != nil {

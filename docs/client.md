@@ -1,6 +1,6 @@
 # KubeMeta Go 客户端：etcd 兼容桥接设计
 
-KubeMeta 的 Go module（`github.com/13eholder/KubeMeta/client`）让 Kubernetes 组件按熟悉的 etcd clientv3 编程模型写代码；库内部把调用转换为 KubeMeta 原生 `kubemeta` 协议，经 Multiple-Raft 语义的 `kubemeta.Kv` 服务执行。调用方全程接触 etcd 形状的类型与错误，不感知 Region 路由细节。
+KubeMeta 的 Go module（`github.com/13eholder/KubeMeta/client`）让 Kubernetes 组件按熟悉的 etcd clientv3 编程模型写代码；库内部把调用转换为 KubeMeta 原生 `kubemeta` 协议：`New` 经 Scheduler 发现并绑定集群，普通调用按 key 路由到 Region 后由 Multiple-Raft 语义的 `kubemeta.Kv` 服务执行。调用方全程接触 etcd 形状的类型与错误，不感知 Region 路由细节。
 
 ![客户端三层桥接](assets/client-bridge.svg)
 
@@ -25,20 +25,32 @@ client/go/
 
 ### 门面层 `client/v3`
 
-提供 etcd clientv3 的调用形状声明：
+提供 etcd clientv3 的调用形状声明，并承载连接、集群绑定、路由缓存、有限重试与生命周期：
 
 - `Config` 与 `Client`（嵌入 `Cluster/KV/Lease/Watcher/Maintenance` 接口字段）；
-- `KV` 接口只保留 K8s 实际使用的 `Get`/`Txn`/`Compact`；`Txn` 接口提供 `If/Then/Else/Commit` 链式表达；
+- `KV` 接口只保留 K8s 实际使用的 `Get`/`Txn`/`Compact`；`Txn` 接口提供 `If/Then/Else/Commit` 链式表达；`Get` 与 `Txn.Commit` 是真实实现，`Compact` 与 Watcher/Lease/Maintenance/Cluster 入口保持显式 panic；
 - 请求表达构造器：`OpGet/OpPut/OpDelete` 与 `WithRange/WithPrefix/WithRev/WithLimit` 等选项；比较条件 `Version(key)`、`ModRevision(key)` 经 `Compare(cmp, "=", v)` 组装。
+
+`New` 以 `Config.Endpoints` 为 Scheduler 引导地址（`http://host:port` 或 `host:port`，仅 http），在有界发现（默认 5 秒，取 `Context`/`DialTimeout` 更早期限，零值 `Context` 等价 `Background`）内经 `GetMembers` 校验响应并绑定非零 `cluster_id`；失败关闭部分连接，不返回半构造的 `Client`，`Endpoints()` 始终返回引导地址副本（不做端点同步）。
+
+Config 支持矩阵：消费 `Endpoints`、`DialTimeout`、`Context`、`MaxUnaryRetries`、`BackoffWaitBetween`、`Logger`、`LogConfig`；其余字段（`AutoSyncInterval`、`DialKeepAliveTime`、`DialKeepAliveTimeout`、`MaxCallSendMsgSize`、`MaxCallRecvMsgSize`、`TLS`、`Username`、`Password`、`RejectOldCluster`、`DialOptions`、`PermitWithoutStream`、`BackoffJitterFraction`）非零/非空时 `New` 返回具名 unsupported 配置错误，不静默忽略；调用方不能经 `DialOptions` 的 interceptor 隐式重放写。
+
+`Get`/`Txn.Commit` 的执行顺序：compat 阶段一 → 按路由 key 查本地路由缓存，缺失或过期时经 Scheduler `GetRegion` 刷新，再用 `GetStore` 取 Store 的 `client_url`（连接按 URL 复用；并发刷新由序号判定，较旧的响应不覆盖较新的结果）→ leader 缺失在预算内重试等待 → compat 阶段二绑定真实 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}` → 经该 Store 发起数据 RPC。不使用默认 Region/epoch；完整范围必须由同一 Region 覆盖，越出路由范围的请求在发出数据 RPC 之前拒绝。
+
+每次调用把原 context 与客户端关闭 context 合并。尝试上限为 1+`MaxUnaryRetries`（零值 3 次总尝试），默认退避 50ms，等待可取消：读的 transport 失败与暂时拒绝在预算内重试；写只重试确定未生效的拒绝（`NotAdmitted`、`RegionNotFound`/`RegionMismatch`/`EpochMismatch`/`KeyOutOfRegion`），已发出的 transport 失败与 `OutcomeUnknown` 保守返回、不重放——禁用 gRPC 默认重试，不装重试 interceptor。
+
+响应 `cluster_id` 与绑定值不匹配时返回 canonical sentinel `rpctypes.ErrClusterIDMismatch`（经 compat 的身份不匹配路径与 `MapError`；服务端未给出结构化原因时是协议失败，不伪造 sentinel），客户端记 sticky 失败：后续调用直接返回同一 sentinel 且不再发起 RPC，不自动重新绑定，调用方须新建 `Client`。`Close` 幂等，取消后台与在途等待并释放 Scheduler 与 Store 的全部连接；`Ctx` 在 `Close` 后结束。
 
 ### 适配层 `internal/compat`
 
-module 内唯一的纯适配点，只消费生成 DTO、`rpctypes` 与标准 gRPC，不 import `client/v3`，也不执行网络调用、路由发现、缓存或重试循环。
+module 内唯一的纯适配点，只消费生成 DTO、`rpctypes` 与标准 gRPC，不 import `client/v3`，也不执行网络调用、路由发现、缓存或重试循环。请求侧拆为两阶段：不依赖身份的参数正规化（`Normalize*Request`）与路由发现后的身份绑定（`Bind*Request`）。
 
 | 函数 | 方向 | 职责 |
 |---|---|---|
-| `NormalizeRange` | 请求 | etcd `RangeRequest` → 原生 `RangeRequest`；身份（header/region/epoch）由调用者绑定，缺失即拒绝；原生协议表达不了的选项（sort、serializable、revision filters、单零字节无界 range_end）非默认值时显式拒绝，不静默丢弃 |
-| `NormalizeTxn` | 请求 | etcd 受限 `TxnRequest` → 原生单个 `CasRequest`（单 key CAS 收敛） |
+| `NormalizeRangeRequest` | 请求·阶段一 | etcd `RangeRequest` → 参数与路由 key/完整有限范围，不接触 header/RegionContext；原生协议表达不了的选项（sort、serializable、revision filters、单零字节无界 range_end）非默认值时显式拒绝，不静默丢弃 |
+| `BindRangeRequest` | 请求·阶段二 | 参数 + 真实 header/RegionContext → 原生 `RangeRequest`；身份或 epoch 缺失即拒绝 |
+| `NormalizeTxnRequest` | 请求·阶段一 | etcd 受限 `TxnRequest` → 单个同 key 的 CAS 参数（单点 CAS 收敛）；四模板之外的组合显式拒绝 |
+| `BindTxnRequest` | 请求·阶段二 | 参数 + 真实 header/RegionContext → 原生单个 `CasRequest`；身份或 epoch 缺失即拒绝 |
 | `DecodeRangeResponse` | 响应 | 原生响应 → etcd `RangeResponse`；头字段 cluster/member/revision/term 同次组装，member 取 store_id |
 | `DecodeCasResponse` | 响应 | 原生 CAS 结果 → etcd `TxnResponse`（Applied*/Failed* 按领域分支编码） |
 | `ClassifyError` | 错误 | 原生类型化错误 → 确定性的 Effect/Retry 判定（见下表） |
@@ -54,7 +66,7 @@ module 内唯一的纯适配点，只消费生成 DTO、`rpctypes` 与标准 gRP
 
 | 原生错误 | Effect | Retry |
 |---|---|---|
-| `InvalidRequest`（参数/集群不匹配） | 读 ReadOnly / 写 NotApplied | None（集群不匹配永不重新绑定） |
+| `InvalidRequest`（参数/集群不匹配） | 读 ReadOnly / 写 NotApplied | None（集群不匹配返回 `rpctypes.ErrClusterIDMismatch` 并记 sticky 失败，永不重新绑定） |
 | `RegionNotFound` / `RegionMismatch` / `EpochMismatch` / `KeyOutOfRegion` | 读 ReadOnly / 写 NotApplied | RefreshMetadata（刷新元数据后预算内重试） |
 | `NotAdmitted` | 读 ReadOnly / 写 NotApplied | Temporary |
 | `ReadUnavailable` | 读 ReadOnly；写路径收到属于不相容响应 → 保守 Unknown | 读 Temporary |
@@ -96,9 +108,12 @@ internal/compat ──────────────┘
 |---|---|
 | 类型、接口、选项与结果声明 | 真实实现 |
 | `OpGet/OpPut/OpDelete`、`Compare` 等表达构造 | 真实实现 |
-| `compat.Normalize*/Decode*/ClassifyError/MapError` | 真实实现（纯函数） |
+| `clientv3.New`（Config 矩阵、Scheduler 有界发现、集群绑定） | 真实实现——失败返回错误，不返回半构造客户端 |
+| `KV.Get` / `Txn.Commit`（路由缓存、有限重试、写不重放） | 真实实现——经 Scheduler 与 Store 的真实 gRPC 调用 |
+| `Client.Close` / `Client.Ctx` / `Client.Endpoints` | 真实实现——Close 幂等、Ctx 关闭后结束、Endpoints 返回引导地址副本 |
+| `compat.Normalize*Request/Bind*Request/Decode*/ClassifyError/MapError` | 真实实现（纯函数） |
 | `kubernetes.Interface` 五个方法 | 真实实现（消费门面 KV 调用面） |
-| `clientv3.New` / `Client.Close` / 网络执行类入口 | 调用即 panic——本 module 无拨号、端点同步与连接生命周期 runtime，不返回部分构造的客户端 |
+| `KV.Compact`、Watcher/Lease/Maintenance/Cluster 入口 | 调用即 panic——本轮不实现，不返回成功空值、关闭的 channel 或伪 header |
 
 ## 使用示例
 
@@ -144,11 +159,16 @@ txn := &pb.TxnRequest{
     }}},
 }
 
-// 绑定身份（cluster 与目标 Region/epoch 由调用者提供），正规化为原生 CAS
+// 阶段一：不依赖身份的参数正规化（路由 key 与完整范围由参数读出）
+rangeParams, err := compat.NormalizeRangeRequest(rangeDTO)
+txnParams, err := compat.NormalizeTxnRequest(txn)
+
+// 阶段二：绑定身份（cluster 与目标 Region/epoch 来自 Scheduler 路由结果）
 header := &native.RequestHeader{ClusterId: 1}
 regionCtx := &native.RegionContext{RegionId: 1, Epoch: &native.RegionEpoch{
     Version: 1, ConfVer: 1}}
-casReq, err := compat.NormalizeTxn(txn, header, regionCtx)
+rangeReq, err := compat.BindRangeRequest(rangeParams, header, regionCtx)
+casReq, err := compat.BindTxnRequest(txnParams, header, regionCtx)
 
 // 原生响应回编 etcd 形状；错误走分类与映射
 // txnResp, decision, err := compat.DecodeCasResponse(casResp, header.ClusterId)

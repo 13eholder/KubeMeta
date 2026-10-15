@@ -38,7 +38,7 @@
   <g>
     <rect x="190" y="284" width="480" height="100" rx="8" fill="#fff" stroke="#1a7f37" stroke-width="1.2"/>
     <text x="430" y="308" text-anchor="middle" font-size="14" font-weight="600" fill="#1a7f37">internal/compat 适配层</text>
-    <text x="430" y="328" text-anchor="middle" font-size="12" fill="#1f2328">NormalizeRange / NormalizeTxn：请求收敛为原生单点读与 CAS</text>
+    <text x="430" y="328" text-anchor="middle" font-size="12" fill="#1f2328">Normalize→Bind 两阶段（Range/Txn）：参数正规化与身份绑定</text>
     <text x="430" y="346" text-anchor="middle" font-size="12" fill="#1f2328">DecodeRangeResponse / DecodeCasResponse：结果回编 etcd 形状</text>
     <text x="430" y="364" text-anchor="middle" font-size="12" fill="#1f2328">ClassifyError / MapError：错误分类与公开映射</text>
   </g>

@@ -1,7 +1,11 @@
 package clientv3
 
 import (
+	"context"
+
 	pb "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb"
+	rpctypes "github.com/13eholder/KubeMeta/client/api/v3/v3rpc/rpctypes"
+	"github.com/13eholder/KubeMeta/client/internal/compat"
 )
 
 // txn 是 Txn 接口的私有表达实现：If/Then/Else 只记录调用者传入的 Cmp/Op 原参数
@@ -9,6 +13,9 @@ import (
 // 合法性判定，也不复制一套执行器或元数据规则。四模板合法性由消费 DTO 的单一
 // 正规化入口判定，本类型不是第二个执行器。
 type txn struct {
+	client *Client
+	ctx    context.Context
+
 	cmp  []Cmp
 	suc  []Op
 	fail []Op
@@ -34,11 +41,78 @@ func (tx *txn) Else(ops ...Op) Txn {
 	return tx
 }
 
-// Commit 是明确不可用入口：本包没有连接、路由与远端执行 runtime，无法提交
-// 事务；纯表达（If/Then/Else 记录参数与私有 DTO 转换）不因此变成可执行的网络
-// 提交。
 func (tx *txn) Commit() (*TxnResponse, error) {
-	panic(unavailablePanic("Txn.Commit"))
+	c := tx.client
+	if c == nil {
+		panic("clientv3: txn is not bound to a client")
+	}
+	if err := c.stickyError(); err != nil {
+		return nil, err
+	}
+	params, err := compat.NormalizeTxnRequest(tx.toTxnRequest())
+	if err != nil {
+		return nil, err
+	}
+	callCtx, done := c.mergeContext(tx.ctx)
+	defer done()
+
+	attempts := c.attempts()
+	backoff := c.backoff()
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 && !waitBackoff(callCtx, backoff) {
+			break
+		}
+		route, err := c.route(callCtx, params)
+		if err != nil {
+			lastErr = err
+			if !retryable(err) || callCtx.Err() != nil {
+				break
+			}
+			c.logRetry("compare-and-mutate", attempt+1, err)
+			continue
+		}
+		req, err := compat.BindTxnRequest(params, c.requestHeader(), c.regionContext(route))
+		if err != nil {
+			return nil, err
+		}
+		store, err := c.storeClient(callCtx, route.storeID)
+		if err != nil {
+			lastErr = err
+			if !retryable(err) || callCtx.Err() != nil {
+				break
+			}
+			c.logRetry("compare-and-mutate", attempt+1, err)
+			continue
+		}
+		resp, err := store.CompareAndMutate(callCtx, req)
+		if err != nil {
+			return nil, err
+		}
+		out, decision, decodeErr := compat.DecodeCasResponse(resp, c.cluster)
+		if decodeErr == nil {
+			return (*TxnResponse)(out), nil
+		}
+		if decodeErr == rpctypes.ErrClusterIDMismatch {
+			c.failSticky(decodeErr)
+			return nil, decodeErr
+		}
+		lastErr = decodeErr
+		if decision.Effect != compat.EffectNotApplied || decision.Retry == compat.RetryNone {
+			return nil, decodeErr
+		}
+		if decision.Retry == compat.RetryRefreshMetadata {
+			c.routes.invalidate(route.regionID)
+		}
+		if callCtx.Err() != nil {
+			break
+		}
+		c.logRetry("compare-and-mutate", attempt+1, decodeErr)
+	}
+	if err := callCtx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, cause(lastErr)
 }
 
 // toTxnRequest 把记录的表达转换为兼容 DTO 请求，作为唯一正规化入口的纯输入。

@@ -2,14 +2,20 @@
 // KV/Txn/Watcher/Lease/Maintenance/Cluster 接口、结果类型，以及 Op/Cmp 与
 // compact 选项的类型。
 //
-// 本包没有连接、自动路由与重试 runtime：Client.New 以及所有依赖远端执行的
-// 方法都是明确不可用入口，调用即 panic，不返回部分构造的客户端、成功空值或
-// 关闭的 channel。其余声明（类型、接口、选项表示）的正确性不表示对应能力
-// 已经可运行。
+// 本包经 Scheduler 发现建立集群绑定与路由缓存：Client.New、KV.Get、Txn.Commit、
+// Close/Ctx/Endpoints 是可用运行入口，经 Scheduler 与 Store 的真实 gRPC 调用
+// 执行；未实现的方法仍是明确不可用入口，调用即 panic，不返回部分构造的客户端、
+// 成功空值或关闭的 channel。
 package clientv3
 
 import (
 	"context"
+	"sync"
+
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 )
 
 // Client 是兼容调用面的客户端。
@@ -23,31 +29,98 @@ type Client struct {
 	Lease
 	Watcher
 	Maintenance
+
+	cfg       Config
+	log       *zap.Logger
+	endpoints []string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu       sync.Mutex
+	closed   bool
+	sticky   error
+	cluster  uint64
+	conns    map[string]*grpc.ClientConn
+	routes   *routeCache
+	stores   map[uint64]storeTarget
+	storeSeq uint64
+	sched    native.SchedulerClient
 }
 
-// New 是明确不可用入口：本包没有拨号、端点同步、认证与连接生命周期 runtime，
-// 无法返回成功构造的客户端。调用即 panic，而不是返回部分初始化的实例。
+// New 校验 Config 支持矩阵（未消费字段非零/非空即返回具名 unsupported 配置错误），
+// 以 Endpoints 为 Scheduler 引导地址在 5 秒有界发现内经 GetMembers 绑定非零
+// cluster_id 并建立路由缓存；发现失败关闭全部连接并返回错误，不返回半构造的
+// 客户端。
 func New(cfg Config) (*Client, error) {
-	panic(unavailablePanic("New"))
+	if err := validateConfig(cfg); err != nil {
+		return nil, err
+	}
+	logger, err := newLogger(cfg)
+	if err != nil {
+		return nil, err
+	}
+	closeCtx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		cfg:         cfg,
+		log:         logger,
+		endpoints:   append([]string(nil), cfg.Endpoints...),
+		ctx:         closeCtx,
+		cancel:      cancel,
+		conns:       make(map[string]*grpc.ClientConn),
+		routes:      newRouteCache(),
+		stores:      make(map[uint64]storeTarget),
+		Cluster:     unavailableCluster{},
+		Lease:       unavailableLease{},
+		Watcher:     unavailableWatcher{},
+		Maintenance: unavailableMaintenance{},
+	}
+	c.KV = &kv{c: c}
+	if err := c.discover(); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return c, nil
 }
 
-// Close 是明确不可用入口：不存在成功构造的客户端，没有可关闭的连接或后台资源。
+// Close 幂等释放 Scheduler 与 Store 的全部连接，并取消后台与在途等待；重复调用
+// 不产生额外副作用。关闭后 Ctx 结束，在途与后续调用都被取消。
 func (c *Client) Close() error {
-	panic(unavailablePanic("Client.Close"))
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	cancel := c.cancel
+	conns := make([]*grpc.ClientConn, 0, len(c.conns))
+	for _, conn := range c.conns {
+		conns = append(conns, conn)
+	}
+	c.conns = nil
+	c.mu.Unlock()
+	cancel()
+	var err error
+	for _, conn := range conns {
+		if closeErr := conn.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
+	return err
 }
 
-// Ctx 是明确不可用入口：客户端上下文随连接生命周期建立。
+// Ctx 返回客户端生命周期上下文：Close 后结束。
 func (c *Client) Ctx() context.Context {
-	panic(unavailablePanic("Client.Ctx"))
+	return c.ctx
 }
 
-// Endpoints 是明确不可用入口：当前端点列表来自已建立的连接。
+// Endpoints 返回 Scheduler 引导地址的副本，修改返回值不影响客户端。
 func (c *Client) Endpoints() []string {
-	panic(unavailablePanic("Client.Endpoints"))
+	return append([]string(nil), c.endpoints...)
 }
 
-// unavailablePanic 返回不可用入口的 panic 值：调用在客户端 runtime 缺失时
-// 以确定的方式失败，而不是让 nil 接口、成功空结果或关闭的 channel 冒充结果。
+// unavailablePanic 返回未实现入口的 panic 值：调用以确定的方式失败，而不是让
+// nil 接口、成功空结果或关闭的 channel 冒充结果。
 func unavailablePanic(op string) string {
-	return "clientv3: " + op + " is unavailable: KubeMeta client runtime is not implemented"
+	return "clientv3: " + op + " is unavailable: KubeMeta client does not implement this call"
 }

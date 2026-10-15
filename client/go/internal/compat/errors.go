@@ -19,7 +19,7 @@ const (
 	OperationWrite Operation = "Write"
 )
 
-// RetryAction 是将来执行器的处置建议；本包不执行任何重试循环，也不持有预算。
+// RetryAction 是执行器的处置建议；本包不执行任何重试循环，也不持有预算。
 type RetryAction string
 
 const (
@@ -44,7 +44,7 @@ const (
 )
 
 // ErrorDecision 是 ClassifyError 的判定结果：Retry 是建议的处置，Effect 是确定
-// 性状态。它只描述将来执行器应当如何处理，本轮没有执行器消费它。
+// 性状态。它只描述执行器应当如何处理。
 type ErrorDecision struct {
 	Retry  RetryAction
 	Effect EffectState
@@ -195,7 +195,7 @@ func MapError(err *native.Error) error {
 			return unmappedError("outcome unknown cause is missing or unknown", diagnostic)
 		}
 	case *native.Error_AlreadyBootstrapped, *native.Error_AddressOccupied:
-		// 控制面（Store→Scheduler）结构化结果，本轮没有 KV 运行调用者；
+		// 控制面（Store→Scheduler）结构化结果，不属于 KV 调用面；
 		// 不向 KV 调用者假映射为业务 sentinel。
 		return unmappedError("control-plane error is not applicable to kv callers", diagnostic)
 	default:

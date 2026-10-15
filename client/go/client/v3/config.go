@@ -12,8 +12,9 @@ import (
 // Config 是客户端配置声明，字段类型与 JSON tag 与 etcd v3.6.5 保持一致，供
 // 调用者继续写 Config literal。
 //
-// 这些字段只是声明：本包没有拨号、端点同步、认证、keepalive、重试与日志
-// runtime，字段值不会产生连接或后台行为（见 Client 与 New）。
+// 支持矩阵：New 消费 Endpoints、DialTimeout、Context、MaxUnaryRetries、
+// BackoffWaitBetween、Logger、LogConfig；其余字段非零/非空时 New 返回具名
+// unsupported 配置错误，不静默忽略（见 New 与 validateConfig）。
 type Config struct {
 	// Endpoints 是服务端地址列表。
 	Endpoints []string `json:"endpoints"`

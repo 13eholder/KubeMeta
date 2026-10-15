@@ -73,23 +73,9 @@ type Cluster interface {
 	MemberPromote(ctx context.Context, id uint64) (*MemberPromoteResponse, error)
 }
 
-// 以下类型是各接口在包内的唯一实现：本包没有远端执行 runtime，每个入口以
-// panic 报告不可用，不返回成功空值、关闭的 channel、伪 header 或依赖 nil
-// 接口的意外 panic。它们只把不可用行为写实，不构成可用能力。
-
-type unavailableKV struct{}
-
-var _ KV = unavailableKV{}
-
-func (unavailableKV) Get(ctx context.Context, key string, opts ...OpOption) (*GetResponse, error) {
-	panic(unavailablePanic("KV.Get"))
-}
-
-func (unavailableKV) Txn(ctx context.Context) Txn { panic(unavailablePanic("KV.Txn")) }
-
-func (unavailableKV) Compact(ctx context.Context, rev int64, opts ...CompactOption) (*CompactResponse, error) {
-	panic(unavailablePanic("KV.Compact"))
-}
+// 以下类型是未实现接口在包内的唯一实现：每个入口以 panic 报告不可用，不返回
+// 成功空值、关闭的 channel、伪 header 或依赖 nil 接口的意外 panic。它们只把
+// 不可用行为写实，不构成可用能力。
 
 type unavailableWatcher struct{}
 

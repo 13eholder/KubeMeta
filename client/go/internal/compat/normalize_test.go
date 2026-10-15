@@ -20,29 +20,34 @@ func normalizeTestRegion() *native.RegionContext {
 	return &native.RegionContext{RegionId: 1, Epoch: &native.RegionEpoch{Version: 1, ConfVer: 1}}
 }
 
-func TestNormalizeRange(t *testing.T) {
-	header := normalizeTestHeader()
-	region := normalizeTestRegion()
-
+func TestNormalizeRangeRequest(t *testing.T) {
 	t.Run("point read keeps flags", func(t *testing.T) {
 		req := &etcdpb.RangeRequest{Key: []byte("/registry/pods/default/a"), Revision: 4, Limit: 1, KeysOnly: true}
-		out, err := NormalizeRange(req, header, region)
+		params, err := NormalizeRangeRequest(req)
 		if err != nil {
-			t.Fatalf("NormalizeRange() error = %v", err)
+			t.Fatalf("NormalizeRangeRequest() error = %v", err)
 		}
-		if out.Header != header || out.Context != region {
-			t.Fatalf("NormalizeRange() did not carry the given header/context")
+		if string(params.RouteKey()) != "/registry/pods/default/a" {
+			t.Fatalf("route key = %q", params.RouteKey())
 		}
-		point, ok := out.Range.GetKind().(*native.KeyRange_PointKey)
-		if !ok {
-			t.Fatalf("range kind = %T, want point key", out.Range.GetKind())
+		if params.end != nil {
+			t.Fatalf("point read end = %q, want nil", params.end)
 		}
-		if string(point.PointKey) != "/registry/pods/default/a" {
-			t.Fatalf("point key = %q", point.PointKey)
-		}
-		if out.Revision != 4 || out.Limit != 1 || !out.KeysOnly || out.CountOnly {
+		if params.revision != 4 || params.limit != 1 || !params.keysOnly || params.countOnly {
 			t.Fatalf("point read options = rev %d limit %d keys_only %v count_only %v",
-				out.Revision, out.Limit, out.KeysOnly, out.CountOnly)
+				params.revision, params.limit, params.keysOnly, params.countOnly)
+		}
+		if !params.CoveredBy([]byte("/registry/"), []byte("/registry0")) {
+			t.Fatal("point read is not covered by the containing region")
+		}
+		if !params.CoveredBy([]byte("/registry/pods/"), []byte("/registry/pods0")) {
+			t.Fatal("point read is not covered by the containing namespace range")
+		}
+		if params.CoveredBy([]byte("/registry0"), nil) {
+			t.Fatal("point read outside the region is reported as covered")
+		}
+		if !params.CoveredBy([]byte("/registry/pods/default/a"), nil) {
+			t.Fatal("point read at the region start with an unbounded end is reported as uncovered")
 		}
 	})
 
@@ -54,25 +59,24 @@ func TestNormalizeRange(t *testing.T) {
 			KeysOnly:  true,
 			CountOnly: true,
 		}
-		out, err := NormalizeRange(req, header, region)
+		params, err := NormalizeRangeRequest(req)
 		if err != nil {
-			t.Fatalf("NormalizeRange() error = %v", err)
+			t.Fatalf("NormalizeRangeRequest() error = %v", err)
 		}
-		interval, ok := out.Range.GetKind().(*native.KeyRange_Interval)
-		if !ok {
-			t.Fatalf("range kind = %T, want interval", out.Range.GetKind())
+		if string(params.RouteKey()) != "/registry/pods/" || string(params.end) != "/registry/pods0" {
+			t.Fatalf("interval = [%q, %q)", params.RouteKey(), params.end)
 		}
-		if interval.Interval == nil {
-			t.Fatal("interval message is missing")
+		if params.limit != 1 || !params.keysOnly || !params.countOnly {
+			t.Fatalf("interval options = limit %d keys_only %v count_only %v", params.limit, params.keysOnly, params.countOnly)
 		}
-		if string(interval.Interval.StartKey) != "/registry/pods/" {
-			t.Fatalf("interval start = %q", interval.Interval.StartKey)
+		if !params.CoveredBy([]byte("/registry/"), []byte("/registry0")) {
+			t.Fatal("interval is not covered by the containing region")
 		}
-		if interval.Interval.EndKey == nil || string(interval.Interval.EndKey) != "/registry/pods0" {
-			t.Fatalf("interval end = %v, want present /registry/pods0", interval.Interval.EndKey)
+		if params.CoveredBy([]byte("/registry/pods/default/"), nil) {
+			t.Fatal("interval starting after the region start is reported as covered")
 		}
-		if out.Limit != 1 || !out.KeysOnly || !out.CountOnly {
-			t.Fatalf("interval options = limit %d keys_only %v count_only %v", out.Limit, out.KeysOnly, out.CountOnly)
+		if params.CoveredBy([]byte("/registry/"), []byte("/registry/pods")) {
+			t.Fatal("interval ending beyond the region end is reported as covered")
 		}
 	})
 
@@ -97,12 +101,12 @@ func TestNormalizeRange(t *testing.T) {
 	}
 	for _, tc := range rejects {
 		t.Run("reject "+tc.name, func(t *testing.T) {
-			out, err := NormalizeRange(tc.req, header, region)
+			params, err := NormalizeRangeRequest(tc.req)
 			if err == nil {
-				t.Fatalf("NormalizeRange() = %v, want error", out)
+				t.Fatalf("NormalizeRangeRequest() = %v, want error", params)
 			}
-			if out != nil {
-				t.Fatalf("NormalizeRange() returned a request alongside error %v", err)
+			if params != nil {
+				t.Fatalf("NormalizeRangeRequest() returned params alongside error %v", err)
 			}
 			if tc.want != nil {
 				if err != tc.want {
@@ -117,31 +121,109 @@ func TestNormalizeRange(t *testing.T) {
 	}
 
 	t.Run("reject nil request", func(t *testing.T) {
-		if out, err := NormalizeRange(nil, header, region); err == nil || out != nil {
-			t.Fatalf("NormalizeRange(nil) = %v, %v; want error", out, err)
+		if params, err := NormalizeRangeRequest(nil); err == nil || params != nil {
+			t.Fatalf("NormalizeRangeRequest(nil) = %v, %v; want error", params, err)
 		}
 	})
-	t.Run("reject nil header", func(t *testing.T) {
-		if out, err := NormalizeRange(&etcdpb.RangeRequest{Key: []byte("a")}, nil, region); err == nil || out != nil {
-			t.Fatalf("NormalizeRange(nil header) = %v, %v; want error", out, err)
-		}
-	})
-	t.Run("reject nil region context", func(t *testing.T) {
-		if out, err := NormalizeRange(&etcdpb.RangeRequest{Key: []byte("a")}, header, nil); err == nil || out != nil {
-			t.Fatalf("NormalizeRange(nil region) = %v, %v; want error", out, err)
-		}
-	})
-	t.Run("reject region context without epoch", func(t *testing.T) {
-		noEpoch := &native.RegionContext{RegionId: 1}
-		if out, err := NormalizeRange(&etcdpb.RangeRequest{Key: []byte("a")}, header, noEpoch); err == nil || out != nil {
-			t.Fatalf("NormalizeRange(no epoch) = %v, %v; want error", out, err)
+
+	t.Run("no identity required", func(t *testing.T) {
+		params, err := NormalizeRangeRequest(&etcdpb.RangeRequest{Key: []byte("/registry/pods/default/a")})
+		if err != nil || params == nil {
+			t.Fatalf("NormalizeRangeRequest() = %v, %v; want params without identity", params, err)
 		}
 	})
 }
 
-func TestNormalizeTxn(t *testing.T) {
+func TestBindRangeRequest(t *testing.T) {
 	header := normalizeTestHeader()
 	region := normalizeTestRegion()
+
+	t.Run("point read", func(t *testing.T) {
+		params, err := NormalizeRangeRequest(&etcdpb.RangeRequest{Key: []byte("/registry/pods/default/a"), Revision: 4, Limit: 1, KeysOnly: true})
+		if err != nil {
+			t.Fatalf("NormalizeRangeRequest() error = %v", err)
+		}
+		out, err := BindRangeRequest(params, header, region)
+		if err != nil {
+			t.Fatalf("BindRangeRequest() error = %v", err)
+		}
+		if out.Header != header || out.Context != region {
+			t.Fatalf("BindRangeRequest() did not carry the given header/context")
+		}
+		point, ok := out.Range.GetKind().(*native.KeyRange_PointKey)
+		if !ok {
+			t.Fatalf("range kind = %T, want point key", out.Range.GetKind())
+		}
+		if string(point.PointKey) != "/registry/pods/default/a" {
+			t.Fatalf("point key = %q", point.PointKey)
+		}
+		if out.Revision != 4 || out.Limit != 1 || !out.KeysOnly || out.CountOnly {
+			t.Fatalf("point read options = rev %d limit %d keys_only %v count_only %v",
+				out.Revision, out.Limit, out.KeysOnly, out.CountOnly)
+		}
+	})
+
+	t.Run("bounded interval", func(t *testing.T) {
+		params, err := NormalizeRangeRequest(&etcdpb.RangeRequest{
+			Key:       []byte("/registry/pods/"),
+			RangeEnd:  []byte("/registry/pods0"),
+			Limit:     1,
+			KeysOnly:  true,
+			CountOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("NormalizeRangeRequest() error = %v", err)
+		}
+		out, err := BindRangeRequest(params, header, region)
+		if err != nil {
+			t.Fatalf("BindRangeRequest() error = %v", err)
+		}
+		interval, ok := out.Range.GetKind().(*native.KeyRange_Interval)
+		if !ok {
+			t.Fatalf("range kind = %T, want interval", out.Range.GetKind())
+		}
+		if interval.Interval == nil {
+			t.Fatal("interval message is missing")
+		}
+		if string(interval.Interval.StartKey) != "/registry/pods/" {
+			t.Fatalf("interval start = %q", interval.Interval.StartKey)
+		}
+		if interval.Interval.EndKey == nil || string(interval.Interval.EndKey) != "/registry/pods0" {
+			t.Fatalf("interval end = %v, want present /registry/pods0", interval.Interval.EndKey)
+		}
+		if out.Limit != 1 || !out.KeysOnly || !out.CountOnly {
+			t.Fatalf("interval options = limit %d keys_only %v count_only %v", out.Limit, out.KeysOnly, out.CountOnly)
+		}
+	})
+
+	params, err := NormalizeRangeRequest(&etcdpb.RangeRequest{Key: []byte("a")})
+	if err != nil {
+		t.Fatalf("NormalizeRangeRequest() error = %v", err)
+	}
+	t.Run("reject nil params", func(t *testing.T) {
+		if out, err := BindRangeRequest(nil, header, region); err == nil || out != nil {
+			t.Fatalf("BindRangeRequest(nil) = %v, %v; want error", out, err)
+		}
+	})
+	t.Run("reject nil header", func(t *testing.T) {
+		if out, err := BindRangeRequest(params, nil, region); err == nil || out != nil {
+			t.Fatalf("BindRangeRequest(nil header) = %v, %v; want error", out, err)
+		}
+	})
+	t.Run("reject nil region context", func(t *testing.T) {
+		if out, err := BindRangeRequest(params, header, nil); err == nil || out != nil {
+			t.Fatalf("BindRangeRequest(nil region) = %v, %v; want error", out, err)
+		}
+	})
+	t.Run("reject region context without epoch", func(t *testing.T) {
+		noEpoch := &native.RegionContext{RegionId: 1}
+		if out, err := BindRangeRequest(params, header, noEpoch); err == nil || out != nil {
+			t.Fatalf("BindRangeRequest(no epoch) = %v, %v; want error", out, err)
+		}
+	})
+}
+
+func TestNormalizeTxnRequest(t *testing.T) {
 	key := []byte("/registry/pods/default/a")
 	otherKey := []byte("/registry/pods/default/b")
 
@@ -203,95 +285,95 @@ func TestNormalizeTxn(t *testing.T) {
 	}
 
 	t.Run("mod0 put nothing create", func(t *testing.T) {
-		out, err := NormalizeTxn(txnRequest(modCompare(0), putOp(key, []byte("v1")), nil), header, region)
+		params, err := NormalizeTxnRequest(txnRequest(modCompare(0), putOp(key, []byte("v1")), nil))
 		if err != nil {
-			t.Fatalf("NormalizeTxn() error = %v", err)
+			t.Fatalf("NormalizeTxnRequest() error = %v", err)
 		}
-		if out.Header != header || out.Context != region || string(out.Key) != string(key) {
-			t.Fatalf("NormalizeTxn() identity = header %v context %v key %q", out.Header, out.Context, out.Key)
+		if string(params.RouteKey()) != string(key) {
+			t.Fatalf("route key = %q, want %q", params.RouteKey(), key)
 		}
-		condition, ok := out.Condition.GetKind().(*native.CasCondition_ModRevision)
+		condition, ok := params.condition.GetKind().(*native.CasCondition_ModRevision)
 		if !ok {
-			t.Fatalf("condition kind = %T, want present mod_revision union", out.Condition.GetKind())
+			t.Fatalf("condition kind = %T, want present mod_revision union", params.condition.GetKind())
 		}
 		if condition.ModRevision != 0 {
 			t.Fatalf("mod_revision = %d, want 0", condition.ModRevision)
 		}
-		mutation, ok := out.Mutation.GetKind().(*native.CasMutation_PutValue)
+		mutation, ok := params.mutation.GetKind().(*native.CasMutation_PutValue)
 		if !ok || string(mutation.PutValue) != "v1" {
-			t.Fatalf("mutation = %#v, want put v1", out.Mutation.GetKind())
+			t.Fatalf("mutation = %#v, want put v1", params.mutation.GetKind())
 		}
-		if out.Failure != native.CasFailure_NOTHING {
-			t.Fatalf("failure = %v, want NOTHING", out.Failure)
+		if params.failure != native.CasFailure_NOTHING {
+			t.Fatalf("failure = %v, want NOTHING", params.failure)
 		}
 	})
 
 	t.Run("mod1 put read current", func(t *testing.T) {
-		out, err := NormalizeTxn(txnRequest(modCompare(1), putOp(key, []byte("v2")), getOp(nil)), header, region)
+		params, err := NormalizeTxnRequest(txnRequest(modCompare(1), putOp(key, []byte("v2")), getOp(nil)))
 		if err != nil {
-			t.Fatalf("NormalizeTxn() error = %v", err)
+			t.Fatalf("NormalizeTxnRequest() error = %v", err)
 		}
-		condition, ok := out.Condition.GetKind().(*native.CasCondition_ModRevision)
+		condition, ok := params.condition.GetKind().(*native.CasCondition_ModRevision)
 		if !ok || condition.ModRevision != 1 {
-			t.Fatalf("condition = %#v, want mod_revision 1", out.Condition.GetKind())
+			t.Fatalf("condition = %#v, want mod_revision 1", params.condition.GetKind())
 		}
-		if _, ok := out.Mutation.GetKind().(*native.CasMutation_PutValue); !ok {
-			t.Fatalf("mutation = %T, want put", out.Mutation.GetKind())
+		if _, ok := params.mutation.GetKind().(*native.CasMutation_PutValue); !ok {
+			t.Fatalf("mutation = %T, want put", params.mutation.GetKind())
 		}
-		if out.Failure != native.CasFailure_READ_CURRENT {
-			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
+		if params.failure != native.CasFailure_READ_CURRENT {
+			t.Fatalf("failure = %v, want READ_CURRENT", params.failure)
 		}
 	})
 
 	t.Run("mod0 put read current", func(t *testing.T) {
-		out, err := NormalizeTxn(txnRequest(modCompare(0), putOp(key, []byte("v")), getOp(nil)), header, region)
+		params, err := NormalizeTxnRequest(txnRequest(modCompare(0), putOp(key, []byte("v")), getOp(nil)))
 		if err != nil {
-			t.Fatalf("NormalizeTxn() error = %v", err)
+			t.Fatalf("NormalizeTxnRequest() error = %v", err)
 		}
-		if out.Failure != native.CasFailure_READ_CURRENT {
-			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
+		if params.failure != native.CasFailure_READ_CURRENT {
+			t.Fatalf("failure = %v, want READ_CURRENT", params.failure)
 		}
 	})
 
 	t.Run("mod3 delete read current", func(t *testing.T) {
-		out, err := NormalizeTxn(txnRequest(modCompare(3), deleteOp(key, nil), getOp(nil)), header, region)
+		params, err := NormalizeTxnRequest(txnRequest(modCompare(3), deleteOp(key, nil), getOp(nil)))
 		if err != nil {
-			t.Fatalf("NormalizeTxn() error = %v", err)
+			t.Fatalf("NormalizeTxnRequest() error = %v", err)
 		}
-		condition, ok := out.Condition.GetKind().(*native.CasCondition_ModRevision)
+		condition, ok := params.condition.GetKind().(*native.CasCondition_ModRevision)
 		if !ok || condition.ModRevision != 3 {
-			t.Fatalf("condition = %#v, want mod_revision 3", out.Condition.GetKind())
+			t.Fatalf("condition = %#v, want mod_revision 3", params.condition.GetKind())
 		}
-		if _, ok := out.Mutation.GetKind().(*native.CasMutation_Delete); !ok {
-			t.Fatalf("mutation = %T, want delete", out.Mutation.GetKind())
+		if _, ok := params.mutation.GetKind().(*native.CasMutation_Delete); !ok {
+			t.Fatalf("mutation = %T, want delete", params.mutation.GetKind())
 		}
-		if out.Failure != native.CasFailure_READ_CURRENT {
-			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
+		if params.failure != native.CasFailure_READ_CURRENT {
+			t.Fatalf("failure = %v, want READ_CURRENT", params.failure)
 		}
 	})
 
 	t.Run("version2 put read current", func(t *testing.T) {
-		out, err := NormalizeTxn(txnRequest(versionCompare(2), putOp(key, []byte("v3")), getOp(nil)), header, region)
+		params, err := NormalizeTxnRequest(txnRequest(versionCompare(2), putOp(key, []byte("v3")), getOp(nil)))
 		if err != nil {
-			t.Fatalf("NormalizeTxn() error = %v", err)
+			t.Fatalf("NormalizeTxnRequest() error = %v", err)
 		}
-		condition, ok := out.Condition.GetKind().(*native.CasCondition_Version)
+		condition, ok := params.condition.GetKind().(*native.CasCondition_Version)
 		if !ok || condition.Version != 2 {
-			t.Fatalf("condition = %#v, want version 2", out.Condition.GetKind())
+			t.Fatalf("condition = %#v, want version 2", params.condition.GetKind())
 		}
-		if out.Failure != native.CasFailure_READ_CURRENT {
-			t.Fatalf("failure = %v, want READ_CURRENT", out.Failure)
+		if params.failure != native.CasFailure_READ_CURRENT {
+			t.Fatalf("failure = %v, want READ_CURRENT", params.failure)
 		}
 	})
 
 	t.Run("empty put value is legal", func(t *testing.T) {
-		out, err := NormalizeTxn(txnRequest(modCompare(0), putOp(key, nil), nil), header, region)
+		params, err := NormalizeTxnRequest(txnRequest(modCompare(0), putOp(key, nil), nil))
 		if err != nil {
-			t.Fatalf("NormalizeTxn() error = %v", err)
+			t.Fatalf("NormalizeTxnRequest() error = %v", err)
 		}
-		mutation, ok := out.Mutation.GetKind().(*native.CasMutation_PutValue)
+		mutation, ok := params.mutation.GetKind().(*native.CasMutation_PutValue)
 		if !ok {
-			t.Fatalf("mutation = %T, want present put union", out.Mutation.GetKind())
+			t.Fatalf("mutation = %T, want present put union", params.mutation.GetKind())
 		}
 		if len(mutation.PutValue) != 0 {
 			t.Fatalf("put value = %q, want empty", mutation.PutValue)
@@ -444,12 +526,12 @@ func TestNormalizeTxn(t *testing.T) {
 	}
 	for _, tc := range rejects {
 		t.Run("reject "+tc.name, func(t *testing.T) {
-			out, err := NormalizeTxn(tc.req, header, region)
+			params, err := NormalizeTxnRequest(tc.req)
 			if err == nil {
-				t.Fatalf("NormalizeTxn() = %v, want error", out)
+				t.Fatalf("NormalizeTxnRequest() = %v, want error", params)
 			}
-			if out != nil {
-				t.Fatalf("NormalizeTxn() returned a request alongside error %v", err)
+			if params != nil {
+				t.Fatalf("NormalizeTxnRequest() returned params alongside error %v", err)
 			}
 			if tc.want != nil {
 				if err != tc.want {
@@ -464,24 +546,89 @@ func TestNormalizeTxn(t *testing.T) {
 	}
 
 	t.Run("reject nil request", func(t *testing.T) {
-		if out, err := NormalizeTxn(nil, header, region); err == nil || out != nil {
-			t.Fatalf("NormalizeTxn(nil) = %v, %v; want error", out, err)
+		if params, err := NormalizeTxnRequest(nil); err == nil || params != nil {
+			t.Fatalf("NormalizeTxnRequest(nil) = %v, %v; want error", params, err)
+		}
+	})
+
+	t.Run("no identity required", func(t *testing.T) {
+		params, err := NormalizeTxnRequest(&etcdpb.TxnRequest{
+			Compare: []*etcdpb.Compare{modCompare(0)},
+			Success: []*etcdpb.RequestOp{putOp(key, []byte("v"))},
+		})
+		if err != nil || params == nil {
+			t.Fatalf("NormalizeTxnRequest() = %v, %v; want params without identity", params, err)
+		}
+	})
+}
+
+func TestBindTxnRequest(t *testing.T) {
+	header := normalizeTestHeader()
+	region := normalizeTestRegion()
+	key := []byte("/registry/pods/default/a")
+
+	create := &etcdpb.TxnRequest{
+		Compare: []*etcdpb.Compare{{
+			Result:      etcdpb.Compare_EQUAL,
+			Target:      etcdpb.Compare_MOD,
+			Key:         key,
+			TargetUnion: &etcdpb.Compare_ModRevision{ModRevision: 0},
+		}},
+		Success: []*etcdpb.RequestOp{{Request: &etcdpb.RequestOp_RequestPut{
+			RequestPut: &etcdpb.PutRequest{Key: key, Value: []byte("v1")},
+		}}},
+	}
+	params, err := NormalizeTxnRequest(create)
+	if err != nil {
+		t.Fatalf("NormalizeTxnRequest() error = %v", err)
+	}
+
+	t.Run("bound create template", func(t *testing.T) {
+		out, err := BindTxnRequest(params, header, region)
+		if err != nil {
+			t.Fatalf("BindTxnRequest() error = %v", err)
+		}
+		if out.Header != header || out.Context != region || string(out.Key) != string(key) {
+			t.Fatalf("BindTxnRequest() identity = header %v context %v key %q", out.Header, out.Context, out.Key)
+		}
+		condition, ok := out.Condition.GetKind().(*native.CasCondition_ModRevision)
+		if !ok || condition.ModRevision != 0 {
+			t.Fatalf("condition = %#v, want mod_revision 0", out.Condition.GetKind())
+		}
+		mutation, ok := out.Mutation.GetKind().(*native.CasMutation_PutValue)
+		if !ok || string(mutation.PutValue) != "v1" {
+			t.Fatalf("mutation = %#v, want put v1", out.Mutation.GetKind())
+		}
+		if out.Failure != native.CasFailure_NOTHING {
+			t.Fatalf("failure = %v, want NOTHING", out.Failure)
+		}
+		if !params.CoveredBy([]byte("/registry/"), []byte("/registry0")) {
+			t.Fatal("txn key is not covered by the containing region")
+		}
+		if params.CoveredBy([]byte("/registry0"), nil) {
+			t.Fatal("txn key outside the region is reported as covered")
+		}
+	})
+
+	t.Run("reject nil params", func(t *testing.T) {
+		if out, err := BindTxnRequest(nil, header, region); err == nil || out != nil {
+			t.Fatalf("BindTxnRequest(nil) = %v, %v; want error", out, err)
 		}
 	})
 	t.Run("reject nil header", func(t *testing.T) {
-		if out, err := NormalizeTxn(txnRequest(modCompare(0), putOp(key, []byte("v")), nil), nil, region); err == nil || out != nil {
-			t.Fatalf("NormalizeTxn(nil header) = %v, %v; want error", out, err)
+		if out, err := BindTxnRequest(params, nil, region); err == nil || out != nil {
+			t.Fatalf("BindTxnRequest(nil header) = %v, %v; want error", out, err)
 		}
 	})
 	t.Run("reject nil region context", func(t *testing.T) {
-		if out, err := NormalizeTxn(txnRequest(modCompare(0), putOp(key, []byte("v")), nil), header, nil); err == nil || out != nil {
-			t.Fatalf("NormalizeTxn(nil region) = %v, %v; want error", out, err)
+		if out, err := BindTxnRequest(params, header, nil); err == nil || out != nil {
+			t.Fatalf("BindTxnRequest(nil region) = %v, %v; want error", out, err)
 		}
 	})
 	t.Run("reject region context without epoch", func(t *testing.T) {
 		noEpoch := &native.RegionContext{RegionId: 1}
-		if out, err := NormalizeTxn(txnRequest(modCompare(0), putOp(key, []byte("v")), nil), header, noEpoch); err == nil || out != nil {
-			t.Fatalf("NormalizeTxn(no epoch) = %v, %v; want error", out, err)
+		if out, err := BindTxnRequest(params, header, noEpoch); err == nil || out != nil {
+			t.Fatalf("BindTxnRequest(no epoch) = %v, %v; want error", out, err)
 		}
 	})
 }

@@ -3,7 +3,8 @@
 //
 // 本包只消费生成的 DTO、rpctypes 与标准 gRPC，不 import client/v3 或
 // kubernetes（避免 facade ↔ compat 循环），也不执行网络调用、路由发现、缓存
-// 或重试循环：决策类型只表达将来执行器应当如何处理，本轮没有执行器。
+// 或重试循环：决策类型只表达执行器应当如何处理，由 client/v3 的执行器消费并
+// 持有重试预算。
 package compat
 
 import (
@@ -23,26 +24,32 @@ func invalidArgument(reason string) error {
 	return status.Error(codes.InvalidArgument, "compat: "+reason)
 }
 
-// NormalizeRange 把兼容 Range DTO 正规化为原生 RangeRequest。
-//
-// header/regionCtx 是调用者已绑定的身份（cluster 与目标 Region/epoch），本函数
-// 只做形状转换，不发现路由、不造默认身份；缺失 header/context/epoch 直接拒绝。
-// 原生消息不能表达 sort/serializable/四 revision filters：这些字段非零时返回
-// 兼容参数错误，不静默丢弃后继续执行。单零字节 range_end 是 etcd 的无界
-// sentinel（如全 0xff prefix 的 end），原生有限区间不能表达，同样拒绝，不当
-// 字面有限上界。key/end 字节直接借用输入，不做 codec 往返。
-func NormalizeRange(req *etcdpb.RangeRequest, header *native.RequestHeader, regionCtx *native.RegionContext) (*native.RangeRequest, error) {
+type RangeParams struct {
+	key       []byte
+	end       []byte
+	revision  int64
+	limit     int64
+	keysOnly  bool
+	countOnly bool
+}
+
+func (p *RangeParams) RouteKey() []byte {
+	return p.key
+}
+
+func (p *RangeParams) CoveredBy(start, end []byte) bool {
+	if bytes.Compare(p.key, start) < 0 {
+		return false
+	}
+	if p.end == nil {
+		return len(end) == 0 || bytes.Compare(p.key, end) < 0
+	}
+	return len(end) == 0 || bytes.Compare(p.end, end) <= 0
+}
+
+func NormalizeRangeRequest(req *etcdpb.RangeRequest) (*RangeParams, error) {
 	if req == nil {
 		return nil, invalidArgument("range request is required")
-	}
-	if header == nil {
-		return nil, invalidArgument("request header is required")
-	}
-	if regionCtx == nil {
-		return nil, invalidArgument("region context is required")
-	}
-	if regionCtx.Epoch == nil {
-		return nil, invalidArgument("region epoch is required")
 	}
 	if len(req.Key) == 0 {
 		return nil, rpctypes.ErrEmptyKey
@@ -62,58 +69,81 @@ func NormalizeRange(req *etcdpb.RangeRequest, header *native.RequestHeader, regi
 	if req.MinModRevision != 0 || req.MaxModRevision != 0 || req.MinCreateRevision != 0 || req.MaxCreateRevision != 0 {
 		return nil, invalidArgument("range revision filters are not supported")
 	}
-
-	out := &native.RangeRequest{
-		Header:    header,
-		Context:   regionCtx,
-		Revision:  req.Revision,
-		Limit:     req.Limit,
-		KeysOnly:  req.KeysOnly,
-		CountOnly: req.CountOnly,
+	params := &RangeParams{
+		key:       req.Key,
+		revision:  req.Revision,
+		limit:     req.Limit,
+		keysOnly:  req.KeysOnly,
+		countOnly: req.CountOnly,
 	}
 	switch {
 	case len(req.RangeEnd) == 0:
-		// 空 range_end 是点读。
-		out.Range = &native.KeyRange{Kind: &native.KeyRange_PointKey{PointKey: req.Key}}
 	case len(req.RangeEnd) == 1 && req.RangeEnd[0] == 0:
-		// 单零字节表示"从 key 到 keyspace 末尾"的无界读，不是字面结束键。
 		return nil, invalidArgument("unbounded range is not supported")
 	case bytes.Compare(req.RangeEnd, req.Key) <= 0:
 		return nil, invalidArgument("range bounds must be ordered")
 	default:
+		params.end = req.RangeEnd
+	}
+	return params, nil
+}
+
+func bindIdentity(header *native.RequestHeader, regionCtx *native.RegionContext) error {
+	if header == nil {
+		return invalidArgument("request header is required")
+	}
+	if regionCtx == nil {
+		return invalidArgument("region context is required")
+	}
+	if regionCtx.Epoch == nil {
+		return invalidArgument("region epoch is required")
+	}
+	return nil
+}
+
+func BindRangeRequest(params *RangeParams, header *native.RequestHeader, regionCtx *native.RegionContext) (*native.RangeRequest, error) {
+	if params == nil {
+		return nil, invalidArgument("range params are required")
+	}
+	if err := bindIdentity(header, regionCtx); err != nil {
+		return nil, err
+	}
+	out := &native.RangeRequest{
+		Header:    header,
+		Context:   regionCtx,
+		Revision:  params.revision,
+		Limit:     params.limit,
+		KeysOnly:  params.keysOnly,
+		CountOnly: params.countOnly,
+	}
+	if params.end == nil {
+		out.Range = &native.KeyRange{Kind: &native.KeyRange_PointKey{PointKey: params.key}}
+	} else {
 		out.Range = &native.KeyRange{Kind: &native.KeyRange_Interval{
-			Interval: &native.KeyInterval{StartKey: req.Key, EndKey: req.RangeEnd},
+			Interval: &native.KeyInterval{StartKey: params.key, EndKey: params.end},
 		}}
 	}
 	return out, nil
 }
 
-// NormalizeTxn 把兼容受限 Txn DTO 正规化为单个原生 CAS 请求。
-//
-// 只接受 API 契约的唯一 CAS 矩阵：一个 EQUAL 的 MOD/VERSION compare、一个同 key
-// 的 Put 或点 Delete 成功动作、空或一个同 key 最新点读的失败分支：
-//
-//	ModRevision=0 + Put    + 空          （创建）
-//	ModRevision=n + Put    + ReadCurrent （n>=0）
-//	ModRevision=n + Delete + ReadCurrent （n>0）
-//	Version=n     + Put    + ReadCurrent （n>=0）
-//
-// 其余组合（多 compare/多动作、不同 key、range delete、嵌套 txn、非零 lease、
-// prev/ignore flags、历史或带 limit/keys-only 的失败读、负数期望）返回兼容参数
-// 错误，不丢弃参数后执行。native head/context 由调用者给定，不发现路由或造默认
-// 身份；key/bytes 直接借用输入，不做 codec 往返。
-func NormalizeTxn(txn *etcdpb.TxnRequest, header *native.RequestHeader, regionCtx *native.RegionContext) (*native.CasRequest, error) {
+type TxnParams struct {
+	key       []byte
+	condition *native.CasCondition
+	mutation  *native.CasMutation
+	failure   native.CasFailure
+}
+
+func (p *TxnParams) RouteKey() []byte {
+	return p.key
+}
+
+func (p *TxnParams) CoveredBy(start, end []byte) bool {
+	return bytes.Compare(p.key, start) >= 0 && (len(end) == 0 || bytes.Compare(p.key, end) < 0)
+}
+
+func NormalizeTxnRequest(txn *etcdpb.TxnRequest) (*TxnParams, error) {
 	if txn == nil {
 		return nil, invalidArgument("txn request is required")
-	}
-	if header == nil {
-		return nil, invalidArgument("request header is required")
-	}
-	if regionCtx == nil {
-		return nil, invalidArgument("region context is required")
-	}
-	if regionCtx.Epoch == nil {
-		return nil, invalidArgument("region epoch is required")
 	}
 	if len(txn.Compare) != 1 {
 		return nil, invalidArgument("exactly one equality compare is supported")
@@ -255,13 +285,28 @@ func NormalizeTxn(txn *etcdpb.TxnRequest, header *native.RequestHeader, regionCt
 		}
 	}
 
+	return &TxnParams{
+		key:       cmp.Key,
+		condition: condition,
+		mutation:  mutation,
+		failure:   failure,
+	}, nil
+}
+
+func BindTxnRequest(params *TxnParams, header *native.RequestHeader, regionCtx *native.RegionContext) (*native.CasRequest, error) {
+	if params == nil {
+		return nil, invalidArgument("txn params are required")
+	}
+	if err := bindIdentity(header, regionCtx); err != nil {
+		return nil, err
+	}
 	return &native.CasRequest{
 		Header:    header,
 		Context:   regionCtx,
-		Key:       cmp.Key,
-		Condition: condition,
-		Mutation:  mutation,
-		Failure:   failure,
+		Key:       params.key,
+		Condition: params.condition,
+		Mutation:  params.mutation,
+		Failure:   params.failure,
 	}, nil
 }
 
