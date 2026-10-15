@@ -2,9 +2,10 @@
 
 ## Status
 
-DRAFT
+COMPLETED
 
-内容已由 `SchedulerContractReviewer` 最终 AGREE；TASK-014 未完成，保持 DRAFT。
+2026-10-15 前置 TASK-014 COMPLETED，经 READY 门禁转 READY。
+2026-10-15 B4 主模型验收通过（V1～V4 证据见下）；deviation none。
 
 ## Task
 
@@ -142,10 +143,14 @@ DRAFT
 
 ## Required Evidence
 
-- 文件、方法和私有 helper 列表。
-- V1～V4 命令、范围集合和重开证据。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- 文件与方法：新增 `scheduler/src/allocator.rs`（Allocator{metadata,window,state:Mutex<AllocatorState>,issued_end:AtomicU64}、`new/allocate/require_issued`、私有 `allocate_committed`；锁序 `Allocator.state → Metadata.commit`，写失败不发布，耗尽 IdExhausted 不写盘不 poison）；`scheduler/src/lib.rs` 仅 `mod allocator;`；新增 `scheduler/tests/unit/allocator.rs`（8 tests，真实 Metadata fixture）。
+- V1 通过：`{5,12}`+window 4 连续三批 `[5,8)[8,11)[11,14)`、第三批扩窗、重开精确 `{14,15}`；`(0,0)/(0,5)/(5,4)` 拒绝 CorruptState；`{1,MAX}` 可发、`{MAX,MAX}` 立即 IdExhausted。
+- V2 通过：每批重开 `issued_end` 精确落地（`{3,11}`→`{6,13}`）；count>window 时 reserved==end、重开扩窗；饱和加法 `{MAX-2,MAX}`→`{MAX,MAX}` 不回绕；耗尽后 IdExhausted 且实例未 poison、重开仍耗尽；预 poison 后 allocate 返回同一 `Arc<FatalError>`（ptr_eq）且前沿不变。
+- V3 通过：32 竞争任务（multi_thread）排序后 1..81 严格连续无重叠无空洞、重开 issued_end==81；持锁驻留 + poll_once 确认 Pending 后 drop 外层 future，detached task 仍持久化发布（合法空洞），后续发号不回滚不重复、重开一致。
+- V4 通过：`{2,100}` 下已发号 1 可证、未发号 2 与仅预留 99 均 `InvalidArgument{field:"id"}`；发 `[2,5)` 后 1..=4 可证、5 拒绝。
+- 主模型串行验证：`cargo test --workspace` 152/0（scheduler lib 93=75+8+10）、`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0（主模型修正 1 处 unused 变量绑定）、fmt 通过；新增注释为零；`jj diff --stat` 恰为 Allowed 文件集。
+- Contract deviation：none。执行者裁量（供 R2 复核）：① inner JoinError 因 Metadata 无 FatalState 访问器（metadata.rs 非本任务 Allowed）采用 `resume_unwind` fail-fast；唯一 panic 点位于持久化之前，无"盘已发号、内存未发布"窗口；若需 typed poison 由 TASK-018 增访问器后替换。② `require_issued` 的 InvalidArgument.field 固定 `"id"`。③ 测试等待用 100_000 次 yield 吸收真实写盘延迟。④ 下界校验写 `== 0`。
+- 上游假设冲突：none。
 
 ## Stop Conditions
 

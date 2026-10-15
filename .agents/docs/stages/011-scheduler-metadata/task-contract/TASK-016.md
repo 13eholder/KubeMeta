@@ -2,9 +2,10 @@
 
 ## Status
 
-DRAFT
+COMPLETED
 
-内容已由 `SchedulerContractReviewer` 最终 AGREE；TASK-014 未完成，保持 DRAFT。
+2026-10-15 前置 TASK-014 COMPLETED，经 READY 门禁转 READY。
+2026-10-15 B4 主模型验收通过（V1～V4 证据见下）；deviation none。
 
 ## Task
 
@@ -128,10 +129,14 @@ DRAFT
 
 ## Required Evidence
 
-- 修改方法、私有 helper 和测试场景列表。
-- V1～V4 命令与结果。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- 修改：`scheduler/src/metadata.rs`（+210/−4，删除全为 import 替换）新增五个同步方法 `store_heartbeat/region_heartbeat/get_region/get_region_by_id/scan_regions`（签名与 Spec §10.2 逐字一致）；私有 `RegionView::entry`、`route`、`intersects`、常量 `MAX_SCAN_LIMIT=10_000`；`scheduler/tests/unit/metadata.rs` +566（9 场景测试 + 9 helper，真实 RocksDB fixture）。Contract C1～C3 实列 5 个方法（任务描述"六个"为笔误），全部实现。
+- V1 通过：未注册 → StoreNotFound 且不注册；available>capacity → InvalidArgument("available_bytes") 不写入；成功仅同锁替换统计；硬记录/URL/claims/DB 重开值不变。
+- V2 通过：九类逐字段拒绝（未知 Region/静态描述/leader∉peers/term=0/watermark<0/compact<0/progress 未知或重复）且 runtime 保持 None；epoch `(2,1)/(1,2)/(2,2)`→EpochMismatch、`(0,0)/(1,0)/(0,1)`→StaleDropped；同 epoch term 回退丢弃、term 提高或同 term 发布；4 线程并发 8 term 终值恒 8 无回退；重开 runtime 清空。
+- V3 通过：get_region 空 key 拒绝、start 闭端命中、key==end 与区间两侧未命中；get_region_by_id 未命中携 ID；scan 升序、limit 1..10000/10001 边界、more 仅按相交项、半开边界过滤、start>=end 拒绝、空结果成功；无 heartbeat 时静态路由 leader/term absent。
+- V4 通过：软状态重开清空；五方法全同步、无 DB 写、无系统时钟、无 tonic/native、锁域仅 published 短锁不跨 await。
+- 主模型串行验证：`cargo test --workspace` 152/0、`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0、fmt 通过；新增注释为零；`jj diff --stat` 恰为 Allowed 两文件。
+- Contract deviation：none。执行者裁量（供 R2 复核）：① scan 排序/limit/more 在单 Bootstrap Region 公共路径不可达，测试经模块内可见性注入 2 个附加 Region fixture（同步注入 claims 保持硬状态形态），生产路径不新建 Region；② StoreHeartbeat 未注册与容量非法并存时先报 StoreNotFound（§12.1/§15 枚举顺序），字段名 `available_bytes`；③ "leader store is not registered" 防御分支按 C2 保留（现行不变量下不可达）。
+- 上游假设冲突：none。
 
 ## Stop Conditions
 

@@ -228,12 +228,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 **描述：** 实现 Metadata 恢复、Store 注册／换址、唯一 Bootstrap、claims、原子发布、不可取消 commit 与硬写失败 poison。
 
 **验收条件**：
-- [ ] AC-01：恢复重建 StoreRegistry、Bootstrap、RegionView 和全局 claims，全部持久化不变量在开放服务前核对。
-- [ ] AC-02：PutStore 覆盖新 claim、规范幂等、同 ID 原子换址、跨角色 URL 冲突和并发唯一获胜。
-- [ ] AC-03：Bootstrap 覆盖完整输入校验、唯一提交、完整幂等比较以及 Bootstrap／Region／claims 同一发布点。
-- [ ] AC-04：硬写任务不随请求取消；DB 错误不发布内存状态，FatalState 只保留首错并阻止后续业务。
+- [x] AC-01：恢复重建 StoreRegistry、Bootstrap、RegionView 和全局 claims，全部持久化不变量在开放服务前核对。
+- [x] AC-02：PutStore 覆盖新 claim、规范幂等、同 ID 原子换址、跨角色 URL 冲突和并发唯一获胜。
+- [x] AC-03：Bootstrap 覆盖完整输入校验、唯一提交、完整幂等比较以及 Bootstrap／Region／claims 同一发布点。
+- [x] AC-04：硬写任务不随请求取消；DB 错误不发布内存状态，FatalState 只保留首错并阻止后续业务。
 
-**验证：** 见 [TASK-014 Contract](../task-contract/TASK-014.md) 的 V1～V5。
+**验证：** V1～V5 全部通过，命令、并发与重开证据见 [TASK-014 Contract](../task-contract/TASK-014.md) Required Evidence。
 
 **依赖项：** TASK-013。
 
@@ -244,12 +244,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 **描述：** 实现 Store／Region／Peer 共用的批量 ID 序列、两个持久化前沿、窗口扩展、取消安全和 issued proof。
 
 **验收条件**：
-- [ ] AC-01：从 AllocatorRecord 恢复 next／reserved_end／issued_end，非法前沿拒绝启动。
-- [ ] AC-02：对已经过 service 边界校验的合法 NonZeroU32 count，每批 issued_end 先同步后响应，扩窗、饱和和耗尽不回绕；1..=10000 wire 限制由 TASK-017 独占。
-- [ ] AC-03：不可取消任务持有 state 锁贯穿计划、持久化与发布；并发范围不重叠，取消只产生合法空洞。
-- [ ] AC-04：require_issued 使用 Acquire 已发布前沿，只接受有效且已消费 ID。
+- [x] AC-01：从 AllocatorRecord 恢复 next／reserved_end／issued_end，非法前沿拒绝启动。
+- [x] AC-02：对已经过 service 边界校验的合法 NonZeroU32 count，每批 issued_end 先同步后响应，扩窗、饱和和耗尽不回绕；1..=10000 wire 限制由 TASK-017 独占。
+- [x] AC-03：不可取消任务持有 state 锁贯穿计划、持久化与发布；并发范围不重叠，取消只产生合法空洞。
+- [x] AC-04：require_issued 使用 Acquire 已发布前沿，只接受有效且已消费 ID。
 
-**验证：** 见 [TASK-015 Contract](../task-contract/TASK-015.md) 的 V1～V4。
+**验证：** V1～V4 全部通过，命令、范围集合与重开证据见 [TASK-015 Contract](../task-contract/TASK-015.md) Required Evidence。
 
 **依赖项：** TASK-014。
 
@@ -260,12 +260,12 @@ TASK-001～010 已完成。Scheduler 业务实现与共享存储纠偏已拆为 
 **描述：** 在 Metadata 的短同步 published 锁域内实现 Store/Region 心跳、静态路由、有限区间查询和分页扫描，不增加持久写。
 
 **验收条件**：
-- [ ] AC-01：StoreHeartbeat 只更新已注册 Store 的内存统计并检查容量，不改变 URL、claims 或 Region。
-- [ ] AC-02：RegionHeartbeat 只接受 Bootstrap Region，完整验证描述／leader／progress，正确处理 epoch/term 回退并更新软状态。
-- [ ] AC-03：GetRegion、GetRegionById、ScanRegions 满足有限半开区间、排序、limit、more、未命中和静态路由合同。
-- [ ] AC-04：软状态不落盘、不跨 await 持锁；重启只恢复静态 Region，leader／term／统计为空。
+- [x] AC-01：StoreHeartbeat 只更新已注册 Store 的内存统计并检查容量，不改变 URL、claims 或 Region。
+- [x] AC-02：RegionHeartbeat 只接受 Bootstrap Region，完整验证描述／leader／progress，正确处理 epoch/term 回退并更新软状态。
+- [x] AC-03：GetRegion、GetRegionById、ScanRegions 满足有限半开区间、排序、limit、more、未命中和静态路由合同。
+- [x] AC-04：软状态不落盘、不跨 await 持锁；重启只恢复静态 Region，leader／term／统计为空。
 
-**验证：** 见 [TASK-016 Contract](../task-contract/TASK-016.md) 的 V1～V4。
+**验证：** V1～V4 全部通过，命令与结果见 [TASK-016 Contract](../task-contract/TASK-016.md) Required Evidence。
 
 **依赖项：** TASK-014。
 

@@ -138,7 +138,7 @@ COMPLETED
 - V1 通过：首次初始化与同 cluster 重开定向测试 2/2（cluster=BE(7)、allocator 首启原子写 `{1,1}`、重开读回 `{5,9}`）。
 - V2 通过：损坏拒绝定向测试 22 个（cluster mismatch、缺项、坏版本、尾随字节、截断、非 canonical URL、双角色同址、跨 Store 冲突、ID 越界、claim 冲突、Bootstrap 区间/epoch；未识别 key 容忍）。
 - V3 通过：commit 后重开读回与字节级布局断言 3/3（default CF 迭代为空）。
-- V4 通过：`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0、`cargo test --workspace` 117 passed／0 failed（scheduler lib 58=31+27）、`cargo fmt --all -- --check` 通过；同步 DB 调用全部位于 `spawn_blocking`；无 trait/mock/注入钩子/新增注释；`jj diff --stat` 恰为 Allowed 文件集。
+- V4 通过：`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0、`cargo test --workspace` 117 passed／0 failed（scheduler lib 58=31+27）、`cargo fmt --all -- --check` 通过；同步 DB 调用全部位于 `spawn_blocking`；无 trait/mock/注入钩子/新增注释；`jj diff --stat` 为 Allowed 文件集外加 3 处已登记的主模型 lint 修复（见"上游假设冲突"，经 R1 审查确认正当）。
 - Contract deviation：① C2 字面把"尾随字节"列入 `CorruptState`，实现按更高优先级的 Spec §6/§8 将 bincode 尾随字节→`MetaStoreError::TrailingBytes`、解码失败→`MetaStoreError::Decode`（经 `StartupError::Storage` 拒绝启动，保留来源）；两者可观察行为一致（拒绝启动），已登记 Stage 差异表并提交 R1 复核。② `meta_store.rs` 顶部暂置 `#![allow(dead_code)]`（无 crate 内消费者，随 TASK-014～017 接入统一移除）。③ 加载新增两项布局一致性检查（Store key 与记录 store_id 一致；未识别 key 一律忽略）。
 - 上游假设冲突：无阻断。附带发现并已由主模型修复：TASK-012 `config.rs:44` `needless_question_mark`、TASK-007 遗留 `kubemeta-rocksdb` `type_complexity`（私有 `CfEntry` 别名）、TASK-008 遗留 `server` `result_large_err`（定点 allow；ADR-051 唯一启动错误裁定不拆分）；Spec §18 clippy 门禁首次全量执行暴露。
 

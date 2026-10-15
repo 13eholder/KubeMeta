@@ -2,9 +2,10 @@
 
 ## Status
 
-DRAFT
+COMPLETED
 
-内容已由 `SchedulerContractReviewer` 最终 AGREE；TASK-013 未完成，保持 DRAFT。
+2026-10-15 前置 TASK-013 COMPLETED（R1 AGREE），经 READY 门禁转 READY。
+2026-10-15 B3 主模型验收通过（V1～V5 证据见下）；deviation none。
 
 ## Task
 
@@ -146,10 +147,14 @@ DRAFT
 
 ## Required Evidence
 
-- 修改文件、方法和私有 helper 列表。
-- V1～V5 命令、并发结果和重开证据。
-- Contract deviation，或 `none`。
-- 上游假设冲突，或 `none`。
+- 修改：新增 `scheduler/src/metadata.rs`（583 行：Metadata、PublishedMetadata、StoreRegistry/Entry、RegionView/Entry/Runtime、StorePlan/BootstrapPlan；`open/persist_allocator/put_store/get_store/all_stores/bootstrap/is_bootstrapped/cluster_id/member/ensure_serving/subscribe_fatal`；私有 `bootstrap_committed/put_store_committed/plan_store/plan_bootstrap/publish_store/publish_bootstrap/join_commit/check_url_availability/restore/checked_meta_id/canonical_url/claim`）；`scheduler/src/lib.rs` 仅 `mod metadata;`；`scheduler/tests/unit/metadata.rs`（998 行，17 tests）。
+- V1 通过：恢复三测试——空态首开 allocator (1,1)；重开 stores/bootstrap/regions/claims 全量重建（member 取当次 canonical advertise_url，幂等重试 Ok、跨 claim 拒绝）；cluster mismatch 经 TASK-013 路径拒绝。
+- V2 通过：PutStore 新建/幂等/换址/URL 冲突（client 优先）+ 并发 8 任务争同 URL 恰 1 胜者、8 同记录并发全 Ok，重开磁盘一致。
+- V3 通过：Bootstrap 唯一提交、完整幂等、字段冲突 AlreadyBootstrapped（携胜者）、非法输入 InvalidArgument 无残留；4 并发不同记录恰 1 胜者，败者 ID 未 claim，重开可幂等重试。
+- V4 通过：外层 future 取消后 inner commit 仍完成并发布（真实 commit 锁驻留 + Waker::noop，无 mock/sleep）；poison 后三类硬写均 Fatal 且未发布、首错保留（Arc::ptr_eq）、重开磁盘证明 DB 写未发生；DB 错误分支在任何 publish 前返回；`persist_allocator` 与 `put_store` 并发同锁串行。
+- V5 通过：`cargo test --workspace` 134/0（scheduler lib 75=31+27+17，7 次重跑无抖动）、`cargo clippy --workspace --all-targets -- -D warnings` EXIT=0、fmt 通过；grep 零命中 tonic/native/rocksdb 直用/注释；published 锁只在同步函数体；`jj diff --stat` 恰为 Allowed 文件集。
+- Contract deviation：none。执行者五项边界内裁定：① Bootstrap 先校验输入前提再比较既有记录（区间/epoch 不符属 InvalidArgument）；② 跨域 ID 复用与 client_url==peer_url 在 metadata 拦截；③ inner Join 失败以既有 `MetaStoreError::Join` poison；④ 同 ID 换址保留既有 heartbeat 统计；⑤ 计划期不可达状态 fail-fast 并由 poison 收束。
+- 上游假设冲突：none（测试按 MetaStore 前置先 persist_allocator 再构造 fixture，模拟 TASK-015 真实前置；`IssuedId::new` 仅 C5 例外用于测试 fixture）。
 
 ## Stop Conditions
 
