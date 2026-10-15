@@ -15,11 +15,15 @@ fn route(region_id: u64) -> CommandMeta {
 
 fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<GlobalCtx> {
     let config = test_support::configs();
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    let mut store_meta = StoreMeta::new(1, 1);
     for &(region_id, start, end) in regions {
         store_meta.add_region(
             region_id,
-            RegionMeta::interval(Bytes::copy_from_slice(start), Bytes::copy_from_slice(end)),
+            RegionMeta::interval(
+                Bytes::copy_from_slice(start),
+                Bytes::copy_from_slice(end),
+                region_id,
+            ),
         );
     }
     Arc::new(GlobalCtx { config, store_meta })
@@ -66,12 +70,13 @@ async fn test_reinitialized_region_returns_native_start_error() {
 #[tokio::test]
 async fn test_peer_registration_visibility() {
     let config = test_support::configs();
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    let mut store_meta = StoreMeta::new(1, 1);
     store_meta.add_region(
         1,
         RegionMeta::interval(
             Bytes::from_static(b"/registry/"),
             Bytes::from_static(b"/registry0"),
+            1,
         ),
     );
     let ctx = Arc::new(GlobalCtx { config, store_meta });
@@ -126,12 +131,13 @@ async fn test_peer_registration_visibility() {
 #[tokio::test]
 async fn test_multiple_regions_isolated() {
     let config = test_support::configs();
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    let mut store_meta = StoreMeta::new(1, 1);
     store_meta.add_region(
         1,
         RegionMeta::interval(
             Bytes::from_static(b"/registry/pods/"),
             Bytes::from_static(b"/registry/pods0"),
+            1,
         ),
     );
     store_meta.add_region(
@@ -139,6 +145,7 @@ async fn test_multiple_regions_isolated() {
         RegionMeta::interval(
             Bytes::from_static(b"/registry/services/"),
             Bytes::from_static(b"/registry/services0"),
+            2,
         ),
     );
     let ctx = Arc::new(GlobalCtx { config, store_meta });
@@ -274,4 +281,85 @@ async fn test_multiple_regions_isolated() {
         services.result.kvs[0].value.as_deref(),
         Some(b"vs1".as_slice())
     );
+}
+
+#[tokio::test]
+async fn test_heartbeat_snapshot_reflects_registered_peer() {
+    let ctx = context_with_regions(&[(1, b"a", b"m")]);
+    let node = node_with_context(ctx);
+    let peer = node.create_peer(1).await.unwrap();
+    node.add_peer(&peer);
+
+    let before = node.heartbeat_snapshot(1);
+    assert_eq!(before.region_id, 1);
+    assert_eq!(before.peer_id, 1);
+    assert_eq!(before.epoch, RegionEpoch::initial());
+    assert_eq!(before.leader_id, None);
+    assert_eq!(before.leader_term, 0);
+    assert_eq!(before.watermark, 0);
+    assert_eq!(before.leader_last_log_index, None);
+
+    peer.start().await.unwrap();
+    let first = node
+        .txn(route(1), put_txn(Bytes::copy_from_slice(b"b"), b"v"))
+        .await
+        .unwrap();
+    let after = node.heartbeat_snapshot(1);
+    assert_eq!(after.leader_id, Some(1));
+    assert_eq!(after.leader_term, first.raft_term);
+    assert!(after.watermark > 0);
+    assert!(after.leader_last_log_index.unwrap() as i64 >= after.watermark);
+
+    let second = node
+        .txn(route(1), put_txn(Bytes::copy_from_slice(b"c"), b"v"))
+        .await
+        .unwrap();
+    let progressed = node.heartbeat_snapshot(1);
+    assert_eq!(progressed.leader_term, second.raft_term);
+    assert_eq!(progressed.watermark, after.watermark + 1);
+    assert!(progressed.leader_last_log_index > after.leader_last_log_index);
+}
+
+#[tokio::test]
+#[should_panic(expected = "region 1 is not registered")]
+async fn test_heartbeat_snapshot_unregistered_region() {
+    let ctx = context_with_regions(&[(1, b"a", b"m")]);
+    let node = node_with_context(ctx);
+    let _ = node.heartbeat_snapshot(1);
+}
+
+#[tokio::test]
+#[should_panic(expected = "peer identity mismatch")]
+async fn test_add_peer_rejects_identity_mismatch() {
+    let mut described = StoreMeta::new(1, 1);
+    described.add_region(
+        1,
+        RegionMeta::interval(
+            Bytes::from_static(b"/registry/"),
+            Bytes::from_static(b"/registry0"),
+            1,
+        ),
+    );
+    let peer_ctx = Arc::new(GlobalCtx {
+        config: test_support::configs(),
+        store_meta: described,
+    });
+    let peer = Peer::new(1, 1, peer_ctx, test_support::raft_group().await);
+
+    let mut mismatched = StoreMeta::new(1, 1);
+    mismatched.add_region(
+        1,
+        RegionMeta::interval(
+            Bytes::from_static(b"/registry/"),
+            Bytes::from_static(b"/registry0"),
+            9,
+        ),
+    );
+    let ctx = Arc::new(GlobalCtx {
+        config: test_support::configs(),
+        store_meta: mismatched,
+    });
+    let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
+    let node = NodeStorage::new(ctx, storage);
+    node.add_peer(&peer);
 }

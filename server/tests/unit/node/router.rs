@@ -13,12 +13,13 @@ use crate::peer::{Peer, PeerError};
 
 fn ctx() -> Arc<GlobalCtx> {
     let config = configs();
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    let mut store_meta = StoreMeta::new(1, 1);
     store_meta.add_region(
         1,
         RegionMeta::interval(
             Bytes::from_static(b"/registry/"),
             Bytes::from_static(b"/registry0"),
+            1,
         ),
     );
     Arc::new(GlobalCtx { config, store_meta })
@@ -58,7 +59,7 @@ fn point_range(key: &[u8]) -> RangeCommand {
 async fn test_duplicate_region_preserves_peer() {
     let ctx = ctx();
     let raft_group = raft_group().await;
-    let peer = Peer::new(1, Arc::clone(&ctx), raft_group);
+    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group);
     peer.start().await.unwrap();
     let router = Router::new(Arc::clone(&ctx));
     router.register(peer.clone());
@@ -95,7 +96,7 @@ async fn test_duplicate_region_preserves_peer() {
 async fn test_router_epoch_mismatch_rejected() {
     let ctx = ctx();
     let raft_group = raft_group().await;
-    let peer = Peer::new(1, Arc::clone(&ctx), raft_group);
+    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group);
     peer.start().await.unwrap();
     let router = Router::new(Arc::clone(&ctx));
     router.register(peer.clone());

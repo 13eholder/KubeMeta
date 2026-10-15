@@ -73,7 +73,7 @@ pub enum RaftStartError {
 
 /// 构造单组 RaftGroup。
 pub(crate) async fn create_raft(
-    store_id: u64,
+    peer_id: u64,
     region_id: u64,
     storage: &SharedStorage,
 ) -> Result<RaftGroup, RaftStartError> {
@@ -87,7 +87,7 @@ pub(crate) async fn create_raft(
     }
     .validate()?;
     let raft = openraft::Raft::new(
-        store_id,
+        peer_id,
         Arc::new(config),
         NetworkFactory,
         log_store,

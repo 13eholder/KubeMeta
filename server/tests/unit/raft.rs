@@ -19,17 +19,18 @@ use crate::peer::Peer;
 #[should_panic(expected = "published view must not lag behind the linearizable read barrier")]
 async fn test_read_barrier_rejects_stale_leader_view() {
     let config = configs();
-    let mut store_meta = StoreMeta::new(config.node.cluster_id, config.node.member_id);
+    let mut store_meta = StoreMeta::new(1, 1);
     store_meta.add_region(
         1,
         RegionMeta::interval(
             Bytes::from_static(b"/registry/"),
             Bytes::from_static(b"/registry0"),
+            1,
         ),
     );
     let ctx = Arc::new(GlobalCtx { config, store_meta });
     let mut group = raft_group().await;
-    let live = Peer::new(1, Arc::clone(&ctx), group.clone());
+    let live = Peer::new(1, 1, Arc::clone(&ctx), group.clone());
     live.start().await.unwrap();
     let route = CommandMeta {
         region_id: 1,
@@ -64,7 +65,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         .await
         .unwrap();
 
-    let peer = Peer::new(1, ctx, group);
+    let peer = Peer::new(1, 1, ctx, group);
     peer.range(
         route,
         Instant::now() + Duration::from_secs(60),

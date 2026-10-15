@@ -43,6 +43,11 @@ impl Router {
         peers.insert(region_id, PeerState { peer });
     }
 
+    pub(super) fn peer(&self, region_id: u64) -> Option<Peer> {
+        let peers = self.peers.read().expect("peer registry lock poisoned");
+        peers.get(&region_id).map(|state| state.peer.clone())
+    }
+
     pub(super) async fn txn(
         &self,
         meta: CommandMeta,

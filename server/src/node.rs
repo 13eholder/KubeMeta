@@ -12,9 +12,21 @@ use std::sync::Arc;
 pub(crate) use global_ctx::{GlobalCtx, RegionMeta, StoreMeta};
 use router::Router;
 
-use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use crate::command::{
+    CommandMeta, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
+};
 use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, create_raft};
+
+pub(crate) struct HeartbeatSnapshot {
+    pub(crate) region_id: u64,
+    pub(crate) peer_id: u64,
+    pub(crate) epoch: RegionEpoch,
+    pub(crate) leader_id: Option<u64>,
+    pub(crate) leader_term: u64,
+    pub(crate) watermark: i64,
+    pub(crate) leader_last_log_index: Option<u64>,
+}
 
 pub(crate) struct NodeStorage {
     storage: SharedStorage,
@@ -33,18 +45,29 @@ impl NodeStorage {
     }
 
     pub(crate) async fn create_peer(&self, region_id: u64) -> Result<Peer, RaftStartError> {
-        assert!(
-            self.ctx.store_meta.regions().contains_key(&region_id),
-            "region {region_id} is not described in shared store meta"
-        );
-
-        let store_id = self.ctx.store_meta.store_id;
-        let raft_group = create_raft(store_id, region_id, &self.storage).await?;
-        Ok(Peer::new(region_id, Arc::clone(&self.ctx), raft_group))
+        let Some(region) = self.ctx.store_meta.regions().get(&region_id) else {
+            panic!("region {region_id} is not described in shared store meta");
+        };
+        let peer_id = region.peer_id;
+        let raft_group = create_raft(peer_id, region_id, &self.storage).await?;
+        Ok(Peer::new(
+            peer_id,
+            region_id,
+            Arc::clone(&self.ctx),
+            raft_group,
+        ))
     }
 
     pub(crate) fn add_peer(&self, peer: &Peer) {
+        peer.assert_identity(&self.ctx.store_meta);
         self.router.register(peer.clone())
+    }
+
+    pub(crate) fn heartbeat_snapshot(&self, region_id: u64) -> HeartbeatSnapshot {
+        let Some(peer) = self.router.peer(region_id) else {
+            panic!("region {region_id} is not registered");
+        };
+        peer.heartbeat_snapshot()
     }
 
     pub(crate) fn store_meta(&self) -> &StoreMeta {
@@ -84,16 +107,15 @@ pub(crate) mod test_support {
         std::env::temp_dir().join(format!("kubemeta-unit-{}-{id}-{tag}", std::process::id()))
     }
 
-    /// 同 crate 测试共享的完整配置：唯一临时目录、非零身份与默认
-    /// 等待期限/容量。
+    /// 同 crate 测试共享的完整配置：唯一临时目录与默认等待期限/容量。
     pub(crate) fn configs() -> Config {
         Config::new(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             String::from("http://127.0.0.1:2379"),
+            String::from("http://127.0.0.1:2381"),
+            String::from("http://127.0.0.1:2380"),
             unique_dir("data"),
             unique_dir("snap"),
-            1,
-            1,
         )
     }
 

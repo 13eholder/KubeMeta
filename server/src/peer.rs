@@ -17,7 +17,7 @@ use crate::command::{
     CommandMeta, KeyRange, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, RegionEpoch,
     TxnCommand, TxnOutcome,
 };
-use crate::node::GlobalCtx;
+use crate::node::{GlobalCtx, HeartbeatSnapshot, RegionMeta, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_single_voter};
 
 /// 写提议结果未知的真实分类；在发生处捕获。
@@ -83,6 +83,7 @@ pub enum PeerError {
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
+    peer_id: u64,
     /// 共享节点上下文。
     ctx: Arc<GlobalCtx>,
     raft_group: RaftGroup,
@@ -92,10 +93,16 @@ pub(crate) struct Peer {
 impl Peer {
     /// 构造 Region 执行句柄；permit 容量取自共享 Config，自建本组
     /// Semaphore。
-    pub(crate) fn new(region_id: u64, ctx: Arc<GlobalCtx>, raft_group: RaftGroup) -> Self {
+    pub(crate) fn new(
+        peer_id: u64,
+        region_id: u64,
+        ctx: Arc<GlobalCtx>,
+        raft_group: RaftGroup,
+    ) -> Self {
         let permits = Arc::new(Semaphore::new(ctx.config.node.admission_permits));
         let peer = Self {
             region_id,
+            peer_id,
             ctx,
             raft_group,
             permits,
@@ -106,12 +113,15 @@ impl Peer {
             peer.ctx.store_meta.regions().contains_key(&peer.region_id),
             "peer region {region_id} missing from shared store meta"
         );
+        peer.assert_identity(&peer.ctx.store_meta);
         peer
     }
 
     /// 初始化内部 Raft 的单 voter，并等待 Leader 与线性读就绪。
     pub(crate) async fn start(&self) -> Result<(), RaftStartError> {
-        start_single_voter(&self.raft_group, self.ctx.store_meta.store_id).await
+        start_single_voter(&self.raft_group, self.peer_id).await?;
+        self.assert_identity(&self.ctx.store_meta);
+        Ok(())
     }
 
     /// 本组 Region ID。
@@ -119,15 +129,57 @@ impl Peer {
         self.region_id
     }
 
-    /// 本组描述的有限边界 [start, end)；描述存在性在构造时校验，
-    /// 共享后元数据不可变。
-    fn region_bounds(&self) -> (&Bytes, &Bytes) {
-        let region = self
-            .ctx
+    pub(crate) fn assert_identity(&self, store_meta: &StoreMeta) {
+        let described_peer_id = store_meta
+            .regions()
+            .get(&self.region_id)
+            .expect("asserted store meta must describe the peer region")
+            .peer_id;
+        let raft_node_id = self.raft_node_id();
+        assert!(
+            described_peer_id == self.peer_id && self.peer_id == raft_node_id,
+            "peer identity mismatch for region {}: described peer {described_peer_id}, peer {}, raft {raft_node_id}",
+            self.region_id,
+            self.peer_id
+        );
+    }
+
+    pub(crate) fn heartbeat_snapshot(&self) -> HeartbeatSnapshot {
+        let metrics = self.raft_group.raft().metrics();
+        let metrics = metrics.borrow();
+        let watermark = self
+            .raft_group
+            .reader()
+            .load()
+            .last_applied()
+            .map_or(0, |log| log.index as i64);
+        HeartbeatSnapshot {
+            region_id: self.region_id,
+            peer_id: self.peer_id,
+            epoch: self.region_meta().epoch,
+            leader_id: metrics.current_leader,
+            leader_term: metrics.current_term,
+            watermark,
+            leader_last_log_index: metrics.last_log_index,
+        }
+    }
+
+    fn raft_node_id(&self) -> u64 {
+        self.raft_group.raft().metrics().borrow().id
+    }
+
+    fn region_meta(&self) -> &RegionMeta {
+        self.ctx
             .store_meta
             .regions()
             .get(&self.region_id)
-            .expect("peer region must be described; enforced at construction");
+            .expect("peer region must be described; enforced at construction")
+    }
+
+    /// 本组描述的有限边界 [start, end)；描述存在性在构造时校验，
+    /// 共享后元数据不可变。
+    fn region_bounds(&self) -> (&Bytes, &Bytes) {
+        let region = self.region_meta();
         let KeyRange::Interval {
             start,
             end: Some(end),

@@ -28,19 +28,31 @@ pub(crate) struct RegionMeta {
     pub(crate) key_range: KeyRange,
     /// 静态装配保存的真实初始协议版本。
     pub(crate) epoch: RegionEpoch,
+    pub(crate) peer_id: u64,
 }
 
 impl RegionMeta {
     /// 有限区间描述；形状与重叠合法性由 [`StoreMeta::add_region`] 校验，
     /// epoch 为真实的初始版本。
-    pub(crate) fn interval(start: Bytes, end: Bytes) -> Self {
+    pub(crate) fn interval(start: Bytes, end: Bytes, peer_id: u64) -> Self {
         Self {
             key_range: KeyRange::Interval {
                 start,
                 end: Some(end),
             },
             epoch: RegionEpoch::initial(),
+            peer_id,
         }
+    }
+
+    pub(crate) fn interval_bounds(&self) -> (&Bytes, &Bytes) {
+        let (start, end) = bounded_interval(&self.key_range)
+            .expect("region description must be a bounded interval");
+        assert!(
+            start < end,
+            "region description [{start:?}, {end:?}) must be non-empty"
+        );
+        (start, end)
     }
 }
 
@@ -85,11 +97,7 @@ impl StoreMeta {
 /// Region 描述的合法边界：仅有限非空区间；Point 与无界上限不属于
 /// Region 描述，非法形状直接 fail-fast。
 fn region_bounds(region_id: u64, range: &KeyRange) -> (&Bytes, &Bytes) {
-    let KeyRange::Interval {
-        start,
-        end: Some(end),
-    } = range
-    else {
+    let Some((start, end)) = bounded_interval(range) else {
         panic!("region {region_id} key range must be a bounded interval");
     };
     assert!(
@@ -97,6 +105,16 @@ fn region_bounds(region_id: u64, range: &KeyRange) -> (&Bytes, &Bytes) {
         "region {region_id} key range [{start:?}, {end:?}) must be non-empty"
     );
     (start, end)
+}
+
+fn bounded_interval(range: &KeyRange) -> Option<(&Bytes, &Bytes)> {
+    match range {
+        KeyRange::Interval {
+            start,
+            end: Some(end),
+        } => Some((start, end)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
