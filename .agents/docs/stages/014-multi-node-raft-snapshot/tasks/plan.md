@@ -1,7 +1,7 @@
 # 实施计划：多节点 Raft 网络、快照与启动成形
 
-**版本**：修订 2
-**状态**：ADR/Spec/Contract 均已通过审查；等待用户批准实施。实施审阅按 R1～R5 合并批次执行，文档更改只由主 agent 进行。
+**版本**：修订 1
+**状态**：ADR/Spec/Contract 均已通过审查；等待用户批准实施。实施任务由主 agent 分派 `task` sub agent，文档更改只由主 agent 进行。
 
 ## 依据与语义边界
 
@@ -35,39 +35,15 @@
 - F 内部顺序：TASK-010 → TASK-012 → TASK-013。TASK-010 先完成 `create_raft` 调用点迁移（`node.rs`）；TASK-012 再改 `node.rs` 心跳类型与 `peer.rs::heartbeat_snapshot`；TASK-013 最后改 `peer.rs` NotLeader/execution/service/error proto/Go。`node.rs` 与 `peer.rs` 不得并行写。
 - TASK-011 在 TASK-010 后独占 `raft/net.rs` 快照分支与入站 snapshot 路由；TASK-014 最后收口。
 
-## 合并审阅批次
-
-不在单个 TASK 上设独立审阅门禁。实施按 5 个批次推进，每批次结束由主 agent 汇总证据，交给一个 reviewer 做一次合并审阅；通过后才更新合同/Stage 状态并进入下一批次。
-
-| 批次 | 任务 | 合并理由 | 审阅门禁 | 主要证据 |
-|---|---|---|---|---|
-| R1 | TASK-001、TASK-002、TASK-003 | 规范正本与 Scheduler V2 是后续全部代码的输入 | G1（检查点 B 的 Scheduler 部分） | 文档链接/语义静态检查；`cargo test -p scheduler`；V1 拒绝、N peer 恢复与心跳集合用例 |
-| R2 | TASK-004、TASK-005 | 双 socket、通告与拓扑发现共享启动路径 | G2（检查点 B 收口） | config/bootstrap 单节点回归；N Store 注册/发现；两侧 PeerNode 映射一致 |
-| R3 | TASK-006、TASK-007、TASK-008 | 出站、入站与成形必须一起证明真实握手 | G3（检查点 C） | 三 RPC 真实 tonic 往返；listen/注册表顺序；单 voter→learner→voter |
-| R4 | TASK-009、TASK-010、TASK-011 | 逻辑快照、文件生命周期与安装传输不可分割 | G4（检查点 D） | MVCC 导出/恢复；非空目录拒绝；purge 后 learner 安装追平 |
-| R5 | TASK-012、TASK-013、TASK-014 | 心跳、NotLeader 与端到端验收共同决定运行语义 | G5（检查点 E） | leader-only 心跳；follower NotLeader 路由；devstart 3 节点 Range/CAS；全量构建/测试/格式/静态检查 |
-
-TASK-001 完成后，主 agent 先执行检查点 A 的静态自检，再开始 TASK-002/003；G1 仍合并审阅三者，不另设单任务门禁。
-
-## 合并审阅协议
-
-1. 实施子 agent 只改 Contract 的 Allowed 代码/测试路径；不得修改 `.agents/docs/**`、Stage、Contract、Todo、INDEX 或 verify 记录；不得提交。
-2. TASK-001 的文档迁移与 TASK-014 的文档收口由主 agent 亲自执行；TASK-014 的代码/脚本部分可委派，但委派单必须显式排除 `.agents/docs/**`。
-3. 每批次结束，主 agent 生成审阅包：批次基线到当前的 `jj diff`、涉及合同、任务 AC 证据表、已运行命令与输出、未运行项、偏离。
-4. 每批次只设一个 `reviewer`；reviewer 只读，按正确性、并发正确性、错误处理、可读性、架构、性能与合同 AC 检查，给出 PASS 或 BLOCK（带 ID、证据、最小修正）。
-5. BLOCK 由主 agent 修复或重新委派代码修复，再送同一 reviewer 复审；非阻断项登记 tech-debt 或就地修复，不扩大范围。
-6. PASS 后由主 agent 统一更新 Contract 状态/证据、`todo.md`、`STAGE.md`、`verify/implementation.md`；必要时按批次提交，子 agent 不提交。
-7. 未通过 G1 不进入 R2；未通过当前门禁不进入下一批次。同批次内部按任务依赖串行，允许签名先改后迁移的受控中间态，但不得作为可运行交付。
-
 ## 中间状态与检查点
 
 允许受控集成批次内生产者先改签名、消费者随后迁移；中间变更不得作为可运行交付提交。每波完成后由集成负责人统一运行受影响检查，不在子任务中途反复跑全量套件。
 
-1. **检查点 A（规范前置）**：TASK-001 完成静态验收；活文档不再与多节点/网络/快照/NotLeader 冲突；未冒称功能已实现。主 agent 自检通过后进入 TASK-002/003；外部审阅并入 G1。
-2. **检查点 B（拓扑与配置）**：TASK-002/003 作为同一 Scheduler 集成批次完成并统一验收，R1/G1 在 TASK-003 后；随后 TASK-004/005 完成，R2/G2 收口检查点 B。Scheduler 可持久化/返回 N peer；三个 Store 可完成注册与发现；单节点配置回归。
-3. **检查点 C（传输与成形）**：TASK-006/007/008 按序完成（TASK-007 依赖 TASK-006，TASK-008 依赖两者），R3/G3 收口；真实 localhost socket 下三组 Raft 完成单 voter → learner → voter；入站注册表与 peer listener 顺序正确。
-4. **检查点 D（快照）**：TASK-009/010/011 完成，R4/G4 收口；leader 预写 + purge 后 learner 通过 install_snapshot 追平；MVCC 历史/水位一致。
-5. **检查点 E（运行收口）**：TASK-012/013/014 完成，R5/G5 收口；leader-only 心跳、NotLeader 路由、devstart 3 节点 Range/CAS 与全部命令通过。
+1. **检查点 A（规范前置）**：TASK-001 完成静态验收；活文档不再与多节点/网络/快照/NotLeader 冲突；未冒称功能已实现。
+2. **检查点 B（拓扑与配置）**：TASK-002/003 作为同一 Scheduler 集成批次完成并统一验收；随后 TASK-004/005 完成。Scheduler 可持久化/返回 N peer；三个 Store 可完成注册与发现；单节点配置回归。
+3. **检查点 C（传输与成形）**：TASK-006/007/008 按序完成（TASK-007 依赖 TASK-006，TASK-008 依赖两者）；真实 localhost socket 下三组 Raft 完成单 voter → learner → voter；入站注册表与 peer listener 顺序正确。
+4. **检查点 D（快照）**：TASK-009/010/011 完成；leader 预写 + purge 后 learner 通过 install_snapshot 追平；MVCC 历史/水位一致。
+5. **检查点 E（运行收口）**：TASK-012/013/014 完成；leader-only 心跳、NotLeader 路由、devstart 3 节点 Range/CAS 与全部命令通过。
 
 ## 共享文件与责任
 
@@ -108,8 +84,8 @@ TASK-001 完成后，主 agent 先执行检查点 A 的静态自检，再开始 
 ## 授权与执行门禁
 
 - ADR/Spec 已通过 StageSpecReviewer；14 份 Contract 已由 ContractReviewer 复审通过，状态 READY。
-- 用户批准实施前不写代码、不提交、不改源码；本轮只制定执行计划与文档。
-- 实施按 R1→R5 串行；每批次一个合并审阅门禁。TASK-001 的活文档正本由主 agent 亲自迁移，检查点 A 自检通过后才进入 TASK-002/003。
-- 子 agent 只执行 Contract 的代码/测试写集；全部 `.agents/docs/**`、Stage、Contract、Todo、INDEX、verify 记录由主 agent 修改。
-- 合同状态在批次门禁 PASS 后由主 agent 统一转为 COMPLETED；未通过保持 READY，不以部分证据冒充完成。
-- 用户 2026-10-18 追加指令：合并多个任务的审阅；文档更改只由主 agent 执行。实施前仍需用户明确批准。
+- 用户批准实施前不写代码、不提交、不改源码。
+- 实施由主 agent 分派 `task` sub agent 执行代码/测试；主 agent 负责任务拆分、接口约束、验收、审阅与集成，不直接编写实现代码。
+- TASK-001 的活文档正本与 TASK-014 的文档收口由主 agent 亲自执行；子 agent 不修改 `.agents/docs/**`、Stage、Contract、Todo、INDEX 或 verify 记录。
+- 每个任务完成后由主 agent 核对 Contract 的 Allowed/Forbidden/Stop Conditions 与证据，再决定是否进入下一波次；未运行项不得记为通过。
+- 用户 2026-10-18 指令：主 agent 负责任务编排，代码任务交给 `task` sub agent；文档更改只由主 agent 执行。实施前仍需用户明确批准。

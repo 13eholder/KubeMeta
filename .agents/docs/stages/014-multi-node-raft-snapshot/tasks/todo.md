@@ -1,7 +1,7 @@
 # 多节点 Raft 与快照任务
 
-**版本**：修订 2
-**状态**：ADR/Spec/Contract 均已通过审查；全部任务未执行，等待用户批准实施。实施审阅按 R1～R5 合并批次进行，文档更改只由主 agent 执行。
+**版本**：修订 1
+**状态**：ADR/Spec/Contract 均已通过审查；全部任务未执行，等待用户批准实施。实施任务由主 agent 分派 `task` sub agent，文档更改只由主 agent 执行。
 
 阶段 AC01～AC20 的完整定义保留在 [Spec](../spec/multi-node-raft-snapshot.md)。以下 TASK-NNN/AC-NN 是任务内稳定编号，跨文档使用稳定引用。Task 目标与验收在此维护，精确变更对象、签名和写权限由对应 Task Contract 维护。
 
