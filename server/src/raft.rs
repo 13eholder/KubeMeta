@@ -6,14 +6,27 @@ mod net;
 mod snapshot;
 mod state_machine;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use log_store::RaftLogStore;
 pub(crate) use log_store::SharedStorage;
+pub(crate) use net::MAX_MESSAGE_BYTES;
+#[cfg(not(test))]
 use net::NetworkFactory;
+#[cfg(test)]
+pub(crate) use net::NetworkFactory;
+use openraft::ChangeMembers;
+use openraft::metrics::RaftMetrics;
+pub(crate) use snapshot::SnapshotStore;
+pub use snapshot::SnapshotStoreError;
 use state_machine::StateMachine;
 pub(crate) use state_machine::ViewReader;
+use tokio::time::Instant;
+
+use crate::command::{RaftCommand, RaftOutcome};
 
 /// 单组 Raft 与同源发布视图的读取句柄；clone 共享同一底层实例。
 #[derive(Clone)]
@@ -32,17 +45,21 @@ impl RaftGroup {
     }
 }
 
-use crate::command::{RaftCommand, RaftOutcome};
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerNode {
+    pub(crate) store_id: u64,
+    pub(crate) peer_url: String,
+}
 
 openraft::declare_raft_types!(
-    pub(crate) TypeConfig:
-        D = RaftCommand,
-        R = RaftOutcome,
-        NodeId = u64,
-        Node = openraft::BasicNode,
-        Entry = openraft::Entry<TypeConfig>,
-        SnapshotData = tokio::fs::File,
-        AsyncRuntime = openraft::TokioRuntime,
+pub(crate) TypeConfig:
+    D = RaftCommand,
+    R = RaftOutcome,
+    NodeId = u64,
+    Node = PeerNode,
+    Entry = openraft::Entry<TypeConfig>,
+    SnapshotData = snapshot::SnapshotFile,
+    AsyncRuntime = openraft::TokioRuntime,
 );
 
 #[derive(Debug, thiserror::Error)]
@@ -53,62 +70,205 @@ pub enum RaftStartError {
     New(#[from] openraft::error::Fatal<u64>),
     #[error(transparent)]
     Initialize(
-        #[from]
-        openraft::error::RaftError<
-            u64,
-            openraft::error::InitializeError<u64, openraft::BasicNode>,
-        >,
+        #[from] openraft::error::RaftError<u64, openraft::error::InitializeError<u64, PeerNode>>,
     ),
     #[error(transparent)]
     LeaderWait(#[from] openraft::metrics::WaitError),
     #[error(transparent)]
     Linearizable(
-        #[from]
-        openraft::error::RaftError<
-            u64,
-            openraft::error::CheckIsLeaderError<u64, openraft::BasicNode>,
-        >,
+        #[from] openraft::error::RaftError<u64, openraft::error::CheckIsLeaderError<u64, PeerNode>>,
     ),
+    #[error("add learner {peer_id}")]
+    AddLearner {
+        peer_id: u64,
+        #[source]
+        source: openraft::error::RaftError<u64, openraft::error::ClientWriteError<u64, PeerNode>>,
+    },
+    #[error("change membership")]
+    ChangeMembership {
+        #[source]
+        source: openraft::error::RaftError<u64, openraft::error::ClientWriteError<u64, PeerNode>>,
+    },
+    #[error("learner {peer_id} did not catch up before the deadline")]
+    CatchUp { peer_id: u64 },
+    #[error("membership for {peer_id} did not converge before the deadline")]
+    MembershipWait {
+        peer_id: u64,
+        #[source]
+        source: openraft::metrics::WaitError,
+    },
+    #[error("raft startup for {peer_id} exceeded its deadline")]
+    Deadline { peer_id: u64 },
+    #[error("snapshot store")]
+    SnapshotStore {
+        #[source]
+        source: SnapshotStoreError,
+    },
 }
+
+const MAX_IN_SNAPSHOT_LOG_TO_KEEP: u64 = 1000;
 
 /// 构造单组 RaftGroup。
 pub(crate) async fn create_raft(
     peer_id: u64,
     region_id: u64,
+    cluster_id: u64,
+    snap_dir: &Path,
+    raft_config: &crate::config::RaftConfig,
     storage: &SharedStorage,
 ) -> Result<RaftGroup, RaftStartError> {
     let log_store: RaftLogStore = storage.log_store(region_id);
-    let state_machine = StateMachine::new();
+    let snapshot_store = SnapshotStore::new(region_id, snap_dir.to_path_buf())
+        .map_err(|source| RaftStartError::SnapshotStore { source })?;
+    let state_machine = StateMachine::new(snapshot_store);
     let view_reader = state_machine.reader();
-    // build_snapshot 触发即 unimplemented! panic，必须禁用阈值触发（默认 5000 条）。
     let config = openraft::Config {
-        snapshot_policy: openraft::SnapshotPolicy::Never,
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(raft_config.snapshot_logs),
+        snapshot_max_chunk_size: raft_config.snapshot_chunk_bytes as u64,
+        max_in_snapshot_log_to_keep: MAX_IN_SNAPSHOT_LOG_TO_KEEP,
+        max_payload_entries: raft_config.max_payload_entries as u64,
+        install_snapshot_timeout: raft_config.install_snapshot_timeout_ms,
         ..openraft::Config::default()
     }
     .validate()?;
-    let raft = openraft::Raft::new(
-        peer_id,
-        Arc::new(config),
-        NetworkFactory,
-        log_store,
-        state_machine,
-    )
-    .await?;
+    let network = NetworkFactory::new(cluster_id, region_id, peer_id);
+    let raft =
+        openraft::Raft::new(peer_id, Arc::new(config), network, log_store, state_machine).await?;
     Ok(RaftGroup { raft, view_reader })
 }
 
-/// 初始化单 voter，并等待 Leader 与线性读就绪。
-pub(crate) async fn start_single_voter(
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+fn membership_complete(
+    metrics: &RaftMetrics<u64, PeerNode>,
+    expected: &BTreeMap<u64, PeerNode>,
+) -> bool {
+    let membership = metrics.membership_config.membership();
+    membership.get_joint_config().len() == 1
+        && membership.get_joint_config()[0].iter().eq(expected.keys())
+        && membership.nodes().eq(expected.iter())
+}
+
+fn membership_applied(
     group: &RaftGroup,
-    member: u64,
+    metrics: &RaftMetrics<u64, PeerNode>,
+    expected: &BTreeMap<u64, PeerNode>,
+) -> bool {
+    let target = *metrics.membership_config.log_id();
+    membership_complete(metrics, expected)
+        && target.is_some()
+        && metrics.last_applied >= target
+        && group.reader().load().last_applied() >= target
+}
+
+fn startup_timeout(peer_id: u64) -> RaftStartError {
+    RaftStartError::Deadline { peer_id }
+}
+
+pub(crate) async fn start_bootstrap(
+    group: &RaftGroup,
+    self_id: u64,
+    peers: &BTreeMap<u64, PeerNode>,
+    deadline: Instant,
 ) -> Result<(), RaftStartError> {
-    let raft = group.raft();
-    raft.initialize(BTreeSet::from([member])).await?;
-    raft.wait(None)
-        .current_leader(member, "single-voter leader")
-        .await?;
-    raft.ensure_linearizable().await?;
-    Ok(())
+    if Instant::now() >= deadline {
+        return Err(startup_timeout(self_id));
+    }
+    let result = tokio::time::timeout_at(deadline, async {
+        let raft = group.raft();
+        let self_node = peers.get(&self_id).expect(
+            "bootstrap peers must carry the local peer; enforced when describing the region",
+        );
+        raft.initialize(BTreeMap::from([(self_id, self_node.clone())]))
+            .await?;
+        raft.wait(Some(remaining(deadline)))
+            .current_leader(self_id, "bootstrap leader")
+            .await?;
+
+        if peers.len() > 1 {
+            for (&peer_id, node) in peers {
+                if peer_id != self_id {
+                    raft.add_learner(peer_id, node.clone(), false)
+                        .await
+                        .map_err(|source| RaftStartError::AddLearner { peer_id, source })?;
+                }
+            }
+            let target = raft.metrics().borrow().last_log_index;
+            for &peer_id in peers.keys().filter(|&&peer_id| peer_id != self_id) {
+                raft.wait(Some(remaining(deadline)))
+                    .metrics(
+                        |m| {
+                            m.replication
+                                .as_ref()
+                                .and_then(|progress| progress.get(&peer_id))
+                                .and_then(|matched| matched.as_ref())
+                                .is_some_and(|log| target.is_none_or(|index| log.index >= index))
+                        },
+                        "bootstrap learner catch-up",
+                    )
+                    .await
+                    .map_err(|_| RaftStartError::CatchUp { peer_id })?;
+            }
+
+            let voters = peers.keys().copied().collect::<BTreeSet<_>>();
+            raft.change_membership(ChangeMembers::ReplaceAllVoters(voters), false)
+                .await
+                .map_err(|source| RaftStartError::ChangeMembership { source })?;
+        }
+
+        raft.wait(Some(remaining(deadline)))
+            .metrics(
+                |m| membership_applied(group, m, peers),
+                "bootstrap final membership",
+            )
+            .await
+            .map_err(|source| RaftStartError::MembershipWait {
+                peer_id: self_id,
+                source,
+            })?;
+        raft.ensure_linearizable().await?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) => Err(startup_timeout(self_id)),
+    }
+}
+
+pub(crate) async fn start_join(
+    group: &RaftGroup,
+    self_id: u64,
+    expected_peers: &BTreeMap<u64, PeerNode>,
+    deadline: Instant,
+) -> Result<(), RaftStartError> {
+    if Instant::now() >= deadline {
+        return Err(startup_timeout(self_id));
+    }
+    let result = tokio::time::timeout_at(deadline, async {
+        let raft = group.raft();
+        raft.wait(Some(remaining(deadline)))
+            .metrics(|m| m.current_leader.is_some(), "join leader")
+            .await?;
+        raft.wait(Some(remaining(deadline)))
+            .metrics(
+                |m| m.current_leader.is_some() && membership_applied(group, m, expected_peers),
+                "join final membership",
+            )
+            .await
+            .map_err(|source| RaftStartError::MembershipWait {
+                peer_id: self_id,
+                source,
+            })?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) => Err(startup_timeout(self_id)),
+    }
 }
 
 #[cfg(test)]

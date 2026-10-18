@@ -16,7 +16,6 @@ impl<B: Backend> MvccView<B> {
 
     pub(crate) fn range(&self, command: &RangeCommand, read_revision: i64) -> RangeResult {
         let option = command.option();
-        self.state
-            .range(command.range(), read_revision, option)
+        self.state.range(command.range(), read_revision, option)
     }
 }

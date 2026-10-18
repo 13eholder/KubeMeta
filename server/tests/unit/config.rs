@@ -71,9 +71,7 @@ fn test_config_listen_address_rejected() {
 #[test]
 fn test_config_unknown_fields() {
     Config::from_toml(VALID_TOML).unwrap();
-
-    let unknown_table = format!("{VALID_TOML}\n[extra]\nvalue = 1\n");
-    assert!(Config::from_toml(&unknown_table).is_err());
+    assert!(Config::from_toml(&format!("{VALID_TOML}\n[extra]\nvalue = 1\n")).is_err());
 
     for table in ["network", "scheduler", "node", "storage"] {
         let unknown = VALID_TOML.replacen(
@@ -81,6 +79,11 @@ fn test_config_unknown_fields() {
             &format!("[{table}]\nunknown = true"),
             1,
         );
+        assert!(Config::from_toml(&unknown).is_err());
+    }
+
+    for table in ["cluster", "raft"] {
+        let unknown = format!("{VALID_TOML}\n[{table}]\nunknown = true\n");
         assert!(Config::from_toml(&unknown).is_err());
     }
 }
@@ -137,4 +140,35 @@ fn test_config_heartbeat_intervals_override() {
         new_config().with_heartbeat_intervals(Duration::from_millis(1500), Duration::from_secs(5));
     assert_eq!(config.scheduler.store_heartbeat_interval_ms, 1500);
     assert_eq!(config.scheduler.region_heartbeat_interval_ms, 5000);
+}
+
+#[test]
+fn test_cluster_partial_override() {
+    let replicas_only =
+        Config::from_toml(&format!("{VALID_TOML}\n[cluster]\nreplicas = 3\n")).unwrap();
+    assert_eq!(replicas_only.cluster.replicas, 3);
+    assert!(replicas_only.cluster.bootstrap);
+
+    let bootstrap_only =
+        Config::from_toml(&format!("{VALID_TOML}\n[cluster]\nbootstrap = false\n")).unwrap();
+    assert_eq!(bootstrap_only.cluster.replicas, 1);
+    assert!(!bootstrap_only.cluster.bootstrap);
+}
+
+#[test]
+fn test_raft_partial_override() {
+    let config =
+        Config::from_toml(&format!("{VALID_TOML}\n[raft]\nsnapshot_logs = 500\n")).unwrap();
+    let expected = RaftConfig {
+        snapshot_logs: 500,
+        ..Default::default()
+    };
+    assert_eq!(config.raft.snapshot_logs, 500);
+    assert_eq!(config.raft, expected);
+}
+
+#[test]
+fn test_config_replicas_zero_rejected() {
+    let contents = format!("{VALID_TOML}\n[cluster]\nreplicas = 0\n");
+    assert!(Config::from_toml(&contents).is_err());
 }

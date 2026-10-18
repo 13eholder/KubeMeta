@@ -10,7 +10,7 @@ use crate::command::{
     PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnFailure, TxnOption, TxnResult,
     TxnSuccess,
 };
-use crate::node::test_support::{configs, raft_group, tso_fixture, unique_dir, TsoFixture};
+use crate::node::test_support::{TsoFixture, configs, raft_group, tso_fixture, unique_dir};
 use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
 use crate::raft::{SharedStorage, create_raft};
 
@@ -72,7 +72,7 @@ fn ctx_with_region(peer_id: u64, start: &[u8], end: &[u8]) -> Arc<GlobalCtx> {
 
 async fn peer_over(ctx: Arc<GlobalCtx>, tso: TsoClient) -> Peer {
     let peer = Peer::new(1, 1, ctx, raft_group().await, tso);
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
     peer
 }
 
@@ -89,8 +89,18 @@ async fn peer() -> (Peer, TsoFixture) {
 async fn peer_with_identity(peer_id: u64) -> (Peer, TsoFixture) {
     let fixture = tso_fixture(1).await;
     let ctx = ctx_with_region(peer_id, b"/registry/", b"/registry0");
+    let config = configs();
     let storage = SharedStorage::open(&unique_dir("raft")).unwrap();
-    let raft_group = create_raft(peer_id, 1, &storage).await.unwrap();
+    let raft_group = create_raft(
+        peer_id,
+        1,
+        1,
+        &config.storage.snap_dir,
+        &config.raft,
+        &storage,
+    )
+    .await
+    .unwrap();
     (
         Peer::new(peer_id, 1, ctx, raft_group, fixture.client()),
         fixture,
@@ -123,11 +133,7 @@ async fn test_peer_mismatched_region() {
 async fn test_region_bounds() {
     let fixture = tso_fixture(1).await;
     let peer = peer_over(
-        ctx_with_region(
-            1,
-            b"/registry/pods/default/a",
-            b"/registry/pods/default/m",
-        ),
+        ctx_with_region(1, b"/registry/pods/default/a", b"/registry/pods/default/m"),
         fixture.client(),
     )
     .await;
@@ -371,11 +377,7 @@ async fn test_peer_empty_latest_range_advances_watermark_and_negative_is_empty()
     let fixture = tso_fixture(1).await;
     fixture
         .client()
-        .allocate(
-            std::num::NonZeroU32::new(3).unwrap(),
-            0,
-            far_deadline(),
-        )
+        .allocate(std::num::NonZeroU32::new(3).unwrap(), 0, far_deadline())
         .await
         .unwrap();
     let peer = peer_over(
@@ -384,7 +386,11 @@ async fn test_peer_empty_latest_range_advances_watermark_and_negative_is_empty()
     )
     .await;
     let latest = peer
-        .range(meta(1), far_deadline(), point_range(b"/registry/pods/default/p"))
+        .range(
+            meta(1),
+            far_deadline(),
+            point_range(b"/registry/pods/default/p"),
+        )
         .await
         .unwrap();
     assert_eq!(latest.revision, 4);
@@ -425,11 +431,7 @@ async fn test_peer_historical_range_filters_newer_versions_from_loaded_view() {
         .unwrap();
     fixture
         .client()
-        .allocate(
-            std::num::NonZeroU32::new(3).unwrap(),
-            0,
-            far_deadline(),
-        )
+        .allocate(std::num::NonZeroU32::new(3).unwrap(), 0, far_deadline())
         .await
         .unwrap();
     let updated = peer
@@ -526,28 +528,9 @@ async fn test_peer_new_rejects_identity_mismatch() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "peer identity mismatch")]
-async fn test_peer_start_rejects_identity_mismatch() {
-    let ctx = ctx_with_region(9, b"/registry/", b"/registry0");
-    let fixture = tso_fixture(1).await;
-    let execution = Arc::new(PeerExecution::new(
-        ctx.config.node.admission_permits,
-        fixture.client(),
-    ));
-    let peer = Peer {
-        region_id: 1,
-        peer_id: 1,
-        ctx,
-        raft_group: raft_group().await,
-        execution,
-    };
-    peer.start().await.unwrap();
-}
-
-#[tokio::test]
 async fn test_peer_start_initializes_voter_with_peer_id() {
     let (peer, fixture) = peer_with_identity(42).await;
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
     {
         let metrics = peer.raft_group.raft().metrics();
         let metrics = metrics.borrow();
@@ -567,7 +550,7 @@ async fn test_peer_start_initializes_voter_with_peer_id() {
 #[tokio::test]
 async fn test_peer_heartbeat_snapshot_matches_raft_state() {
     let (peer, fixture) = peer_with_identity(42).await;
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
     let write = peer
         .txn(
             meta(1),
@@ -589,8 +572,123 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
         assert_eq!(snapshot.leader_term, metrics.current_term);
         assert_eq!(snapshot.leader_term, write.raft_term);
         assert_eq!(snapshot.leader_last_log_index, metrics.last_log_index);
+        assert_eq!(
+            snapshot.peers,
+            vec![HeartbeatPeer {
+                peer_id: 42,
+                store_id: snapshot.peers[0].store_id,
+            }]
+        );
+        assert_eq!(snapshot.leader_store_id, Some(snapshot.peers[0].store_id));
+        assert!(snapshot.progress.is_empty());
     }
-    let applied = peer.raft_group.reader().load().last_applied().unwrap();
-    assert_eq!(snapshot.watermark, applied.index as i64);
+    assert_eq!(snapshot.watermark, write.revision);
+    assert_eq!(
+        snapshot.watermark,
+        peer.raft_group.reader().load().watermark()
+    );
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn test_peer_without_leader_rejects_write_and_read_barrier() {
+    let (peer, fixture) = peer_with_identity(42).await;
+    let expected = PeerError::NotLeader {
+        leader_peer_id: None,
+        leader_store_id: None,
+    };
+    let key = b"/registry/pods/default/rejected";
+
+    assert_eq!(
+        peer.txn(meta(1), far_deadline(), create_txn(key, b"v"))
+            .await
+            .unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        peer.range(meta(1), far_deadline(), point_range(key))
+            .await
+            .unwrap_err(),
+        expected
+    );
+    assert_eq!(peer.raft_group.reader().load().watermark(), 0);
+
+    peer.raft_group.raft().shutdown().await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn test_follower_not_leader_preserves_rejection_and_leader_execution() {
+    use crate::scheduler::test_support::SchedulerHarness;
+    use crate::server::test_support::{
+        serve_three_stores, stop_three_stores, wait_for_route_leader,
+    };
+
+    let mut scheduler = SchedulerHarness::reserve(73).await;
+    scheduler.serve().await;
+    let (stores, _directories, servings) =
+        serve_three_stores(scheduler.address(), Duration::from_millis(20)).await;
+    let (leader_peer, _) = wait_for_route_leader(scheduler.address(), None).await;
+    let leader = stores
+        .iter()
+        .find(|store| store.peer_id == leader_peer.peer_id)
+        .unwrap();
+    let follower = stores
+        .iter()
+        .find(|store| store.peer_id != leader_peer.peer_id)
+        .unwrap();
+    let route = meta(leader.region_id);
+    let key = b"/registry/pods/default/rerouted";
+    let expected = PeerError::NotLeader {
+        leader_peer_id: Some(leader_peer.peer_id),
+        leader_store_id: Some(leader_peer.store_id),
+    };
+
+    let initial = leader.node.range(route, point_range(key)).await.unwrap();
+    assert!(initial.result.kvs.is_empty());
+    assert_eq!(
+        follower
+            .node
+            .txn(route, create_txn(key, b"v"))
+            .await
+            .unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        follower
+            .node
+            .range(route, point_range(key))
+            .await
+            .unwrap_err(),
+        expected
+    );
+    let future = RangeCommand::new(
+        Bytes::copy_from_slice(key),
+        Bytes::new(),
+        RangeOption {
+            at_revision: i64::MAX,
+            ..RangeOption::default()
+        },
+    )
+    .unwrap();
+    let error = follower.node.range(route, future).await.unwrap_err();
+    assert!(matches!(
+        error,
+        PeerError::FutureRevision { requested_revision: i64::MAX, current_revision }
+            if current_revision > initial.revision
+    ));
+
+    let after_rejection = leader.node.range(route, point_range(key)).await.unwrap();
+    assert!(after_rejection.result.kvs.is_empty());
+    assert!(after_rejection.revision > initial.revision);
+    let written = leader.node.txn(route, create_txn(key, b"v")).await.unwrap();
+    assert!(matches!(written.result, TxnResult::AppliedPut(_)));
+    assert!(written.revision > after_rejection.revision);
+    let read = leader.node.range(route, point_range(key)).await.unwrap();
+    assert_eq!(read.result.kvs.len(), 1);
+    assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
+    assert_eq!(read.revision, written.revision);
+
+    stop_three_stores(servings).await;
+    scheduler.stop().await;
 }

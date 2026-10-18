@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use crate::command::{KeyRange, RegionEpoch};
 use crate::config::Config;
+use crate::raft::PeerNode;
 
 /// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 共享；发布后不可变。
 pub(crate) struct GlobalCtx {
@@ -29,9 +30,11 @@ pub(crate) struct RegionMeta {
     /// 静态装配保存的真实初始协议版本。
     pub(crate) epoch: RegionEpoch,
     pub(crate) peer_id: u64,
+    pub(crate) peers: BTreeMap<u64, PeerNode>,
 }
 
 impl RegionMeta {
+    #[cfg(test)]
     /// 有限区间描述；形状与重叠合法性由 [`StoreMeta::add_region`] 校验，
     /// epoch 为真实的初始版本。
     pub(crate) fn interval(start: Bytes, end: Bytes, peer_id: u64) -> Self {
@@ -42,6 +45,24 @@ impl RegionMeta {
             },
             epoch: RegionEpoch::initial(),
             peer_id,
+            peers: BTreeMap::from([(peer_id, PeerNode::default())]),
+        }
+    }
+
+    pub(crate) fn with_peers(
+        start: Bytes,
+        end: Bytes,
+        peer_id: u64,
+        peers: BTreeMap<u64, PeerNode>,
+    ) -> Self {
+        Self {
+            key_range: KeyRange::Interval {
+                start,
+                end: Some(end),
+            },
+            epoch: RegionEpoch::initial(),
+            peer_id,
+            peers,
         }
     }
 
@@ -84,6 +105,37 @@ impl StoreMeta {
                 start >= other_end || other_start >= end,
                 "region {region_id} range [{start:?}, {end:?}) overlaps region {existing_id} range [{other_start:?}, {other_end:?})"
             );
+        }
+        assert!(
+            !region.peers.is_empty(),
+            "region {region_id} peers must not be empty"
+        );
+        assert!(
+            region.peers.contains_key(&region.peer_id),
+            "region {region_id} peers must contain the local peer {}",
+            region.peer_id
+        );
+        let local = &region.peers[&region.peer_id];
+        let default_single = region.peers.len() == 1 && *local == PeerNode::default();
+        assert!(
+            default_single || local.store_id == self.store_id,
+            "region {region_id} local peer {} maps to store {}, expected store {}",
+            region.peer_id,
+            local.store_id,
+            self.store_id
+        );
+        let mut peer_stores = std::collections::BTreeSet::new();
+        for node in region.peers.values() {
+            assert!(
+                peer_stores.insert(node.store_id),
+                "region {region_id} peers must carry unique store ids"
+            );
+            if region.peers.len() > 1 {
+                assert!(
+                    !node.peer_url.is_empty(),
+                    "region {region_id} peers must advertise non-empty peer urls"
+                );
+            }
         }
         self.regions.insert(region_id, region);
     }

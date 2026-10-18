@@ -10,11 +10,12 @@ use kubemeta_proto::kubemeta as native;
 use tokio::net::TcpListener;
 use tonic::Status;
 
-use super::tso::{validate_tso_allocation, validate_tso_peek};
 use super::test_support::SchedulerHarness;
+use super::tso::{validate_tso_allocation, validate_tso_peek};
 use super::{
-    Client, ClientPolicy, Epoch, Error, RegionHeartbeatInput, TsoRange, discovery_cluster,
-    encode_region_heartbeat, envelope, validate_region_heartbeat, validate_store_heartbeat,
+    BootstrapInput, Client, ClientPolicy, Epoch, Error, PeerInput, PeerProgressInput,
+    RegionHeartbeatInput, StoreRecord, TsoRange, discovery_cluster, envelope,
+    validate_region_heartbeat, validate_store_heartbeat,
 };
 
 const CLUSTER: u64 = 41;
@@ -31,11 +32,7 @@ fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut context)
 }
 
-fn tso_response(
-    first_revision: i64,
-    count: u32,
-    current_revision: i64,
-) -> native::TsoResponse {
+fn tso_response(first_revision: i64, count: u32, current_revision: i64) -> native::TsoResponse {
     native::TsoResponse {
         header: header(CLUSTER, None),
         first_revision,
@@ -77,10 +74,16 @@ fn region_input(leader_id: Option<u64>) -> RegionHeartbeatInput {
             version: 1,
             conf_ver: 1,
         },
+        peers: vec![PeerInput {
+            peer_id: PEER,
+            store_id: STORE,
+        }],
         leader_id,
+        leader_store_id: leader_id.map(|_| STORE),
         leader_term: 3,
         watermark: 17,
         leader_last_log_index: Some(42),
+        progress: Vec::new(),
     }
 }
 
@@ -259,9 +262,7 @@ fn test_tso_allocation_response_requires_a_valid_range() {
     };
     assert!(matches!(
         validate_tso_allocation(&foreign_cluster, CLUSTER, count, 0),
-        Err(Error::Protocol(
-            "response cluster id does not match"
-        ))
+        Err(Error::Protocol("response cluster id does not match"))
     ));
 }
 
@@ -319,11 +320,8 @@ async fn test_tso_cancelled_exchange_discards_stream_before_next_allocate_and_pe
 
     let cancelled_count = NonZeroU32::new(5).expect("cancelled count must be positive");
     let cancelled_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut cancelled_allocate = Box::pin(tso.allocate(
-        cancelled_count,
-        warmup.current_revision,
-        cancelled_deadline,
-    ));
+    let mut cancelled_allocate =
+        Box::pin(tso.allocate(cancelled_count, warmup.current_revision, cancelled_deadline));
     assert!(matches!(
         poll_once(cancelled_allocate.as_mut()),
         Poll::Pending
@@ -355,17 +353,18 @@ async fn test_tso_cancelled_exchange_discards_stream_before_next_allocate_and_pe
     assert!(tokio::time::Instant::now() <= peek_deadline);
 
     let cancelled_peek_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut cancelled_peek = Box::pin(clone.peek(
-        next.current_revision,
-        cancelled_peek_deadline,
-    ));
+    let mut cancelled_peek = Box::pin(clone.peek(next.current_revision, cancelled_peek_deadline));
     assert!(matches!(poll_once(cancelled_peek.as_mut()), Poll::Pending));
     drop(cancelled_peek);
 
     let after_cancel_count = NonZeroU32::new(4).expect("allocation count must be positive");
     let after_cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let after_cancel = tso
-        .allocate(after_cancel_count, next.current_revision, after_cancel_deadline)
+        .allocate(
+            after_cancel_count,
+            next.current_revision,
+            after_cancel_deadline,
+        )
         .await
         .unwrap();
     assert!(after_cancel.first_revision > next.current_revision);
@@ -476,61 +475,6 @@ fn test_region_heartbeat_ack_requires_matching_region_and_cluster() {
     ));
 }
 
-#[test]
-fn test_region_heartbeat_encoding_carries_single_voter_state() {
-    assert!(matches!(
-        encode_region_heartbeat(&region_input(None), CLUSTER),
-        Err(Error::Protocol(
-            "region heartbeat requires an elected leader"
-        ))
-    ));
-
-    let encoded = encode_region_heartbeat(&region_input(Some(PEER)), CLUSTER).unwrap();
-    assert_eq!(
-        encoded.header,
-        Some(native::RequestHeader {
-            cluster_id: CLUSTER
-        })
-    );
-    assert_eq!(encoded.leader_term, 3);
-    assert_eq!(encoded.watermark, 17);
-    assert_eq!(encoded.compact_revision, 0);
-    assert_eq!(encoded.leader_last_log_index, Some(42));
-    assert_eq!(
-        encoded.leader,
-        Some(native::Peer {
-            peer_id: PEER,
-            store_id: STORE,
-        })
-    );
-    assert_eq!(
-        encoded.progress,
-        vec![native::PeerProgress {
-            peer_id: PEER,
-            matched_index: Some(42),
-        }]
-    );
-    let region = encoded.region.expect("encoding carries the region");
-    assert_eq!(region.region_id, REGION);
-    assert_eq!(
-        region.epoch,
-        Some(native::RegionEpoch {
-            version: 1,
-            conf_ver: 1,
-        })
-    );
-    assert_eq!(
-        region.peers,
-        vec![native::Peer {
-            peer_id: PEER,
-            store_id: STORE,
-        }]
-    );
-    let range = region.range.expect("encoding carries the range");
-    assert_eq!(range.start_key, Bytes::from_static(b"/registry/"));
-    assert_eq!(range.end_key, Bytes::from_static(b"/registry0"));
-}
-
 #[tokio::test]
 async fn test_region_heartbeat_stream_rejects_a_foreign_region_input() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
@@ -548,5 +492,210 @@ async fn test_region_heartbeat_stream_rejects_a_foreign_region_input() {
             "region heartbeat input does not match the stream region"
         ))
     ));
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    client.get_members().await.unwrap();
+
+    let mut stores = Vec::new();
+    for index in 0..3u64 {
+        let store_id = client.alloc_id(1).await.unwrap().first_id;
+        client
+            .put_store(
+                store_id,
+                &format!("http://127.0.0.1:254{index}0"),
+                &format!("http://127.0.0.1:255{index}0"),
+            )
+            .await
+            .unwrap();
+        stores.push(store_id);
+    }
+    let region_id = client.alloc_id(4).await.unwrap().first_id;
+    let peers: Vec<PeerInput> = stores
+        .iter()
+        .enumerate()
+        .map(|(offset, store_id)| PeerInput {
+            peer_id: region_id + 1 + offset as u64,
+            store_id: *store_id,
+        })
+        .collect();
+    client
+        .bootstrap(&BootstrapInput {
+            store_id: stores[0],
+            region_id,
+            peers: peers.clone(),
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+            epoch: Epoch {
+                version: 1,
+                conf_ver: 1,
+            },
+        })
+        .await
+        .unwrap();
+
+    let mut stream = client.region_heartbeat(region_id).await.unwrap();
+    let leader = peers[1];
+    stream
+        .exchange(&RegionHeartbeatInput {
+            region_id,
+            store_id: leader.store_id,
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+            peer_id: leader.peer_id,
+            epoch: Epoch {
+                version: 1,
+                conf_ver: 1,
+            },
+            peers: peers.clone(),
+            leader_id: Some(leader.peer_id),
+            leader_store_id: Some(leader.store_id),
+            leader_term: 4,
+            watermark: 29,
+            leader_last_log_index: Some(35),
+            progress: vec![
+                PeerProgressInput {
+                    peer_id: peers[0].peer_id,
+                    matched_index: Some(33),
+                },
+                PeerProgressInput {
+                    peer_id: peers[2].peer_id,
+                    matched_index: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let route = client
+        .get_region(Bytes::from_static(b"/registry/pods"))
+        .await
+        .unwrap();
+    assert_eq!(route.leader, Some(leader));
+    assert_eq!(route.leader_term, Some(4));
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_bootstrap_multi_peer_roundtrip() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    client.get_members().await.unwrap();
+    assert!(!client.is_bootstrapped().await.unwrap());
+
+    let mut stores = Vec::new();
+    for index in 0..3u64 {
+        let store_id = client.alloc_id(1).await.unwrap().first_id;
+        client
+            .put_store(
+                store_id,
+                &format!("http://127.0.0.1:250{index}0"),
+                &format!("http://127.0.0.1:251{index}0"),
+            )
+            .await
+            .unwrap();
+        stores.push(store_id);
+    }
+    let ids = client.alloc_id(4).await.unwrap();
+    let region_id = ids.first_id;
+    let peers: Vec<PeerInput> = stores
+        .iter()
+        .enumerate()
+        .map(|(offset, store_id)| PeerInput {
+            peer_id: region_id + 1 + offset as u64,
+            store_id: *store_id,
+        })
+        .collect();
+    let mut shuffled = peers.clone();
+    shuffled.reverse();
+    client
+        .bootstrap(&BootstrapInput {
+            store_id: stores[0],
+            region_id,
+            peers: shuffled,
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+            epoch: Epoch {
+                version: 1,
+                conf_ver: 1,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(client.is_bootstrapped().await.unwrap());
+
+    let route = client
+        .get_region(Bytes::from_static(b"/registry/pods"))
+        .await
+        .unwrap();
+    assert_eq!(route.region_id, region_id);
+    assert_eq!(route.start_key, Bytes::from_static(b"/registry/"));
+    assert_eq!(route.end_key, Bytes::from_static(b"/registry0"));
+    assert_eq!(
+        route.epoch,
+        Epoch {
+            version: 1,
+            conf_ver: 1,
+        }
+    );
+    assert_eq!(route.peers, peers);
+    assert_eq!(route.leader, None);
+    assert_eq!(route.leader_term, None);
+    assert_eq!(client.get_region_by_id(region_id).await.unwrap(), route);
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_get_stores_return_registered_urls() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    client.get_members().await.unwrap();
+    let mut expected = Vec::new();
+    for index in 0..2u64 {
+        let store_id = client.alloc_id(1).await.unwrap().first_id;
+        let client_url = format!("http://127.0.0.1:252{index}0");
+        let peer_url = format!("http://127.0.0.1:253{index}0");
+        client
+            .put_store(store_id, &client_url, &peer_url)
+            .await
+            .unwrap();
+        expected.push(StoreRecord {
+            store_id,
+            client_url,
+            peer_url,
+        });
+    }
+    let mut records = client.get_all_stores().await.unwrap();
+    records.sort_by_key(|record| record.store_id);
+    assert_eq!(records, expected);
+    assert_eq!(
+        client.get_store(expected[1].store_id).await.unwrap(),
+        expected[1]
+    );
+    let unknown = client.alloc_id(1).await.unwrap().first_id;
+    assert!(matches!(
+        client.get_store(unknown).await,
+        Err(Error::Business(_))
+    ));
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_get_region_without_bootstrap_record_is_region_not_found() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let mut client = Client::connect(&scheduler.endpoint()).unwrap();
+    client.get_members().await.unwrap();
+    let error = client
+        .get_region(Bytes::from_static(b"/registry/"))
+        .await
+        .unwrap_err();
+    assert!(error.is_region_not_found());
     scheduler.stop().await;
 }

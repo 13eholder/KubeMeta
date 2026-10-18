@@ -1,7 +1,7 @@
 use super::backend::{Backend, PrefixBackend};
 use super::state::State;
 use super::view::MvccView;
-use crate::command::{TxnCommand, TxnFailure, TxnResult, TxnSuccess};
+use crate::command::{KeyValue, TxnCommand, TxnFailure, TxnResult, TxnSuccess};
 
 /// 业务 writer：独占可变 `State`，apply 为唯一修改入口。
 pub(crate) struct MvccStateMachine<B: Backend = PrefixBackend> {
@@ -27,6 +27,18 @@ impl<B: Backend> MvccStateMachine<B> {
         MvccView::new(self.state.clone())
     }
 
+    pub(crate) fn snapshot_view(&self) -> MvccSnapshotView<B> {
+        MvccSnapshotView {
+            state: self.state.clone(),
+        }
+    }
+
+    pub(crate) fn restore(snapshot: MvccSnapshot) -> Self {
+        Self {
+            state: State::restore(snapshot.records),
+        }
+    }
+
     fn apply_txn_inner(&mut self, txn: TxnCommand, revision: i64) -> TxnResult {
         let TxnCommand {
             key,
@@ -49,6 +61,22 @@ impl<B: Backend> MvccStateMachine<B> {
             },
         }
     }
+}
+
+pub(crate) struct MvccSnapshotView<B: Backend = PrefixBackend> {
+    state: State<B>,
+}
+
+impl<B: Backend> MvccSnapshotView<B> {
+    pub(crate) fn into_snapshot(self) -> MvccSnapshot {
+        MvccSnapshot {
+            records: self.state.records(),
+        }
+    }
+}
+
+pub(crate) struct MvccSnapshot {
+    pub(crate) records: Vec<KeyValue>,
 }
 
 #[cfg(test)]

@@ -228,7 +228,6 @@ impl Client {
         );
         response
     }
-
 }
 
 async fn next_heartbeat(
@@ -1085,7 +1084,6 @@ async fn test_region_heartbeat_disconnect() {
     running.stop().await.unwrap();
 }
 
-
 #[tokio::test]
 async fn test_two_phase_lifecycle() {
     let dir = TempDir::new("two-phase");
@@ -1169,6 +1167,159 @@ async fn test_restart_recovery() {
     let route = response.route.unwrap();
     assert_eq!(route.leader, Some(peer_record(PEER, STORE)));
     assert_eq!(route.leader_term, Some(1));
+
+    running.stop().await.unwrap();
+}
+
+const N3_REGION: u64 = 5;
+const N3_LEADER: u64 = 7;
+
+fn n3_peers() -> Vec<native::Peer> {
+    vec![
+        peer_record(6, 2),
+        peer_record(N3_LEADER, 3),
+        peer_record(8, 4),
+    ]
+}
+
+fn n3_region() -> native::Region {
+    native::Region {
+        region_id: N3_REGION,
+        range: Some(native::Interval {
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+        }),
+        epoch: Some(native::RegionEpoch {
+            version: 1,
+            conf_ver: 1,
+        }),
+        peers: n3_peers(),
+    }
+}
+
+fn n3_bootstrap_request() -> native::BootstrapRequest {
+    native::BootstrapRequest {
+        header: header(),
+        region: Some(n3_region()),
+        store_id: 2,
+    }
+}
+
+fn n3_heartbeat_request(term: u64) -> native::RegionHeartbeatRequest {
+    native::RegionHeartbeatRequest {
+        header: header(),
+        region: Some(n3_region()),
+        leader: Some(peer_record(N3_LEADER, 3)),
+        leader_term: term,
+        watermark: i64::try_from(term).unwrap(),
+        compact_revision: 0,
+        leader_last_log_index: Some(term),
+        progress: vec![
+            native::PeerProgress {
+                peer_id: 6,
+                matched_index: Some(term.saturating_sub(1)),
+            },
+            native::PeerProgress {
+                peer_id: 8,
+                matched_index: Some(term.saturating_sub(1)),
+            },
+        ],
+    }
+}
+
+async fn bootstrapped_n3(client: &mut Client) {
+    let response = client.alloc_id(alloc_request(8)).await;
+    success(response.header);
+    assert_eq!((response.first_id, response.count), (1, 8));
+    for store in [2u64, 3, 4] {
+        let response = client
+            .put_store(put_store_request(store_record(store)))
+            .await;
+        success(response.header);
+    }
+    let response = client.bootstrap(n3_bootstrap_request()).await;
+    success(response.header);
+}
+
+#[tokio::test]
+async fn test_bootstrap_n3_and_restart_recovery() {
+    let dir = TempDir::new("bootstrap-n3-recovery");
+    let running = launch(config(dir.path())).await;
+    let mut client = Client::connect(running.address).await;
+
+    bootstrapped_n3(&mut client).await;
+
+    let response = client.is_bootstrapped(header()).await;
+    success(response.header);
+    assert!(response.bootstrapped);
+
+    let response = client.region(region_request(KEY)).await;
+    success(response.header);
+    let route = response.route.unwrap();
+    assert_eq!(route.region, Some(n3_region()));
+    assert_eq!(route.leader, None);
+
+    let response = client.region_by_id(region_by_id_request(N3_REGION)).await;
+    success(response.header);
+    assert_eq!(response.route.unwrap().region, Some(n3_region()));
+
+    let response = client.heartbeat(n3_heartbeat_request(2)).await;
+    success(response.header);
+    assert_eq!(response.region_id, N3_REGION);
+    let response = client.region(region_request(KEY)).await;
+    success(response.header);
+    let route = response.route.unwrap();
+    assert_eq!(route.leader, Some(peer_record(N3_LEADER, 3)));
+    assert_eq!(route.leader_term, Some(2));
+
+    let response = client.bootstrap(bootstrap_request(2, 3, 4)).await;
+    assert_eq!(
+        already_bootstrapped(&failure(response.header)),
+        (2, N3_REGION, 6)
+    );
+    let response = client.region_by_id(region_by_id_request(N3_REGION)).await;
+    success(response.header);
+    assert_eq!(response.route.unwrap().region, Some(n3_region()));
+
+    let response = client.bootstrap(bootstrap_request(16, 9, 10)).await;
+    assert_eq!(argument_field(&failure(response.header)), "id");
+
+    drop(client);
+    running.stop().await.unwrap();
+
+    let running = launch(config(dir.path())).await;
+    let mut client = Client::connect(running.address).await;
+
+    let response = client.all_stores(header()).await;
+    success(response.header);
+    assert_eq!(
+        response.stores,
+        vec![store_record(2), store_record(3), store_record(4)]
+    );
+    let response = client.is_bootstrapped(header()).await;
+    success(response.header);
+    assert!(response.bootstrapped);
+    let response = client.region(region_request(KEY)).await;
+    success(response.header);
+    let route = response.route.unwrap();
+    assert_eq!(route.region, Some(n3_region()));
+    assert_eq!(route.leader, None);
+
+    let response = client.alloc_id(alloc_request(1)).await;
+    success(response.header);
+    assert_eq!((response.first_id, response.count), (9, 1));
+
+    let mut reordered = n3_heartbeat_request(1);
+    reordered.region.as_mut().unwrap().peers.reverse();
+    let response = client.heartbeat(reordered).await;
+    success(response.header);
+    assert_eq!(response.region_id, N3_REGION);
+    let response = client.region_by_id(region_by_id_request(N3_REGION)).await;
+    success(response.header);
+    assert_eq!(
+        response.route.unwrap().leader,
+        Some(peer_record(N3_LEADER, 3))
+    );
 
     running.stop().await.unwrap();
 }

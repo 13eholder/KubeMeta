@@ -32,7 +32,13 @@ message Error {
     AddressOccupied address_occupied = 12;
     StoreNotFound store_not_found = 13;
     IdExhausted id_exhausted = 14;
+    NotLeader not_leader = 15;
   }
+}
+
+message NotLeader {
+  optional uint64 leader_store_id = 1;
+  optional uint64 leader_peer_id = 2;
 }
 
 message InvalidArgument {

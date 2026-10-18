@@ -7,5 +7,5 @@ mod state;
 mod state_machine;
 mod view;
 
-pub(crate) use state_machine::MvccStateMachine;
+pub(crate) use state_machine::{MvccSnapshot, MvccSnapshotView, MvccStateMachine};
 pub(crate) use view::MvccView;

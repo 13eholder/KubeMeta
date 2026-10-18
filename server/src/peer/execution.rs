@@ -3,14 +3,16 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use openraft::error::ClientWriteError;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
-use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use super::{OutcomeUnknownCause, PeerError};
+use crate::command::{
+    RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome,
+};
 use crate::raft::RaftGroup;
 use crate::scheduler::{TsoClient, TsoRange};
-
-use super::{OutcomeUnknownCause, PeerError};
 
 const MAX_REVISION_REPLACEMENTS: u8 = 3;
 
@@ -58,8 +60,7 @@ impl Drop for ReadCallerLifetime {
                 .expect("read cancellation lock poisoned")
                 .as_ref()
         {
-            cancellations
-                .send_modify(|generation| *generation = generation.wrapping_add(1));
+            cancellations.send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 }
@@ -207,16 +208,14 @@ impl WriteCoordinator {
         }
     }
 
-    fn enqueue(
-        self: &Arc<Self>,
-        job: WriteJob,
-        raft: RaftGroup,
-        tso: TsoClient,
-    ) {
+    fn enqueue(self: &Arc<Self>, job: WriteJob, raft: RaftGroup, tso: TsoClient) {
         let mut state = self.state.lock().expect("write queue lock poisoned");
         if Instant::now() >= job.deadline {
             drop(state);
-            finish_write(job, Err(unavailable("deadline expired awaiting write queue")));
+            finish_write(
+                job,
+                Err(unavailable("deadline expired awaiting write queue")),
+            );
             return;
         }
         state.pending.push_back(job);
@@ -268,8 +267,7 @@ async fn run_write_batch(
     tso: TsoClient,
     cancellation_rx: &mut watch::Receiver<u64>,
 ) {
-    let Some((jobs, allocation)) =
-        allocate_write_batch(jobs, &raft, &tso, cancellation_rx).await
+    let Some((jobs, allocation)) = allocate_write_batch(jobs, &raft, &tso, cancellation_rx).await
     else {
         return;
     };
@@ -308,7 +306,10 @@ async fn run_write_batch(
             _ = sleep_until(job.deadline) => None,
         };
         let Some(admission) = admission else {
-            finish_write(job, Err(unavailable("deadline expired awaiting raft admission")));
+            finish_write(
+                job,
+                Err(unavailable("deadline expired awaiting raft admission")),
+            );
             continue;
         };
         match admission {
@@ -326,9 +327,7 @@ async fn run_write_batch(
                                 cause: OutcomeUnknownCause::ReplyLost,
                             }),
                         ),
-                        Ok(Err(error)) => {
-                            finish_write(job, Err(unavailable(error.to_string())))
-                        }
+                        Ok(Err(error)) => finish_write(job, Err(client_write_error(error))),
                         Ok(Ok(response)) => match response.data {
                             RaftOutcome::Txn(outcome) => finish_write(job, Ok(outcome)),
                             RaftOutcome::RevisionReject { watermark } => {
@@ -390,11 +389,7 @@ async fn allocate_write_batch(
             .map(|job| job.observed_watermark)
             .max()
             .unwrap_or(0);
-        let min_revision = raft
-            .reader()
-            .load()
-            .watermark()
-            .max(observed_watermark);
+        let min_revision = raft.reader().load().watermark().max(observed_watermark);
         let count = u32::try_from(jobs.len())
             .ok()
             .and_then(NonZeroU32::new)
@@ -467,7 +462,6 @@ fn finish_tso_failed_writes(jobs: Vec<WriteJob>, diagnostic: String) {
     }
 }
 
-
 fn finish_write(job: WriteJob, result: Result<TxnOutcome, PeerError>) {
     let _ = job.reply.send(result);
     job.stage.send_replace(WriteStage::Done);
@@ -536,19 +530,17 @@ async fn wait_after_write_deadline(
                     return reply_result(result, *stage_rx.borrow());
                 }
             }
-            WriteStage::InFlight => {
-                match reply_rx.try_recv() {
-                    Ok(result) => return result,
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        return Err(write_reply_lost(WriteStage::InFlight));
-                    }
-                    Err(oneshot::error::TryRecvError::Empty) => {
-                        return Err(PeerError::OutcomeUnknown {
-                            cause: OutcomeUnknownCause::Timeout,
-                        });
-                    }
+            WriteStage::InFlight => match reply_rx.try_recv() {
+                Ok(result) => return result,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    return Err(write_reply_lost(WriteStage::InFlight));
                 }
-            }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    return Err(PeerError::OutcomeUnknown {
+                        cause: OutcomeUnknownCause::Timeout,
+                    });
+                }
+            },
             WriteStage::Done => {
                 return match reply_rx.await {
                     Ok(result) => result,
@@ -590,12 +582,7 @@ impl ReadCoordinator {
         }
     }
 
-    async fn enqueue(
-        self: &Arc<Self>,
-        job: ReadJob,
-        raft: RaftGroup,
-        tso: TsoClient,
-    ) {
+    async fn enqueue(self: &Arc<Self>, job: ReadJob, raft: RaftGroup, tso: TsoClient) {
         let mut state = self.state.lock().await;
         state.pending.push_back(job);
         if !state.running {
@@ -608,11 +595,7 @@ impl ReadCoordinator {
     }
 }
 
-async fn run_read_queue(
-    coordinator: Arc<ReadCoordinator>,
-    raft: RaftGroup,
-    tso: TsoClient,
-) {
+async fn run_read_queue(coordinator: Arc<ReadCoordinator>, raft: RaftGroup, tso: TsoClient) {
     loop {
         let batch = {
             let mut state = coordinator.state.lock().await;
@@ -620,7 +603,9 @@ async fn run_read_queue(
                 state.running = false;
                 return;
             }
-            std::mem::take(&mut state.pending).into_iter().collect::<Vec<_>>()
+            std::mem::take(&mut state.pending)
+                .into_iter()
+                .collect::<Vec<_>>()
         };
         let (batch_cancellations, mut cancellation_rx) = watch::channel(0);
         for job in &batch {
@@ -651,11 +636,7 @@ async fn process_read_batch(
         .map(|job| job.observed_watermark)
         .max()
         .unwrap_or(0);
-    let min_revision = raft
-        .reader()
-        .load()
-        .watermark()
-        .max(observed_watermark);
+    let min_revision = raft.reader().load().watermark().max(observed_watermark);
     let current_revision = loop {
         prune_read_jobs(&mut jobs);
         if jobs.is_empty() {
@@ -747,18 +728,18 @@ async fn process_read_batch(
         {
             Ok(receiver) => receiver,
             Err(error) => {
-                finish_barrier_failed_reads(eligible, error.to_string());
+                finish_barrier_failed_reads(eligible, unavailable(error.to_string()));
                 return;
             }
         };
         let response = match receiver.await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                finish_barrier_failed_reads(eligible, error.to_string());
+                finish_barrier_failed_reads(eligible, client_write_error(error));
                 return;
             }
             Err(_) => {
-                finish_barrier_failed_reads(eligible, "advance reply lost".to_owned());
+                finish_barrier_failed_reads(eligible, unavailable("advance reply lost"));
                 return;
             }
         };
@@ -829,12 +810,12 @@ fn finish_tso_failed_reads(jobs: Vec<ReadJob>, diagnostic: String) {
     }
 }
 
-fn finish_barrier_failed_reads(jobs: Vec<ReadJob>, diagnostic: String) {
+fn finish_barrier_failed_reads(jobs: Vec<ReadJob>, error: PeerError) {
     for job in jobs {
         if Instant::now() >= job.deadline {
             finish_or_drop_read(job, "deadline expired awaiting read barrier");
         } else if read_job_live(&job) {
-            finish_read(job, Err(unavailable(diagnostic.clone())));
+            finish_read(job, Err(error.clone()));
         } else {
             drop(job);
         }
@@ -852,6 +833,16 @@ fn read_target(command: &RangeCommand, current_revision: i64) -> i64 {
 
 fn finish_read(job: ReadJob, result: Result<RangeOutcome, PeerError>) {
     let _ = job.reply.send(result);
+}
+
+fn client_write_error(error: ClientWriteError<u64, crate::raft::PeerNode>) -> PeerError {
+    match error {
+        ClientWriteError::ForwardToLeader(forward) => PeerError::NotLeader {
+            leader_peer_id: forward.leader_id,
+            leader_store_id: forward.leader_node.map(|node| node.store_id),
+        },
+        error => unavailable(error.to_string()),
+    }
 }
 
 fn unavailable(diagnostic: impl Into<Arc<str>>) -> PeerError {

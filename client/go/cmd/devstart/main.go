@@ -5,8 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,15 +18,12 @@ import (
 	"time"
 
 	kubemeta "github.com/13eholder/KubeMeta/client/api/kubemeta"
+	clientv3 "github.com/13eholder/KubeMeta/client/client/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const (
-	schedulerPort = 2380
-	clientPort    = 2379
-	peerPort      = 2381
-)
+const defaultBasePort = 2379
 
 const (
 	schedulerBinaryEnv = "KUBEMETA_DEVSTART_SCHEDULER_BIN"
@@ -39,8 +39,43 @@ const (
 
 var errInterrupted = errors.New("interrupted")
 
+type launchOptions struct {
+	replicas int
+	basePort int
+}
+
+func (o launchOptions) validate() error {
+	if o.replicas < 1 {
+		return fmt.Errorf("replicas must be positive")
+	}
+	if o.basePort < 1 || o.basePort > 65533 || o.replicas > (65535-o.basePort-2)/3+1 {
+		return fmt.Errorf("base-port and replicas exceed the TCP port range")
+	}
+	return nil
+}
+
+func (o launchOptions) schedulerAddress() string {
+	return fmt.Sprintf("127.0.0.1:%d", o.basePort+1)
+}
+
+func (o launchOptions) schedulerURL() string {
+	return "http://" + o.schedulerAddress()
+}
+
+func (o launchOptions) clientAddress(index int) string {
+	return fmt.Sprintf("127.0.0.1:%d", o.basePort+3*index)
+}
+
+func (o launchOptions) peerAddress(index int) string {
+	return fmt.Sprintf("127.0.0.1:%d", o.basePort+3*index+2)
+}
+
 func main() {
-	err := run()
+	var options launchOptions
+	flag.IntVar(&options.replicas, "replicas", 3, "Store节点数量")
+	flag.IntVar(&options.basePort, "base-port", defaultBasePort, "独立TCP端口区间的起始端口")
+	flag.Parse()
+	err := run(options)
 	if errors.Is(err, errInterrupted) {
 		err = nil
 	}
@@ -50,7 +85,17 @@ func main() {
 	}
 }
 
-func run() error {
+func run(options launchOptions) error {
+	if err := options.validate(); err != nil {
+		return err
+	}
+	if flag.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments")
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	clusterID, err := newClusterID()
 	if err != nil {
 		return err
@@ -60,7 +105,6 @@ func run() error {
 		return fmt.Errorf("create work directory: %w", err)
 	}
 	defer removeWorkDir(workDir)
-
 	schedulerBinary, err := resolveBinary(schedulerBinaryEnv, "scheduler")
 	if err != nil {
 		return err
@@ -69,82 +113,95 @@ func run() error {
 	if err != nil {
 		return err
 	}
-
+	exits := make(chan *child, options.replicas+1)
+	children := make([]*child, 0, options.replicas+1)
+	defer func() {
+		for index := len(children) - 1; index >= 0; index-- {
+			children[index].stop()
+		}
+	}()
 	schedulerWork := filepath.Join(workDir, "scheduler-work")
-	serverWork := filepath.Join(workDir, "server-work")
-	schedulerConfig := filepath.Join(schedulerWork, "scheduler", "config", "config.toml")
-	serverConfig := filepath.Join(serverWork, "server", "config", "config.toml")
-	schedulerData := filepath.Join(schedulerWork, "data")
-	serverData := filepath.Join(serverWork, "data")
-	serverSnap := filepath.Join(serverWork, "snap")
-
-	if err := os.MkdirAll(filepath.Dir(schedulerConfig), 0o755); err != nil {
-		return fmt.Errorf("create scheduler config directory: %w", err)
+	if err := writeConfig(
+		filepath.Join(schedulerWork, "scheduler", "config", "config.toml"),
+		renderSchedulerConfig(clusterID, filepath.Join(schedulerWork, "data"), options),
+	); err != nil {
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(serverConfig), 0o755); err != nil {
-		return fmt.Errorf("create server config directory: %w", err)
+	scheduler := newChild("scheduler", schedulerBinary, schedulerWork, exits)
+	children = append(children, scheduler)
+	for index := 0; index < options.replicas; index++ {
+		if err := interrupted(sigCh); err != nil {
+			return err
+		}
+		serverWork := filepath.Join(workDir, fmt.Sprintf("server-%d-work", index))
+		if err := writeConfig(
+			filepath.Join(serverWork, "server", "config", "config.toml"),
+			renderServerConfig(filepath.Join(serverWork, "data"), filepath.Join(serverWork, "snap"), options, index),
+		); err != nil {
+			return err
+		}
+		children = append(children, newChild(fmt.Sprintf("server-%d", index), serverBinary, serverWork, exits))
 	}
-	if err := os.WriteFile(schedulerConfig, renderSchedulerConfig(clusterID, schedulerData), 0o644); err != nil {
-		return fmt.Errorf("write scheduler config: %w", err)
-	}
-	if err := os.WriteFile(serverConfig, renderServerConfig(serverData, serverSnap), 0o644); err != nil {
-		return fmt.Errorf("write server config: %w", err)
-	}
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	scheduler := newChild("scheduler", schedulerBinary, schedulerWork)
-	defer scheduler.stop()
 	if err := scheduler.start(); err != nil {
 		return fmt.Errorf("spawn scheduler: %w", err)
 	}
-	if err := waitSchedulerReady(scheduler, clusterID, sigCh); err != nil {
+	if err := waitSchedulerReady(scheduler, clusterID, options, sigCh); err != nil {
 		return err
 	}
-
-	server := newChild("server", serverBinary, serverWork)
-	defer server.stop()
-	if err := server.start(); err != nil {
-		return fmt.Errorf("spawn server: %w", err)
+	for _, server := range children[1:] {
+		if err := interrupted(sigCh); err != nil {
+			return err
+		}
+		if err := server.start(); err != nil {
+			return fmt.Errorf("spawn %s: %w", server.name, err)
+		}
 	}
-	if err := waitServerReady(server, scheduler, clusterID, sigCh); err != nil {
+	proof, err := waitServersReady(children, clusterID, options, sigCh)
+	if err != nil {
 		return err
 	}
-
-	fmt.Printf(
-		"cluster_id=%d\nscheduler_url=%s\nclient_url=%s\nwork_dir=%s\n",
-		clusterID,
-		schedulerURL(),
-		clientURL(),
-		workDir,
-	)
-
+	fmt.Printf("cluster_id=%d\nscheduler_url=%s\nscheduler_pid=%d\nreplicas=%d\nwork_dir=%s\n",
+		clusterID, options.schedulerURL(), scheduler.cmd.Process.Pid, options.replicas, workDir)
+	for index, server := range children[1:] {
+		fmt.Printf("server[%d]_pid=%d client_url=http://%s peer_url=http://%s bootstrap=%t data_dir=%s snap_dir=%s\n",
+			index, server.cmd.Process.Pid, options.clientAddress(index), options.peerAddress(index), index == 0,
+			filepath.Join(server.cmd.Dir, "data"), filepath.Join(server.cmd.Dir, "snap"))
+	}
+	fmt.Printf("region_id=%d leader_peer_id=%d leader_store_id=%d leader_client_url=%s\nrange_cas_revision=%d\n",
+		proof.regionID, proof.leaderPeer, proof.leaderStore, proof.clientURL, proof.revision)
 	select {
 	case sig := <-sigCh:
 		fmt.Printf("received %s; stopping children\n", sig)
 		return errInterrupted
-	case <-scheduler.done:
-		return fmt.Errorf("scheduler exited: %v", scheduler.waitErr())
-	case <-server.done:
-		return fmt.Errorf("server exited: %v", server.waitErr())
+	case exited := <-exits:
+		return fmt.Errorf("%s exited: %v", exited.name, exited.waitErr())
 	}
 }
 
-type child struct {
-	name string
-	cmd  *exec.Cmd
-	done chan struct{}
-	err  error
+func writeConfig(path string, contents []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config directory %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, contents, 0o644); err != nil {
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	return nil
 }
 
-func newChild(name, binary, dir string) *child {
+type child struct {
+	name  string
+	cmd   *exec.Cmd
+	done  chan struct{}
+	err   error
+	exits chan<- *child
+}
+
+func newChild(name, binary, dir string, exits chan<- *child) *child {
 	cmd := exec.Command(binary)
 	cmd.Dir = dir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return &child{name: name, cmd: cmd}
+	return &child{name: name, cmd: cmd, exits: exits}
 }
 
 func (c *child) start() error {
@@ -155,6 +212,7 @@ func (c *child) start() error {
 	go func() {
 		c.err = c.cmd.Wait()
 		close(c.done)
+		c.exits <- c
 	}()
 	return nil
 }
@@ -201,32 +259,111 @@ func (c *child) stop() {
 	}
 }
 
-func waitSchedulerReady(scheduler *child, clusterID uint64, sigCh chan os.Signal) error {
-	conn, err := grpc.NewClient(schedulerAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+func waitSchedulerReady(scheduler *child, clusterID uint64, options launchOptions, sigCh chan os.Signal) error {
+	conn, err := grpc.NewClient(options.schedulerAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return fmt.Errorf("dial scheduler endpoint: %w", err)
 	}
 	defer conn.Close()
 	client := kubemeta.NewSchedulerClient(conn)
-	return waitReady("scheduler readiness", sigCh, []*child{scheduler}, func() bool {
-		return schedulerReady(clusterID, client)
+	return waitReady("scheduler readiness", sigCh, []*child{scheduler}, func(ctx context.Context) bool {
+		response, err := client.GetMembers(ctx, &kubemeta.GetMembersRequest{})
+		return err == nil && responseOK(response.GetHeader(), clusterID)
 	})
 }
 
-func waitServerReady(server, scheduler *child, clusterID uint64, sigCh chan os.Signal) error {
-	conn, err := grpc.NewClient(clientAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+type clusterReadiness struct {
+	regionID    uint64
+	leaderPeer  uint64
+	leaderStore uint64
+	clientURL   string
+	revision    int64
+}
+
+func waitServersReady(children []*child, clusterID uint64, options launchOptions, sigCh chan os.Signal) (clusterReadiness, error) {
+	conn, err := grpc.NewClient(options.schedulerAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return fmt.Errorf("dial client endpoint: %w", err)
+		return clusterReadiness{}, fmt.Errorf("dial scheduler route endpoint: %w", err)
 	}
 	defer conn.Close()
-	client := kubemeta.NewKvClient(conn)
-	return waitReady("server readiness", sigCh, []*child{server, scheduler}, func() bool {
-		return serverReady(clusterID, client)
+	control := kubemeta.NewSchedulerClient(conn)
+	client, err := clientv3.New(clientv3.Config{Endpoints: []string{options.schedulerAddress()}, DialTimeout: probeTimeout})
+	if err != nil {
+		return clusterReadiness{}, fmt.Errorf("create data client: %w", err)
+	}
+	defer client.Close()
+	const key = "/registry/devstart/readiness"
+	value := fmt.Sprintf("devstart-%d", clusterID)
+	var proof clusterReadiness
+	err = waitReady("cluster Range/CAS readiness", sigCh, children, func(ctx context.Context) bool {
+		routeResponse, err := control.GetRegion(ctx, &kubemeta.GetRegionRequest{
+			Header: &kubemeta.RequestHeader{ClusterId: clusterID}, Key: []byte(key),
+		})
+		if err != nil || !responseOK(routeResponse.GetHeader(), clusterID) {
+			return false
+		}
+		route := routeResponse.GetRoute()
+		if route.GetRegion() == nil || len(route.GetRegion().GetPeers()) != options.replicas || route.GetLeader().GetStoreId() == 0 {
+			return false
+		}
+		leaderStore := route.GetLeader().GetStoreId()
+		storeResponse, err := control.GetStore(ctx, &kubemeta.GetStoreRequest{
+			Header: &kubemeta.RequestHeader{ClusterId: clusterID}, StoreId: leaderStore,
+		})
+		if err != nil || !responseOK(storeResponse.GetHeader(), clusterID) {
+			return false
+		}
+		endpoint, err := url.Parse(storeResponse.GetStore().GetClientUrl())
+		if err != nil || endpoint.Scheme != "http" || endpoint.Host == "" {
+			return false
+		}
+		dialer := net.Dialer{Timeout: probeTimeout}
+		for index := 0; index < options.replicas; index++ {
+			connection, err := dialer.DialContext(ctx, "tcp", options.clientAddress(index))
+			if err != nil {
+				return false
+			}
+			connection.Close()
+		}
+		before, err := client.Get(ctx, key)
+		if err != nil || len(before.Kvs) > 1 {
+			return false
+		}
+		var previous int64
+		if len(before.Kvs) == 1 {
+			previous = before.Kvs[0].ModRevision
+		}
+		written, err := client.KV.Txn(ctx).
+			If(clientv3.Compare(clientv3.ModRevision(key), "=", previous)).
+			Then(clientv3.OpPut(key, value)).Commit()
+		if err != nil || !written.Succeeded || written.Header.MemberId != leaderStore {
+			return false
+		}
+		after, err := client.Get(ctx, key)
+		if err != nil || after.Header.MemberId != leaderStore || len(after.Kvs) != 1 {
+			return false
+		}
+		if string(after.Kvs[0].Value) != value || after.Kvs[0].ModRevision != written.Header.Revision {
+			return false
+		}
+		proof = clusterReadiness{
+			regionID: route.GetRegion().GetRegionId(), leaderPeer: route.GetLeader().GetPeerId(),
+			leaderStore: leaderStore, clientURL: endpoint.String(), revision: written.Header.Revision,
+		}
+		return true
 	})
+	return proof, err
 }
 
-func waitReady(stage string, sigCh chan os.Signal, children []*child, probe func() bool) error {
-	deadline := time.Now().Add(readinessBudget)
+func responseOK(header *kubemeta.ResponseHeader, clusterID uint64) bool {
+	return header != nil && header.GetError() == nil && header.GetClusterId() == clusterID
+}
+
+func waitReady(stage string, sigCh chan os.Signal, children []*child, probe func(context.Context) bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), readinessBudget)
+	defer cancel()
+	ticker := time.NewTicker(probeInterval)
+	defer ticker.Stop()
 	for {
 		if err := interrupted(sigCh); err != nil {
 			return err
@@ -234,13 +371,20 @@ func waitReady(stage string, sigCh chan os.Signal, children []*child, probe func
 		if err := ensureAlive(stage, children); err != nil {
 			return err
 		}
-		if probe() {
+		probeCtx, stop := context.WithTimeout(ctx, probeTimeout)
+		ready := probe(probeCtx)
+		stop()
+		if ready && ctx.Err() == nil {
 			return ensureAlive(stage, children)
 		}
-		if time.Now().After(deadline) {
+		select {
+		case sig := <-sigCh:
+			fmt.Printf("received %s; stopping children\n", sig)
+			return errInterrupted
+		case <-ctx.Done():
 			return fmt.Errorf("timeout waiting for %s after %s", stage, readinessBudget)
+		case <-ticker.C:
 		}
-		time.Sleep(probeInterval)
 	}
 }
 
@@ -261,37 +405,6 @@ func interrupted(sigCh chan os.Signal) error {
 	default:
 		return nil
 	}
-}
-
-func schedulerReady(clusterID uint64, client kubemeta.SchedulerClient) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-	defer cancel()
-	response, err := client.GetMembers(ctx, &kubemeta.GetMembersRequest{})
-	if err != nil {
-		return false
-	}
-	header := response.GetHeader()
-	return header != nil && header.GetError() == nil && header.GetClusterId() == clusterID
-}
-
-func serverReady(clusterID uint64, client kubemeta.KvClient) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-	defer cancel()
-	response, err := client.Range(ctx, &kubemeta.RangeRequest{
-		Header: &kubemeta.RequestHeader{ClusterId: clusterID},
-		Context: &kubemeta.RegionContext{
-			RegionId: 0,
-			Epoch:    &kubemeta.RegionEpoch{Version: 1, ConfVer: 1},
-		},
-		Range: &kubemeta.KeyRange{
-			Kind: &kubemeta.KeyRange_PointKey{PointKey: []byte("/registry/health")},
-		},
-	})
-	if err != nil {
-		return false
-	}
-	header := response.GetHeader()
-	return header != nil && header.GetClusterId() == clusterID && header.GetError() != nil
 }
 
 func newClusterID() (uint64, error) {
@@ -334,19 +447,17 @@ func resolveBinary(envKey, name string) (string, error) {
 	}
 }
 
-func renderSchedulerConfig(clusterID uint64, dataDir string) []byte {
+func renderSchedulerConfig(clusterID uint64, dataDir string, options launchOptions) []byte {
 	return []byte(fmt.Sprintf(
 		"cluster_id = %d\nlisten_address = %q\nadvertise_url = %q\ndata_dir = %q\n",
-		clusterID,
-		schedulerAddress(),
-		schedulerURL(),
-		dataDir,
+		clusterID, options.schedulerAddress(), options.schedulerURL(), dataDir,
 	))
 }
 
-func renderServerConfig(dataDir, snapDir string) []byte {
+func renderServerConfig(dataDir, snapDir string, options launchOptions, index int) []byte {
 	return []byte(fmt.Sprintf(`[network]
 client_listen_address = %q
+peer_listen_address = %q
 client_url = %q
 peer_url = %q
 
@@ -357,30 +468,15 @@ endpoint = %q
 command_timeout_ms = 3000
 admission_permits = 128
 
+[cluster]
+replicas = %d
+bootstrap = %t
+
 [storage]
 data_dir = %q
 snap_dir = %q
-`, clientAddress(), clientURL(), peerURL(), schedulerURL(), dataDir, snapDir))
-}
-
-func schedulerAddress() string {
-	return fmt.Sprintf("127.0.0.1:%d", schedulerPort)
-}
-
-func schedulerURL() string {
-	return "http://" + schedulerAddress()
-}
-
-func clientAddress() string {
-	return fmt.Sprintf("127.0.0.1:%d", clientPort)
-}
-
-func clientURL() string {
-	return "http://" + clientAddress()
-}
-
-func peerURL() string {
-	return fmt.Sprintf("http://127.0.0.1:%d", peerPort)
+`, options.clientAddress(index), options.peerAddress(index), "http://"+options.clientAddress(index),
+		"http://"+options.peerAddress(index), options.schedulerURL(), options.replicas, index == 0, dataDir, snapDir))
 }
 
 func removeWorkDir(path string) {

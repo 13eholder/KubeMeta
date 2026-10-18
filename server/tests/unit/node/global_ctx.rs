@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::time::Instant;
 
 use super::*;
@@ -20,6 +22,7 @@ fn interval(peer_id: u64, start: &[u8], end: Option<&[u8]>) -> RegionMeta {
         },
         epoch: RegionEpoch::initial(),
         peer_id,
+        peers: BTreeMap::from([(peer_id, crate::PeerNode::default())]),
     }
 }
 
@@ -71,6 +74,7 @@ async fn test_region_descriptors_invalid() {
             key_range: KeyRange::Point(Bytes::copy_from_slice(b"n")),
             epoch: RegionEpoch::initial(),
             peer_id: 8,
+            peers: BTreeMap::from([(8, crate::PeerNode::default())]),
         },
     );
     assert_add_region_panics(&mut meta, 8, interval(8, b"n", None));
@@ -106,9 +110,12 @@ async fn test_region_descriptors_invalid() {
     });
     let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let raft_group = create_raft(7, 7, &storage).await.unwrap();
+    let config = test_support::configs();
+    let raft_group = create_raft(7, 7, 1, &config.storage.snap_dir, &config.raft, &storage)
+        .await
+        .unwrap();
     let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group, fixture.client());
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
 
     let write = peer
         .txn(
@@ -153,4 +160,113 @@ async fn test_region_descriptors_invalid() {
         }
     );
     fixture.close().await;
+}
+
+#[test]
+fn test_peer_node_serde() {
+    let node = crate::PeerNode {
+        store_id: 9,
+        peer_url: String::from("http://127.0.0.1:2381"),
+    };
+    let encoded = bincode::serde::encode_to_vec(&node, bincode::config::standard()).unwrap();
+    let (decoded, consumed) = bincode::serde::decode_from_slice::<crate::PeerNode, _>(
+        &encoded,
+        bincode::config::standard(),
+    )
+    .unwrap();
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(decoded, node);
+}
+
+fn peer_node(store_id: u64, peer_url: &str) -> crate::PeerNode {
+    crate::PeerNode {
+        store_id,
+        peer_url: String::from(peer_url),
+    }
+}
+
+#[test]
+fn test_add_region_with_peers() {
+    let mut meta = StoreMeta::new(1, 5);
+    let peers = BTreeMap::from([
+        (11, peer_node(5, "http://127.0.0.1:1")),
+        (12, peer_node(6, "http://127.0.0.1:2")),
+        (13, peer_node(7, "http://127.0.0.1:3")),
+    ]);
+    let region = RegionMeta::with_peers(
+        Bytes::copy_from_slice(b"a"),
+        Bytes::copy_from_slice(b"z"),
+        11,
+        peers,
+    );
+    meta.add_region(7, region);
+    let stored = meta.regions().get(&7).expect("region is described");
+    assert_eq!(stored.peer_id, 11);
+    assert_eq!(stored.peers.keys().collect::<Vec<_>>(), vec![&11, &12, &13]);
+    assert_eq!(stored.epoch, RegionEpoch::initial());
+}
+
+#[test]
+fn test_add_region_rejects_invalid_peers() {
+    let mut meta = StoreMeta::new(1, 5);
+    let start = Bytes::copy_from_slice(b"a");
+    let end = Bytes::copy_from_slice(b"z");
+    assert_add_region_panics(
+        &mut meta,
+        7,
+        RegionMeta::with_peers(start.clone(), end.clone(), 12, BTreeMap::new()),
+    );
+    assert_add_region_panics(
+        &mut meta,
+        7,
+        RegionMeta::with_peers(
+            start.clone(),
+            end.clone(),
+            99,
+            BTreeMap::from([
+                (11, peer_node(5, "http://127.0.0.1:1")),
+                (12, peer_node(6, "http://127.0.0.1:2")),
+            ]),
+        ),
+    );
+    assert_add_region_panics(
+        &mut meta,
+        7,
+        RegionMeta::with_peers(
+            start.clone(),
+            end.clone(),
+            11,
+            BTreeMap::from([
+                (11, peer_node(6, "http://127.0.0.1:1")),
+                (12, peer_node(7, "http://127.0.0.1:2")),
+            ]),
+        ),
+    );
+    assert_add_region_panics(
+        &mut meta,
+        7,
+        RegionMeta::with_peers(
+            start.clone(),
+            end.clone(),
+            11,
+            BTreeMap::from([
+                (11, peer_node(5, "http://127.0.0.1:1")),
+                (12, peer_node(5, "http://127.0.0.1:2")),
+            ]),
+        ),
+    );
+    assert_add_region_panics(
+        &mut meta,
+        7,
+        RegionMeta::with_peers(
+            start,
+            end,
+            11,
+            BTreeMap::from([
+                (11, peer_node(5, "http://127.0.0.1:1")),
+                (12, peer_node(6, "")),
+            ]),
+        ),
+    );
+    assert!(meta.regions().is_empty());
 }

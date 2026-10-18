@@ -7,7 +7,8 @@
 mod global_ctx;
 mod router;
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 pub(crate) use global_ctx::{GlobalCtx, RegionMeta, StoreMeta};
 use router::Router;
@@ -16,22 +17,40 @@ use crate::command::{
     CommandMeta, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
 };
 use crate::peer::Peer;
-use crate::raft::{RaftStartError, SharedStorage, create_raft};
+use crate::raft::{RaftGroup, RaftStartError, SharedStorage, create_raft};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeartbeatPeer {
+    pub(crate) peer_id: u64,
+    pub(crate) store_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeartbeatProgress {
+    pub(crate) peer_id: u64,
+    pub(crate) matched_index: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeartbeatSnapshot {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+    pub(crate) store_id: u64,
     pub(crate) epoch: RegionEpoch,
+    pub(crate) peers: Vec<HeartbeatPeer>,
     pub(crate) leader_id: Option<u64>,
+    pub(crate) leader_store_id: Option<u64>,
     pub(crate) leader_term: u64,
     pub(crate) watermark: i64,
     pub(crate) leader_last_log_index: Option<u64>,
+    pub(crate) progress: Vec<HeartbeatProgress>,
 }
 
 pub(crate) struct NodeStorage {
     storage: SharedStorage,
     ctx: Arc<GlobalCtx>,
     router: Arc<Router>,
+    raft_groups: RwLock<BTreeMap<u64, RaftGroup>>,
     tso: crate::scheduler::TsoClient,
 }
 
@@ -46,6 +65,7 @@ impl NodeStorage {
             storage,
             ctx,
             router,
+            raft_groups: RwLock::new(BTreeMap::new()),
             tso,
         }
     }
@@ -55,7 +75,23 @@ impl NodeStorage {
             panic!("region {region_id} is not described in shared store meta");
         };
         let peer_id = region.peer_id;
-        let raft_group = create_raft(peer_id, region_id, &self.storage).await?;
+        let raft_group = create_raft(
+            peer_id,
+            region_id,
+            self.ctx.store_meta.cluster_id,
+            &self.ctx.config.storage.snap_dir,
+            &self.ctx.config.raft,
+            &self.storage,
+        )
+        .await?;
+        {
+            let mut groups = self.raft_groups.write().unwrap();
+            assert!(
+                !groups.contains_key(&region_id),
+                "region {region_id} already registered an inbound raft instance"
+            );
+            groups.insert(region_id, raft_group.clone());
+        }
         Ok(Peer::new(
             peer_id,
             region_id,
@@ -63,6 +99,10 @@ impl NodeStorage {
             raft_group,
             self.tso.clone(),
         ))
+    }
+
+    pub(crate) fn raft_group(&self, region_id: u64) -> Option<RaftGroup> {
+        self.raft_groups.read().unwrap().get(&region_id).cloned()
     }
 
     pub(crate) fn add_peer(&self, peer: &Peer) {
@@ -130,8 +170,15 @@ pub(crate) mod test_support {
 
     /// 独立真实 RaftGroup。
     pub(crate) async fn raft_group() -> crate::raft::RaftGroup {
+        let config = configs();
         let storage = crate::raft::SharedStorage::open(&unique_dir("raft")).unwrap();
-        super::create_raft(1, 1, &storage).await.unwrap()
+        super::create_raft(1, 1, 1, &config.storage.snap_dir, &config.raft, &storage)
+            .await
+            .unwrap()
+    }
+
+    pub(crate) fn snapshot_store(region_id: u64) -> crate::raft::SnapshotStore {
+        crate::raft::SnapshotStore::new(region_id, unique_dir("snap")).unwrap()
     }
 
     pub(crate) struct TsoFixture {
@@ -201,8 +248,8 @@ pub(crate) mod test_support {
         });
 
         let endpoint = format!("http://{address}");
-        let mut client = crate::scheduler::Client::connect(&endpoint)
-            .expect("scheduler endpoint must be valid");
+        let mut client =
+            crate::scheduler::Client::connect(&endpoint).expect("scheduler endpoint must be valid");
         client
             .get_members()
             .await

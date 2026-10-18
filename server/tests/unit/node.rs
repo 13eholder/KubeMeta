@@ -1,10 +1,17 @@
+use std::time::Duration;
+
 use bytes::Bytes;
+use tokio::time::Instant;
 
 use super::*;
 use crate::command::{
     PutCommand, RangeOption, RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::peer::PeerError;
+
+fn far_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
 
 fn route(region_id: u64) -> CommandMeta {
     CommandMeta {
@@ -51,12 +58,9 @@ async fn test_reinitialized_region_returns_native_start_error() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let node = node_with_context(ctx, fixture.client());
-    // 创建与启动独立：首次启动后，仍可创建同 Region 的句柄；
-    // 再次初始化的原生拒绝由 Peer::start 返回，而非 create_peer。
     let first = node.create_peer(1).await.unwrap();
-    first.start().await.unwrap();
-    let second = node.create_peer(1).await.unwrap();
-    let error = second.start().await.unwrap_err();
+    first.start(far_deadline()).await.unwrap();
+    let error = first.start(far_deadline()).await.unwrap_err();
     let RaftStartError::Initialize(initialize) = error else {
         panic!("expected native initialize error, got {error:?}");
     };
@@ -67,6 +71,15 @@ async fn test_reinitialized_region_returns_native_start_error() {
     fixture.close().await;
 }
 
+#[tokio::test]
+#[should_panic(expected = "already registered an inbound raft instance")]
+async fn test_duplicate_raft_registration() {
+    let ctx = context_with_regions(&[(1, b"a", b"m")]);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(ctx, fixture.client());
+    let _ = node.create_peer(1).await.unwrap();
+    let _ = node.create_peer(1).await.unwrap();
+}
 /// 创建/启动/登记分离：空节点与已创建未登记均不可路由，
 /// 显式启动后登记，真实写读成功。
 #[tokio::test]
@@ -108,7 +121,7 @@ async fn test_peer_registration_visibility() {
         PeerError::RegionNotFound { region_id: 1 }
     );
     // 创建不隐式启动；显式 start 成功后才登记。
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
     node.add_peer(&peer);
     let write = node.txn(route(1), command).await.unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
@@ -156,10 +169,10 @@ async fn test_multiple_regions_isolated() {
 
     // 逐项创建/启动/登记：组内状态独立，日志存储共享同一 DB。
     let peer1 = node.create_peer(1).await.unwrap();
-    peer1.start().await.unwrap();
+    peer1.start(far_deadline()).await.unwrap();
     node.add_peer(&peer1);
     let peer2 = node.create_peer(2).await.unwrap();
-    peer2.start().await.unwrap();
+    peer2.start(far_deadline()).await.unwrap();
     node.add_peer(&peer2);
 
     let a1 = node
@@ -285,7 +298,10 @@ async fn test_multiple_regions_isolated() {
         services.result.kvs[1].key.as_ref(),
         b"/registry/services/default/s2".as_slice()
     );
-    assert_eq!(services.result.kvs[1].value.as_deref(), Some(b"vs2".as_slice()));
+    assert_eq!(
+        services.result.kvs[1].value.as_deref(),
+        Some(b"vs2".as_slice())
+    );
     fixture.close().await;
 }
 
@@ -303,11 +319,14 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert_eq!(before.peer_id, 1);
     assert_eq!(before.epoch, RegionEpoch::initial());
     assert_eq!(before.leader_id, None);
+    assert_eq!(before.leader_store_id, None);
     assert_eq!(before.leader_term, 0);
     assert_eq!(before.watermark, 0);
     assert_eq!(before.leader_last_log_index, None);
+    assert!(before.peers.is_empty());
+    assert!(before.progress.is_empty());
 
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
     let first = node
         .txn(route(1), put_txn(Bytes::copy_from_slice(b"b"), b"v"))
         .await
@@ -315,8 +334,20 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     let after = node.heartbeat_snapshot(1);
     assert_eq!(after.leader_id, Some(1));
     assert_eq!(after.leader_term, first.raft_term);
-    assert!(after.watermark > 0);
-    assert!(after.leader_last_log_index.unwrap() as i64 >= after.watermark);
+    assert_eq!(after.watermark, first.revision);
+    assert_eq!(
+        after.watermark,
+        node.raft_group(1).unwrap().reader().load().watermark()
+    );
+    assert_eq!(
+        after.peers,
+        vec![HeartbeatPeer {
+            peer_id: 1,
+            store_id: after.peers[0].store_id,
+        }]
+    );
+    assert_eq!(after.leader_store_id, Some(after.peers[0].store_id));
+    assert!(after.progress.is_empty());
 
     let second = node
         .txn(route(1), put_txn(Bytes::copy_from_slice(b"c"), b"v"))
@@ -324,6 +355,7 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
         .unwrap();
     let progressed = node.heartbeat_snapshot(1);
     assert_eq!(progressed.leader_term, second.raft_term);
+    assert_eq!(progressed.watermark, second.revision);
     assert!(progressed.watermark > after.watermark);
     assert!(progressed.leader_last_log_index > after.leader_last_log_index);
     fixture.close().await;

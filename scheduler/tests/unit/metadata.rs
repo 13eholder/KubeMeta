@@ -81,6 +81,10 @@ fn store_record(id: u64) -> StoreRecord {
 }
 
 fn region_record(region: u64, peer_value: u64, store: u64) -> RegionRecord {
+    region_record_peers(region, &[(peer_value, store)])
+}
+
+fn region_record_peers(region: u64, peers: &[(u64, u64)]) -> RegionRecord {
     RegionRecord {
         id: region_id(region),
         start_key: Bytes::from_static(b"/registry/"),
@@ -89,19 +93,29 @@ fn region_record(region: u64, peer_value: u64, store: u64) -> RegionRecord {
             version: 1,
             conf_ver: 1,
         },
-        peers: vec![PeerRecord {
-            id: peer_id(peer_value),
-            store_id: store_id(store),
-        }],
+        peers: peers
+            .iter()
+            .map(|&(peer_value, store)| PeerRecord {
+                id: peer_id(peer_value),
+                store_id: store_id(store),
+            })
+            .collect(),
     }
 }
 
 fn bootstrap_input(store: u64, region: u64, peer_value: u64) -> BootstrapInput {
+    bootstrap_input_peers(store, region, &[(peer_value, store)])
+}
+
+fn bootstrap_input_peers(store: u64, region: u64, peers: &[(u64, u64)]) -> BootstrapInput {
     BootstrapInput {
         store_id: store_id(store),
-        region: region_record(region, peer_value, store),
+        region: region_record_peers(region, peers),
         region_id: issued(region),
-        peer_id: issued(peer_value),
+        peer_ids: peers
+            .iter()
+            .map(|&(peer_value, _)| issued(peer_value))
+            .collect(),
     }
 }
 
@@ -174,23 +188,23 @@ fn poll_once<F: Future>(future: &mut Pin<&mut F>) -> Poll<F::Output> {
 }
 
 async fn wait_for_store(metadata: &Metadata, id: StoreId) {
-    for _ in 0..10_000 {
-        if metadata.get_store(id).is_ok() {
-            return;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while metadata.get_store(id).is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    panic!("store {id:?} was not published");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("store {id:?} was not published"));
 }
 
 async fn wait_for_bootstrap(metadata: &Metadata) {
-    for _ in 0..10_000 {
-        if metadata.is_bootstrapped() {
-            return;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !metadata.is_bootstrapped() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    panic!("bootstrap was not published");
+    })
+    .await
+    .expect("bootstrap was not published");
 }
 
 #[tokio::test]
@@ -640,6 +654,94 @@ async fn test_bootstrap_publishes_region_and_claims() {
 }
 
 #[tokio::test]
+async fn test_bootstrap_n3_publishes_and_restores() {
+    let dir = TempDir::new("bootstrap-n3");
+    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    for store in [2u64, 3, 4] {
+        metadata
+            .put_store(issued(store), client(store), peer(store))
+            .await
+            .unwrap();
+    }
+    let input = bootstrap_input_peers(2, 5, &[(6, 2), (7, 3), (8, 4)]);
+    let record = metadata.bootstrap(input.clone()).await.unwrap();
+    assert_eq!(
+        record,
+        BootstrapRecord {
+            store_id: store_id(2),
+            region: region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]),
+        }
+    );
+    assert!(metadata.is_bootstrapped());
+    {
+        let published = metadata.published.read().unwrap();
+        assert_eq!(published.claims.len(), 7);
+        assert_eq!(published.claims.get(&meta(5)), Some(&IdKind::Region));
+        assert_eq!(published.claims.get(&meta(6)), Some(&IdKind::Peer));
+        assert_eq!(published.claims.get(&meta(7)), Some(&IdKind::Peer));
+        assert_eq!(published.claims.get(&meta(8)), Some(&IdKind::Peer));
+        let entry = published.regions.by_id.get(&region_id(5)).unwrap();
+        assert_eq!(entry.record.peers.len(), 3);
+    }
+    assert_eq!(
+        metadata
+            .get_region_by_id(region_id(5))
+            .unwrap()
+            .region
+            .peers,
+        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
+    );
+    drop(metadata);
+
+    let (metadata, _allocator) = reopen(dir.path()).await;
+    assert!(metadata.is_bootstrapped());
+    assert_eq!(metadata.all_stores().len(), 3);
+    let restored = metadata.get_region_by_id(region_id(5)).unwrap();
+    assert_eq!(
+        restored.region.peers,
+        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
+    );
+    assert!(restored.leader.is_none());
+    {
+        let published = metadata.published.read().unwrap();
+        assert_eq!(published.claims.len(), 7);
+    }
+    assert_eq!(metadata.bootstrap(input).await.unwrap(), record);
+}
+
+#[tokio::test]
+async fn test_bootstrap_normalizes_peer_order() {
+    let dir = TempDir::new("bootstrap-order");
+    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    for store in [2u64, 3, 4] {
+        metadata
+            .put_store(issued(store), client(store), peer(store))
+            .await
+            .unwrap();
+    }
+    let mut input = bootstrap_input_peers(2, 5, &[(8, 4), (6, 2), (7, 3)]);
+    input.peer_ids = vec![issued(8), issued(7), issued(6)];
+    let record = metadata.bootstrap(input).await.unwrap();
+    assert_eq!(
+        record.region.peers,
+        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
+    );
+    drop(metadata);
+
+    let (metadata, _allocator) = reopen(dir.path()).await;
+    assert_eq!(
+        metadata
+            .get_region_by_id(region_id(5))
+            .unwrap()
+            .region
+            .peers,
+        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
+    );
+    let retry = bootstrap_input_peers(2, 5, &[(6, 2), (7, 3), (8, 4)]);
+    assert_eq!(metadata.bootstrap(retry).await.unwrap(), record);
+}
+
+#[tokio::test]
 async fn test_bootstrap_rejects_invalid_input() {
     let dir = TempDir::new("bootstrap-invalid");
     let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
@@ -662,7 +764,7 @@ async fn test_bootstrap_rejects_invalid_input() {
     input.region_id = issued(6);
     cases.push(input);
     let mut input = bootstrap_input(2, 3, 4);
-    input.peer_id = issued(7);
+    input.peer_ids = vec![issued(7)];
     cases.push(input);
     let mut input = bootstrap_input(2, 3, 4);
     input.region.peers[0].store_id = store_id(5);
@@ -677,6 +779,9 @@ async fn test_bootstrap_rejects_invalid_input() {
     input.region.peers.clear();
     cases.push(input);
     let mut input = bootstrap_input(2, 3, 4);
+    input.peer_ids.clear();
+    cases.push(input);
+    let mut input = bootstrap_input(2, 3, 4);
     input.region.start_key = Bytes::from_static(b"/registry0");
     cases.push(input);
     let mut input = bootstrap_input(2, 3, 4);
@@ -688,6 +793,19 @@ async fn test_bootstrap_rejects_invalid_input() {
     cases.push(bootstrap_input(2, 3, 3));
     cases.push(bootstrap_input(2, 2, 4));
     cases.push(bootstrap_input(2, 5, 7));
+    cases.push(bootstrap_input_peers(2, 3, &[(4, 2), (4, 5)]));
+    cases.push(bootstrap_input_peers(2, 3, &[(4, 2), (7, 2)]));
+    cases.push(bootstrap_input_peers(2, 3, &[(4, 2), (7, 2), (8, 5)]));
+    {
+        let mut input = bootstrap_input_peers(2, 3, &[(4, 2), (7, 5)]);
+        input.peer_ids = vec![issued(4), issued(8)];
+        cases.push(input);
+    }
+    {
+        let mut input = bootstrap_input_peers(2, 3, &[(4, 2), (7, 5)]);
+        input.peer_ids = vec![issued(4)];
+        cases.push(input);
+    }
 
     for case in cases {
         let error = bootstrap_error(&metadata, case.clone()).await;
@@ -698,6 +816,10 @@ async fn test_bootstrap_rejects_invalid_input() {
             ),
             "{case:?}: {error:?}"
         );
+    }
+    match bootstrap_error(&metadata, bootstrap_input_peers(2, 3, &[(4, 2), (7, 9)])).await {
+        OperationError::Request(RequestError::StoreNotFound(id)) => assert_eq!(id, store_id(9)),
+        other => panic!("expected store not found, got {other:?}"),
     }
     assert!(!metadata.is_bootstrapped());
     {
@@ -715,6 +837,42 @@ async fn test_bootstrap_rejects_invalid_input() {
         vec![store_record(2), store_record(5)]
     );
     assert_eq!(metadata.published.read().unwrap().claims.len(), 2);
+}
+
+#[tokio::test]
+async fn test_bootstrap_rejects_non_adjacent_duplicate_peer_store() {
+    let dir = TempDir::new("bootstrap-store-not-adjacent");
+    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    for store in [2u64, 5] {
+        metadata
+            .put_store(issued(store), client(store), peer(store))
+            .await
+            .unwrap();
+    }
+    let error = bootstrap_error(
+        &metadata,
+        bootstrap_input_peers(2, 3, &[(6, 2), (7, 5), (8, 2)]),
+    )
+    .await;
+    assert!(
+        matches!(
+            error,
+            OperationError::Request(RequestError::InvalidArgument { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(!metadata.is_bootstrapped());
+    {
+        let published = metadata.published.read().unwrap();
+        assert!(published.bootstrap.is_none());
+        assert!(published.regions.by_id.is_empty());
+        assert_eq!(published.claims.len(), 2);
+    }
+    drop(metadata);
+
+    let (metadata, _allocator) = reopen(dir.path()).await;
+    assert!(!metadata.is_bootstrapped());
+    assert_eq!(metadata.all_stores().len(), 2);
 }
 
 #[tokio::test]
@@ -840,7 +998,12 @@ async fn test_bootstrap_concurrent_unique_winner() {
         store_id: winner.store_id,
         region: winner.region.clone(),
         region_id: issued(winner.region.id.get()),
-        peer_id: issued(winner.region.peers[0].id.get()),
+        peer_ids: winner
+            .region
+            .peers
+            .iter()
+            .map(|peer| issued(peer.id.get()))
+            .collect(),
     };
     assert_eq!(metadata.bootstrap(retry).await.unwrap(), winner);
     assert_eq!(metadata.published.read().unwrap().claims.len(), 3);
@@ -1276,6 +1439,89 @@ async fn test_region_heartbeat_rejects_mismatched_region() {
     let entry = published.regions.by_id.get(&region_id(3)).unwrap();
     assert_eq!(entry.record, region_record(3, 4, 2));
     assert!(entry.runtime.is_none());
+}
+
+#[tokio::test]
+async fn test_region_heartbeat_n3_peers() {
+    let dir = TempDir::new("region-heartbeat-n3");
+    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    for store in [2u64, 3, 4] {
+        metadata
+            .put_store(issued(store), client(store), peer(store))
+            .await
+            .unwrap();
+    }
+    metadata
+        .bootstrap(bootstrap_input_peers(2, 5, &[(6, 2), (7, 3), (8, 4)]))
+        .await
+        .unwrap();
+
+    let mut reordered = RegionHeartbeat {
+        region: region_record_peers(5, &[(8, 4), (6, 2), (7, 3)]),
+        leader: PeerRecord {
+            id: peer_id(6),
+            store_id: store_id(2),
+        },
+        leader_term: 2,
+        watermark: 9,
+        compact_revision: 0,
+        leader_last_log_index: Some(4),
+        progress: vec![
+            PeerProgressRecord {
+                peer_id: peer_id(8),
+                matched_index: Some(3),
+            },
+            PeerProgressRecord {
+                peer_id: peer_id(7),
+                matched_index: Some(2),
+            },
+        ],
+    };
+    let outcome = metadata.region_heartbeat(reordered.clone()).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+    let route = metadata.get_region_by_id(region_id(5)).unwrap();
+    assert_eq!(route.leader.unwrap().id, peer_id(6));
+    assert_eq!(route.leader_term, Some(2));
+
+    reordered.leader_term = 3;
+    reordered.region.peers = vec![
+        PeerRecord {
+            id: peer_id(6),
+            store_id: store_id(2),
+        },
+        PeerRecord {
+            id: peer_id(7),
+            store_id: store_id(3),
+        },
+        PeerRecord {
+            id: peer_id(7),
+            store_id: store_id(3),
+        },
+    ];
+    let error = request_error(metadata.region_heartbeat(reordered.clone()));
+    assert_invalid_argument(error, "region");
+
+    reordered.region.peers = region_record_peers(5, &[(6, 2), (7, 3), (9, 4)]).peers;
+    let error = request_error(metadata.region_heartbeat(reordered.clone()));
+    assert_invalid_argument(error, "region");
+
+    reordered.region.peers = region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers;
+    reordered.progress = vec![PeerProgressRecord {
+        peer_id: peer_id(9),
+        matched_index: Some(1),
+    }];
+    let error = request_error(metadata.region_heartbeat(reordered.clone()));
+    assert_invalid_argument(error, "progress");
+
+    reordered.progress = Vec::new();
+    let outcome = metadata.region_heartbeat(reordered).unwrap();
+    assert_eq!(outcome, HeartbeatOutcome::Applied);
+    {
+        let published = metadata.published.read().unwrap();
+        let entry = published.regions.by_id.get(&region_id(5)).unwrap();
+        assert_eq!(entry.runtime.as_ref().unwrap().leader_term, 3);
+        assert_eq!(entry.record.peers.len(), 3);
+    }
 }
 
 #[tokio::test]

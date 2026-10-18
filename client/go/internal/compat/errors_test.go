@@ -117,6 +117,20 @@ func nativeAlreadyBootstrapped() *native.Error {
 	}
 }
 
+func nativeNotLeader(leaderStore, leaderPeer uint64) *native.Error {
+	notLeader := &native.NotLeader{}
+	if leaderStore != 0 {
+		notLeader.LeaderStoreId = &leaderStore
+	}
+	if leaderPeer != 0 {
+		notLeader.LeaderPeerId = &leaderPeer
+	}
+	return &native.Error{
+		Message: "not the region leader",
+		Kind:    &native.Error_NotLeader{NotLeader: notLeader},
+	}
+}
+
 func TestErrorDecisionClassify(t *testing.T) {
 	cases := []struct {
 		name               string
@@ -139,6 +153,8 @@ func TestErrorDecisionClassify(t *testing.T) {
 		{"not admitted", nativeNotAdmitted("append rejected"), RetryTemporary, EffectReadOnly, RetryTemporary, EffectNotApplied, false, false},
 		{"read unavailable", nativeReadUnavailable("barrier wait timed out"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, true},
 		{"future revision", nativeFutureRevision(5, 4), RetryNone, EffectReadOnly, RetryNone, EffectNotApplied, false, false},
+		{"not leader with store hint", nativeNotLeader(7, 3), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
+		{"not leader without a store hint", nativeNotLeader(0, 5), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
 		{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, ""), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
@@ -203,6 +219,7 @@ func TestErrorDecisionMap(t *testing.T) {
 			{"empty key", nativeInvalidArgument("key", "key is not provided"), rpctypes.ErrEmptyKey},
 			{"cluster mismatch", nativeClusterMismatch(1, 2), rpctypes.ErrClusterIDMismatch},
 			{"future revision", nativeFutureRevision(5, 4), rpctypes.ErrFutureRev},
+			{"not leader", nativeNotLeader(7, 3), rpctypes.ErrNotLeader},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

@@ -9,9 +9,10 @@ use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
 use kubemeta_proto::kubemeta::scheduler_server::{Scheduler as SchedulerService, SchedulerServer};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::tokio_stream::{Stream, StreamExt};
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint, Server as TonicServer};
@@ -134,6 +135,7 @@ struct ProxyState {
     bootstrap_drops: AtomicU32,
     bootstrap_requests: Mutex<Vec<native::BootstrapRequest>>,
     region_heartbeat_drops: AtomicU32,
+    region_heartbeat_requests: Mutex<Vec<native::RegionHeartbeatRequest>>,
     store_heartbeats: AtomicU32,
     region_heartbeat_streams: AtomicU32,
     failed_store_heartbeats: Mutex<Vec<Instant>>,
@@ -204,6 +206,10 @@ impl Proxy {
         self.state.region_heartbeat_streams.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn region_heartbeat_requests(&self) -> Vec<native::RegionHeartbeatRequest> {
+        self.state.region_heartbeat_requests.lock().unwrap().clone()
+    }
+
     pub(crate) fn failed_store_heartbeats(&self) -> usize {
         self.state.failed_store_heartbeats.lock().unwrap().len()
     }
@@ -237,7 +243,6 @@ impl SchedulerService for Proxy {
     type RegionHeartbeatStream = Pin<
         Box<dyn Stream<Item = Result<native::RegionHeartbeatResponse, Status>> + Send + 'static>,
     >;
-
     type TsoStream =
         Pin<Box<dyn Stream<Item = Result<native::TsoResponse, Status>> + Send + 'static>>;
 
@@ -304,9 +309,11 @@ impl SchedulerService for Proxy {
 
     async fn get_all_stores(
         &self,
-        _request: Request<native::GetAllStoresRequest>,
+        request: Request<native::GetAllStoresRequest>,
     ) -> Result<Response<native::GetAllStoresResponse>, Status> {
-        Err(Status::unimplemented("get_all_stores is not proxied"))
+        self.record("get_all_stores");
+        let mut client = self.client().await?;
+        client.get_all_stores(request.into_inner()).await
     }
 
     async fn store_heartbeat(
@@ -337,9 +344,16 @@ impl SchedulerService for Proxy {
         self.state
             .region_heartbeat_streams
             .fetch_add(1, Ordering::SeqCst);
-        let upstream = request
-            .into_inner()
-            .map(|item| item.expect("region heartbeat request stream failed"));
+        let state = Arc::clone(&self.state);
+        let upstream = request.into_inner().map(move |item| {
+            let request = item.expect("region heartbeat request stream failed");
+            state
+                .region_heartbeat_requests
+                .lock()
+                .unwrap()
+                .push(request.clone());
+            request
+        });
         let response = self.inner.clone().region_heartbeat(upstream).await?;
         let stream = response.into_inner();
         let stream: Self::RegionHeartbeatStream = if self.take_region_heartbeat_drop() {
@@ -352,16 +366,60 @@ impl SchedulerService for Proxy {
 
     async fn tso(
         &self,
-        _request: Request<Streaming<native::TsoRequest>>,
+        request: Request<Streaming<native::TsoRequest>>,
     ) -> Result<Response<Self::TsoStream>, Status> {
-        Err(Status::unimplemented("tso is not proxied"))
+        self.record("tso");
+        let mut upstream_client = self.client().await?;
+        let (requests, request_receiver) = mpsc::channel::<native::TsoRequest>(1);
+        let (responses, response_receiver) =
+            mpsc::channel::<Result<native::TsoResponse, Status>>(1);
+        let mut inbound = request.into_inner();
+        let input_responses = responses.clone();
+        tokio::spawn(async move {
+            loop {
+                match inbound.message().await {
+                    Ok(Some(request)) => {
+                        if requests.send(request).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = input_responses.send(Err(error)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let forwarded = async {
+                let response = upstream_client
+                    .tso(ReceiverStream::new(request_receiver))
+                    .await?;
+                let mut stream = response.into_inner();
+                while let Some(message) = stream.message().await? {
+                    if responses.send(Ok(message)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok::<(), Status>(())
+            };
+            if let Err(error) = forwarded.await {
+                let _ = responses.send(Err(error)).await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(
+            response_receiver,
+        ))))
     }
 
     async fn get_region(
         &self,
-        _request: Request<native::GetRegionRequest>,
+        request: Request<native::GetRegionRequest>,
     ) -> Result<Response<native::GetRegionResponse>, Status> {
-        Err(Status::unimplemented("get_region is not proxied"))
+        self.record("get_region");
+        let mut client = self.client().await?;
+        client.get_region(request.into_inner()).await
     }
 
     async fn get_region_by_id(

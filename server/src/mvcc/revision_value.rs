@@ -18,6 +18,10 @@ impl RevisionValueStore {
         self.0.get(&revision)
     }
 
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &KeyValue> + '_ {
+        self.0.values()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

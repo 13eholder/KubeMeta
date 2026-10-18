@@ -1,5 +1,6 @@
 [network]
 client_listen_address = "127.0.0.1:2379"
+peer_listen_address = "127.0.0.1:2381"
 client_url = "http://127.0.0.1:2379"
 peer_url = "http://127.0.0.1:2381"
 
@@ -9,6 +10,17 @@ endpoint = "http://127.0.0.1:2380"
 [node]
 command_timeout_ms = 3000
 admission_permits = 128
+
+[cluster]
+replicas = 1
+bootstrap = true
+
+[raft]
+snapshot_logs = 1000
+snapshot_chunk_bytes = 1048576
+max_payload_entries = 64
+install_snapshot_timeout_ms = 30000
+region_start_timeout_ms = 60000
 
 [storage]
 data_dir = "/tmp/kube-meta/data"

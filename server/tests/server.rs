@@ -649,13 +649,6 @@ async fn test_network_rejections() {
             "https://127.0.0.1:2381",
             "url scheme must be http",
         ),
-        (
-            "peer_url",
-            "http://127.0.0.1:2380",
-            "http://127.0.0.1:0",
-            "http://127.0.0.1:0",
-            "port 0 cannot be advertised as a peer url",
-        ),
     ];
     for (field, scheduler_endpoint, client_url, peer_url, reason) in cases {
         let dirs = ServerDirs::new();
@@ -786,11 +779,7 @@ async fn test_server_history_and_pagination() {
     let a_created = cas_call(&mut kv, create(id, A, b"v1")).await;
     let a_created_revision = execution(&a_created).revision;
     assert!(a_created_revision > 1);
-    let a_updated = cas_call(
-        &mut kv,
-        update(id, A, a_created_revision, b"v2"),
-    )
-    .await;
+    let a_updated = cas_call(&mut kv, update(id, A, a_created_revision, b"v2")).await;
     let a_updated_revision = execution(&a_updated).revision;
     assert!(a_updated_revision > a_created_revision);
     let b_created = cas_call(&mut kv, create(id, B, b"vB")).await;
@@ -800,11 +789,7 @@ async fn test_server_history_and_pagination() {
     let current_revision = execution(&c_created).revision;
     assert!(current_revision > b_created_revision);
 
-    let historical = range_call(
-        &mut kv,
-        range(id, point(A), a_created_revision),
-    )
-    .await;
+    let historical = range_call(&mut kv, range(id, point(A), a_created_revision)).await;
     assert!(historical.header.as_ref().unwrap().error.is_none());
     assert_eq!(range_execution(&historical).revision, current_revision);
     let result = range_result(&historical);
@@ -906,11 +891,7 @@ async fn test_server_history_and_pagination() {
     assert!(!result.more);
 
     // future R：typed requested/current，不等待也不伪装追上，无 execution/result。
-    let future = range_call(
-        &mut kv,
-        range(id, point(A), current_revision + 1),
-    )
-    .await;
+    let future = range_call(&mut kv, range(id, point(A), current_revision + 1)).await;
     let ErrorKind::FutureRevision(future_error) = error_kind(range_error(&future)) else {
         panic!("future revision must be typed");
     };

@@ -21,6 +21,7 @@ fn main() -> anyhow::Result<()> {
         proto_root.join("kubemeta/error.proto"),
         proto_root.join("kubemeta/kv.proto"),
         proto_root.join("kubemeta/scheduler.proto"),
+        proto_root.join("kubemeta/raft.proto"),
     ];
     let includes = [proto_root, protoc_include];
 

@@ -18,9 +18,10 @@ const META_CF: &str = "meta";
 
 const CLUSTER_KEY: u8 = 0x01;
 const ALLOCATOR_KEY: u8 = 0x02;
-const BOOTSTRAP_KEY: u8 = 0x03;
+const BOOTSTRAP_LEGACY_KEY: u8 = 0x03;
 const STORE_KEY_PREFIX: u8 = 0x04;
 const TSO_KEY: u8 = 0x05;
+const BOOTSTRAP_V2_KEY: u8 = 0x06;
 const RECORD_VERSION: u8 = 1;
 
 const INITIAL_ISSUED_END: u64 = 1;
@@ -54,6 +55,12 @@ pub(crate) struct PersistedStoreV1 {
     pub(crate) peer_url: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistedPeerV1 {
+    pub(crate) peer_id: u64,
+    pub(crate) store_id: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PersistedBootstrapV1 {
     pub(crate) store_id: u64,
@@ -65,12 +72,23 @@ pub(crate) struct PersistedBootstrapV1 {
     pub(crate) peer_id: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PersistedBootstrapV2 {
+    pub(crate) store_id: u64,
+    pub(crate) region_id: u64,
+    pub(crate) start_key: Vec<u8>,
+    pub(crate) end_key: Vec<u8>,
+    pub(crate) version: u64,
+    pub(crate) conf_ver: u64,
+    pub(crate) peers: Vec<PersistedPeerV1>,
+}
+
 pub(crate) struct LoadedMetadata {
     pub(crate) cluster_id: ClusterId,
     pub(crate) allocator: AllocatorRecord,
     pub(crate) tso: TsoRecord,
     pub(crate) stores: Vec<PersistedStoreV1>,
-    pub(crate) bootstrap: Option<PersistedBootstrapV1>,
+    pub(crate) bootstrap: Option<PersistedBootstrapV2>,
 }
 
 impl MetaStore {
@@ -135,13 +153,13 @@ impl MetaStore {
 
     pub(crate) async fn commit_bootstrap(
         &self,
-        record: PersistedBootstrapV1,
+        record: PersistedBootstrapV2,
     ) -> Result<(), MetaStoreError> {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             let value = encode_record(&record)?;
             let mut batch = WriteBatch::default();
-            batch.put_cf(db.column_family(META_CF), [BOOTSTRAP_KEY], value);
+            batch.put_cf(db.column_family(META_CF), [BOOTSTRAP_V2_KEY], value);
             db.write_sync(batch).map_err(MetaStoreError::Db)
         })
         .await
@@ -235,7 +253,8 @@ fn decode_record<T: DeserializeOwned>(value: &[u8], kind: &str) -> Result<T, Sta
 enum EntryKey {
     Cluster,
     Allocator,
-    Bootstrap,
+    BootstrapV1,
+    BootstrapV2,
     Tso,
     Store(u64),
     Unrecognized,
@@ -248,7 +267,8 @@ fn classify_key(key: &[u8]) -> EntryKey {
     match prefix {
         CLUSTER_KEY if rest.is_empty() => EntryKey::Cluster,
         ALLOCATOR_KEY if rest.is_empty() => EntryKey::Allocator,
-        BOOTSTRAP_KEY if rest.is_empty() => EntryKey::Bootstrap,
+        BOOTSTRAP_LEGACY_KEY if rest.is_empty() => EntryKey::BootstrapV1,
+        BOOTSTRAP_V2_KEY if rest.is_empty() => EntryKey::BootstrapV2,
         TSO_KEY if rest.is_empty() => EntryKey::Tso,
         STORE_KEY_PREFIX => match <[u8; 8]>::try_from(rest) {
             Ok(store_id) => EntryKey::Store(u64::from_be_bytes(store_id)),
@@ -263,6 +283,7 @@ struct RawEntries {
     cluster: Option<Box<[u8]>>,
     allocator: Option<Box<[u8]>>,
     tso: Option<Box<[u8]>>,
+    bootstrap_legacy: Option<Box<[u8]>>,
     bootstrap: Option<Box<[u8]>>,
     stores: Vec<(u64, Box<[u8]>)>,
 }
@@ -276,7 +297,8 @@ fn read_entries(db: &Db) -> Result<RawEntries, MetaStoreError> {
             EntryKey::Cluster => entries.cluster = Some(value),
             EntryKey::Tso => entries.tso = Some(value),
             EntryKey::Allocator => entries.allocator = Some(value),
-            EntryKey::Bootstrap => entries.bootstrap = Some(value),
+            EntryKey::BootstrapV1 => entries.bootstrap_legacy = Some(value),
+            EntryKey::BootstrapV2 => entries.bootstrap = Some(value),
             EntryKey::Store(store_id) => entries.stores.push((store_id, value)),
             EntryKey::Unrecognized => {}
         }
@@ -297,6 +319,12 @@ fn load_metadata(
         return Err(
             CorruptState::new("cluster record differs from the configured cluster id").into(),
         );
+    }
+    if entries.bootstrap_legacy.is_some() {
+        return Err(CorruptState::new(
+            "legacy single-peer bootstrap record is not compatible with this scheduler build",
+        )
+        .into());
     }
     let Some(allocator) = entries.allocator.as_deref() else {
         return Err(CorruptState::new("allocator record is missing").into());
@@ -337,6 +365,7 @@ fn initialize(
     if entries.allocator.is_some()
         || entries.tso.is_some()
         || entries.bootstrap.is_some()
+        || entries.bootstrap_legacy.is_some()
         || !entries.stores.is_empty()
     {
         return Err(
@@ -361,11 +390,7 @@ fn initialize(
         [ALLOCATOR_KEY],
         encode_allocator(allocator),
     );
-    batch.put_cf(
-        db.column_family(META_CF),
-        [TSO_KEY],
-        encode_record(&tso)?,
-    );
+    batch.put_cf(db.column_family(META_CF), [TSO_KEY], encode_record(&tso)?);
     db.write_sync(batch).map_err(MetaStoreError::Db)?;
     Ok(LoadedMetadata {
         cluster_id,
@@ -379,7 +404,7 @@ fn initialize(
 fn verify_hard_state(
     allocator: AllocatorRecord,
     stores: &[PersistedStoreV1],
-    bootstrap: Option<&PersistedBootstrapV1>,
+    bootstrap: Option<&PersistedBootstrapV2>,
 ) -> Result<(), CorruptState> {
     if allocator.issued_end < INITIAL_ISSUED_END || allocator.issued_end > allocator.reserved_end {
         return Err(CorruptState::new(
@@ -408,15 +433,43 @@ fn verify_hard_state(
     }
     if let Some(bootstrap) = bootstrap {
         check_id("region", bootstrap.region_id, allocator.issued_end)?;
-        check_id("peer", bootstrap.peer_id, allocator.issued_end)?;
-        if bootstrap.region_id == bootstrap.peer_id
-            || store_ids.contains(&bootstrap.region_id)
-            || store_ids.contains(&bootstrap.peer_id)
+        if bootstrap.peers.is_empty() {
+            return Err(CorruptState::new(
+                "bootstrap record requires at least one peer",
+            ));
+        }
+        if bootstrap
+            .peers
+            .windows(2)
+            .any(|pair| pair[0].peer_id >= pair[1].peer_id)
         {
+            return Err(CorruptState::new(
+                "bootstrap peers must be unique and sorted by peer id",
+            ));
+        }
+        let mut peer_stores = HashSet::with_capacity(bootstrap.peers.len());
+        for peer in &bootstrap.peers {
+            check_id("peer", peer.peer_id, allocator.issued_end)?;
+            if !peer_stores.insert(peer.store_id) {
+                return Err(CorruptState::new("bootstrap peer store is duplicated"));
+            }
+            if !store_ids.contains(&peer.store_id) {
+                return Err(CorruptState::new("bootstrap peer store is not registered"));
+            }
+            if peer.peer_id == bootstrap.region_id || store_ids.contains(&peer.peer_id) {
+                return Err(CorruptState::new("bootstrap id is already claimed"));
+            }
+        }
+        if store_ids.contains(&bootstrap.region_id) {
             return Err(CorruptState::new("bootstrap id is already claimed"));
         }
         if !store_ids.contains(&bootstrap.store_id) {
             return Err(CorruptState::new("bootstrap store is not registered"));
+        }
+        if !peer_stores.contains(&bootstrap.store_id) {
+            return Err(CorruptState::new(
+                "bootstrap store does not carry a region peer",
+            ));
         }
         if bootstrap.start_key != BOOTSTRAP_START_KEY || bootstrap.end_key != BOOTSTRAP_END_KEY {
             return Err(CorruptState::new(

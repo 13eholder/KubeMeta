@@ -10,12 +10,11 @@ use tonic::Code;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 
 use super::*;
-
 use crate::config::Config;
 use crate::error::{FatalState, HardStateOperation, MetaStoreError};
 use crate::meta_store::AllocatorRecord;
-use crate::tso::TsoAllocator;
 use crate::model::IssuedId;
+use crate::tso::TsoAllocator;
 
 const CLUSTER: u64 = 7;
 const ADVERTISE: &str = "http://scheduler:2379";
@@ -108,7 +107,7 @@ async fn bootstrapped(fixture: &Fixture) {
             store_id: store_id(2),
             region: region_record(3, 4, 2),
             region_id: issued(&fixture.allocator, 3),
-            peer_id: issued(&fixture.allocator, 4),
+            peer_ids: vec![issued(&fixture.allocator, 4)],
         })
         .await
         .unwrap();
@@ -452,7 +451,58 @@ async fn test_decode_bootstrap() {
     assert_eq!(input.store_id, store_id(2));
     assert_eq!(input.region, region_record(3, 4, 2));
     assert_eq!(input.region_id.meta_id(), meta(3));
-    assert_eq!(input.peer_id.meta_id(), meta(4));
+    assert_eq!(
+        input
+            .peer_ids
+            .iter()
+            .map(|proof| proof.meta_id())
+            .collect::<Vec<_>>(),
+        vec![meta(4)]
+    );
+
+    let mut n3 = bootstrap_request(2, 5, 8);
+    n3.region.as_mut().unwrap().region_id = 5;
+    n3.region.as_mut().unwrap().peers = vec![
+        native::Peer {
+            peer_id: 8,
+            store_id: 4,
+        },
+        native::Peer {
+            peer_id: 6,
+            store_id: 2,
+        },
+        native::Peer {
+            peer_id: 7,
+            store_id: 3,
+        },
+    ];
+    let input = decode_bootstrap(n3, allocator).unwrap();
+    assert_eq!(input.store_id, store_id(2));
+    assert_eq!(
+        input.region.peers,
+        vec![
+            PeerRecord {
+                id: peer_id(6),
+                store_id: store_id(2),
+            },
+            PeerRecord {
+                id: peer_id(7),
+                store_id: store_id(3),
+            },
+            PeerRecord {
+                id: peer_id(8),
+                store_id: store_id(4),
+            },
+        ]
+    );
+    assert_eq!(
+        input
+            .peer_ids
+            .iter()
+            .map(|proof| proof.meta_id())
+            .collect::<Vec<_>>(),
+        vec![meta(6), meta(7), meta(8)]
+    );
 
     let mut request = bootstrap_request(2, 3, 4);
     request.region = None;
@@ -474,6 +524,12 @@ async fn test_decode_bootstrap() {
         "id"
     );
 
+    let request = bootstrap_request(ISSUED_END, 3, 4);
+    assert_eq!(
+        decode_field(decode_bootstrap(request, allocator).unwrap_err()),
+        "id"
+    );
+
     let mut request = bootstrap_request(2, 3, 4);
     request.region.as_mut().unwrap().region_id = 0;
     assert_eq!(
@@ -487,8 +543,24 @@ async fn test_decode_bootstrap() {
         "id"
     );
 
+    let request = bootstrap_request(2, ISSUED_END, 4);
+    assert_eq!(
+        decode_field(decode_bootstrap(request, allocator).unwrap_err()),
+        "id"
+    );
+
     let mut request = bootstrap_request(2, 3, 4);
     request.region.as_mut().unwrap().peers.clear();
+    assert_eq!(
+        decode_field(decode_bootstrap(request, allocator).unwrap_err()),
+        "region.peers"
+    );
+
+    let mut request = bootstrap_request(2, 3, 4);
+    request.region.as_mut().unwrap().peers.push(native::Peer {
+        peer_id: 4,
+        store_id: 3,
+    });
     assert_eq!(
         decode_field(decode_bootstrap(request, allocator).unwrap_err()),
         "region.peers"
@@ -511,8 +583,15 @@ async fn test_decode_bootstrap() {
         "region.peers"
     );
 
-    let mut request = bootstrap_request(2, 3, 32);
+    let mut request = bootstrap_request(2, 3, 4);
     request.region.as_mut().unwrap().peers[0].peer_id = 32;
+    assert_eq!(
+        decode_field(decode_bootstrap(request, allocator).unwrap_err()),
+        "id"
+    );
+
+    let mut request = bootstrap_request(2, 3, 4);
+    request.region.as_mut().unwrap().peers[0].peer_id = ISSUED_END;
     assert_eq!(
         decode_field(decode_bootstrap(request, allocator).unwrap_err()),
         "id"
@@ -1605,6 +1684,219 @@ async fn test_bootstrap_rpc() {
         .unwrap()
         .into_inner();
     assert_eq!(argument_field(&response_error(response.header)), "region");
+}
+
+fn n3_bootstrap_request() -> native::BootstrapRequest {
+    native::BootstrapRequest {
+        header: request_header(CLUSTER),
+        region: Some(native::Region {
+            region_id: 5,
+            range: Some(native::Interval {
+                start_key: Bytes::from_static(b"/registry/"),
+                end_key: Bytes::from_static(b"/registry0"),
+            }),
+            epoch: Some(native::RegionEpoch {
+                version: 1,
+                conf_ver: 1,
+            }),
+            peers: vec![
+                native::Peer {
+                    peer_id: 8,
+                    store_id: 4,
+                },
+                native::Peer {
+                    peer_id: 6,
+                    store_id: 2,
+                },
+                native::Peer {
+                    peer_id: 7,
+                    store_id: 3,
+                },
+            ],
+        }),
+        store_id: 2,
+    }
+}
+
+async fn bootstrapped_n3(fixture: &Fixture) {
+    for store in [2u64, 3, 4] {
+        fixture
+            .metadata
+            .put_store(
+                issued(&fixture.allocator, store),
+                client(store),
+                peer_url(store),
+            )
+            .await
+            .unwrap();
+    }
+    fixture
+        .metadata
+        .bootstrap(decode_bootstrap(n3_bootstrap_request(), &fixture.allocator).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_bootstrap_n3_rpc() {
+    let dir = TempDir::new("bootstrap-n3-rpc");
+    let fixture = open(dir.path()).await;
+    let scheduler = &fixture.scheduler;
+
+    for store in [2u64, 3, 4] {
+        let response = scheduler
+            .put_store(Request::new(native::PutStoreRequest {
+                header: request_header(CLUSTER),
+                store: Some(native_store(store)),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        success_header(response.header);
+    }
+
+    let response = scheduler
+        .bootstrap(Request::new(n3_bootstrap_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    success_header(response.header);
+    assert!(fixture.metadata.is_bootstrapped());
+
+    let response = scheduler
+        .get_region(Request::new(native::GetRegionRequest {
+            header: request_header(CLUSTER),
+            key: Bytes::from_static(b"/registry/key"),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    success_header(response.header);
+    let route = response.route.unwrap();
+    assert_eq!(route.region.as_ref().unwrap().region_id, 5);
+    assert_eq!(
+        route.region.as_ref().unwrap().peers,
+        vec![
+            native::Peer {
+                peer_id: 6,
+                store_id: 2
+            },
+            native::Peer {
+                peer_id: 7,
+                store_id: 3
+            },
+            native::Peer {
+                peer_id: 8,
+                store_id: 4
+            },
+        ]
+    );
+    assert_eq!(route.leader, None);
+
+    let response = scheduler
+        .get_region_by_id(Request::new(native::GetRegionByIdRequest {
+            header: request_header(CLUSTER),
+            region_id: 5,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    success_header(response.header);
+    assert_eq!(response.route.unwrap().region.unwrap().peers.len(), 3);
+
+    let response = scheduler
+        .bootstrap(Request::new(bootstrap_request(2, 9, 10)))
+        .await
+        .unwrap()
+        .into_inner();
+    match response_error(response.header).kind {
+        Some(native::error::Kind::AlreadyBootstrapped(winner)) => {
+            assert_eq!(
+                (winner.store_id, winner.region_id, winner.peer_id),
+                (2, 5, 6)
+            );
+        }
+        other => panic!("expected an already bootstrapped error, got {other:?}"),
+    }
+
+    let response = scheduler
+        .get_region_by_id(Request::new(native::GetRegionByIdRequest {
+            header: request_header(CLUSTER),
+            region_id: 5,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    success_header(response.header);
+    assert_eq!(response.route.unwrap().region.unwrap().peers.len(), 3);
+}
+
+#[tokio::test]
+async fn test_region_heartbeat_n3_rpc() {
+    let dir = TempDir::new("heartbeat-n3-rpc");
+    let fixture = open(dir.path()).await;
+    bootstrapped_n3(&fixture).await;
+
+    let mut request = native::RegionHeartbeatRequest {
+        header: request_header(CLUSTER),
+        region: n3_bootstrap_request().region,
+        leader: Some(native::Peer {
+            peer_id: 7,
+            store_id: 3,
+        }),
+        leader_term: 1,
+        watermark: 4,
+        compact_revision: 0,
+        leader_last_log_index: Some(4),
+        progress: vec![
+            native::PeerProgress {
+                peer_id: 8,
+                matched_index: Some(3),
+            },
+            native::PeerProgress {
+                peer_id: 6,
+                matched_index: Some(2),
+            },
+        ],
+    };
+    let response = region_heartbeat_response(&fixture.metadata, request.clone());
+    success_header(response.header);
+    assert_eq!(response.region_id, 5);
+
+    let route = fixture.metadata.get_region_by_id(region_id(5)).unwrap();
+    let leader = route.leader.unwrap();
+    assert_eq!(leader.id, peer_id(7));
+    assert_eq!(leader.store_id, store_id(3));
+    assert_eq!(route.leader_term, Some(1));
+
+    request.region.as_mut().unwrap().peers.reverse();
+    request.leader_term = 2;
+    let response = region_heartbeat_response(&fixture.metadata, request.clone());
+    success_header(response.header);
+
+    request.leader_term = 3;
+    request.leader = Some(native::Peer {
+        peer_id: 9,
+        store_id: 2,
+    });
+    let response = region_heartbeat_response(&fixture.metadata, request.clone());
+    assert_eq!(
+        argument_field(&response_error(response.header)),
+        "region.leader"
+    );
+
+    request.leader = Some(native::Peer {
+        peer_id: 6,
+        store_id: 2,
+    });
+    request.progress = vec![native::PeerProgress {
+        peer_id: 9,
+        matched_index: Some(1),
+    }];
+    let response = region_heartbeat_response(&fixture.metadata, request);
+    assert_eq!(argument_field(&response_error(response.header)), "progress");
+    let route = fixture.metadata.get_region_by_id(region_id(5)).unwrap();
+    assert_eq!(route.leader_term, Some(2));
 }
 
 #[tokio::test]

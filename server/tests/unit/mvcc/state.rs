@@ -608,3 +608,352 @@ fn test_triple_map_backend_contract() {
     assert_special_key_contract::<TripleMapBackend>();
     assert_range_contract::<TripleMapBackend>();
 }
+
+fn record(
+    key: &[u8],
+    value: Option<&[u8]>,
+    create_revision: i64,
+    mod_revision: i64,
+    version: i64,
+) -> KeyValue {
+    KeyValue {
+        key: Bytes::copy_from_slice(key),
+        value: value.map(Bytes::copy_from_slice),
+        create_revision,
+        mod_revision,
+        version,
+    }
+}
+
+fn snapshot_fixture<B: Backend>() -> (State<B>, Vec<KeyValue>) {
+    let mut state = State::<B>::new();
+    let pod_a = b"/registry/pods/default/a".as_slice();
+    let pod_b = b"/registry/pods/default/b".as_slice();
+    let secret = b"/registry/secrets/default/s".as_slice();
+    type SnapshotWrite<'a> = (i64, &'a [u8], Option<&'a [u8]>, TxnOption);
+    let writes: &[SnapshotWrite<'_>] = &[
+        (
+            1,
+            pod_a,
+            Some(b"a1".as_slice()),
+            TxnOption::IfModRevision(0),
+        ),
+        (
+            2,
+            secret,
+            Some(b"s1".as_slice()),
+            TxnOption::IfModRevision(0),
+        ),
+        (
+            3,
+            pod_a,
+            Some(b"a2".as_slice()),
+            TxnOption::IfModRevision(1),
+        ),
+        (
+            4,
+            pod_b,
+            Some(b"b1".as_slice()),
+            TxnOption::IfModRevision(0),
+        ),
+        (5, pod_b, None, TxnOption::IfModRevision(4)),
+        (
+            6,
+            secret,
+            Some(b"s2".as_slice()),
+            TxnOption::IfModRevision(2),
+        ),
+        (
+            7,
+            pod_a,
+            Some(b"a3".as_slice()),
+            TxnOption::IfModRevision(3),
+        ),
+        (
+            8,
+            pod_b,
+            Some(b"b2".as_slice()),
+            TxnOption::IfModRevision(0),
+        ),
+        (9, secret, None, TxnOption::IfModRevision(6)),
+        (
+            10,
+            pod_b,
+            Some(b"b3".as_slice()),
+            TxnOption::IfModRevision(8),
+        ),
+        (
+            11,
+            secret,
+            Some(b"s3".as_slice()),
+            TxnOption::IfModRevision(0),
+        ),
+        (12, pod_a, None, TxnOption::IfModRevision(7)),
+    ];
+    for (revision, key, value, option) in writes {
+        let result = state.put(
+            Bytes::copy_from_slice(key),
+            value.map(Bytes::copy_from_slice),
+            *revision,
+            *option,
+        );
+        assert!(
+            matches!(result, PutResult::Put(_) | PutResult::Delete { .. }),
+            "fixture write at revision {revision} must apply"
+        );
+    }
+
+    let expected = vec![
+        record(pod_a, Some(b"a1".as_slice()), 1, 1, 1),
+        record(secret, Some(b"s1".as_slice()), 2, 2, 1),
+        record(pod_a, Some(b"a2".as_slice()), 1, 3, 2),
+        record(pod_b, Some(b"b1".as_slice()), 4, 4, 1),
+        record(pod_b, None, 4, 5, 2),
+        record(secret, Some(b"s2".as_slice()), 2, 6, 2),
+        record(pod_a, Some(b"a3".as_slice()), 1, 7, 3),
+        record(pod_b, Some(b"b2".as_slice()), 8, 8, 1),
+        record(secret, None, 2, 9, 3),
+        record(pod_b, Some(b"b3".as_slice()), 8, 10, 2),
+        record(secret, Some(b"s3".as_slice()), 11, 11, 1),
+        record(pod_a, None, 1, 12, 4),
+    ];
+    (state, expected)
+}
+
+fn assert_snapshot_behavior<B: Backend>(state: &State<B>) {
+    let pod_a = b"/registry/pods/default/a".as_slice();
+    let pod_b = b"/registry/pods/default/b".as_slice();
+    let secret = b"/registry/secrets/default/s".as_slice();
+    let current = 12;
+
+    for (revision, key, expected) in [
+        (1i64, pod_a, Some((b"a1".as_slice(), 1, 1, 1))),
+        (2, pod_a, Some((b"a1".as_slice(), 1, 1, 1))),
+        (3, pod_a, Some((b"a2".as_slice(), 1, 3, 2))),
+        (6, pod_a, Some((b"a2".as_slice(), 1, 3, 2))),
+        (7, pod_a, Some((b"a3".as_slice(), 1, 7, 3))),
+        (11, pod_a, Some((b"a3".as_slice(), 1, 7, 3))),
+        (4, pod_b, Some((b"b1".as_slice(), 4, 4, 1))),
+        (5, pod_b, None),
+        (7, pod_b, None),
+        (8, pod_b, Some((b"b2".as_slice(), 8, 8, 1))),
+        (9, pod_b, Some((b"b2".as_slice(), 8, 8, 1))),
+        (2, secret, Some((b"s1".as_slice(), 2, 2, 1))),
+        (6, secret, Some((b"s2".as_slice(), 2, 6, 2))),
+        (9, secret, None),
+        (10, secret, None),
+    ] {
+        let option = RangeOption {
+            at_revision: revision,
+            ..RangeOption::default()
+        };
+        let point = range_one(state, key, current, option);
+        match expected {
+            Some((value, created, modified, version)) => {
+                assert_kv(point, key, value, created, modified, version);
+            }
+            None => assert_eq!(point, None),
+        }
+    }
+
+    assert_eq!(
+        range_one(state, pod_a, current, RangeOption::default()),
+        None
+    );
+    assert_kv(
+        range_one(state, pod_b, current, RangeOption::default()),
+        pod_b,
+        b"b3",
+        8,
+        10,
+        2,
+    );
+    assert_kv(
+        range_one(state, secret, current, RangeOption::default()),
+        secret,
+        b"s3",
+        11,
+        11,
+        1,
+    );
+
+    let pods = range(
+        state,
+        b"/registry/pods/",
+        b"/registry/pods0",
+        current,
+        RangeOption::default(),
+    );
+    assert_eq!(pods.count, 1);
+    assert_eq!(
+        pods.kvs,
+        vec![record(pod_b, Some(b"b3".as_slice()), 8, 10, 2)]
+    );
+
+    let pods_at_four = range(
+        state,
+        b"/registry/pods/",
+        b"/registry/pods0",
+        current,
+        RangeOption {
+            at_revision: 4,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(pods_at_four.count, 2);
+    assert_eq!(
+        pods_at_four.kvs,
+        vec![
+            record(pod_a, Some(b"a2".as_slice()), 1, 3, 2),
+            record(pod_b, Some(b"b1".as_slice()), 4, 4, 1),
+        ]
+    );
+
+    let pods_at_seven = range(
+        state,
+        b"/registry/pods/",
+        b"/registry/pods0",
+        current,
+        RangeOption {
+            at_revision: 7,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(pods_at_seven.count, 1);
+    assert_eq!(
+        pods_at_seven.kvs,
+        vec![record(pod_a, Some(b"a3".as_slice()), 1, 7, 3)]
+    );
+
+    let pods_at_eight = range(
+        state,
+        b"/registry/pods/",
+        b"/registry/pods0",
+        current,
+        RangeOption {
+            at_revision: 8,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(pods_at_eight.count, 2);
+    assert_eq!(
+        pods_at_eight.kvs,
+        vec![
+            record(pod_a, Some(b"a3".as_slice()), 1, 7, 3),
+            record(pod_b, Some(b"b2".as_slice()), 8, 8, 1),
+        ]
+    );
+
+    let secrets = range(
+        state,
+        b"/registry/secrets/",
+        b"/registry/secrets0",
+        current,
+        RangeOption::default(),
+    );
+    assert_eq!(secrets.count, 1);
+    assert_eq!(
+        secrets.kvs,
+        vec![record(secret, Some(b"s3".as_slice()), 11, 11, 1)]
+    );
+
+    let secrets_at_six = range(
+        state,
+        b"/registry/secrets/",
+        b"/registry/secrets0",
+        current,
+        RangeOption {
+            at_revision: 6,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(secrets_at_six.count, 1);
+    assert_eq!(
+        secrets_at_six.kvs,
+        vec![record(secret, Some(b"s2".as_slice()), 2, 6, 2)]
+    );
+
+    let secrets_at_nine = range(
+        state,
+        b"/registry/secrets/",
+        b"/registry/secrets0",
+        current,
+        RangeOption {
+            at_revision: 9,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(secrets_at_nine.count, 0);
+    assert!(secrets_at_nine.kvs.is_empty());
+
+    let limited = range(
+        state,
+        b"/registry/pods/",
+        b"/registry/pods0",
+        current,
+        RangeOption {
+            limit: 1,
+            at_revision: 4,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(limited.count, 2);
+    assert_eq!(
+        limited.kvs,
+        vec![record(pod_a, Some(b"a2".as_slice()), 1, 3, 2)]
+    );
+    assert!(limited.more);
+
+    let counted = range(
+        state,
+        b"/registry/pods/",
+        b"/registry/pods0",
+        current,
+        RangeOption {
+            count_only: true,
+            at_revision: 8,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(counted.count, 2);
+    assert!(counted.kvs.is_empty());
+    assert!(!counted.more);
+
+    let keys_only = range(
+        state,
+        b"/registry/pods/",
+        b"/registry/pods0",
+        current,
+        RangeOption {
+            keys_only: true,
+            ..RangeOption::default()
+        },
+    );
+    assert_eq!(
+        keys_only.kvs,
+        vec![record(pod_b, Some(b"".as_slice()), 8, 10, 2)]
+    );
+}
+
+pub(crate) fn assert_snapshot_contract<B: Backend>() {
+    let (state, expected) = snapshot_fixture::<B>();
+    assert_snapshot_behavior(&state);
+
+    let records = state.records();
+    assert_eq!(
+        records.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
+        (1..=12).collect::<Vec<_>>()
+    );
+    assert_eq!(records, expected);
+
+    let restored = State::<B>::restore(records);
+    assert_snapshot_behavior(&restored);
+    assert_eq!(restored.records(), expected);
+}
+
+#[test]
+fn test_backends_snapshot_contract() {
+    assert_snapshot_contract::<EtcdBackend>();
+    assert_snapshot_contract::<PrefixBackend>();
+    assert_snapshot_contract::<TripleMapBackend>();
+}

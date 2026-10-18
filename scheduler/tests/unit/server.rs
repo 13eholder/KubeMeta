@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
-use super::*;
-
-use crate::error::{HardStateOperation, MetaStoreError};
 use tokio::sync::{mpsc, oneshot};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
+
+use super::*;
+use crate::error::{HardStateOperation, MetaStoreError};
 
 const CLUSTER: u64 = 7;
 const ADVERTISE: &str = "http://scheduler:2380";
@@ -256,10 +256,7 @@ async fn test_serve_tso_stream() {
     let mut client = SchedulerClient::new(connect_channel(address).await);
     let mut second_client = SchedulerClient::new(connect_channel(address).await);
     let (request_tx, request_rx) = mpsc::channel(1);
-    let response = client
-        .tso(ReceiverStream::new(request_rx))
-        .await
-        .unwrap();
+    let response = client.tso(ReceiverStream::new(request_rx)).await.unwrap();
     let mut responses = response.into_inner();
     let (second_request_tx, second_request_rx) = mpsc::channel(1);
     let second_response = second_client
@@ -283,9 +280,7 @@ async fn test_serve_tso_stream() {
         .await
         .unwrap();
     assert_eq!(
-        tso_argument_field(&take_tso_error(
-            responses.message().await.unwrap().unwrap()
-        )),
+        tso_argument_field(&take_tso_error(responses.message().await.unwrap().unwrap())),
         "header"
     );
 
@@ -294,9 +289,7 @@ async fn test_serve_tso_stream() {
         .await
         .unwrap();
     assert_eq!(
-        tso_argument_field(&take_tso_error(
-            responses.message().await.unwrap().unwrap()
-        )),
+        tso_argument_field(&take_tso_error(responses.message().await.unwrap().unwrap())),
         "count"
     );
 
@@ -305,9 +298,7 @@ async fn test_serve_tso_stream() {
         .await
         .unwrap();
     assert_eq!(
-        tso_argument_field(&take_tso_error(
-            responses.message().await.unwrap().unwrap()
-        )),
+        tso_argument_field(&take_tso_error(responses.message().await.unwrap().unwrap())),
         "count"
     );
 
@@ -316,9 +307,7 @@ async fn test_serve_tso_stream() {
         .await
         .unwrap();
     assert_eq!(
-        tso_argument_field(&take_tso_error(
-            responses.message().await.unwrap().unwrap()
-        )),
+        tso_argument_field(&take_tso_error(responses.message().await.unwrap().unwrap())),
         "min_revision"
     );
 
@@ -331,11 +320,7 @@ async fn test_serve_tso_stream() {
     assert_eq!(peek_header.cluster_id, CLUSTER);
     assert!(peek_header.error.is_none());
     assert_eq!(
-        (
-            peek.first_revision,
-            peek.count,
-            peek.current_revision
-        ),
+        (peek.first_revision, peek.count, peek.current_revision),
         (0, 0, 1)
     );
 
@@ -348,9 +333,7 @@ async fn test_serve_tso_stream() {
         .await
         .unwrap();
     let allocation = responses.message().await.unwrap().unwrap();
-    let allocation_header = allocation
-        .header
-        .expect("TSO responses carry a header");
+    let allocation_header = allocation.header.expect("TSO responses carry a header");
     assert_eq!(allocation_header.cluster_id, CLUSTER);
     assert!(allocation_header.error.is_none());
     let second_allocation = second_responses.message().await.unwrap().unwrap();

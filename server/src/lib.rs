@@ -11,6 +11,6 @@ mod service;
 
 pub use bootstrap::{BootstrapError, start};
 pub use config::{CONFIG_FILE, Config, ConfigLoadError};
-pub use raft::RaftStartError;
+pub use raft::{PeerNode, RaftStartError, SnapshotStoreError};
 pub use scheduler::{ControlPlaneOperation, Error as SchedulerError};
 pub use server::Server;

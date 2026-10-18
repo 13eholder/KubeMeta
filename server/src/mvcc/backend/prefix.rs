@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use super::{Backend, DualTree, PutResult, finish_range};
-use crate::command::{RangeOption, RangeResult, TxnOption, ValidatedRange, split_key};
+use crate::command::{KeyValue, RangeOption, RangeResult, TxnOption, ValidatedRange, split_key};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrefixBackend {
@@ -47,5 +47,28 @@ impl Backend for PrefixBackend {
             self.resources.insert(prefix, resource);
         }
         result
+    }
+
+    fn records(&self) -> Vec<KeyValue> {
+        let mut records = Vec::new();
+        for (_, resource) in self.resources.iter() {
+            records.extend(resource.records().cloned());
+        }
+        records.sort_by_key(|record| record.mod_revision);
+        records
+    }
+
+    fn restore(records: Vec<KeyValue>) -> Self {
+        super::assert_strictly_ascending(&records);
+        let mut backend = PrefixBackend::default();
+        for record in records {
+            let (prefix, _) = split_key(&record.key);
+            let prefix_len = prefix.len();
+            let prefix = record.key.slice(..prefix_len);
+            let suffix = record.key.slice(prefix_len..);
+            let resource = backend.resources.entry(prefix).or_default();
+            resource.replay(suffix, record);
+        }
+        backend
     }
 }

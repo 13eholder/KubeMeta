@@ -4,7 +4,7 @@
 use bytes::Bytes;
 
 use super::{Backend, DualTree, PutResult, finish_range};
-use crate::command::{RangeOption, RangeResult, TxnOption, ValidatedRange};
+use crate::command::{KeyValue, RangeOption, RangeResult, TxnOption, ValidatedRange};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EtcdBackend {
@@ -34,5 +34,19 @@ impl Backend for EtcdBackend {
     ) -> PutResult {
         self.tree
             .put(key.clone(), key, value, write_revision, option)
+    }
+
+    fn records(&self) -> Vec<KeyValue> {
+        self.tree.records().cloned().collect()
+    }
+
+    fn restore(records: Vec<KeyValue>) -> Self {
+        super::assert_strictly_ascending(&records);
+        let mut tree = DualTree::default();
+        for record in records {
+            let index_key = record.key.clone();
+            tree.replay(index_key, record);
+        }
+        Self { tree }
     }
 }

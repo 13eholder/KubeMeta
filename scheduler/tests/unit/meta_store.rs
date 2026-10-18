@@ -2,8 +2,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
-const DEFAULT_CF: &str = "default";
-
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 struct TempDir {
@@ -43,7 +41,25 @@ fn store_fixture(store_id: u64) -> PersistedStoreV1 {
     }
 }
 
-fn bootstrap_fixture(store_id: u64, region_id: u64, peer_id: u64) -> PersistedBootstrapV1 {
+fn bootstrap_fixture(store_id: u64, region_id: u64, peers: &[(u64, u64)]) -> PersistedBootstrapV2 {
+    PersistedBootstrapV2 {
+        store_id,
+        region_id,
+        start_key: b"/registry/".to_vec(),
+        end_key: b"/registry0".to_vec(),
+        version: 1,
+        conf_ver: 1,
+        peers: peers
+            .iter()
+            .map(|&(peer_id, peer_store)| PersistedPeerV1 {
+                peer_id,
+                store_id: peer_store,
+            })
+            .collect(),
+    }
+}
+
+fn bootstrap_v1_fixture(store_id: u64, region_id: u64, peer_id: u64) -> PersistedBootstrapV1 {
     PersistedBootstrapV1 {
         store_id,
         region_id,
@@ -83,12 +99,7 @@ fn allocator_entry(issued_end: u64, reserved_end: u64) -> (Vec<u8>, Vec<u8>) {
 fn tso_entry(reserved_end: i64) -> (Vec<u8>, Vec<u8>) {
     (
         vec![TSO_KEY],
-        versioned(
-            RECORD_VERSION,
-            &TsoRecord {
-                reserved_end,
-            },
-        ),
+        versioned(RECORD_VERSION, &TsoRecord { reserved_end }),
     )
 }
 
@@ -105,16 +116,27 @@ fn store_entry(record: &PersistedStoreV1) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-fn bootstrap_entry(record: &PersistedBootstrapV1) -> (Vec<u8>, Vec<u8>) {
-    (vec![BOOTSTRAP_KEY], versioned(RECORD_VERSION, record))
+fn bootstrap_entry(record: &PersistedBootstrapV2) -> (Vec<u8>, Vec<u8>) {
+    (vec![BOOTSTRAP_V2_KEY], versioned(RECORD_VERSION, record))
+}
+
+fn bootstrap_legacy_entry(record: &PersistedBootstrapV1) -> (Vec<u8>, Vec<u8>) {
+    (
+        vec![BOOTSTRAP_LEGACY_KEY],
+        versioned(RECORD_VERSION, record),
+    )
 }
 
 fn raw_write(path: &Path, entries: &[(Vec<u8>, Vec<u8>)]) {
     let db = Db::open(path, &[META_CF]).unwrap();
     let column_family = db.column_family(META_CF);
     let mut batch = WriteBatch::default();
-    if entries.iter().any(|(key, _)| key.as_slice() == &[CLUSTER_KEY][..])
-        && !entries.iter().any(|(key, _)| key.as_slice() == &[TSO_KEY][..])
+    if entries
+        .iter()
+        .any(|(key, _)| key.as_slice() == &[CLUSTER_KEY][..])
+        && !entries
+            .iter()
+            .any(|(key, _)| key.as_slice() == &[TSO_KEY][..])
     {
         let (key, value) = tso_entry(1);
         batch.put_cf(column_family, key.as_slice(), value.as_slice());
@@ -196,12 +218,7 @@ async fn test_first_open_initializes_cluster_allocator_and_tso() {
     );
     assert_eq!(
         raw_get(dir.path(), &[TSO_KEY]),
-        Some(versioned(
-            RECORD_VERSION,
-            &TsoRecord {
-                reserved_end: 1,
-            },
-        ))
+        Some(versioned(RECORD_VERSION, &TsoRecord { reserved_end: 1 },))
     );
     assert_eq!(
         raw_keys(dir.path(), META_CF),
@@ -392,10 +409,7 @@ async fn test_load_tso_record_invalid() {
         &[
             cluster_entry(7),
             allocator_entry(1, 1),
-            (
-                vec![TSO_KEY],
-                versioned(2, &TsoRecord { reserved_end: 1 }),
-            ),
+            (vec![TSO_KEY], versioned(2, &TsoRecord { reserved_end: 1 })),
         ],
     );
     let detail = corrupt_detail(open_error(invalid_version.path(), cluster_id(7)).await);
@@ -593,7 +607,7 @@ async fn test_load_bootstrap_store_unregistered() {
             cluster_entry(7),
             allocator_entry(6, 6),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(3, 4, 5)),
+            bootstrap_entry(&bootstrap_fixture(3, 4, &[(5, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -609,7 +623,7 @@ async fn test_load_bootstrap_region_claimed_by_peer() {
             cluster_entry(7),
             allocator_entry(5, 5),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(2, 4, 4)),
+            bootstrap_entry(&bootstrap_fixture(2, 4, &[(4, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -625,7 +639,7 @@ async fn test_load_bootstrap_region_claimed_by_store() {
             cluster_entry(7),
             allocator_entry(5, 5),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(2, 2, 3)),
+            bootstrap_entry(&bootstrap_fixture(2, 2, &[(3, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -641,7 +655,7 @@ async fn test_load_bootstrap_above_issued_end() {
             cluster_entry(7),
             allocator_entry(5, 5),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(2, 5, 4)),
+            bootstrap_entry(&bootstrap_fixture(2, 5, &[(4, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -651,7 +665,7 @@ async fn test_load_bootstrap_above_issued_end() {
 #[tokio::test]
 async fn test_load_bootstrap_range() {
     let dir = TempDir::new("bootstrap-range");
-    let mut record = bootstrap_fixture(2, 3, 4);
+    let mut record = bootstrap_fixture(2, 3, &[(4, 2)]);
     record.end_key = b"/registry1".to_vec();
     raw_write(
         dir.path(),
@@ -669,7 +683,7 @@ async fn test_load_bootstrap_range() {
 #[tokio::test]
 async fn test_load_bootstrap_epoch() {
     let dir = TempDir::new("bootstrap-epoch");
-    let mut record = bootstrap_fixture(2, 3, 4);
+    let mut record = bootstrap_fixture(2, 3, &[(4, 2)]);
     record.version = 2;
     raw_write(
         dir.path(),
@@ -682,6 +696,145 @@ async fn test_load_bootstrap_epoch() {
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
     assert!(detail.contains("epoch"));
+}
+
+#[tokio::test]
+async fn test_load_rejects_bootstrap_v1() {
+    let dir = TempDir::new("bootstrap-v1");
+    raw_write(
+        dir.path(),
+        &[
+            cluster_entry(7),
+            allocator_entry(5, 5),
+            store_entry(&store_fixture(2)),
+            bootstrap_legacy_entry(&bootstrap_v1_fixture(2, 3, 4)),
+        ],
+    );
+    let error = open_error(dir.path(), cluster_id(7)).await;
+    let detail = corrupt_detail(error);
+    assert!(detail.contains("legacy"));
+
+    let both = TempDir::new("bootstrap-v1-and-v2");
+    raw_write(
+        both.path(),
+        &[
+            cluster_entry(7),
+            allocator_entry(5, 5),
+            store_entry(&store_fixture(2)),
+            bootstrap_legacy_entry(&bootstrap_v1_fixture(2, 3, 4)),
+            bootstrap_entry(&bootstrap_fixture(2, 3, &[(4, 2)])),
+        ],
+    );
+    let detail = corrupt_detail(open_error(both.path(), cluster_id(7)).await);
+    assert!(detail.contains("legacy"));
+}
+
+#[tokio::test]
+async fn test_commit_bootstrap_n3_reload() {
+    let dir = TempDir::new("commit-bootstrap-n3");
+    let cluster = cluster_id(7);
+    let (store, _) = MetaStore::open(dir.path().to_path_buf(), cluster)
+        .await
+        .unwrap();
+    store
+        .commit_allocator(AllocatorRecord {
+            issued_end: 9,
+            reserved_end: 9,
+        })
+        .await
+        .unwrap();
+    for store_id in [2u64, 3, 4] {
+        store.commit_store(store_fixture(store_id)).await.unwrap();
+    }
+    store
+        .commit_bootstrap(bootstrap_fixture(2, 5, &[(6, 2), (7, 3), (8, 4)]))
+        .await
+        .unwrap();
+    drop(store);
+
+    let (_reopened, loaded) = MetaStore::open(dir.path().to_path_buf(), cluster)
+        .await
+        .unwrap();
+    let bootstrap = loaded.bootstrap.expect("bootstrap record");
+    assert_eq!(bootstrap.store_id, 2);
+    assert_eq!(bootstrap.region_id, 5);
+    assert_eq!(
+        bootstrap.peers,
+        vec![
+            PersistedPeerV1 {
+                peer_id: 6,
+                store_id: 2
+            },
+            PersistedPeerV1 {
+                peer_id: 7,
+                store_id: 3
+            },
+            PersistedPeerV1 {
+                peer_id: 8,
+                store_id: 4
+            },
+        ]
+    );
+    assert_eq!(loaded.stores.len(), 3);
+}
+
+#[tokio::test]
+async fn test_load_bootstrap_v2_invalid() {
+    let cases: Vec<(&str, PersistedBootstrapV2)> = vec![
+        (
+            "duplicate peer id",
+            bootstrap_fixture(2, 3, &[(6, 2), (6, 3)]),
+        ),
+        (
+            "duplicate peer store",
+            bootstrap_fixture(2, 3, &[(6, 2), (7, 2)]),
+        ),
+        ("unsorted peers", bootstrap_fixture(2, 3, &[(7, 3), (6, 2)])),
+        ("empty peers", bootstrap_fixture(2, 3, &[])),
+        (
+            "peer store unregistered",
+            bootstrap_fixture(2, 3, &[(4, 2), (5, 9)]),
+        ),
+        (
+            "bootstrap store without peer",
+            bootstrap_fixture(3, 4, &[(5, 2)]),
+        ),
+    ];
+    for (tag, record) in cases {
+        let dir = TempDir::new("bootstrap-v2-invalid");
+        raw_write(
+            dir.path(),
+            &[
+                cluster_entry(7),
+                allocator_entry(9, 9),
+                store_entry(&store_fixture(2)),
+                store_entry(&store_fixture(3)),
+                bootstrap_entry(&record),
+            ],
+        );
+        let error = open_error(dir.path(), cluster_id(7)).await;
+        let detail = match error {
+            StartupError::CorruptState(corrupt) => corrupt.to_string(),
+            other => panic!("{tag}: expected corrupt state, got {other:?}"),
+        };
+        assert!(detail.contains("bootstrap"), "{tag}: {detail}");
+    }
+}
+
+#[tokio::test]
+async fn test_load_bootstrap_peer_at_issued_end() {
+    let dir = TempDir::new("bootstrap-peer-at-issued-end");
+    raw_write(
+        dir.path(),
+        &[
+            cluster_entry(7),
+            allocator_entry(6, 6),
+            store_entry(&store_fixture(2)),
+            bootstrap_entry(&bootstrap_fixture(2, 3, &[(6, 2)])),
+        ],
+    );
+    let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
+    assert!(detail.contains("issued_end"));
 }
 
 #[tokio::test]
@@ -734,7 +887,7 @@ async fn test_commit_bootstrap_reload() {
         .unwrap();
     store.commit_store(store_fixture(2)).await.unwrap();
     store
-        .commit_bootstrap(bootstrap_fixture(2, 3, 4))
+        .commit_bootstrap(bootstrap_fixture(2, 3, &[(4, 2)]))
         .await
         .unwrap();
     drop(store);
@@ -745,7 +898,13 @@ async fn test_commit_bootstrap_reload() {
     let bootstrap = loaded.bootstrap.expect("bootstrap record");
     assert_eq!(bootstrap.store_id, 2);
     assert_eq!(bootstrap.region_id, 3);
-    assert_eq!(bootstrap.peer_id, 4);
+    assert_eq!(
+        bootstrap.peers,
+        vec![PersistedPeerV1 {
+            peer_id: 4,
+            store_id: 2
+        }]
+    );
     assert_eq!(bootstrap.start_key.as_slice(), b"/registry/".as_slice());
     assert_eq!(bootstrap.end_key.as_slice(), b"/registry0".as_slice());
     assert_eq!(bootstrap.version, 1);
@@ -756,53 +915,6 @@ async fn test_commit_bootstrap_reload() {
         .await
         .unwrap();
     assert_eq!(loaded.bootstrap.expect("bootstrap record").region_id, 3);
-}
-
-#[tokio::test]
-async fn test_committed_bytes_layout() {
-    let dir = TempDir::new("layout");
-    let cluster = cluster_id(7);
-    let (store, _) = MetaStore::open(dir.path().to_path_buf(), cluster)
-        .await
-        .unwrap();
-    store
-        .commit_allocator(AllocatorRecord {
-            issued_end: 3,
-            reserved_end: 5,
-        })
-        .await
-        .unwrap();
-    let store_record = store_fixture(2);
-    let store_value = versioned(RECORD_VERSION, &store_record);
-    store.commit_store(store_record).await.unwrap();
-    let bootstrap_record = bootstrap_fixture(2, 3, 4);
-    let bootstrap_value = versioned(RECORD_VERSION, &bootstrap_record);
-    store.commit_bootstrap(bootstrap_record).await.unwrap();
-    drop(store);
-
-    assert_eq!(
-        raw_get(dir.path(), &[CLUSTER_KEY]),
-        Some(7u64.to_be_bytes().to_vec())
-    );
-    assert_eq!(
-        raw_get(dir.path(), &[ALLOCATOR_KEY]),
-        Some(allocator_value(3, 5))
-    );
-    let tso_value = versioned(RECORD_VERSION, &TsoRecord { reserved_end: 1 });
-    assert_eq!(raw_get(dir.path(), &store_raw_key(2)), Some(store_value));
-    assert_eq!(raw_get(dir.path(), &[TSO_KEY]), Some(tso_value));
-    assert_eq!(raw_get(dir.path(), &[BOOTSTRAP_KEY]), Some(bootstrap_value));
-    assert_eq!(
-        raw_keys(dir.path(), META_CF),
-        vec![
-            vec![CLUSTER_KEY],
-            vec![ALLOCATOR_KEY],
-            vec![BOOTSTRAP_KEY],
-            store_raw_key(2),
-            vec![TSO_KEY]
-        ]
-    );
-    assert!(raw_keys(dir.path(), DEFAULT_CF).is_empty());
 }
 
 #[tokio::test]

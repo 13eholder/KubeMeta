@@ -41,20 +41,53 @@ pub(crate) struct RegionHeartbeatInput {
     pub(crate) end_key: Bytes,
     pub(crate) peer_id: u64,
     pub(crate) epoch: Epoch,
+    pub(crate) peers: Vec<PeerInput>,
     pub(crate) leader_id: Option<u64>,
+    pub(crate) leader_store_id: Option<u64>,
     pub(crate) leader_term: u64,
     pub(crate) watermark: i64,
     pub(crate) leader_last_log_index: Option<u64>,
+    pub(crate) progress: Vec<PeerProgressInput>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerProgressInput {
+    pub(crate) peer_id: u64,
+    pub(crate) matched_index: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BootstrapInput {
     pub(crate) store_id: u64,
     pub(crate) region_id: u64,
-    pub(crate) peer_id: u64,
+    pub(crate) peers: Vec<PeerInput>,
     pub(crate) start_key: Bytes,
     pub(crate) end_key: Bytes,
     pub(crate) epoch: Epoch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerInput {
+    pub(crate) peer_id: u64,
+    pub(crate) store_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoreRecord {
+    pub(crate) store_id: u64,
+    pub(crate) client_url: String,
+    pub(crate) peer_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegionRoute {
+    pub(crate) region_id: u64,
+    pub(crate) start_key: Bytes,
+    pub(crate) end_key: Bytes,
+    pub(crate) epoch: Epoch,
+    pub(crate) peers: Vec<PeerInput>,
+    pub(crate) leader: Option<PeerInput>,
+    pub(crate) leader_term: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +102,8 @@ pub enum ControlPlaneOperation {
     AllocId,
     PutStore,
     Bootstrap,
+    GetRegion,
+    GetAllStores,
 }
 
 impl std::fmt::Display for ControlPlaneOperation {
@@ -78,6 +113,8 @@ impl std::fmt::Display for ControlPlaneOperation {
             Self::AllocId => "alloc id",
             Self::PutStore => "put store",
             Self::Bootstrap => "bootstrap",
+            Self::GetRegion => "get region",
+            Self::GetAllStores => "get all stores",
         };
         f.write_str(name)
     }
@@ -120,6 +157,25 @@ impl Error {
                 Some(native::error::Kind::AlreadyBootstrapped(_))
             ),
             _ => false,
+        }
+    }
+
+    pub(crate) fn is_region_not_found(&self) -> bool {
+        match self {
+            Self::Business(error) => {
+                matches!(&error.kind, Some(native::error::Kind::RegionNotFound(_)))
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {
+        match self {
+            Self::Business(error) => match &error.kind {
+                Some(native::error::Kind::AlreadyBootstrapped(details)) => Some(details.region_id),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -268,6 +324,8 @@ impl Client {
 
     pub(crate) async fn bootstrap(&mut self, input: &BootstrapInput) -> Result<(), Error> {
         let header = self.request_header();
+        let mut peers: Vec<&PeerInput> = input.peers.iter().collect();
+        peers.sort_by_key(|peer| peer.peer_id);
         let request = native::BootstrapRequest {
             header: Some(header),
             region: Some(native::Region {
@@ -280,10 +338,13 @@ impl Client {
                     version: input.epoch.version,
                     conf_ver: input.epoch.conf_ver,
                 }),
-                peers: vec![native::Peer {
-                    peer_id: input.peer_id,
-                    store_id: input.store_id,
-                }],
+                peers: peers
+                    .into_iter()
+                    .map(|peer| native::Peer {
+                        peer_id: peer.peer_id,
+                        store_id: peer.store_id,
+                    })
+                    .collect(),
             }),
             store_id: input.store_id,
         };
@@ -299,6 +360,150 @@ impl Client {
                     return Ok(());
                 }
                 Err(error) => self.backoff(error, attempt, BOOTSTRAP_ATTEMPTS).await?,
+            }
+        }
+    }
+
+    pub(crate) async fn get_region(&mut self, key: Bytes) -> Result<RegionRoute, Error> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let deadline = self.attempt_deadline();
+            let header = self.request_header();
+            let call = self.inner.get_region(native::GetRegionRequest {
+                header: Some(header),
+                key: key.clone(),
+            });
+            let result = timed(call, deadline).await;
+            match result {
+                Ok(response) => {
+                    envelope(response.header.as_ref(), self.cluster_id)?;
+                    let Some(route) = response.route else {
+                        return Err(Error::Protocol("get region response is missing the route"));
+                    };
+                    let route = decode_route(route)?;
+                    if route.start_key > key || key >= route.end_key {
+                        return Err(Error::Protocol(
+                            "get region route does not cover the requested key",
+                        ));
+                    }
+                    return Ok(route);
+                }
+                Err(error) => self.backoff(error, attempt, u32::MAX).await?,
+            }
+        }
+    }
+
+    pub(crate) async fn get_region_by_id(&mut self, region_id: u64) -> Result<RegionRoute, Error> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let deadline = self.attempt_deadline();
+            let header = self.request_header();
+            let call = self.inner.get_region_by_id(native::GetRegionByIdRequest {
+                header: Some(header),
+                region_id,
+            });
+            let result = timed(call, deadline).await;
+            match result {
+                Ok(response) => {
+                    envelope(response.header.as_ref(), self.cluster_id)?;
+                    let Some(route) = response.route else {
+                        return Err(Error::Protocol(
+                            "get region by id response is missing the route",
+                        ));
+                    };
+                    let route = decode_route(route)?;
+                    if route.region_id != region_id {
+                        return Err(Error::Protocol(
+                            "get region by id response echoes another region",
+                        ));
+                    }
+                    return Ok(route);
+                }
+                Err(error) => self.backoff(error, attempt, u32::MAX).await?,
+            }
+        }
+    }
+
+    pub(crate) async fn get_all_stores(&mut self) -> Result<Vec<StoreRecord>, Error> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let deadline = self.attempt_deadline();
+            let header = self.request_header();
+            let call = self.inner.get_all_stores(native::GetAllStoresRequest {
+                header: Some(header),
+            });
+            let result = timed(call, deadline).await;
+            match result {
+                Ok(response) => {
+                    envelope(response.header.as_ref(), self.cluster_id)?;
+                    let mut records = Vec::with_capacity(response.stores.len());
+                    let mut store_ids =
+                        std::collections::HashSet::with_capacity(response.stores.len());
+                    for store in response.stores {
+                        let record = decode_store(store)?;
+                        if !store_ids.insert(record.store_id) {
+                            return Err(Error::Protocol(
+                                "get all stores reported a duplicate store",
+                            ));
+                        }
+                        records.push(record);
+                    }
+                    return Ok(records);
+                }
+                Err(error) => self.backoff(error, attempt, u32::MAX).await?,
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn get_store(&mut self, store_id: u64) -> Result<StoreRecord, Error> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let deadline = self.attempt_deadline();
+            let header = self.request_header();
+            let call = self.inner.get_store(native::GetStoreRequest {
+                header: Some(header),
+                store_id,
+            });
+            let result = timed(call, deadline).await;
+            match result {
+                Ok(response) => {
+                    envelope(response.header.as_ref(), self.cluster_id)?;
+                    let Some(store) = response.store else {
+                        return Err(Error::Protocol("get store response is missing the store"));
+                    };
+                    let record = decode_store(store)?;
+                    if record.store_id != store_id {
+                        return Err(Error::Protocol("get store response echoes another store"));
+                    }
+                    return Ok(record);
+                }
+                Err(error) => self.backoff(error, attempt, u32::MAX).await?,
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn is_bootstrapped(&mut self) -> Result<bool, Error> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let deadline = self.attempt_deadline();
+            let header = self.request_header();
+            let call = self.inner.is_bootstrapped(native::IsBootstrappedRequest {
+                header: Some(header),
+            });
+            let result = timed(call, deadline).await;
+            match result {
+                Ok(response) => {
+                    envelope(response.header.as_ref(), self.cluster_id)?;
+                    return Ok(response.bootstrapped);
+                }
+                Err(error) => self.backoff(error, attempt, u32::MAX).await?,
             }
         }
     }
@@ -461,6 +666,73 @@ fn validate_region_heartbeat(
     Ok(())
 }
 
+fn decode_store(store: native::Store) -> Result<StoreRecord, Error> {
+    if store.store_id == 0 {
+        return Err(Error::Protocol("store record carries a zero store id"));
+    }
+    Ok(StoreRecord {
+        store_id: store.store_id,
+        client_url: store.client_url,
+        peer_url: store.peer_url,
+    })
+}
+
+fn decode_route(route: native::RegionRoute) -> Result<RegionRoute, Error> {
+    let Some(region) = route.region else {
+        return Err(Error::Protocol("region route is missing the region"));
+    };
+    let Some(range) = region.range else {
+        return Err(Error::Protocol("region route is missing the range"));
+    };
+    let Some(epoch) = region.epoch else {
+        return Err(Error::Protocol("region route is missing the epoch"));
+    };
+    if range.start_key >= range.end_key {
+        return Err(Error::Protocol("region route range is empty"));
+    }
+    if region.peers.is_empty() {
+        return Err(Error::Protocol("region route carries no peers"));
+    }
+    let mut peers = Vec::with_capacity(region.peers.len());
+    let mut peer_ids = std::collections::HashSet::with_capacity(region.peers.len());
+    let mut store_ids = std::collections::HashSet::with_capacity(region.peers.len());
+    for peer in region.peers {
+        if peer.peer_id == 0 {
+            return Err(Error::Protocol("region route carries a zero peer id"));
+        }
+        if !peer_ids.insert(peer.peer_id) || !store_ids.insert(peer.store_id) {
+            return Err(Error::Protocol(
+                "region route peers must have unique peer and store ids",
+            ));
+        }
+        peers.push(PeerInput {
+            peer_id: peer.peer_id,
+            store_id: peer.store_id,
+        });
+    }
+    let leader = route.leader.map(|leader| PeerInput {
+        peer_id: leader.peer_id,
+        store_id: leader.store_id,
+    });
+    if let Some(leader) = &leader
+        && !peers.contains(leader)
+    {
+        return Err(Error::Protocol("region route leader is not a member peer"));
+    }
+    Ok(RegionRoute {
+        region_id: region.region_id,
+        start_key: range.start_key,
+        end_key: range.end_key,
+        epoch: Epoch {
+            version: epoch.version,
+            conf_ver: epoch.conf_ver,
+        },
+        peers,
+        leader,
+        leader_term: route.leader_term,
+    })
+}
+
 fn encode_region_heartbeat(
     input: &RegionHeartbeatInput,
     cluster_id: u64,
@@ -470,6 +742,9 @@ fn encode_region_heartbeat(
             "region heartbeat requires an elected leader",
         ));
     };
+    let leader_store_id = input
+        .leader_store_id
+        .expect("region heartbeat input carries the elected leader store");
     Ok(native::RegionHeartbeatRequest {
         header: Some(native::RequestHeader { cluster_id }),
         region: Some(native::Region {
@@ -482,23 +757,31 @@ fn encode_region_heartbeat(
                 version: input.epoch.version,
                 conf_ver: input.epoch.conf_ver,
             }),
-            peers: vec![native::Peer {
-                peer_id: input.peer_id,
-                store_id: input.store_id,
-            }],
+            peers: input
+                .peers
+                .iter()
+                .map(|peer| native::Peer {
+                    peer_id: peer.peer_id,
+                    store_id: peer.store_id,
+                })
+                .collect(),
         }),
         leader: Some(native::Peer {
             peer_id: leader_id,
-            store_id: input.store_id,
+            store_id: leader_store_id,
         }),
         leader_term: input.leader_term,
         watermark: input.watermark,
         compact_revision: 0,
         leader_last_log_index: input.leader_last_log_index,
-        progress: vec![native::PeerProgress {
-            peer_id: input.peer_id,
-            matched_index: input.leader_last_log_index,
-        }],
+        progress: input
+            .progress
+            .iter()
+            .map(|progress| native::PeerProgress {
+                peer_id: progress.peer_id,
+                matched_index: progress.matched_index,
+            })
+            .collect(),
     })
 }
 

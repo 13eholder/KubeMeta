@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package kubemeta;
+
+service Raft {
+  rpc Vote(RaftVoteRequest) returns (RaftVoteResponse);
+  rpc AppendEntries(RaftAppendEntriesRequest) returns (RaftAppendEntriesResponse);
+  rpc InstallSnapshot(RaftInstallSnapshotRequest) returns (RaftInstallSnapshotResponse);
+}
+
+message RaftEnvelope {
+  uint64 cluster_id = 1;
+  uint64 region_id = 2;
+  uint64 from_peer_id = 3;
+  uint64 to_peer_id = 4;
+}
+
+message RaftVoteRequest {
+  RaftEnvelope envelope = 1;
+  bytes payload = 2;
+}
+
+message RaftVoteResponse {
+  RaftEnvelope envelope = 1;
+  bytes payload = 2;
+}
+
+message RaftAppendEntriesRequest {
+  RaftEnvelope envelope = 1;
+  bytes payload = 2;
+}
+
+message RaftAppendEntriesResponse {
+  RaftEnvelope envelope = 1;
+  bytes payload = 2;
+}
+
+message RaftInstallSnapshotRequest {
+  RaftEnvelope envelope = 1;
+  bytes payload = 2;
+}
+
+message RaftInstallSnapshotResponse {
+  RaftEnvelope envelope = 1;
+  bytes payload = 2;
+}

@@ -229,7 +229,7 @@ pub(crate) struct BootstrapInput {
     pub(crate) store_id: StoreId,
     pub(crate) region: RegionRecord,
     pub(crate) region_id: IssuedId,
-    pub(crate) peer_id: IssuedId,
+    pub(crate) peer_ids: Vec<IssuedId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

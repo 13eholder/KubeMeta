@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::*;
-
 use crate::config::Config;
 use crate::error::{FatalState, HardStateOperation, MetaStoreError};
 
@@ -96,13 +95,13 @@ async fn reopen(
 }
 
 async fn wait_for_idle(allocator: &Arc<Allocator>) {
-    for _ in 0..100_000 {
-        if Arc::strong_count(allocator) == 1 {
-            return;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Arc::strong_count(allocator) != 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    panic!("allocator commit task did not finish");
+    })
+    .await
+    .expect("allocator commit task did not finish");
 }
 
 async fn close(metadata: Arc<Metadata>, allocator: Arc<Allocator>) {
@@ -112,13 +111,13 @@ async fn close(metadata: Arc<Metadata>, allocator: Arc<Allocator>) {
 }
 
 async fn wait_for_issued(allocator: &Allocator, id: u64) {
-    for _ in 0..100_000 {
-        if allocator.require_issued(meta(id)).is_ok() {
-            return;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while allocator.require_issued(meta(id)).is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    panic!("metadata id {id} was not issued");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("metadata id {id} was not issued"));
 }
 
 fn poll_once<F: Future>(future: &mut Pin<&mut F>) -> Poll<F::Output> {

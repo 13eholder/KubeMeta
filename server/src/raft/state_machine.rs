@@ -7,9 +7,12 @@ use openraft::{
 };
 
 use super::TypeConfig;
-use super::snapshot::SnapshotBuilder;
+use super::snapshot::{
+    SNAPSHOT_FORMAT_VERSION, SnapshotBuilder, SnapshotFile, SnapshotStore, decode_payload,
+    invalid_snapshot_error, read_snapshot_error, write_snapshot_error,
+};
 use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnOutcome};
-use crate::mvcc::{MvccStateMachine, MvccView};
+use crate::mvcc::{MvccSnapshot, MvccStateMachine, MvccView};
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
@@ -66,6 +69,7 @@ impl ViewReader {
 
 /// OpenRaft状态机,是单个Raft组中唯一的写者
 pub(crate) struct StateMachine {
+    store: SnapshotStore,
     mvcc: MvccStateMachine,
     watermark: i64,
     applied: Option<LogId<NodeId>>,
@@ -75,7 +79,7 @@ pub(crate) struct StateMachine {
 
 impl StateMachine {
     /// 创建空状态机；发布点从空视图开始。
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(store: SnapshotStore) -> Self {
         let mvcc = MvccStateMachine::new();
         let published = Arc::new(ArcSwap::from_pointee(AppliedView {
             mvcc: mvcc.view(),
@@ -84,6 +88,7 @@ impl StateMachine {
             membership: StoredMembership::default(),
         }));
         Self {
+            store,
             mvcc,
             watermark: 0,
             applied: None,
@@ -163,28 +168,90 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        unimplemented!("快照：获取快照构建器未实现（Snapshot 轮）")
+        SnapshotBuilder::new(
+            self.store.clone(),
+            self.mvcc.snapshot_view(),
+            self.watermark,
+            self.applied,
+            self.membership.clone(),
+        )
     }
 
     async fn begin_receiving_snapshot(
         &mut self,
-    ) -> Result<Box<<TypeConfig as openraft::RaftTypeConfig>::SnapshotData>, StorageError<NodeId>>
-    {
-        unimplemented!("快照：开始接收快照未实现（Snapshot 轮）")
+    ) -> Result<Box<SnapshotFile>, StorageError<NodeId>> {
+        let file = self
+            .store
+            .create_temp()
+            .await
+            .map_err(|error| write_snapshot_error(None, &error))?;
+        Ok(Box::new(file))
     }
 
     async fn install_snapshot(
         &mut self,
-        _meta: &SnapshotMeta<NodeId, Node>,
-        _snapshot: Box<<TypeConfig as openraft::RaftTypeConfig>::SnapshotData>,
+        meta: &SnapshotMeta<NodeId, Node>,
+        snapshot: Box<SnapshotFile>,
     ) -> Result<(), StorageError<NodeId>> {
-        unimplemented!("快照：安装快照未实现（Snapshot 轮）")
+        let signature = Some(meta.signature());
+        let file = *snapshot;
+        let (payload, mut file) = decode_payload(file)
+            .await
+            .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
+        if payload.format_version != SNAPSHOT_FORMAT_VERSION {
+            return Err(invalid_snapshot_error(
+                signature.clone(),
+                format!(
+                    "unsupported snapshot format version {}",
+                    payload.format_version
+                ),
+            ));
+        }
+        if payload.region_id != self.store.region_id() {
+            return Err(invalid_snapshot_error(
+                signature.clone(),
+                format!(
+                    "snapshot region {} does not match local region {}",
+                    payload.region_id,
+                    self.store.region_id()
+                ),
+            ));
+        }
+        let mvcc = MvccStateMachine::restore(MvccSnapshot {
+            records: payload.records,
+        });
+        let path = self.store.install_path(meta);
+        file.sync_all()
+            .await
+            .map_err(|error| write_snapshot_error(signature.clone(), &error))?;
+        file.rename_to(&path)
+            .map_err(|error| write_snapshot_error(signature.clone(), &error))?;
+        self.store
+            .sync_dir()
+            .map_err(|error| write_snapshot_error(signature, &error))?;
+        file.set_keep();
+        if let Some(stale) = self.store.adopt_installed(meta.clone(), path) {
+            let _ = std::fs::remove_file(&stale);
+        }
+        self.mvcc = mvcc;
+        self.watermark = payload.watermark;
+        self.applied = meta.last_log_id;
+        self.membership = meta.last_membership.clone();
+        self.publish();
+        Ok(())
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        Ok(None)
+        let current = self
+            .store
+            .open_current()
+            .map_err(|error| read_snapshot_error(None, &error))?;
+        Ok(current.map(|(meta, file)| Snapshot {
+            meta,
+            snapshot: Box::new(file),
+        }))
     }
 }
 

@@ -1,5 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use tokio::time::Instant;
+
+fn far_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
 use bytes::Bytes;
 
 use super::Router;
@@ -61,7 +67,7 @@ async fn test_duplicate_region_preserves_peer() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let raft_group = raft_group().await;
     let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group, fixture.client());
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
     let router = Router::new(Arc::clone(&ctx));
     router.register(peer.clone());
 
@@ -100,7 +106,7 @@ async fn test_router_epoch_mismatch_rejected() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let raft_group = raft_group().await;
     let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group, fixture.client());
-    peer.start().await.unwrap();
+    peer.start(far_deadline()).await.unwrap();
     let router = Router::new(Arc::clone(&ctx));
     router.register(peer.clone());
 

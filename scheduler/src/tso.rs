@@ -56,10 +56,7 @@ impl TsoAllocator {
         .await
     }
 
-    pub(crate) async fn peek(
-        self: &Arc<Self>,
-        min_revision: i64,
-    ) -> Result<i64, OperationError> {
+    pub(crate) async fn peek(self: &Arc<Self>, min_revision: i64) -> Result<i64, OperationError> {
         let allocator = Arc::clone(self);
         run_supervised(Arc::clone(&self.metadata), async move {
             allocator.peek_committed(min_revision).await
@@ -122,10 +119,7 @@ impl TsoAllocator {
     }
 }
 
-async fn run_supervised<T, F>(
-    metadata: Arc<Metadata>,
-    operation: F,
-) -> Result<T, OperationError>
+async fn run_supervised<T, F>(metadata: Arc<Metadata>, operation: F) -> Result<T, OperationError>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, OperationError>> + Send + 'static,
@@ -141,7 +135,9 @@ where
         };
         let _ = response.send(result);
     });
-    result.await.expect("TSO task supervisor dropped its response")
+    result
+        .await
+        .expect("TSO task supervisor dropped its response")
 }
 
 #[cfg(test)]

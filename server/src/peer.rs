@@ -15,8 +15,10 @@ use tokio::time::Instant;
 use crate::command::{
     CommandMeta, KeyRange, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
 };
-use crate::node::{GlobalCtx, HeartbeatSnapshot, RegionMeta, StoreMeta};
-use crate::raft::{RaftGroup, RaftStartError, start_single_voter};
+use crate::node::{
+    GlobalCtx, HeartbeatPeer, HeartbeatProgress, HeartbeatSnapshot, RegionMeta, StoreMeta,
+};
+use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
 use crate::scheduler::TsoClient;
 
 mod execution;
@@ -79,6 +81,11 @@ pub enum PeerError {
     },
     #[error("key is out of the region key range")]
     KeyOutOfRegion,
+    #[error("peer is not the leader")]
+    NotLeader {
+        leader_peer_id: Option<u64>,
+        leader_store_id: Option<u64>,
+    },
 }
 
 #[derive(Clone)]
@@ -101,10 +108,7 @@ impl Peer {
         raft_group: RaftGroup,
         tso: TsoClient,
     ) -> Self {
-        let execution = Arc::new(PeerExecution::new(
-            ctx.config.node.admission_permits,
-            tso,
-        ));
+        let execution = Arc::new(PeerExecution::new(ctx.config.node.admission_permits, tso));
         let peer = Self {
             region_id,
             peer_id,
@@ -122,9 +126,13 @@ impl Peer {
         peer
     }
 
-    /// 初始化内部 Raft 的单 voter，并等待 Leader 与线性读就绪。
-    pub(crate) async fn start(&self) -> Result<(), RaftStartError> {
-        start_single_voter(&self.raft_group, self.peer_id).await?;
+    pub(crate) async fn start(&self, deadline: Instant) -> Result<(), RaftStartError> {
+        let peers = &self.region_meta().peers;
+        if self.ctx.config.cluster.bootstrap {
+            start_bootstrap(&self.raft_group, self.peer_id, peers, deadline).await?;
+        } else {
+            start_join(&self.raft_group, self.peer_id, peers, deadline).await?;
+        }
         self.assert_identity(&self.ctx.store_meta);
         Ok(())
     }
@@ -145,27 +153,55 @@ impl Peer {
             described_peer_id == self.peer_id && self.peer_id == raft_node_id,
             "peer identity mismatch for region {}: described peer {described_peer_id}, peer {}, raft {raft_node_id}",
             self.region_id,
-            self.peer_id
+            self.peer_id,
         );
     }
 
     pub(crate) fn heartbeat_snapshot(&self) -> HeartbeatSnapshot {
         let metrics = self.raft_group.raft().metrics();
         let metrics = metrics.borrow();
-        let watermark = self
-            .raft_group
-            .reader()
-            .load()
-            .last_applied()
-            .map_or(0, |log| log.index as i64);
+        let peers: Vec<HeartbeatPeer> = metrics
+            .membership_config
+            .nodes()
+            .map(|(&peer_id, node)| HeartbeatPeer {
+                peer_id,
+                store_id: node.store_id,
+            })
+            .collect();
+        let leader_store_id = metrics.current_leader.and_then(|leader| {
+            metrics
+                .membership_config
+                .nodes()
+                .find(|(peer_id, _)| **peer_id == leader)
+                .map(|(_, node)| node.store_id)
+        });
+        assert!(
+            metrics.current_leader != Some(self.peer_id) || leader_store_id.is_some(),
+            "leader peer {} must map to a store in the formed membership",
+            self.peer_id
+        );
+        let progress = metrics.replication.as_ref().map_or(Vec::new(), |targets| {
+            targets
+                .iter()
+                .map(|(&peer_id, matched)| HeartbeatProgress {
+                    peer_id,
+                    matched_index: matched.map(|log| log.index),
+                })
+                .filter(|progress| progress.peer_id != self.peer_id)
+                .collect()
+        });
         HeartbeatSnapshot {
             region_id: self.region_id,
             peer_id: self.peer_id,
+            store_id: self.ctx.store_meta.store_id,
             epoch: self.region_meta().epoch,
+            peers,
             leader_id: metrics.current_leader,
+            leader_store_id,
             leader_term: metrics.current_term,
-            watermark,
+            watermark: self.raft_group.reader().load().watermark(),
             leader_last_log_index: metrics.last_log_index,
+            progress,
         }
     }
 

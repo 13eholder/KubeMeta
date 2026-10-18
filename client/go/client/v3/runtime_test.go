@@ -74,6 +74,17 @@ func stubOutcomeUnknown() *native.Error {
 	}
 }
 
+func stubNotLeader(leaderStore uint64) *native.Error {
+	notLeader := &native.NotLeader{}
+	if leaderStore != 0 {
+		notLeader.LeaderStoreId = &leaderStore
+	}
+	return &native.Error{
+		Message: "not the region leader",
+		Kind:    &native.Error_NotLeader{NotLeader: notLeader},
+	}
+}
+
 type schedulerStub struct {
 	native.UnimplementedSchedulerServer
 
@@ -672,6 +683,214 @@ func TestNewDiscovery(t *testing.T) {
 		}
 		if err := client.Close(); err != nil {
 			t.Fatalf("Close() error = %v", err)
+		}
+	})
+}
+
+func TestRouteCacheLeaderHint(t *testing.T) {
+	key := []byte(testKey)
+
+	t.Run("hint updates the current route without consuming the sequence", func(t *testing.T) {
+		rc := newRouteCache()
+		first := routeFromNative(stubRegionRoute())
+		rc.put(first, rc.nextSeq())
+		used, ok := rc.lookup(key)
+		if !ok {
+			t.Fatal("lookup() missed the cached route")
+		}
+		if !rc.applyLeaderHint(used, 7) {
+			t.Fatal("applyLeaderHint(current route) = false, want true")
+		}
+		updated, ok := rc.lookup(key)
+		if !ok || !updated.leader || updated.storeID != 7 {
+			t.Fatalf("lookup() after the hint = %+v, want the hinted leader store 7", updated)
+		}
+		if updated.epoch.GetVersion() != first.epoch.GetVersion() {
+			t.Fatalf("the hint changed the epoch: %+v -> %+v", first.epoch, updated.epoch)
+		}
+		newer := routeFromNative(stubRegionRoute())
+		newer.storeID = 3
+		newer.epoch = &native.RegionEpoch{Version: 2, ConfVer: 1}
+		rc.put(newer, rc.nextSeq())
+		final, ok := rc.lookup(key)
+		if !ok || final.storeID != 3 || final.epoch.GetVersion() != 2 {
+			t.Fatalf("lookup() after newer metadata = %+v, want the newer route to land", final)
+		}
+	})
+
+	t.Run("late hint after newer metadata is discarded", func(t *testing.T) {
+		rc := newRouteCache()
+		old := routeFromNative(stubRegionRoute())
+		rc.put(old, rc.nextSeq())
+		used, _ := rc.lookup(key)
+		newer := routeFromNative(stubRegionRoute())
+		newer.storeID = 3
+		newer.epoch = &native.RegionEpoch{Version: 2, ConfVer: 1}
+		rc.put(newer, rc.nextSeq())
+		if rc.applyLeaderHint(used, 7) {
+			t.Fatal("applyLeaderHint(stale route) = true, want the late hint discarded")
+		}
+		got, ok := rc.lookup(key)
+		if !ok || got.storeID != 3 || got.epoch.GetVersion() != 2 {
+			t.Fatalf("lookup() = %+v, want the newer metadata preserved", got)
+		}
+	})
+
+	t.Run("hint after invalidation finds no route", func(t *testing.T) {
+		rc := newRouteCache()
+		route := routeFromNative(stubRegionRoute())
+		rc.put(route, rc.nextSeq())
+		used, _ := rc.lookup(key)
+		rc.invalidate(stubRegionID)
+		if rc.applyLeaderHint(used, 7) {
+			t.Fatal("applyLeaderHint(invalidated route) = true, want false")
+		}
+		if _, ok := rc.lookup(key); ok {
+			t.Fatal("lookup() hit a route after invalidation")
+		}
+	})
+
+	t.Run("late hint of the same generation does not overwrite the applied hint", func(t *testing.T) {
+		rc := newRouteCache()
+		route := routeFromNative(stubRegionRoute())
+		rc.put(route, rc.nextSeq())
+		used, _ := rc.lookup(key)
+		if !rc.applyLeaderHint(used, 7) {
+			t.Fatal("applyLeaderHint(first hint) = false, want true")
+		}
+		rotated, _ := rc.lookup(key)
+		if rotated == used {
+			t.Fatal("the applied hint did not rotate the cached route identity")
+		}
+		if rc.applyLeaderHint(used, 9) {
+			t.Fatal("applyLeaderHint(late old hint) = true, want it discarded")
+		}
+		got, _ := rc.lookup(key)
+		if got.storeID != 7 {
+			t.Fatalf("lookup() = %+v, want the first hint store 7 preserved", got)
+		}
+		if !rc.applyLeaderHint(rotated, 9) {
+			t.Fatal("applyLeaderHint(refreshed route) = false, want a chained hint to apply")
+		}
+		got, _ = rc.lookup(key)
+		if got.storeID != 9 {
+			t.Fatalf("lookup() = %+v, want the chained hint store 9", got)
+		}
+	})
+
+	t.Run("concurrent hints of one generation install exactly one leader", func(t *testing.T) {
+		rc := newRouteCache()
+		route := routeFromNative(stubRegionRoute())
+		rc.put(route, rc.nextSeq())
+		used, ok := rc.lookup(key)
+		if !ok {
+			t.Fatal("lookup() missed the cached route")
+		}
+		const hintWorkers = 16
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < hintWorkers; i++ {
+			wg.Add(1)
+			go func(store uint64) {
+				defer wg.Done()
+				<-start
+				rc.applyLeaderHint(used, store)
+			}(uint64(i + 2))
+		}
+		close(start)
+		wg.Wait()
+		got, ok := rc.lookup(key)
+		if !ok || !got.leader {
+			t.Fatalf("lookup() after concurrent hints = %+v, want a leader route", got)
+		}
+		if got.storeID < 2 || got.storeID > hintWorkers+1 {
+			t.Fatalf("hinted store = %d, want one of the racing hint stores", got.storeID)
+		}
+		if got.epoch.GetVersion() != route.epoch.GetVersion() {
+			t.Fatalf("concurrent hints changed the epoch: %+v", got.epoch)
+		}
+		if len(rc.routes) != 1 {
+			t.Fatalf("cached routes = %d, want exactly one entry", len(rc.routes))
+		}
+	})
+
+	t.Run("a hint never suppresses newer in-flight metadata", func(t *testing.T) {
+		rc := newRouteCache()
+		old := routeFromNative(stubRegionRoute())
+		rc.put(old, rc.nextSeq())
+		used, _ := rc.lookup(key)
+		newer := routeFromNative(stubRegionRoute())
+		newer.storeID = 3
+		newer.epoch = &native.RegionEpoch{Version: 2, ConfVer: 1}
+		seq := rc.nextSeq()
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			rc.put(newer, seq)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			rc.applyLeaderHint(used, 9)
+		}()
+		close(start)
+		wg.Wait()
+		got, ok := rc.lookup(key)
+		if !ok || got.storeID != 3 || got.epoch.GetVersion() != 2 || !got.leader {
+			t.Fatalf("lookup() after the race = %+v, want the in-flight newer route to win", got)
+		}
+	})
+}
+
+func TestRefreshRouteMetadataFencesStaleFailures(t *testing.T) {
+	key := []byte(testKey)
+
+	t.Run("a current no-hint failure invalidates the route", func(t *testing.T) {
+		rc := newRouteCache()
+		route := routeFromNative(stubRegionRoute())
+		rc.put(route, rc.nextSeq())
+		client := &Client{routes: rc}
+		client.refreshRouteMetadata(route, stubNotLeader(0))
+		if _, ok := rc.lookup(key); ok {
+			t.Fatal("lookup() hit the route after a current no-hint failure")
+		}
+	})
+
+	t.Run("a late no-hint failure keeps newer metadata", func(t *testing.T) {
+		rc := newRouteCache()
+		old := routeFromNative(stubRegionRoute())
+		rc.put(old, rc.nextSeq())
+		client := &Client{routes: rc}
+		newer := routeFromNative(stubRegionRoute())
+		newer.storeID = 3
+		newer.epoch = &native.RegionEpoch{Version: 2, ConfVer: 1}
+		rc.put(newer, rc.nextSeq())
+		client.refreshRouteMetadata(old, stubNotLeader(0))
+		got, ok := rc.lookup(key)
+		if !ok || got.storeID != 3 || got.epoch.GetVersion() != 2 {
+			t.Fatalf("lookup() = %+v, want the newer metadata preserved", got)
+		}
+	})
+
+	t.Run("a late no-hint failure keeps an applied hint", func(t *testing.T) {
+		rc := newRouteCache()
+		route := routeFromNative(stubRegionRoute())
+		rc.put(route, rc.nextSeq())
+		client := &Client{routes: rc}
+		used, ok := rc.lookup(key)
+		if !ok {
+			t.Fatal("lookup() missed the cached route")
+		}
+		if !rc.applyLeaderHint(used, 7) {
+			t.Fatal("applyLeaderHint(first) = false, want true")
+		}
+		client.refreshRouteMetadata(used, stubNotLeader(0))
+		got, ok := rc.lookup(key)
+		if !ok || got.storeID != 7 {
+			t.Fatalf("lookup() = %+v, want the applied hint preserved", got)
 		}
 	})
 }

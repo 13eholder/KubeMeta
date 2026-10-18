@@ -79,6 +79,25 @@ func (rc *routeCache) put(route *regionRoute, seq uint64) {
 	rc.routes = append(rc.routes, route)
 }
 
+func (rc *routeCache) applyLeaderHint(used *regionRoute, storeID uint64) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	for i, cached := range rc.routes {
+		if cached.regionID != used.regionID {
+			continue
+		}
+		if cached != used {
+			return false
+		}
+		updated := *used
+		updated.leader = true
+		updated.storeID = storeID
+		rc.routes[i] = &updated
+		return true
+	}
+	return false
+}
+
 func (rc *routeCache) lookup(key []byte) (*regionRoute, bool) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
@@ -104,6 +123,20 @@ func (rc *routeCache) invalidate(regionID uint64) {
 			rc.routes = append(rc.routes[:i], rc.routes[i+1:]...)
 			return
 		}
+	}
+}
+
+func (rc *routeCache) invalidateIfCurrent(used *regionRoute) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	for i, cached := range rc.routes {
+		if cached.regionID != used.regionID {
+			continue
+		}
+		if cached == used {
+			rc.routes = append(rc.routes[:i], rc.routes[i+1:]...)
+		}
+		return
 	}
 }
 
@@ -423,6 +456,14 @@ func (c *Client) route(ctx context.Context, params routed) (*regionRoute, error)
 		return nil, retryableFailure(status.Error(codes.Unavailable, "compat: region leader is not available"))
 	}
 	return route, nil
+}
+
+func (c *Client) refreshRouteMetadata(route *regionRoute, nativeErr *native.Error) {
+	if storeID := compat.LeaderStoreHint(nativeErr); storeID != 0 {
+		c.routes.applyLeaderHint(route, storeID)
+		return
+	}
+	c.routes.invalidateIfCurrent(route)
 }
 
 func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClient, error) {

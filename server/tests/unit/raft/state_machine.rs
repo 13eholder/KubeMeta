@@ -1,10 +1,24 @@
 use bytes::Bytes;
-use openraft::Membership;
+use openraft::{Membership, RaftSnapshotBuilder};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::command::{
     DeleteCommand, PutCommand, RangeOption, TxnCommand, TxnFailure, TxnOption, TxnSuccess,
 };
+use crate::node::test_support::{snapshot_store, unique_dir};
+
+fn machine() -> StateMachine {
+    StateMachine::new(snapshot_store(1))
+}
+
+fn machine_in(snap_root: std::path::PathBuf) -> StateMachine {
+    StateMachine::new(crate::raft::SnapshotStore::new(1, snap_root).unwrap())
+}
+
+fn region_dir(snap_root: &std::path::Path) -> std::path::PathBuf {
+    snap_root.join("1")
+}
 
 fn txn(key: &'static [u8], value: &'static [u8], mod_revision: i64, revision: i64) -> RaftCommand {
     RaftCommand::Txn {
@@ -60,7 +74,7 @@ fn point(
 
 #[tokio::test]
 async fn test_apply_blank_publishes_last_applied() {
-    let mut machine = StateMachine::new();
+    let mut machine = machine();
     let reader = machine.reader();
 
     let results = machine
@@ -76,10 +90,9 @@ async fn test_apply_blank_publishes_last_applied() {
     );
 }
 
-
 #[tokio::test]
 async fn test_apply_batch() {
-    let mut machine = StateMachine::new();
+    let mut machine = machine();
     let reader = machine.reader();
     let key = b"/registry/pods/default/pod-a";
 
@@ -113,12 +126,11 @@ async fn test_apply_batch() {
         point(&view, key, 10).unwrap().value.as_deref(),
         Some(b"v1".as_slice())
     );
-
 }
 
 #[tokio::test]
 async fn test_apply_failed() {
-    let mut machine = StateMachine::new();
+    let mut machine = machine();
     let reader = machine.reader();
     let key = b"/registry/pods/default/pod-a";
 
@@ -129,7 +141,10 @@ async fn test_apply_failed() {
     let created = reader.load();
 
     let failed = machine
-        .apply(vec![entry(2, EntryPayload::Normal(txn(key, b"v2", 99, 99)))])
+        .apply(vec![entry(
+            2,
+            EntryPayload::Normal(txn(key, b"v2", 99, 99)),
+        )])
         .await
         .unwrap();
     let [RaftOutcome::Txn(failed)] = failed.as_slice() else {
@@ -151,7 +166,10 @@ async fn test_apply_failed() {
     assert_eq!(point(&view, key, 99).unwrap().mod_revision, 10);
 
     let rejected = machine
-        .apply(vec![entry(3, EntryPayload::Normal(txn(key, b"rejected", 10, 50)))])
+        .apply(vec![entry(
+            3,
+            EntryPayload::Normal(txn(key, b"rejected", 10, 50)),
+        )])
         .await
         .unwrap();
     assert!(matches!(
@@ -174,15 +192,12 @@ async fn test_apply_failed() {
 
 #[tokio::test]
 async fn test_empty_delete_advances_watermark_without_mvcc_version() {
-    let mut machine = StateMachine::new();
+    let mut machine = machine();
     let reader = machine.reader();
     let key = b"/registry/pods/default/missing";
 
     let results = machine
-        .apply(vec![entry(
-            1,
-            EntryPayload::Normal(delete_txn(key, 0, 70)),
-        )])
+        .apply(vec![entry(1, EntryPayload::Normal(delete_txn(key, 0, 70)))])
         .await
         .unwrap();
     let [RaftOutcome::Txn(outcome)] = results.as_slice() else {
@@ -211,10 +226,7 @@ async fn test_empty_delete_advances_watermark_without_mvcc_version() {
     assert_eq!(absent.result.count, 0);
 
     let created = machine
-        .apply(vec![entry(
-            2,
-            EntryPayload::Normal(txn(key, b"v1", 0, 80)),
-        )])
+        .apply(vec![entry(2, EntryPayload::Normal(txn(key, b"v1", 0, 80)))])
         .await
         .unwrap();
     let [RaftOutcome::Txn(created)] = created.as_slice() else {
@@ -231,7 +243,7 @@ async fn test_empty_delete_advances_watermark_without_mvcc_version() {
 
 #[tokio::test]
 async fn test_apply_membership() {
-    let mut machine = StateMachine::new();
+    let mut machine = machine();
     let reader = machine.reader();
     let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
 
@@ -250,7 +262,7 @@ async fn test_apply_membership() {
 
 #[tokio::test]
 async fn test_advance_publishes_monotonic_watermark_with_control_entries() {
-    let mut machine = StateMachine::new();
+    let mut machine = machine();
     let reader = machine.reader();
     let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
     assert_eq!(reader.load().watermark(), 0);
@@ -258,10 +270,7 @@ async fn test_advance_publishes_monotonic_watermark_with_control_entries() {
     let results = machine
         .apply(vec![
             entry(1, EntryPayload::Blank),
-            entry(
-                2,
-                EntryPayload::Membership(membership.clone()),
-            ),
+            entry(2, EntryPayload::Membership(membership.clone())),
             entry(
                 3,
                 EntryPayload::Normal(RaftCommand::Advance { revision: 10 }),
@@ -312,7 +321,7 @@ async fn test_advance_publishes_monotonic_watermark_with_control_entries() {
 
 #[tokio::test]
 async fn test_range_uses_explicit_read_and_response_revisions() {
-    let mut machine = StateMachine::new();
+    let mut machine = machine();
     let reader = machine.reader();
     let key = b"/registry/pods/default/pod-a";
     machine
@@ -320,7 +329,10 @@ async fn test_range_uses_explicit_read_and_response_revisions() {
         .await
         .unwrap();
     machine
-        .apply(vec![entry(2, EntryPayload::Normal(txn(key, b"v2", 10, 100)))])
+        .apply(vec![entry(
+            2,
+            EntryPayload::Normal(txn(key, b"v2", 10, 100)),
+        )])
         .await
         .unwrap();
 
@@ -337,7 +349,10 @@ async fn test_range_uses_explicit_read_and_response_revisions() {
     assert_eq!(old.result.kvs[0].value.as_deref(), Some(b"v1".as_slice()));
     assert_eq!(old.result.kvs[0].mod_revision, 10);
     let in_gap = view.range(&command, 50, 100);
-    assert_eq!(in_gap.result.kvs[0].value.as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(
+        in_gap.result.kvs[0].value.as_deref(),
+        Some(b"v1".as_slice())
+    );
     assert_eq!(in_gap.result.kvs[0].mod_revision, 10);
     let latest = view.range(&command, 100, 100);
     assert_eq!(
@@ -346,4 +361,234 @@ async fn test_range_uses_explicit_read_and_response_revisions() {
     );
     assert_eq!(latest.result.kvs[0].mod_revision, 100);
     assert!(view.range(&command, -1, 100).result.kvs.is_empty());
+}
+
+#[tokio::test]
+async fn test_build_snapshot_meta_payload_and_current() {
+    let snap_root = unique_dir("snap");
+    let mut machine = machine_in(snap_root.clone());
+    let reader = machine.reader();
+    let key = b"/registry/pods/default/pod-a";
+    let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
+    machine
+        .apply(vec![
+            entry(1, EntryPayload::Blank),
+            entry(2, EntryPayload::Membership(membership.clone())),
+            entry(3, EntryPayload::Normal(txn(key, b"v1", 0, 10))),
+            entry(4, EntryPayload::Normal(delete_txn(key, 10, 12))),
+        ])
+        .await
+        .unwrap();
+
+    let mut builder = machine.get_snapshot_builder().await;
+    machine
+        .apply(vec![entry(5, EntryPayload::Blank)])
+        .await
+        .unwrap();
+    let snapshot = builder.build_snapshot().await.unwrap();
+
+    assert_eq!(
+        snapshot.meta.last_log_id,
+        Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 4))
+    );
+    assert_eq!(snapshot.meta.last_membership.membership(), &membership);
+    assert!(snapshot.meta.snapshot_id.starts_with("1-4-"));
+
+    let file = *snapshot.snapshot;
+    let (payload, _) = crate::raft::snapshot::decode_payload(file).await.unwrap();
+    assert_eq!(
+        payload.format_version,
+        crate::raft::snapshot::SNAPSHOT_FORMAT_VERSION
+    );
+    assert_eq!(payload.region_id, 1);
+    assert_eq!(payload.watermark, 12);
+    assert_eq!(payload.records.len(), 2);
+    assert!(payload.records[0].mod_revision < payload.records[1].mod_revision);
+    assert_eq!(payload.records[0].value.as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(payload.records[1].value, None);
+
+    let current = machine.get_current_snapshot().await.unwrap().unwrap();
+    assert_eq!(current.meta, snapshot.meta);
+    drop(current);
+    let names = region_file_names(&snap_root);
+    assert_eq!(names, vec![format!("{}.snap", snapshot.meta.snapshot_id)]);
+    assert_eq!(reader.load().last_applied().map(|log| log.index), Some(5));
+}
+
+#[tokio::test]
+async fn test_stale_builder_does_not_replace_current() {
+    let snap_root = unique_dir("snap");
+    let mut machine = machine_in(snap_root.clone());
+    let key = b"/registry/pods/default/pod-a";
+    machine
+        .apply(vec![
+            entry(1, EntryPayload::Blank),
+            entry(2, EntryPayload::Normal(txn(key, b"v1", 0, 10))),
+        ])
+        .await
+        .unwrap();
+    let mut stale_builder = machine.get_snapshot_builder().await;
+    machine
+        .apply(vec![entry(
+            3,
+            EntryPayload::Normal(txn(key, b"v2", 10, 11)),
+        )])
+        .await
+        .unwrap();
+    let mut fresh_builder = machine.get_snapshot_builder().await;
+
+    let fresh = fresh_builder.build_snapshot().await.unwrap();
+    let stale = stale_builder.build_snapshot().await.unwrap();
+    assert_eq!(stale.meta.last_log_id.map(|log| log.index), Some(2));
+
+    let current = machine.get_current_snapshot().await.unwrap().unwrap();
+    assert_eq!(current.meta, fresh.meta);
+    drop(current);
+    drop(stale.snapshot);
+    let names = region_file_names(&snap_root);
+    assert_eq!(names, vec![format!("{}.snap", fresh.meta.snapshot_id)]);
+}
+
+#[tokio::test]
+async fn test_install_snapshot_publishes_restored_state_and_appends() {
+    let mut source = machine();
+    let key = b"/registry/pods/default/pod-a";
+    let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
+    source
+        .apply(vec![
+            entry(1, EntryPayload::Blank),
+            entry(2, EntryPayload::Membership(membership.clone())),
+            entry(3, EntryPayload::Normal(txn(key, b"v1", 0, 10))),
+            entry(4, EntryPayload::Normal(delete_txn(key, 10, 12))),
+        ])
+        .await
+        .unwrap();
+    let mut builder = source.get_snapshot_builder().await;
+    let snapshot = builder.build_snapshot().await.unwrap();
+    let mut source_file = *snapshot.snapshot;
+    let mut bytes = Vec::new();
+    source_file.read_to_end(&mut bytes).await.unwrap();
+
+    let target_root = unique_dir("snap");
+    let mut target = machine_in(target_root.clone());
+    let reader = target.reader();
+    let mut incoming = target.begin_receiving_snapshot().await.unwrap();
+    incoming.as_mut().write_all(&bytes).await.unwrap();
+    incoming.as_mut().shutdown().await.unwrap();
+    target
+        .install_snapshot(&snapshot.meta, incoming)
+        .await
+        .unwrap();
+
+    let view = reader.load();
+    assert_eq!(view.watermark(), 12);
+    assert_eq!(view.last_applied(), snapshot.meta.last_log_id);
+    assert_eq!(view.membership().membership(), &membership);
+    assert_eq!(
+        point(&view, key, 10).unwrap().value.as_deref(),
+        Some(b"v1".as_slice())
+    );
+    assert!(point(&view, key, 12).is_none());
+
+    let (applied, applied_membership) = target.applied_state().await.unwrap();
+    assert_eq!(applied, snapshot.meta.last_log_id);
+    assert_eq!(applied_membership, snapshot.meta.last_membership);
+
+    let next = snapshot.meta.last_log_id.unwrap().index + 1;
+    let results = target
+        .apply(vec![entry(next, EntryPayload::Blank)])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        reader.load().last_applied().map(|log| log.index),
+        Some(next)
+    );
+
+    let current = target.get_current_snapshot().await.unwrap().unwrap();
+    assert_eq!(current.meta, snapshot.meta);
+    let names = region_file_names(&target_root);
+    assert_eq!(names.len(), 1);
+    assert!(!names[0].starts_with("incoming-"));
+}
+
+#[tokio::test]
+async fn test_install_rejects_foreign_region() {
+    let snap_root = unique_dir("snap");
+    let mut target = machine_in(snap_root.clone());
+    let payload = crate::raft::snapshot::SnapshotPayload {
+        format_version: crate::raft::snapshot::SNAPSHOT_FORMAT_VERSION,
+        region_id: 2,
+        watermark: 5,
+        records: Vec::new(),
+    };
+    let incoming = encoded_incoming(&mut target, payload).await;
+    let meta = install_meta(3);
+    target.install_snapshot(&meta, incoming).await.unwrap_err();
+    assert_install_rejected(&mut target, &snap_root).await;
+}
+
+#[tokio::test]
+async fn test_install_rejects_unknown_format_version() {
+    let snap_root = unique_dir("snap");
+    let mut target = machine_in(snap_root.clone());
+    let payload = crate::raft::snapshot::SnapshotPayload {
+        format_version: crate::raft::snapshot::SNAPSHOT_FORMAT_VERSION + 1,
+        region_id: 1,
+        watermark: 5,
+        records: Vec::new(),
+    };
+    let incoming = encoded_incoming(&mut target, payload).await;
+    let meta = install_meta(3);
+    target.install_snapshot(&meta, incoming).await.unwrap_err();
+    assert_install_rejected(&mut target, &snap_root).await;
+}
+
+#[tokio::test]
+async fn test_install_rejects_corrupt_payload() {
+    let snap_root = unique_dir("snap");
+    let mut target = machine_in(snap_root.clone());
+    let mut incoming = target.begin_receiving_snapshot().await.unwrap();
+    incoming.as_mut().write_all(&[0xFFu8; 6]).await.unwrap();
+    incoming.as_mut().shutdown().await.unwrap();
+    let meta = install_meta(3);
+    target.install_snapshot(&meta, incoming).await.unwrap_err();
+    assert_install_rejected(&mut target, &snap_root).await;
+}
+
+fn install_meta(index: u64) -> SnapshotMeta<u64, Node> {
+    SnapshotMeta {
+        last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), index)),
+        last_membership: StoredMembership::default(),
+        snapshot_id: String::from("1-3-1"),
+    }
+}
+
+async fn encoded_incoming(
+    target: &mut StateMachine,
+    payload: crate::raft::snapshot::SnapshotPayload,
+) -> Box<crate::raft::snapshot::SnapshotFile> {
+    let incoming = target.begin_receiving_snapshot().await.unwrap();
+    Box::new(
+        crate::raft::snapshot::encode_payload(*incoming, payload)
+            .await
+            .unwrap(),
+    )
+}
+
+async fn assert_install_rejected(target: &mut StateMachine, snap_root: &std::path::Path) {
+    let view = target.reader().load();
+    assert_eq!(view.watermark(), 0);
+    assert_eq!(view.last_applied(), None);
+    assert!(target.get_current_snapshot().await.unwrap().is_none());
+    assert_eq!(region_file_names(snap_root), Vec::<String>::new());
+}
+
+fn region_file_names(snap_root: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(region_dir(snap_root))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }

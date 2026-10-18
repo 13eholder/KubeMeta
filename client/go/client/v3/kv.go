@@ -73,7 +73,7 @@ func (kv *kv) Get(ctx context.Context, key string, opts ...OpOption) (*GetRespon
 			break
 		}
 		if decision.Retry == compat.RetryRefreshMetadata {
-			c.routes.invalidate(route.regionID)
+			c.refreshRouteMetadata(route, resp.GetHeader().GetError())
 		}
 		if decision.Retry == compat.RetryNone || callCtx.Err() != nil {
 			break

@@ -11,8 +11,8 @@ use crate::allocator::Allocator;
 use crate::config::Config;
 use crate::error::{FatalState, ServeError, StartupError};
 use crate::metadata::Metadata;
-use crate::tso::TsoAllocator;
 use crate::service::Scheduler;
+use crate::tso::TsoAllocator;
 
 pub struct Server {
     socket: TcpSocket,

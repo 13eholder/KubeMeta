@@ -89,11 +89,7 @@ impl TsoClient {
         validate_tso_allocation(&response, self.shared.cluster_id, count, min_revision)
     }
 
-    pub(crate) async fn peek(
-        &self,
-        min_revision: i64,
-        deadline: Instant,
-    ) -> Result<i64, Error> {
+    pub(crate) async fn peek(&self, min_revision: i64, deadline: Instant) -> Result<i64, Error> {
         validate_min_revision(min_revision)?;
         let response = self
             .exchange(
@@ -179,11 +175,7 @@ async fn exchange_once(
         .send(request)
         .await
         .map_err(|_| Error::Transport(Status::unavailable("TSO request stream closed")))?;
-    let response = stream
-        .responses
-        .message()
-        .await
-        .map_err(Error::Transport)?;
+    let response = stream.responses.message().await.map_err(Error::Transport)?;
     let Some(response) = response else {
         return Err(Error::Transport(Status::unavailable(
             "TSO response stream ended before a response",
@@ -208,9 +200,7 @@ async fn open_stream(client: &SchedulerClient<Channel>) -> Result<TsoStream, Err
 
 fn validate_min_revision(min_revision: i64) -> Result<(), Error> {
     if min_revision < 0 {
-        return Err(Error::Protocol(
-            "minimum TSO revision must be non-negative",
-        ));
+        return Err(Error::Protocol("minimum TSO revision must be non-negative"));
     }
     Ok(())
 }

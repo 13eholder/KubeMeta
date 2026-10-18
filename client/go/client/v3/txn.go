@@ -102,7 +102,7 @@ func (tx *txn) Commit() (*TxnResponse, error) {
 			return nil, decodeErr
 		}
 		if decision.Retry == compat.RetryRefreshMetadata {
-			c.routes.invalidate(route.regionID)
+			c.refreshRouteMetadata(route, resp.GetHeader().GetError())
 		}
 		if callCtx.Err() != nil {
 			break

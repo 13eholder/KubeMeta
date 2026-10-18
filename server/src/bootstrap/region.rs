@@ -24,7 +24,7 @@ pub(super) async fn bootstrap_region(
         biased;
         result = async {
             let peer = node.create_peer(region_id).await?;
-            peer.start().await?;
+            peer.start(deadline).await?;
             Ok::<Peer, RaftStartError>(peer)
         } => {
             result.map_err(|source| BootstrapError::Region { region_id, source })?

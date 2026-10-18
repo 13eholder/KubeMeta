@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use super::backend::{Backend, PrefixBackend, PutResult};
-use crate::command::{RangeOption, RangeResult, TxnOption, ValidatedRange};
+use crate::command::{KeyValue, RangeOption, RangeResult, TxnOption, ValidatedRange};
 
 /// K8S中的事务操作不会重叠,一次只修改一个Key,因此唯一对应一个Rev,不需要考虑(Main,Sub)布局,
 /// 使用i64表示revision足够
@@ -37,6 +37,16 @@ impl<B: Backend> State<B> {
         option: RangeOption,
     ) -> RangeResult {
         self.backend.range(range, at_revision, option)
+    }
+
+    pub(crate) fn records(&self) -> Vec<KeyValue> {
+        self.backend.records()
+    }
+
+    pub(crate) fn restore(records: Vec<KeyValue>) -> Self {
+        Self {
+            backend: B::restore(records),
+        }
     }
 }
 

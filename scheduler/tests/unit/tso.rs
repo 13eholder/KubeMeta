@@ -3,12 +3,11 @@ use std::future::Future;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::*;
-
 use crate::config::Config;
 use crate::error::{FatalState, OperationError};
 
@@ -57,12 +56,11 @@ fn count(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).unwrap()
 }
 
-async fn open(
-    dir: &Path,
-) -> (Arc<Metadata>, Arc<FatalState>, TsoRecord, Arc<TsoAllocator>) {
+async fn open(dir: &Path) -> (Arc<Metadata>, Arc<FatalState>, TsoRecord, Arc<TsoAllocator>) {
     let fatal = FatalState::new();
-    let (metadata, _allocator, persisted) =
-        Metadata::open(&config(dir), Arc::clone(&fatal)).await.unwrap();
+    let (metadata, _allocator, persisted) = Metadata::open(&config(dir), Arc::clone(&fatal))
+        .await
+        .unwrap();
     let tso = TsoAllocator::new(Arc::clone(&metadata), persisted).unwrap();
     (metadata, fatal, persisted, tso)
 }
@@ -77,13 +75,7 @@ async fn test_allocate_peek_and_window_reuse() {
     let dir = TempDir::new("allocate-peek");
     let (metadata, _fatal, persisted, tso) = open(dir.path()).await;
     assert_eq!(persisted, TsoRecord { reserved_end: 1 });
-    assert!(
-        TsoAllocator::new(
-            Arc::clone(&metadata),
-            TsoRecord { reserved_end: 0 }
-        )
-        .is_err()
-    );
+    assert!(TsoAllocator::new(Arc::clone(&metadata), TsoRecord { reserved_end: 0 }).is_err());
 
     let allocated = tso.allocate(count(2), 0).await.unwrap();
     assert_eq!(
@@ -109,9 +101,15 @@ async fn test_allocate_peek_and_window_reuse() {
 
     drop(tso);
     drop(metadata);
-    let (reopened, _allocator, persisted) =
-        Metadata::open(&config(dir.path()), FatalState::new()).await.unwrap();
-    assert_eq!(persisted, TsoRecord { reserved_end: 1_003 });
+    let (reopened, _allocator, persisted) = Metadata::open(&config(dir.path()), FatalState::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted,
+        TsoRecord {
+            reserved_end: 1_003
+        }
+    );
     drop(reopened);
 }
 
@@ -128,8 +126,9 @@ async fn test_u32_maximum_batch_uses_endpoint_arithmetic() {
 
     drop(tso);
     drop(metadata);
-    let (_metadata, _allocator, persisted) =
-        Metadata::open(&config(dir.path()), FatalState::new()).await.unwrap();
+    let (_metadata, _allocator, persisted) = Metadata::open(&config(dir.path()), FatalState::new())
+        .await
+        .unwrap();
     assert_eq!(
         persisted,
         TsoRecord {
@@ -149,7 +148,12 @@ async fn test_restart_discards_unused_reserved_revisions() {
     drop(metadata);
 
     let (metadata, _fatal, persisted, tso) = open(dir.path()).await;
-    assert_eq!(persisted, TsoRecord { reserved_end: 1_002 });
+    assert_eq!(
+        persisted,
+        TsoRecord {
+            reserved_end: 1_002
+        }
+    );
     let allocated = tso.allocate(count(1), 0).await.unwrap();
     assert_eq!(allocated.first_revision, 1_003);
     assert_eq!(allocated.current_revision, 1_003);
@@ -239,10 +243,12 @@ async fn test_maximum_peek_and_allocation_overflow_fail_fast() {
     match error {
         OperationError::Fatal(error) => {
             assert!(error.to_string().contains("Tso"));
-            assert!(std::error::Error::source(error.as_ref())
-                .unwrap()
-                .to_string()
-                .contains("blocking storage task failed"));
+            assert!(
+                std::error::Error::source(error.as_ref())
+                    .unwrap()
+                    .to_string()
+                    .contains("blocking storage task failed")
+            );
         }
         other => panic!("expected supervised fatal error, got {other:?}"),
     }
@@ -251,9 +257,15 @@ async fn test_maximum_peek_and_allocation_overflow_fail_fast() {
 
     drop(tso);
     drop(metadata);
-    let (_metadata, _allocator, persisted) =
-        Metadata::open(&config(dir.path()), FatalState::new()).await.unwrap();
-    assert_eq!(persisted, TsoRecord { reserved_end: i64::MAX });
+    let (_metadata, _allocator, persisted) = Metadata::open(&config(dir.path()), FatalState::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted,
+        TsoRecord {
+            reserved_end: i64::MAX
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -290,15 +302,23 @@ async fn test_cancelled_waiter_still_reports_tso_task_panic() {
     }
     let fatal_error = fatal_error.expect("TSO panic was not reported after waiter cancellation");
     assert!(fatal_error.to_string().contains("Tso"));
-    assert!(std::error::Error::source(fatal_error.as_ref())
-        .unwrap()
-        .to_string()
-        .contains("blocking storage task failed"));
+    assert!(
+        std::error::Error::source(fatal_error.as_ref())
+            .unwrap()
+            .to_string()
+            .contains("blocking storage task failed")
+    );
     assert!(*metadata.subscribe_fatal().borrow());
 
     drop(tso);
     drop(metadata);
-    let (_metadata, _allocator, persisted) =
-        Metadata::open(&config(dir.path()), FatalState::new()).await.unwrap();
-    assert_eq!(persisted, TsoRecord { reserved_end: i64::MAX });
+    let (_metadata, _allocator, persisted) = Metadata::open(&config(dir.path()), FatalState::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted,
+        TsoRecord {
+            reserved_end: i64::MAX
+        }
+    );
 }

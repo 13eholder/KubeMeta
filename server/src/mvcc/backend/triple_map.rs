@@ -202,4 +202,24 @@ impl Backend for TripleMapBackend {
             PutResult::Delete { prev: current }
         }
     }
+
+    fn records(&self) -> Vec<KeyValue> {
+        let mut records = Vec::new();
+        for (_, resource) in self.resources.iter() {
+            for (_, history) in resource.iter() {
+                records.extend(history.values().cloned());
+            }
+        }
+        records.sort_by_key(|record| record.mod_revision);
+        records
+    }
+
+    fn restore(records: Vec<KeyValue>) -> Self {
+        super::assert_strictly_ascending(&records);
+        let mut backend = TripleMapBackend::default();
+        for record in records {
+            backend.insert_record(&record.key, &record);
+        }
+        backend
+    }
 }

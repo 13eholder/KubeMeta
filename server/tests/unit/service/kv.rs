@@ -177,7 +177,27 @@ fn range_result(response: &native::RangeResponse) -> &native::RangeResult {
         .expect("success response must carry a result")
 }
 
-async fn store() -> (KvStore, crate::node::test_support::TsoFixture) {
+struct StoreFixture {
+    tso: crate::node::test_support::TsoFixture,
+    peer: crate::server::PeerServer,
+}
+
+impl StoreFixture {
+    async fn close(self) {
+        let (shutdown, task) = self.peer.into_parts();
+        shutdown.unwrap().send(()).unwrap();
+        task.await.unwrap().unwrap();
+        self.tso.close().await;
+    }
+}
+
+fn peer_socket() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
+}
+
+async fn store() -> (KvStore, StoreFixture) {
     let config = crate::node::test_support::configs();
     let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
     store_meta.add_region(
@@ -189,10 +209,10 @@ async fn store() -> (KvStore, crate::node::test_support::TsoFixture) {
         ),
     );
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let node = bootstrap_node(config, store_meta, fixture.client())
+    let (node, peer) = bootstrap_node(config, store_meta, fixture.client(), peer_socket())
         .await
         .unwrap();
-    (KvStore::new(node), fixture)
+    (KvStore::new(node), StoreFixture { tso: fixture, peer })
 }
 
 #[tokio::test]
@@ -588,9 +608,10 @@ async fn test_multiple_regions_response_identity() {
         ),
     );
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let node = bootstrap_node(config, store_meta, fixture.client())
+    let (node, peer) = bootstrap_node(config, store_meta, fixture.client(), peer_socket())
         .await
         .unwrap();
+    let fixture = StoreFixture { tso: fixture, peer };
     let store = KvStore::new(node.clone());
 
     let mut create_region2 = create(KEY2, b"v1");
@@ -607,11 +628,7 @@ async fn test_multiple_regions_response_identity() {
     assert_eq!(execution(&pod).region_id, 1);
     assert!(region1_created_revision > region2_created_revision);
 
-    let updated = call_cas(
-        &store,
-        update(KEY, region1_created_revision, b"v2"),
-    )
-    .await;
+    let updated = call_cas(&store, update(KEY, region1_created_revision, b"v2")).await;
     let region1_updated_revision = execution(&updated).revision;
     assert_eq!(execution(&updated).region_id, 1);
     assert!(region1_updated_revision > region1_created_revision);

@@ -129,6 +129,8 @@ func ClassifyError(op Operation, err *native.Error) (ErrorDecision, error) {
 		return ErrorDecision{Retry: RetryTemporary, Effect: EffectReadOnly}, nil
 	case *native.Error_FutureRevision:
 		return ErrorDecision{Retry: RetryNone, Effect: noEffect(op)}, nil
+	case *native.Error_NotLeader:
+		return ErrorDecision{Retry: RetryRefreshMetadata, Effect: noEffect(op)}, nil
 	case *native.Error_OutcomeUnknown:
 		if op == OperationRead {
 			return ErrorDecision{Retry: RetryTemporary, Effect: EffectReadOnly}, nil
@@ -183,6 +185,8 @@ func MapError(err *native.Error) error {
 		return status.Errorf(codes.Unavailable, "compat: read unavailable: %s", diagnostic)
 	case *native.Error_FutureRevision:
 		return rpctypes.ErrFutureRev
+	case *native.Error_NotLeader:
+		return rpctypes.ErrNotLeader
 	case *native.Error_OutcomeUnknown:
 		switch kind.OutcomeUnknown.GetCause() {
 		case native.OutcomeUnknown_TIMEOUT:
@@ -201,6 +205,14 @@ func MapError(err *native.Error) error {
 	default:
 		return unmappedError("native error variant is missing or unknown", diagnostic)
 	}
+}
+
+func LeaderStoreHint(err *native.Error) uint64 {
+	kind, ok := err.GetKind().(*native.Error_NotLeader)
+	if !ok || kind.NotLeader == nil {
+		return 0
+	}
+	return kind.NotLeader.GetLeaderStoreId()
 }
 
 // unmappedError 构造兜底的 gRPC Unknown：没有对应 sentinel，也不能编造原因或

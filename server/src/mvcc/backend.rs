@@ -38,6 +38,10 @@ pub(crate) trait Backend: Clone + Default {
         write_revision: i64,
         option: TxnOption,
     ) -> PutResult;
+
+    fn records(&self) -> Vec<KeyValue>;
+
+    fn restore(records: Vec<KeyValue>) -> Self;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,6 +149,21 @@ impl DualTree {
         }
     }
 
+    pub(super) fn records(&self) -> impl Iterator<Item = &KeyValue> + '_ {
+        self.revision_values.iter()
+    }
+
+    pub(super) fn replay(&mut self, index_key: Bytes, record: KeyValue) {
+        let revision = record.mod_revision;
+        let is_put = record.value.is_some();
+        self.revision_values.insert(record);
+        if is_put {
+            self.key_index.put(index_key, revision);
+        } else {
+            self.key_index.tombstone(index_key.as_ref(), revision);
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         debug_assert_eq!(
             self.key_index.is_empty(),
@@ -163,6 +182,15 @@ pub(super) fn condition_matches(current: Option<&KeyValue>, option: TxnOption) -
         }
         TxnOption::IfVersion(expected) => current.map_or(0, |value| value.version) == expected,
     }
+}
+
+fn assert_strictly_ascending(records: &[KeyValue]) {
+    assert!(
+        records
+            .windows(2)
+            .all(|pair| pair[0].mod_revision < pair[1].mod_revision),
+        "snapshot records must be globally unique and ascending"
+    );
 }
 
 pub(super) fn finish_range(

@@ -189,6 +189,13 @@ pub(crate) fn peer_error(
             requested_range,
             current_range: region_description(store_meta, region_id),
         }),
+        PeerError::NotLeader {
+            leader_peer_id,
+            leader_store_id,
+        } => native::error::Kind::NotLeader(native::NotLeader {
+            leader_peer_id,
+            leader_store_id,
+        }),
     };
 
     native::Error {

@@ -161,10 +161,102 @@ fn test_view_uses_explicit_read_revision() {
     assert_eq!(in_gap.kvs[0].value.as_deref(), Some(b"v1".as_slice()));
     assert_eq!(in_gap.kvs[0].mod_revision, 10);
     let at_hundred = view.range(&command, 100);
-    assert_eq!(
-        at_hundred.kvs[0].value.as_deref(),
-        Some(b"v2".as_slice())
-    );
+    assert_eq!(at_hundred.kvs[0].value.as_deref(), Some(b"v2".as_slice()));
     assert_eq!(at_hundred.kvs[0].mod_revision, 100);
     assert!(view.range(&command, -1).kvs.is_empty());
+}
+
+#[test]
+fn test_snapshot_view_into_snapshot_restore_roundtrip() {
+    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let pod = b"/registry/pods/default/pod-a";
+    let secret = b"/registry/secrets/default/s";
+    assert!(matches!(
+        machine.apply_txn(create_txn(pod, b"v1"), 10),
+        TxnResult::AppliedPut(Some(_))
+    ));
+    assert!(matches!(
+        machine.apply_txn(create_txn(secret, b"s1"), 20),
+        TxnResult::AppliedPut(Some(_))
+    ));
+    assert!(matches!(
+        machine.apply_txn(update_txn(pod, b"v2", 10), 30),
+        TxnResult::AppliedPut(Some(_))
+    ));
+    assert!(matches!(
+        machine.apply_txn(delete_txn(pod, 30), 40),
+        TxnResult::AppliedDelete(Some(_))
+    ));
+    assert!(matches!(
+        machine.apply_txn(create_txn(pod, b"rebuilt"), 50),
+        TxnResult::AppliedPut(Some(_))
+    ));
+
+    let view: crate::mvcc::MvccSnapshotView<PrefixBackend> = machine.snapshot_view();
+    assert!(matches!(
+        machine.apply_txn(create_txn(b"/registry/pods/default/late", b"late"), 60),
+        TxnResult::AppliedPut(Some(_))
+    ));
+    let MvccSnapshot { records } = view.into_snapshot();
+    assert_eq!(
+        records.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
+        vec![10, 20, 30, 40, 50]
+    );
+    assert_eq!(records[3].value, None);
+    assert_eq!(records[3].create_revision, 10);
+    assert_eq!(records[3].version, 3);
+    assert_eq!(records[4].create_revision, 50);
+    assert_eq!(records[4].version, 1);
+    assert!(
+        records
+            .iter()
+            .all(|kv| kv.key.as_ref() != b"/registry/pods/default/late")
+    );
+
+    let mut restored = MvccStateMachine::<PrefixBackend>::restore(MvccSnapshot { records });
+    for machine in [&machine, &restored] {
+        assert_kv_read(point(machine, pod, 50), pod, b"rebuilt", 50, 50, 1);
+        assert_kv_read(point(machine, pod, 60), pod, b"rebuilt", 50, 50, 1);
+        assert_eq!(point(machine, pod, 45), None);
+        assert_kv_read(point(machine, pod, 30), pod, b"v2", 10, 30, 2);
+        assert_kv_read(point(machine, pod, 20), pod, b"v1", 10, 10, 1);
+        assert_kv_read(point(machine, secret, 20), secret, b"s1", 20, 20, 1);
+    }
+
+    let TxnResult::FailedReadCurrent(Some(current)) =
+        restored.apply_txn(update_txn(pod, b"rejected", 30), 70)
+    else {
+        panic!("stale compare against restored state must fail");
+    };
+    assert_eq!(current.mod_revision, 50);
+    assert!(matches!(
+        restored.apply_txn(update_txn(pod, b"v3", 50), 70),
+        TxnResult::AppliedPut(Some(_))
+    ));
+    assert_kv_read(point(&restored, pod, 75), pod, b"v3", 50, 70, 2);
+    let TxnResult::AppliedDelete(Some(prev)) = restored.apply_txn(delete_txn(pod, 70), 80) else {
+        panic!("delete against restored state must remove the record");
+    };
+    assert_eq!(prev.mod_revision, 70);
+    assert_eq!(point(&restored, pod, 80), None);
+}
+
+fn assert_kv_read(
+    value: Option<KeyValue>,
+    key: &[u8],
+    expected_value: &[u8],
+    create_revision: i64,
+    mod_revision: i64,
+    version: i64,
+) {
+    assert_eq!(
+        value,
+        Some(KeyValue {
+            key: Bytes::copy_from_slice(key),
+            value: Some(Bytes::copy_from_slice(expected_value)),
+            create_revision,
+            mod_revision,
+            version,
+        })
+    );
 }

@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,13 +15,13 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::allocator::Allocator;
 use crate::config::CanonicalUrl;
 use crate::error::{FatalError, OperationError, RequestError};
-use crate::tso::TsoAllocator;
 use crate::metadata::Metadata;
 use crate::model::{
     BootstrapInput, BootstrapRecord, ClusterId, IdRange, MetaId, PeerId, PeerProgressRecord,
     PeerRecord, RegionEpoch, RegionHeartbeat, RegionId, RegionRecord, RegionRoute, ScanQuery,
     ScanResult, StoreId, StoreRecord, StoreStats,
 };
+use crate::tso::TsoAllocator;
 
 pub(crate) const MAX_ALLOC_COUNT: u32 = 10_000;
 
@@ -48,6 +48,12 @@ impl Scheduler {
 
 #[tonic::async_trait]
 impl SchedulerService for Scheduler {
+    type RegionHeartbeatStream = Pin<
+        Box<dyn Stream<Item = Result<native::RegionHeartbeatResponse, Status>> + Send + 'static>,
+    >;
+    type TsoStream =
+        Pin<Box<dyn Stream<Item = Result<native::TsoResponse, Status>> + Send + 'static>>;
+
     async fn get_members(
         &self,
         _request: Request<native::GetMembersRequest>,
@@ -238,10 +244,6 @@ impl SchedulerService for Scheduler {
         }
     }
 
-    type RegionHeartbeatStream = Pin<
-        Box<dyn Stream<Item = Result<native::RegionHeartbeatResponse, Status>> + Send + 'static>,
-    >;
-
     async fn region_heartbeat(
         &self,
         request: Request<Streaming<native::RegionHeartbeatRequest>>,
@@ -258,9 +260,6 @@ impl SchedulerService for Scheduler {
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
-
-    type TsoStream =
-        Pin<Box<dyn Stream<Item = Result<native::TsoResponse, Status>> + Send + 'static>>;
 
     async fn tso(
         &self,
@@ -440,8 +439,13 @@ fn supervise_tso_task(metadata: Arc<Metadata>, task: tokio::task::JoinHandle<()>
 }
 
 enum TsoRequestMode {
-    Peek { min_revision: i64 },
-    Allocate { count: NonZeroU32, min_revision: i64 },
+    Peek {
+        min_revision: i64,
+    },
+    Allocate {
+        count: NonZeroU32,
+        min_revision: i64,
+    },
 }
 
 fn decode_tso_request(
@@ -843,18 +847,33 @@ fn decode_bootstrap(
         });
     };
     let region_id = decode_region_id(region.region_id, "region.region_id")?;
-    let [peer] = region.peers.as_slice() else {
+    if region.peers.is_empty() {
         return Err(RequestError::InvalidArgument {
             field: "region.peers",
-            reason: "bootstrap region must have exactly one peer".to_owned(),
+            reason: "bootstrap region requires at least one peer".to_owned(),
         });
-    };
-    let peer_id = decode_peer_id(peer.peer_id, "region.peers")?;
-    let peer_store_id = decode_store_id(peer.store_id, "region.peers")?;
-    if peer_store_id != store_id {
+    }
+    let mut peers = Vec::with_capacity(region.peers.len());
+    let mut peer_ids = HashSet::with_capacity(region.peers.len());
+    let mut peer_stores = HashSet::with_capacity(region.peers.len());
+    for peer in region.peers {
+        let peer_id = decode_peer_id(peer.peer_id, "region.peers")?;
+        let peer_store_id = decode_store_id(peer.store_id, "region.peers")?;
+        if !peer_ids.insert(peer_id.get()) || !peer_stores.insert(peer_store_id.get()) {
+            return Err(RequestError::InvalidArgument {
+                field: "region.peers",
+                reason: "bootstrap peers must have unique peer and store ids".to_owned(),
+            });
+        }
+        peers.push(PeerRecord {
+            id: peer_id,
+            store_id: peer_store_id,
+        });
+    }
+    if !peer_stores.contains(&store_id.get()) {
         return Err(RequestError::InvalidArgument {
             field: "region.peers",
-            reason: "peer store does not match the bootstrapped store".to_owned(),
+            reason: "peer stores must include the bootstrapped store".to_owned(),
         });
     }
     let Some(range) = region.range else {
@@ -869,9 +888,13 @@ fn decode_bootstrap(
             reason: "bootstrap region epoch is required".to_owned(),
         });
     };
+    peers.sort_by_key(|peer| peer.id);
     allocator.require_issued(store_id.meta_id())?;
     let region_proof = allocator.require_issued(region_id.meta_id())?;
-    let peer_proof = allocator.require_issued(peer_id.meta_id())?;
+    let peer_proofs = peers
+        .iter()
+        .map(|peer| allocator.require_issued(peer.id.meta_id()))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(BootstrapInput {
         store_id,
         region: RegionRecord {
@@ -882,13 +905,10 @@ fn decode_bootstrap(
                 version: epoch.version,
                 conf_ver: epoch.conf_ver,
             },
-            peers: vec![PeerRecord {
-                id: peer_id,
-                store_id: peer_store_id,
-            }],
+            peers,
         },
         region_id: region_proof,
-        peer_id: peer_proof,
+        peer_ids: peer_proofs,
     })
 }
 
@@ -951,6 +971,8 @@ fn decode_region_heartbeat(
             matched_index: entry.matched_index,
         });
     }
+    peers.sort_by_key(|peer| peer.id);
+    progress.sort_by_key(|entry| entry.peer_id);
     Ok(RegionHeartbeat {
         region: RegionRecord {
             id: region_id,
@@ -1046,15 +1068,16 @@ fn encode_id_range(range: IdRange) -> native::AllocIdResponse {
 }
 
 fn encode_bootstrap_error(record: BootstrapRecord) -> native::AlreadyBootstrapped {
-    let peer = record
-        .region
-        .peers
-        .first()
-        .expect("bootstrap record carries exactly one peer");
     native::AlreadyBootstrapped {
         store_id: record.store_id.get(),
         region_id: record.region.id.get(),
-        peer_id: peer.id.get(),
+        peer_id: record
+            .region
+            .peers
+            .iter()
+            .map(|peer| peer.id.get())
+            .min()
+            .unwrap_or(0),
     }
 }
 
