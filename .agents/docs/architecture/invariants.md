@@ -1,7 +1,7 @@
 # 系统不变量与错误边界
 
-**最后核实**：2026-10-17
-**适用范围**：当前单节点、单 Store、单 voter 的 Multiple-Raft 骨架。
+**最后核实**：2026-10-18
+**适用范围**：fresh-start 的 N Store、单全范围 Region、N voter Multiple-Raft；以下为已批准的实现约束。
 
 ## 优先级与分类
 
@@ -21,15 +21,20 @@ fail-fast 指不把不变量破坏降级为可继续处理的错误；进程退�
 - 重复添加同一 Region、重复登记同一 Region 的 Peer、非法 Region ID、非法或重叠的描述，均是内部装配不变量破坏，必须 fail-fast。
 - `Router::register` 的登记唯一性和 `StoreMeta::add_region` 的描述唯一性遵循同一规则；不能将其中一个实现为可继续服务的拒绝分支。
 - 描述已发布后的代码不得修改 Region 身份或范围；已登记的 Peer 必须对应其 Store 的描述。
-- region_id 与 peer_id 是不同身份，不得交叉比较或互相代替。peer_id 是 Region 副本在 Raft 中的身份（OpenRaft NodeId 与唯一 voter）；store_id 只标识承载节点，不作为 NodeId 或 voter 成员。Region 描述中的 peer_id、Peer 持有的 peer_id 与 Raft metrics 报告的身份必须三方一致；该门禁在 Peer 构造、start 成功返回前与 Router 登记前三个阶段执行，任一错配说明元数据或内部装配违反不变量，必须在发现处 fail-fast，不返回普通请求错误。
+- region_id 与 peer_id 是不同身份，不得交叉比较或互相代替。peer_id 是 Region 副本在 Raft 中的身份（OpenRaft NodeId 与 voter/learner）；store_id 只标识承载节点，不作为 NodeId。Region 描述中的 peer_id、Peer 持有的 peer_id 与 Raft metrics 身份必须三方一致；在 Peer 构造、start 返回前与 Router 登记前三阶段核对，错配立即 fail-fast。完整成员映射包含每个 peer 对应的 store 与 peer 通告地址；不能只比较 voter ID。
+- 完整成员描述中，本地 Peer 的承载 Store 必须与节点 Store 身份一致；错配是共享前装配不变量破坏，必须在发布描述前 fail-fast。crate 内显式单副本测试装配可使用既定默认成员描述，生产装配必须来自真实 Scheduler 拓扑。
 
-节点装配顺序：先在尚未共享的 `StoreMeta` 中建立完整 Region 描述（含 peer_id），再移入共享 `GlobalCtx`，之后由调用方依次执行 `NodeStorage::create_peer(region_id)`、`Peer::start()`、`NodeStorage::add_peer`。create_peer 只为已描述 Region 构造 Peer（peer_id 取自描述），不隐式启动或等待就绪；start 以该 peer_id 初始化唯一 voter，成功后才登记。`create_peer` 收到未描述的 Region ID 是内部装配违反前提，应 fail-fast；真实 Raft 创建/就绪失败分别经 create_peer/start 返回带来源的运行错误，不因前提断言而吞没。
+节点装配顺序：先建立完整、共享后不可变的 StoreMeta，再启动 peer listener；随后 create_peer 创建 Raft 实例并登记到独立入站注册表，调用方执行 Peer::start，成功后 add_peer 登记数据面 Router。create_peer 不隐式启动或等待就绪；未描述 Region、重复入站登记均为内部装配不变量破坏。真实创建、初始化与就绪失败保留运行错误来源。
+
+bootstrap 节点以只含自身真实成员描述的映射初始化单 voter，成为 leader 后逐个加入 learner，等待 matched 追平，再一次提升全部目标 voter；join 节点不 initialize，等待 leader、最终完整成员映射与 applied。两条路径共享有界启动期限；bootstrap 成形后执行线性读就绪屏障。
 
 ## 请求 Region 与 Peer 错误
 
 自研客户端显式指定 Region。请求指定的 Region 未注册（含缺失、`0`）时，Router 精确匹配失败，返回可捕获的 `RegionNotFound`（`ResponseHeader.error` 信封，gRPC OK）；这不表示 Store 描述或登记不变量已被破坏。
 
 Peer 收到的 `route.region_id` 与自身 Region ID 不一致时返回可捕获的 `RegionMismatch`；仅比较 region_id，不比较 peer_id，副本 peer_id 一致性按上一节的三方门禁 fail-fast。当前 Router 按同一 `meta.region_id` 查找 Peer 并传递该 `meta`，正常派发不会自行制造此错误；Peer 的请求错误出口保留。
+
+非 leader 写入或读屏障的 ForwardToLeader 返回类型化 NotLeader，携带可得的 leader peer/store 信息供客户端重路由；该拒绝确定未生效。回执丢失与 admission 后超时仍是结果未知，不能因重路由而重放未知写。
 
 ## 全局 revision 发号
 
@@ -57,20 +62,30 @@ Region 水位 F 由 Raft 状态机唯一拥有，初始为 0：有效 Txn 携带
 
 `RaftLogStore::append` 只有在约定的同步日志写入成功后，才能向 OpenRaft 的落盘回调报告成功；每次调用的回调恰好完成一次，不能先报告成功再返回写入失败。破坏该回调时序或重复/遗漏回调属于存储适配不变量破坏，须 fail-fast；实际 DB I/O、编码或解码失败经 OpenRaft 规定的 `StorageError` 等错误出口传播，不能当作不变量 panic。
 
+## 逻辑快照与原子安装
+
+快照覆盖全部 MVCC revision（含墓碑），跨 resource 按全局 mod_revision 排序，通过 MVCC 根的不透明视图导出并恢复索引；raft 不访问 State/KeyIndex。构建点的 MVCC、水位、完整 LogId 与 membership 必须一致。构建在独立任务执行，只有 last_log_id 更新才替换 current；日志策略触发快照后由 OpenRaft 驱动 purge。
+
+接收临时文件随句柄释放删除，current 正式文件不随读取句柄释放删除。安装按 decode/校验 → 内存重建 → rename 与同步持久化 → 原子替换并发布完整 AppliedView 的顺序执行；任何失败都不得部分发布。安装后应用进度、membership 和后续 append 保持一致。region 快照目录非空由 SnapshotStore 返回具名启动错误；fresh-start 不加载旧快照。
+
 ## 共享 RocksDB 机制与 Column Family
 
 同步 RocksDB 机制（按声明打开、全部 CF 禁用压缩、同步批量写、pinned 点查、迭代）由共享机制 crate 独立拥有；Server 的 `meta`/`log` CF、Scheduler 的 `meta` key layout 等业务 schema 归各自业务模块。业务模块必须以编译期常量显式使用具名 CF，不使用引擎 default CF；共享 crate 不重复校验调用方常量。打开后声明的具名 CF handle 缺失是内部装配不变量破坏，必须在发现处 fail-fast。真实引擎打开/读写失败返回原始错误并保留来源，即使发生在受信装配流程中也是运行失败而非不变量 panic。
 
 ## 受信部署前提
 
-当前运行范围是单节点、单 Store、单 voter。生产装配只有一种受信形态：Server 经 Scheduler 元数据装配。cluster_id 来自 Scheduler 的 GetMembers；store_id、region_id、peer_id 由 Scheduler 统一 Allocator 分配并完成全局 claim，region_id 取分配到的任意有效值（非 0、非 `u64::MAX`），不得固定或改写为 1。Region 范围固定 `[/registry/, /registry0)`，epoch 固定 `(1,1)`。生产路径不保留固定 Region 装配与自动退回固定 Region 1 的分支；固定元数据的显式装配只存在于 crate 内单元测试。
+运行拓扑为 N Store 承载同一 Region，最终 N voter；默认与验收 N=3，N=1 保留。Server 仅经 Scheduler 动态装配：cluster 身份来自 GetMembers，Store/Region/peer 身份由统一 Allocator 分配并全局 claim，不固定 Region 1。Region 范围固定 `[/registry/, /registry0)`，epoch 固定 `(1,1)`。
 
-启动分两阶段：先 bind client socket 但不 listen（端口冲突先于任何 Scheduler 副作用暴露），随后执行 Scheduler 发现/分配/注册/Bootstrap、建立完整且共享后不可变的 `StoreMeta`、create/start/add Peer，从真实 Peer 状态产生首次 RegionHeartbeat 并等待成功 ACK，收到 ACK 后才 listen 并对外服务 KV。Scheduler 已有 Bootstrap 记录说明本次装配与既有元数据冲突，是违反不变量，立即 panic!，不猜测恢复身份、不覆写已获胜记录。peer_url 只是须与 client_url 不同的合法登记字段：不建立 Peer listener、不发 Raft 网络 RPC。
+client 与 peer socket 必须在任何 Scheduler 副作用前 bind。每个 Store 注册真实 client/peer 通告地址；唯一 bootstrap 节点有界等待恰好 N Store，一次分配 Region 与全部 peer，按 store 排序配对。其他节点从 Scheduler 发现自身 peer 与完整拓扑。AlreadyBootstrapped 时校验既有 Store 集合、范围与 epoch；匹配则采纳既有映射，不匹配具名失败，不覆盖已有记录。Scheduler 使用 N peer Bootstrap 持久记录，旧单 peer 格式明确拒绝，peer/store 唯一且已注册、有效 ID 严格小于 issued_end。
 
-心跳监督：心跳内容来自真实运行状态（Region/peer 身份与 Raft 进度取自 Peer/Raft 快照，Store 容量类数据来自 Server 与配置层面），两条流都必须消费响应；运行期断流以固定 1 秒退避重连，连续失败 5 次即 panic!，由 Server 观测后传播到进程终止，数据面不继续以陈旧状态静默服务。
+peer listener 先于 Raft 实例创建/入站登记开始服务，独立注册表先于 Peer::start 可入站；未知 Region 返回可重试拒绝，不隐式创建副本。peer 服务异常退出必须传播到节点终止；shutdown 收束监听与任务。客户端监听按角色门禁：leader 等首次 RegionHeartbeat ACK；follower 在成员收敛后监听；leader 在 ACK 前失势按 follower 路径继续，不死等本地 ACK。
+
+RegionHeartbeat 只由当前 leader 发送，发送前复核 current_leader；完整 peers、leader store、replication progress 与真实 AppliedView 水位一起上报，progress 不包含自身。leader/term 变化触发首报；follower 不覆盖 Scheduler 的 leader 视图。StoreHeartbeat 与 RegionHeartbeat 均消费响应；运行期断流固定 1 秒退避，连续失败 5 次终止节点，数据面不以陈旧状态静默服务。
 
 校验职责：数据面是可信自研客户端的原生调用面。业务参数正确性——空 key、负 revision/limit/compare、资源范围支持形状、CAS 四模板与不支持选项——由客户端在发出数据 RPC 前建立，其协议合同见 [API 子集](api-subset.md)。服务端保留执行安全层面的门禁：wire 必需字段与数值可表示性、cluster、Region、epoch、当前 Region 全范围、CAS compare、admission、读屏障与 FutureRevision；这些门禁依赖接收方实时状态，客户端检查不能替代。
 
-Store 启动前数据目录不存在或为空，由部署方保证；非空 Store 数据目录启动不支持，失败形态未定义。MVCC 为内存状态，重启不恢复业务数据，日志落盘仅为 Raft 持久化。Scheduler 自身元数据目录的恢复合同不改变这些 Store/Raft/MVCC 前提。
+本轮要求 Scheduler、Store 数据与快照目录 fresh-start；Store 数据目录不存在或为空由部署方保证，非空数据目录启动失败形态未定义；region 快照目录的非空拒绝按上文执行。MVCC 重启不恢复业务数据，不支持节点重入、旧数据迁移或滚动升级。Scheduler 元数据自身恢复合同保持独立，不赋予 Store 恢复能力。
 
 这些是当前能力范围与受信前提；目录创建、数据库打开及 Raft 启动失败仍属于应传播的运行错误。
+
+Raft 单条日志完整编码后的请求负载由调用方保证不超过 16 MiB；该上限包含协议信封，是受信负载前提，不新增越界时的容错、退避或恢复路径。可拆分的多日志 append 请求按实际编码总长产生 PayloadTooLarge 与 entries hint。

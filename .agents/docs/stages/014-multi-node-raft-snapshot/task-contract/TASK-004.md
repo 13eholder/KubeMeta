@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -62,7 +62,7 @@ READY
 
 ### C4：测试与装配迁移
 
-- File：`server/tests/unit/config.rs`、`server/tests/unit/bootstrap.rs`、`server/src/node.rs` 的 `test_support::configs`（修改）。
+- File：`server/tests/unit/config.rs`、`server/tests/unit/bootstrap.rs`、`server/src/node.rs` 的 `test_support::configs`（修改）；`server/tests/server.rs::test_network_rejections` 仅删除失效的旧端口 0 文案绑定用例。
 - Type / Structure：不适用。
 - Function / Method：测试 fixture。
 - Current Behavior：测试使用 `Config::new` 单节点配置。
@@ -85,7 +85,7 @@ READY
 
 ## Owns
 
-- `server/src/config.rs`、`server/config/config.toml`、`server/src/bootstrap.rs` 的 bind/start 顶层、`server/tests/unit/config.rs`、`server/tests/unit/bootstrap.rs`、`server/src/node.rs::test_support::configs`。
+- `server/src/config.rs`、`server/config/config.toml`、`server/src/bootstrap.rs` 的 bind/start 顶层、`server/tests/unit/config.rs`、`server/tests/unit/bootstrap.rs`、`server/src/node.rs::test_support::configs`；`server/tests/server.rs::test_network_rejections` 仅限 C4 指定的旧用例删除。
 
 ## Does Not Own
 
@@ -135,9 +135,9 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
+- 修改：config.rs 的 ClusterConfig/RaftConfig/NetworkConfig 与 new_cluster/from_parts/默认反序列化 helpers；bootstrap.rs 的 bind_peer_socket/advertised_peer_url/network_violation/start/BootstrapError；config.toml；授权 config/bootstrap 测试与失效集成用例删除。Config::new 签名不变，node.rs fixture 无需修改。
+- V1～V5：2026-10-18 `cargo test -p server` 退出0，120库+12真实socket集成（132项）通过，artifact://41；覆盖部分配置覆盖/未知字段/replicas=0、双动态端口推导、绑定失败保留来源且先于Scheduler副作用、单节点行为。R1Reviewer 最终合并审查通过。
+- Contract deviation：最小补纳入 tests/server.rs 旧端口0文案绑定用例删除，已获主 agent 写集授权并同步差异表；new_cluster 的 cfg(test) 符合生产Config::load/测试构造边界。错误上游假设：none。
 
 ## Stop Conditions
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -48,6 +48,7 @@ READY
 - File：`server/src/scheduler.rs`（修改）。
 - Type / Structure：新增 `PeerInput { peer_id, store_id }`、`StoreRecord { store_id, client_url, peer_url }`、`RegionRoute { region_id, start_key, end_key, epoch, peers, leader, leader_term }`；`BootstrapInput` 改为 `{ store_id, region_id, peers, start_key, end_key, epoch }`。
 - Function / Method：新增 `Client::get_region`、`get_region_by_id`、`get_all_stores`、`get_store`、`is_bootstrapped`；`Client::bootstrap` 发送完整 peers。
+- 补充对象：`ControlPlaneOperation` 增加 GetRegion/GetAllStores 变体与 Display 分支；Error 增加 is_region_not_found/already_bootstrapped_region_id 结构化访问，保留查询失败操作上下文，不改变错误分类。
 - Current Behavior：无这些查询方法；`BootstrapInput` 单 peer；`bootstrap` 只发送一个 peer。
 - Target Behavior：查询携带 cluster header，校验 envelope/route/store；bootstrap peers 按 peer_id 升序；`AlreadyBootstrapped` 可识别并由调用方走 GetRegion 恢复；错误保留现有 `Error` 分类。
 - Interface：I2。
@@ -67,7 +68,7 @@ READY
 - Type / Structure：`RegionMeta` 新增 `peers: BTreeMap<u64, PeerNode>`；新增 `RegionMeta::with_peers(...)`；`RegionMeta::interval` 保持单 peer 测试默认（`PeerNode { store_id: 0, peer_url: "" }`）。
 - Function / Method：`RegionMeta::with_peers`、`RegionMeta::interval`、`StoreMeta::add_region`。
 - Current Behavior：RegionMeta 只有 `peer_id`；StoreMeta 只校验区间。
-- Target Behavior：`add_region` 校验 peers 非空、包含本地 peer_id、peer_id/store_id 唯一、多 peer 时 URL 非空；校验先于写入；单 peer 测试仍可用。
+- Target Behavior：`add_region` 校验 peers 非空、包含本地 peer_id、peer_id/store_id 唯一、多 peer URL 非空；真实本地 PeerNode 的 store_id 必须等于 StoreMeta.store_id，校验全部先于写入。保留单 peer 默认 PeerNode 的既有显式测试描述；生产真实映射不得借此绕过归属一致性。
 - Interface：I4。
 
 ## Preconditions
@@ -87,7 +88,7 @@ READY
 
 ## Owns
 
-- C1～C4；`server/tests/unit/bootstrap.rs`、`server/tests/unit/node/global_ctx.rs`、`server/tests/unit/scheduler.rs` 的受影响 fixture。
+- C1～C4；`server/tests/unit/bootstrap.rs`、`server/tests/unit/node/global_ctx.rs`、`server/tests/unit/scheduler.rs` 的受影响 fixture；`server/tests/unit/scheduler/test_support.rs` 仅补既有真实 Scheduler Proxy 的 get_all_stores 转发与调用记录。
 
 ## Does Not Own
 
@@ -107,6 +108,7 @@ READY
 - Produces：`PeerNode`、`StoreRecord`、`RegionRoute`、`BootstrapInput.peers`、`RegionMeta.peers`。
 - I1 Changes：新增 PeerNode；`server/src/lib.rs` re-export。
 - I2 Changes：新增查询方法与领域映射；`BootstrapInput` 改多 peer。
+- I2 补充：ControlPlaneOperation 新增 GetRegion/GetAllStores；既有错误返回类型不变。bootstrap 查询失败使用对应 operation；公开枚举实际调用由 rust-analyzer references 核对，涉及 bootstrap.rs、lib.rs re-export 与 bootstrap 测试，无其他匹配调用方。
 - I3 Changes：启动发现流程与 `BootstrapError::Topology` 使用。
 - I4 Changes：`RegionMeta` 增加 peers；`StoreMeta::add_region` 校验。
 - I4 Callers：`NodeStorage::create_peer` 消费 RegionMeta；`Peer::new`/`Peer::start` 由 TASK-008 迁移；测试 fixture 同步。
@@ -141,9 +143,10 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V6 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
+- 修改：raft.rs PeerNode、lib.rs re-export；scheduler.rs 的 Client查询/BootstrapInput/PeerInput/StoreRecord/RegionRoute/ControlPlaneOperation 与 decode_store/decode_route/结构化错误访问；bootstrap.rs 的 DiscoveredRegion、bootstrap_topology/adopt_existing/join_topology/wait_for_stores/wait_for_region；global_ctx.rs 的 RegionMeta/StoreMeta 校验；授权 bootstrap/global_ctx/scheduler 测试与最小代理转发。
+- V1～V6：2026-10-18 `cargo test -p server` 退出0，120库+12真实socket集成通过（artifact://41）；N=3完整拓扑、缺少/超出Store、join/N=1、AlreadyBootstrapped匹配采纳/不匹配拒绝、真实serde与本地成员归属门禁均通过。主 agent 已读成员装配与启动流程，node 未引入 Scheduler DTO；公开枚举引用经 rust-analyzer 核对。
+- R1Reviewer 最终合并审查通过；导入误删与本地Store归属漏洞均已修复并定向复核。执行者按用户要求从 TopologyDiscovery 更换为 TopologyReassigned，前者无写入。
+- Contract deviation：补纳入既有真实Scheduler代理GetAllStores转发、公开错误操作上下文枚举，已补齐契约与差异表；无协议/错误分类变化。错误上游假设：none。
 
 ## Stop Conditions
 

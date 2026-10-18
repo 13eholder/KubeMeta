@@ -1,7 +1,7 @@
 # 错误处理原则与模式
 
-**范围**：当前 KubeMeta 单节点、单 voter Multiple-Raft 骨架；覆盖内部装配、外部请求、启动/运行失败与存储适配。
-**最后核实**：2026-10-17
+**范围**：fresh-start 的 N Store、单全范围 Region、N voter Multiple-Raft；覆盖装配、请求、启动/运行失败与存储适配的目标处理模式。
+**最后核实**：2026-10-18
 
 ## 先按失败性质决定行动
 
@@ -12,14 +12,14 @@
 | 真实运行失败 | 尽快返回实际可达的错误与诊断，不以不变量 panic 代替 | 配置读/解析、目录创建、DB 打开/编解码、Raft 初始化/就绪、网络绑定、TSO 取号或流失败；库函数立即返回，启动入口立即停止启动并报告可得来源链。直接 DB 打开可保留原始错误；经 OpenRaft storage trait 的 DB 故障只保留其 `StorageError`/`AnyError` 诊断快照 |
 | 业务正常结果 | 保持业务返回值，不生成系统错误 | Txn compare 失败、删除不存在的 key 是有效业务执行：不创建数据版本，但推进 Region 水位 F 并在响应头返回该 revision；Advance 目标不超过 F 是正常空成功；原生负 revision 空结果保持 |
 
-fail-fast 指不能继续处理被破坏的不变量，不规定每种构建模式使用哪种进程退出机制。真实启动失败也应快速终止启动：库层返回错误与 CLI 立即退出并不矛盾（当前 CLI 对启动失败逐层输出 source 链后 `exit(1)`）。调用栈可用于辅助定位，但不能代替在第三方接口边界实际可得的 I/O/DB/Raft 诊断；不得把库内部所有真实故障改成 panic。受信部署前提（单 voter、Scheduler 动态装配、启动前空目录）不是运行时已验证的保证，不借错误改造补做空目录校验或恢复机制。
+fail-fast 指不能继续处理被破坏的不变量，不规定进程退出机制。真实启动失败由库层返回并保留可得来源，CLI 报告来源链后退出；不能把库内部真实故障统一改成 panic。Store 空数据目录仍是部署前提，region 非空快照目录则按 SnapshotStore 的显式错误出口拒绝；fresh-start 不增加恢复机制。
 
 ## 类型与来源边界
 
-1. **最小类型化包装**：库导出 `Config::load` 与 crate 根 `start` 返回可分类错误，按实际可达的底层 Rust 类型包装。`ConfigLoadError` 用显式 Display 与 from/source 保存 `std::io::Error` 或 `toml::de::Error`；启动只有一个 `BootstrapError`，变体按实际来源分类：`BindClient`/`PrepareDirectory` 保存 `std::io::Error` 并各带监听地址/目录路径上下文，`RocksDb` 保存 `kubemeta_rocksdb::Error`，`Region`/`RegionTimeout` 携带 region_id，`Network { field, reason }` 覆盖具名网络配置拒绝（peer_url 端口 0、非 http scheme），`Scheduler { operation, source }` 覆盖 Scheduler 控制面失败并保留操作与来源；`RaftStartError` 透明包装 OpenRaft 返回类型。非透明包装的 source 指向所持来源；transparent 委托内部 Display 和 source，不为包装层自动增加 source 节点。若几个操作同样返回 `std::io::Error`，**不因阶段不同而增加公开变体**；仅当调用方确有不同处置动作时另议阶段信息。
+1. **最小类型化包装**：配置读取/解析与启动错误保持独立；唯一 BootstrapError 按真实来源保留 client/peer bind、peer listen、目录、DB、Region/期限、网络与 Scheduler 操作的上下文及来源，拓扑不匹配具名拒绝。网络配置允许动态绑定端口的合法组合；非法 URL/scheme/端口组合具名拒绝。RaftStartError 保留配置、创建、初始化、成员变更、追赶、最终成员等待与快照存储的实际来源；相同来源类型的不同操作使用显式 map_err 与 source，不制造重复 From。transparent 委托内部 Display/source，不额外增加来源节点。
 2. 不从错误字符串、布尔标志或错误链 downcast 推导公开类别；不把不同原始错误统一装入 `Box<dyn Error>`/`anyhow::Error`，迫使调用方 downcast 才能常规分类。多个底层类型需要一个返回类型时，使用最小类型化枚举或必要组合层；无新增操作上下文时优先透明包装，不为每个纯转发函数创造同义错误层。`anyhow` 用于最后只需报告、不再按类别决策的出口：`Server::serve` 返回 `anyhow::Result`，是最终报告出口。
 3. **第三方来源有边界**：直接 `SharedStorage::open` 的 DB 打开失败保留原始 `kubemeta_rocksdb::Error`；共享机制 crate `kubemeta-rocksdb` 的打开/点查/迭代/同步写失败同样保留该原始错误；`RaftLogStore` 内保留 `LogStoreError` 的 DB/codec 来源，OpenRaft storage trait 出口按规定转换为 `StorageError`。OpenRaft `AnyError` 只保存类型名/文本等诊断快照，不持有可 downcast 的原始 RocksDB 错误对象，DB source 经该出口不可还原；`RaftStartError` 接到这类失败时透明包装 OpenRaft 返回的错误和可得诊断。
-4. **现行启动错误归属**：`bootstrap` 编排 client socket 绑定（先 bind 不 listen）与存储启动，bind 失败归 `BindClient { address, source }`，目录创建失败归 `PrepareDirectory { path, source }`，DB 打开失败归 `RocksDb`，网络配置拒绝归 `Network`，Scheduler 控制面失败（发现、发号、注册、Bootstrap 请求失败与响应协议错误）归 `Scheduler`；Scheduler 已有 Bootstrap 记录属不变量破坏，按[系统不变量](../architecture/invariants.md)在发现处 panic，不产生错误变体。raft 的 `create_raft` 返回 RaftGroup 或配置校验与 `Raft::new` 的实际来源，`start_single_voter` 返回 initialize、Leader 等待和线性读就绪的实际来源，两者均使用 `RaftStartError`。`NodeStorage::create_peer` 只创建组、构造 Peer，直接传递创建错误，不调用 `Peer::start`；调用方独立调用 `Peer::start`，由其直接传递 `start_single_voter` 的错误，不增加同义错误层。`bootstrap_region` 显式编排创建 → 启动 → 登记，将两步失败统一组合为 `Region { region_id, source }`；`BootstrapError` 是唯一启动错误，由 crate 根 re-export，`start` 不再叠加聚合错误层。`RegionTimeout { region_id }` 仅表示本地单组启动 deadline 到期，不伪造底层 source，也不覆盖已观察到的原生失败。`ConfigLoadError` 保持独立，因为配置读取/解析发生在 bootstrap 之前。公共错误签名需要的来源类型由 crate 根最小导出。
+4. **启动与运行错误归属**：bootstrap 拥有双 socket 绑定、拓扑发现、目录/共享存储与 Region 装配错误；AlreadyBootstrapped 按既有拓扑匹配结果采纳或拒绝，不能一律 panic。create_raft 传播快照存储/配置/创建失败；Peer::start 传播 bootstrap/join 成形失败，不增加同义错误层；bootstrap_region 将创建/启动失败组合为带 Region 身份的启动错误。本地期限到期不伪造底层 source、不覆盖已观察到的原生失败。peer server 运行期异常退出由 Server 监督并终止节点，不包装成启动失败；正常 shutdown 收束任务。
 
 薄包装形态示例；已落地类型以 `server/src/lib.rs` 与 `config.rs` 的实际定义为准：
 
@@ -45,10 +45,13 @@ pub enum ConfigLoadError {
 
 ## 请求、复制与回调的结果确定性
 
-- 写入按 permit/admission、成功入队后的回执等待、应用结果区分。TSO 取号失败发生在 Raft admission 之前：对写是 `NotAdmitted`、对读是 `ReadUnavailable`，可在原绝对 deadline 内废号重取；禁止回退本地发号、缓存 peek 或旧视图读取。当前单 voter 普通 Txn 的 OpenRaft 回执内层拒绝发生在追加前，编码为 `NotAdmitted`（确定未生效，可安全重试）；该结论只对当前路径成立，不推广到多节点 `ForwardToLeader` 的所有路径。外层 receiver 丢失或 admission 后超时编码为 `OutcomeUnknown{Timeout|ReplyLost}`（不可区分已提交与否，不能盲目重试）。admission 成功后 permit 与 receiver 的转交不可引入提前释放容量的 await。
+- 写入按 permit/admission、入队后回执等待、应用结果区分。TSO 取号失败发生在 admission 前：写为 NotAdmitted、读为 ReadUnavailable，可在原 deadline 内废号重取，不回退本地发号/旧视图。ForwardToLeader 在追加前拒绝或冲突截断后均确定未提交，返回类型化 NotLeader，按 RefreshMetadata + NotApplied 更新/失效路由并重试；其他原生确定拒绝为 NotAdmitted。外层 receiver 丢失或 admission 后超时仍为 OutcomeUnknown，禁止把未知写误判为 NotApplied 或盲目重放。permit 转交不能引入提前释放容量的 await。
 - 只有确定 `RevisionReject` 才允许同一逻辑请求换号替换提案：首次之外至多 3 次，全部尝试共享原 deadline，取消、过期或次数耗尽后不再发起新提案；均确定未生效时返回 `NotAdmitted`。替换提案维持同一逻辑请求的 permit 生命周期，不因换号二次获取或提前释放。
 - 读目标由本次新鲜 peek 的 C 或调用方指定的正 R≤C 确定，R>C 返回 `FutureRevision`。扫描前确认同一完整 `AppliedView` 的水位 F 满足目标，不足时提交真实 Advance（幂等 max，T≤F 为正常空成功）并在其应用后的视图扫描；分页固定原快照目标，不随后续响应头漂移。等待/屏障失败编码为 `ReadUnavailable`，不能无屏障读旧视图；屏障已成功却无法观察到承诺的完整视图才 fail-fast。Advance 回执的完整性以完整 `LogId` 校验，不以水位或单独 index 替代。状态机 apply 返回前发布包含应用进度与水位的完整视图，Blank/Membership/无业务变化也要推进进度。
 - `RaftLogStore::append` 成功回调必须发生在约定的同步持久化之后，每次恰好一次；真实写/codec 失败经 `StorageError` 出口传播，不能作为 panic。失败回调与返回值使用同一次 `StorageError` 转换的同一 Logs/Write 分类。
+- Raft 数据面连接/reset/Unavailable 为 Unreachable，deadline 为 Timeout，解码/错投为 Network；append 编码超限为 PayloadTooLarge，提供 entries hint 供拆分重发。双侧消息限额与 TTL 保持显式，不以普通不可用掩盖超限。
+- vote/append 远端错误只编码实际可能发生的 Fatal，客户端重建 RaftError::Fatal 后按 RemoteError 传播；install_snapshot 保留完整 RaftError/InstallSnapshotError，不把远端 Fatal 当作无错误或普通重试拒绝。
+- 快照 decode/校验/存储/安装失败通过 OpenRaft 存储或 RPC 错误出口保留可得诊断，不以 panic 代替真实运行失败；失败后不发布部分状态，不静默成功。文件与发布顺序由系统不变量裁定。
 
 ## 验证要求
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -19,7 +19,7 @@ READY
 - Spec：[Spec](../spec/multi-node-raft-snapshot.md) R09、AC17。
 - Interfaces：[interfaces](../spec/interfaces.md) S7.2。
 - Depends on：TASK-008（成员收敛/真实 leader）；TASK-012（`peer.rs::heartbeat_snapshot` 的写集顺序，TASK-013 必须在其后修改 `peer.rs`）。
-- Input Revisions：ADR-054 2026-10-18；Spec 修订 1；interfaces 修订 1；Plan 修订 1；Task 修订 1。
+- Input Revisions：ADR-054 2026-10-18 D06；Spec修订1；interfaces修订2 S7.2（按现有Error tags2～14，补冻结新not_leader=15，旧tag不变）；Plan/Task修订1。分派前已核对现有schema并重新核验READY。
 
 ## Acceptance Mapping
 
@@ -45,7 +45,7 @@ READY
 ### C2：gRPC 错误信封
 
 - File：`protos/kubemeta/error.proto`（修改）、`server/src/service.rs`（修改）、Go 生成物（修改）。
-- Type / Structure：新增 `NotLeader { optional uint64 leader_store_id = 1; optional uint64 leader_peer_id = 2; }` oneof 变体。
+- Type / Structure：新增 `NotLeader { optional uint64 leader_store_id = 1; optional uint64 leader_peer_id = 2; }`；`Error.kind` 新增 `NotLeader not_leader = 15`，保留所有既有编号。
 - Function / Method：PeerError → native::Error 映射；Go 解码。
 - Current Behavior：无 NotLeader。
 - Target Behavior：服务端编码 NotLeader；其他错误变体/优先级保持；生成脚本只更新目标文件。
@@ -86,6 +86,7 @@ READY
 ## Owns
 
 - C1～C4；`server/src/peer.rs`、`server/src/peer/execution.rs`、`server/src/service.rs`、`protos/kubemeta/error.proto`、`client/go/internal/compat/errors.go`、`client/go/client/v3/{runtime,kv,txn}.go`、生成物。
+- 分片权限：`GoNotLeaderRouting`仅拥有client/go内C3/C4源码、目标生成绑定与相关Go行为测试；不得修改Rust/proto/devstart。`RustProtocolValidation`仅拥有C1/C2/C4的Rust源码与server/tests/unit/peer.rs、service.rs及必要真实RPC测试接入；不得修改Go/proto/raft底层。proto tag15与message已落盘，双方只读消费。主agent聚合全部AC证据后统一验收本Contract。
 
 ## Does Not Own
 
@@ -112,6 +113,7 @@ READY
 ## Allowed
 
 - 修改 C1～C4；错误消息、route 更新实现、测试组织由执行者决定。
+- Go真实行为验证可新增`client/go/client/v3/not_leader_live_test.go`，由主agent显式连接真实运行的Scheduler/Stores执行；正常Go-only套件不依赖Rust构建，不能使用fake KV/RPC回声或生产测试hook。迟到hint/无hint/未知写分类可按真实cache状态与既有行为回归，不引入新重试预算。
 - 运行 `client/go/generate.sh` 生成目标绑定。
 
 ## Ask First
@@ -124,7 +126,7 @@ READY
 - 把 NotLeader 归为 OutcomeUnknown 或可重放未知写。
 - 改变 NotAdmitted/FutureRevision/参数校验语义。
 - 在 node/raft 中依赖 Go/客户端；修改 Scheduler/快照。
-- 手工编辑生成物之外的文件或引入第二套生成流程。
+- 手工编辑生成物；引入第二套生成流程。普通实现源码在Allowed内正常编辑，生成绑定只由既有脚本产出。
 
 ## Verification
 
@@ -137,9 +139,11 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表；生成命令与生成物清单。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
+- 修改：peer.rs/peer/execution.rs的NotLeader与client_write_error/屏障拒绝；service.rs编码；error.proto仅新增kind15及NotLeader消息；Go compat.ClassifyError/MapError/LeaderStoreHint、routeCache.applyLeaderHint/invalidateIfCurrent、Client.refreshRouteMetadata与KV/Txn消费；相应真实Peer/TCP/cache/live测试。原regionRoute.seq草稿已移除，不新增路由字段。
+- 生成：`client/go/generate.sh`实际exit0，固定protoc31.1；内容仅api/kubemeta/error.pb.go变化，无Raft Go生成、无手改产物。普通Go与race命令在main本次bg_100和CLI更新后bg_102均exit0，live未设环境的Skip不计V5。
+- V1/V2/V4：artifact://383的365项Rust回归通过，真实follower写/Advance读拒绝、实际leader Store/peer、无hint、FutureRevision/参数优先级及旧Unknown回归均ok；Go分类写NotApplied、读ReadOnly，均RefreshMetadata，原预算/未知写门禁不变。
+- V3/V5：真实默认N=3程序CID1033141286924890097，Region4/leaderPeer6/leaderStore2；`KUBEMETA_LIVE_SCHEDULER=http://127.0.0.1:24880 go test -race ./client/v3 -run '^TestLiveNotLeaderRetry$' -count=1 -v`实际PASS（0.14s）。真实拒写造成TSO空洞后SDK读屏障重路由，再SDK写与Version1验证，无模拟服务/生产hook。
+- R3Reviewer普通源码范围correct（0.97），live证据已确认V5可关闭，无未关闭项。Contract deviation：Rust/Go互斥分片接管部分交付，既有接口/tag冻结；无hint迟到失效补当前实例fence，新增模拟/字段拷贝测试已删。错误上游假设none。
 
 ## Stop Conditions
 

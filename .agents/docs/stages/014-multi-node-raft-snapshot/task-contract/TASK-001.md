@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁：ADR-054 已接受、Spec/接口/Plan/Task 已核验；由编排者执行文档迁移，无 sub agent 委派。
 
@@ -120,11 +120,11 @@ READY
 
 ## Required Evidence
 
-- 修改文件与章节列表。
-- V1～V3 的核对结果。
-- V4 的链接检查命令与输出。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 未运行项与原因。
+- 修改文件与章节：invariants 的身份/装配、NotLeader、逻辑快照、受信部署；module-boundaries 的数据面白名单、装配与禁止项；error-handling 的启动/运行分类、请求确定性与 Raft/快照错误行动。
+- V1～V3：主 agent 已核对完整成员映射、真实成员初始化、监听/注册表/start/Router 顺序、快照原子发布、leader-only 心跳和 fresh-start；数据面依赖例外与禁止项一致；NotLeader 确定未生效与 OutcomeUnknown 不重放分离。
+- V4：2026-10-18 Python pathlib/正则检查三份正本；6 个相对链接可达，无 stages/、ADR 编号或 Stage 编号引用，退出成功。
+- Contract deviation：none；与真实代码冲突的上游假设：none（本任务为实现前规范迁移，未声称代码已经具备能力）。
+- 未运行项：无；本任务不涉及运行时验收。对抗性审查随 R1 合并进行。
 
 ## Stop Conditions
 

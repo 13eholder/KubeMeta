@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁；与 TASK-002 组成同一 Scheduler 集成批次，检查点在 TASK-003 完成后。
 
@@ -44,7 +44,7 @@ READY
 
 ### C2：查询与心跳服务路径
 
-- File：`scheduler/src/service.rs`（修改）。
+- File：`scheduler/src/service.rs`；`scheduler/src/metadata.rs::Metadata::region_heartbeat` 与私有 peers 集合比较 helper（仅静态成员比较适配）。
 - Type / Structure：`get_region`、`get_region_by_id`、`decode_region_heartbeat`、`encode_*_error` 的转换。
 - Function / Method：对应 handler。
 - Current Behavior：GetRegion 已返回 RegionRoute，但只支持单 peer 数据；RegionHeartbeat 已存在完整字段，但转换保持单 peer 假设。
@@ -86,7 +86,7 @@ READY
 ## Owns
 
 - `scheduler/src/service.rs`；`scheduler/tests/unit/service.rs`；`scheduler/tests/scheduler.rs` 中受影响的服务 fixture。
-- TASK-002 遗留的、仅为服务调用点适配所需的 `metadata.rs` 行（若存在，先报告；默认不修）。
+- `scheduler/src/metadata.rs::Metadata::region_heartbeat` 的最小 peers 集合比较，以及必要的服务调用点测试适配；不修改 V2 持久化/恢复合同。
 
 ## Does Not Own
 
@@ -136,10 +136,11 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- TASK-002 的 `Metadata::open` 证据引用（批次完成）。
+- 修改：service.rs 的 decode_bootstrap/decode_region_heartbeat/encode_bootstrap_error；metadata.rs 的 region_heartbeat 与私有 same_peers；授权 service/metadata 及 scheduler 集成测试，新增 n3_bootstrap_request/bootstrapped_n3 fixture。
+- V1～V5：2026-10-18 `cargo test -p scheduler` 退出0，157个库测试+17个真实 socket 集成测试通过，输出 artifact://37；N peer完整查询、AlreadyBootstrapped不覆盖、排序与ID边界、心跳成员/progress/term/水位及其他RPC回归通过。
+- TASK-002 同批的 test_bootstrap_n3_and_restart_recovery、Metadata N=3恢复/claim用例在同一结果通过；主 agent 核对 plan_bootstrap 不读 Allocator，生产 schema 未改。
+- Contract deviation：metadata.rs 心跳集合比较原写集遗漏，主 agent 已补齐 C2/Owns 并同步差异表；原协议与持久化合同保持。错误上游假设：none。
+- R1Reviewer 最终合并审查通过，全部本批发现已修复并定向关闭；最终全量结果后续归集。
 
 ## Stop Conditions
 

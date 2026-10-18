@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -53,7 +53,7 @@ READY
 
 ### C3：真实 socket 追赶测试
 
-- File：`server/tests/` 新集成用例（新增）。
+- File：拟新增 `server/tests/unit/server/snapshot_replication.rs`；`server/tests/unit/server/raft.rs` 仅增加子测试模块接入/最小共享真实fixture迁移，复用server::raft内部测试入口而不扩大生产出口。
 - Type / Structure：测试 harness。
 - Function / Method：不适用。
 - Current Behavior：无快照传输用例。
@@ -86,7 +86,7 @@ READY
 
 ## Owns
 
-- C1～C4；`server/src/raft/net.rs` 的快照分支；`server/src/server/raft.rs` 的快照 handler；`server/tests/` 新快照集成用例。
+- C1～C4；`server/src/raft/net.rs`快照分支、`server/src/server/raft.rs`快照handler；新`server/tests/unit/server/snapshot_replication.rs`及既有`server/tests/unit/server/raft.rs`最小测试接入。不得写node.rs/peer.rs/server.rs/scheduler.rs，与TASK-012分支互斥。
 
 ## Does Not Own
 
@@ -133,14 +133,15 @@ READY
 - V3：C4 → offset/done/snapshot_id 不匹配、安装失败、重试/重置；无部分状态。
 - V4：C3/C4 → 安装后后续 append 成功；membership 正确。
 - V5：C1～C4 → 无 mock/故障注入；`cargo test -p server` 集成用例通过。
+- V6：与TASK-010/V6共同补齐TASK-006/V7的非默认snapshot_chunk_bytes/install_snapshot_timeout_ms消费证据；优先真实默认SnapshotTransport发起的分块/完整安装，不用手填相同RPCOption冒充配置生效；时限部分若需联合源码消费链与既有真实hardTTL边界，准确报告依据与已运行范围。
 - 架构检查：测试使用真实 localhost listener；生产路径无测试开关。
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 测试日志/端口/临时目录路径与清理证据。
+- 修改仅tests/unit/server/raft.rs模块接入/移除旧手造meta用例、新snapshot_replication.rs；未改生产代码。新增Replica::open/group/close、ObservedRaft、sockets/bootstrap/write/history/values/assert_history/snapshot/payload/incoming/installed/send等私有fixture。
+- V1～V6：`cargo test -p server -p scheduler`退出0，365通过（artifact://383）；四个真实复制场景全部ok：purge后空learner、offset/ID reset/seek/done、提前done失败保留旧状态/current、信封拒绝。断言完整applied/membership、F、历史/墓碑/新世代、后续append与实际listener/目录清理。
+- 非默认chunk5MiB+17来自真实组配置/默认fullSnapshot；观察真实请求并委托生产handler，验证连续offset/meta/envelope/done/总长与大于默认4MiB块。installtimeout7321ms源码消费链已核对，并联合本次真实hardTTL边界；不是观测到7321ms超时。R3Reviewer验收correct（0.97），无未关闭发现。
+- Contract deviation：新内部测试模块接入路径已补Owns，不扩大生产出口；无模拟回声/故障注入或生产测试hook。错误上游假设none；端口/路径来自真实bind与独立临时目录，测试已验证监听关闭与目录移除。
 
 ## Stop Conditions
 

@@ -22,4 +22,4 @@
 | 2026-10-16 | Stage 012 合并审查 M9 | server/tests/server.rs 夹具无 Drop 兜底，断言失败时残留临时目录与后台任务（仅测试进程生命周期内） | 正常路径零残留（TASK-007 已验证）；失败路径清理属测试卫生 | open |
 | 2026-10-16 | Stage 012 端到端验收观察 | 空 keyspace 响应头 revision=0、首次写 revision=1（etcd 语义为空库 revision=1） | Spec 未裁定 revision 起步值；差异影响依赖 etcd revision 起步语义的调用方 | open：兼容目标明确后裁定 |
 | 2026-10-16 | Stage 012 提交前链接检查 | 全仓 md 相对链接复检：1099 条中 24 条失效——历史 Stage 002/003/004/006/009/010 内部跨 Stage 引用与 user_design.md 引用（含既有 2026-09-18/09-23 登记批次）；本轮已修复活文档 domain/openraft.md 的 bootstrap 路径漂移 | 历史 Stage 是归档快照不回写；user_design.md 属未提交设计材料 | open |
-| 2026-10-16 | Stage 012 提交前链接检查 | domain/openraft.md「既有设计来源」节仍引用 stages/ 路径（ADR-030/026/025），不符合活文档不引用 stages/ 的防腐规则 | 该节早于防腐规则落地；本轮仅修复断链不重写其结构 | open：domain 活文档治理时统一处理 |
+| 2026-10-16 | Stage 012 提交前链接检查；Stage 014 活文档收口 | domain/openraft.md「既有设计来源」节引用 stages/ 路径，不符合活文档防腐规则 | 本轮已把有效事实写成自包含主题，并保留固定版本源码依据，移除历史阶段回链 | closed：2026-10-18 完成，当前活文档路径与编号检查见 Stage 014 验证记录 |

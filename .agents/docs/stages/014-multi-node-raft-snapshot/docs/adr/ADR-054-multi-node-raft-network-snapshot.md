@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受（2026-10-18，架构语义；StageSpecReviewer 两轮审查一致）。用户审阅中；未获得实施授权前不得开始代码实现。
+已接受（2026-10-18；StageSpecReviewer 多轮审查一致，用户已批准实施）。D09 为实施前发现的配置传递缺口，已由用户在同日选择“直接传入 RaftConfig”接受；其他决定不变。
 
 ## 日期
 
@@ -88,6 +88,24 @@ client listener 门禁分层：leader 等首次 RegionHeartbeat ACK；follower �
 验证使用确定性单元测试、真实 localhost socket 的多 Raft 组集成测试和真实多进程 devstart；不做事先故障注入、模拟集群、mock 网络回声或重启恢复验收。快照追赶用例由 leader 预写日志、构建快照并 purge，再启动/加入 learner，证明 install_snapshot 而非仅日志复制。所有 AC 必须映射到本次命令、退出状态与可观察结果；未运行项不得记为通过。
 
 依据：项目“允许 fail-fast、不做注入/模拟/冒烟测试”的约束；用户 D1-D6 裁定。
+
+### D09：Raft 配置显式传入
+
+实施前核对发现，配置 schema 已包含 Raft 参数，但 create_raft 的冻结签名没有输入路径；仅使用默认值会使 TOML 覆盖失效。用户于 2026-10-18 选择直接传入 RaftConfig：create_raft 接收共享 Config 内 RaftConfig 的只读借用，由 raft 层映射 OpenRaft 配置；新增 raft → config 只读配置边，不重新解析文件、不缓存 Config 副本、不新增镜像配置类型。
+
+TASK-006 同步所有 create_raft 调用方，TASK-010 在此基础上添加快照目录；两任务在分派前消费修订接口。验收以非默认 transport/快照配置实际生效为准，不测字段复制或默认值清单。
+
+拒绝替代方案：另建 Raft 自有配置结构会增加重复字段与转换维护；现有 Config 横向模块可直接提供只读输入，新增类型无运行语义收益。
+
+依据：用户对“Raft 配置如何传入 create_raft”的明确裁定。
+
+### D10：单条日志大小由负载保证
+
+R2 审查发现不可拆分的单条超限请求返回 entries hint=1 会重复发送相同日志。用户对该边界明确裁定“负载保证不会超出16MiB”：单条完整编码请求（含信封）不超限为受信前提；不新增 fail-fast 或 Unreachable 退避分支，不验证违反前提的单条超限行为。多条日志的实际编码超限拆分、双侧消息上限和全部其他错误分类保留。
+
+依据：用户对单条编码后超限处置问题的明确回复。
+
+
 
 ## 考虑的替代方案
 

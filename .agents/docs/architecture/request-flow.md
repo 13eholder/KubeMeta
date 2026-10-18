@@ -1,66 +1,56 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
-**最后核实**：2026-10-17
+**最后核实**：2026-10-18
 
 ## 启动装配顺序
 
-构造与资源添加分离；client 端点绑定、Scheduler 控制面装配、存储启动、心跳监督与对外服务由顶层 `bootstrap`/`server` 模块编排：
+端点保留、控制面发现、复制入站与业务就绪分开编排。配置在入口解析一次；bootstrap拥有总体顺序，node拥有共享上下文、存储和两类注册表，server监督peer、心跳与client服务。
 
-节点实现按职责拆分：`node.rs` 保留 `NodeStorage` 与根出口（含协议无关的只读 `HeartbeatSnapshot`），`node/global_ctx.rs` 管理共享上下文和 Region 描述，`node/router.rs` 管理内部登记和派发；Router 是 node 内部实现，不对其他顶层模块开放。启动编排自身分三层：`bootstrap.rs` 持有总体顺序与唯一 `BootstrapError`，`bootstrap/node.rs` 执行目录、共享存储与并发启动协调，`bootstrap/region.rs` 执行单 Region 的 create → start → add。Scheduler 控制面与心跳 RPC 由顶层 `scheduler` 模块承载（只依赖 proto/tonic 与自有 DTO）。冷启动入口（devstart）为每次部署创建专用临时目录与新的非零 cluster_id，先启动 Scheduler 并以真实 GetMembers 建立 readiness barrier，再启动 Server；收到退出或子进程失败后终止并等待双方，再清理自身目录。
-
-```text
-main：Config::load（生产唯一解析点）→ start(config)
-→ 网络配置校验：peer_url 端口 0、scheduler_endpoint/client_url/peer_url 非 http scheme（含 https）
-  → BootstrapError::Network
-→ TcpSocket::bind(client_listen_address)：只 bind 不 listen，先于任何 Scheduler 副作用
-  （端口冲突不消耗元数据与目录；client_url 端口也为 0 时以实际绑定端口替换，否则保持独立通告值）
-→ Scheduler 控制面（经 scheduler 模块；共享统一总预算 10 秒、单次 RPC deadline 2 秒、50ms 起步退避）：
-   GetMembers（取 cluster_id）→ AllocId(store_id) → PutStore（client_url 按 advertise 规则、peer_url）
-   → AllocId(region_id、peer_id) → Bootstrap
-   可重试结果：连接拒绝、Unavailable、等待响应超时/DeadlineExceeded、响应前 EOF/reset（按结果未知处理）；
-   GetMembers 与 AllocId 的超时重试按新申请处理（允许 ID 跳号）；
-   PutStore 与 Bootstrap 复用同一完整请求与已保存的三类 ID，不重新 AllocId，Bootstrap 共 3 次尝试且全部在预算内
-→ 构造完整 StoreMeta（动态 cluster_id/store_id、Region 描述含 peer_id、范围 [/registry/, /registry0)、epoch (1,1)）
-→ bootstrap_node(config, store_meta, tso)：tso 为发现成功后由控制面 Client 派生的 TSO 窄句柄
-   （复用已绑定 Channel/cluster_id/重试策略；原 Client 仍交给 Server 心跳使用）
-   创建数据/快照目录 → SharedStorage::open（每节点一次）
-   → 移入 Arc<GlobalCtx>（config + store_meta，共享后不可变）→ NodeStorage::new（空 Router，私有持有 tso）
-   为每个已描述 Region 先提交独立 Tokio task（提交前记录该组固定 10 秒 deadline），全部提交后按完成顺序观察：
-     task 内 bootstrap_region 显式编排（创建与启动共用原组 deadline）：
-       ├─ node.create_peer(region_id)（只创建；peer_id 取自 Region 描述）
-       │  ├─ raft::create_raft(peer_id, region_id, &storage)（内部构造 LogStore/StateMachine/reader/固定配置/NetworkFactory
-       │  │  → Raft::new，返回封装同源 Raft/reader 的 RaftGroup）
-       │  └─ Peer::new(peer_id, region_id, ctx, raft_group, tso)（不初始化单 voter；构造时核对三方身份一致；
-       │     NodeStorage 在 create_peer 时按 Region 克隆注入 tso，句柄不进 GlobalCtx）
-       ├─ peer.start() → raft::start_single_voter(&group, peer_id)
-       │  （以 peer_id 初始化唯一 voter → wait leader → ensure_linearizable；成功返回前复核三方身份一致）
-       └─ add_peer 经 Router::register 登记（start 成功后，登记前检查期限并复核三方身份一致）
-   全部组成功才返回 Arc<NodeStorage>
-→ bootstrap 组装 Server（持有已 bind 未 listen 的 socket 与 local_addr、Arc<NodeStorage>、scheduler 客户端、心跳配置）
-→ serve：启动 Store/Region 两个心跳任务（JoinSet），首次 RegionHeartbeat ACK 校验通过后 socket.listen
-   → 注册原生 `kubemeta.Kv` 一个 gRPC service（Range/CompareAndMutate）
-   → select! gRPC、外部 shutdown 与心跳任务完成；退出信号触发优雅结束
+```mermaid
+flowchart TD
+    Config["解析共享配置"] --> Bind["client / peer socket 均先 bind"]
+    Bind --> Discover["GetMembers / 分配Store身份 / PutStore真实地址"]
+    Discover --> Role{"节点角色"}
+    Role -->|bootstrap| Stores["有界等待完整Store集合 / 分配Region与全部peer"]
+    Stores --> Bootstrap["Bootstrap或采纳匹配的已有记录"]
+    Role -->|join| Lookup["查询Region / 找到本地peer / 解析完整地址映射"]
+    Bootstrap --> Context["冻结StoreMeta与Config / 准备共享存储和NodeStorage"]
+    Lookup --> Context
+    Context --> PeerListen["peer listen并启动受监督入站服务"]
+    PeerListen --> Create["构造快照store、RaftGroup与Peer / 登记复制入站"]
+    Create --> Start{"组启动角色"}
+    Start -->|bootstrap| Form["真实自身成员初始化 / learner追赶 / 一次提升全部voter"]
+    Start -->|join| Join["不initialize / 等leader、最终成员完整LogId应用并发布"]
+    Form --> Barrier["最终成员应用 / leader线性就绪屏障"]
+    Barrier --> Router["期限内登记业务Router"]
+    Join --> Router
+    Router --> Heartbeats["启动心跳 / 分层client门禁"]
+    Heartbeats --> Client["client listen / 原生Kv服务"]
 ```
 
-首次 RegionHeartbeat ACK 之前 client 端口未 listen，连接被拒绝；listen 之后才对外服务 KV。独立 peer_url 只登记、不监听、不发 Raft 网络 RPC。bootstrap 或装配失败时 socket 随句柄释放，连接关闭。
+复制入站注册表持有组句柄，使等待成形的learner可以接收真实消息；业务Router仍在成形后登记，复制可达不开放未就绪的业务流量。未知入站Region不会创建新组。目录、DB与NodeStorage先于peer listen准备，peer listen和组登记先于组启动。
 
-目录、DB 和 Raft 等运行操作失败直接返回错误，已创建资源随句柄释放，不做回收等待与关闭收束。`StoreMeta::add_region` 的重复/非法/重叠描述、`Router::register` 的重复登记、`NodeStorage::create_peer` 收到未描述 Region 与 peer_id 三方错配均按[系统不变量](invariants.md) fail-fast。启动路径真实失败统一归唯一 `BootstrapError`：client bind 归 `BindClient { address, source }`，目录创建归 `PrepareDirectory { path, source }`，DB 打开归 `RocksDb`，网络配置拒绝归 `Network`，Scheduler 控制面失败归 `Scheduler { operation, source }`（发现、发号、注册、Bootstrap 请求失败与响应协议错误，保留 operation 与来源）；`create_peer` 传递配置校验/Raft::new 的 `RaftStartError`，独立 `Peer::start` 传递 initialize/Leader 等待/线性读的 `RaftStartError`；`bootstrap_region` 将创建和启动两步的失败统一组合为 `Region { region_id, source }`，本地单组 deadline 到期返回 `RegionTimeout { region_id }`。Scheduler 返回已有 Bootstrap 记录属不变量破坏，直接 panic!，不产生错误变体。CLI 立即终止并输出可得来源链。
+控制面发现使用有界预算。超时发号可以留下空洞；PutStore/Bootstrap重试复用同一完整请求，不重新发号覆盖已提交记录。AlreadyBootstrapped经既有Region与Store图校验后采纳；不匹配返回具名失败。描述在共享前完整建立，包含真实peer到Store/peer地址的映射。
 
-每组 10 秒期限覆盖该 task 的排队等待与组内构造、启动、初始化、就绪、登记全程，不按阶段重置，不计入之前的网络配置校验、client 端点绑定、Scheduler 控制面与节点级目录/DB 准备；到期判定在 task 内完成（迟到返回的 Ok 判为超时，协调者晚收集不误报）。观察到首个普通失败或超时后，先对其余启动 task 请求取消，随即返回该失败：不等待取消完成、不 drain/join、无后台收尾任务；已观察到的 task panic 先请求取消再恢复 unwind。返回不保证其余 task 已退出、OpenRaft 内部任务已关闭、DB 锁已释放或已发生的初始化/登记已回滚（release `panic=abort` 下 panic 直接终止进程）。
+每组创建、初始化、成员追赶、就绪和业务登记共用提交任务时确定的deadline，不按阶段重置；节点级网络保留、控制面发现与目录/DB准备在此前执行。创建/启动返回真实来源，本地预算到期使用本地期限出口，不伪造OpenRaft source。并行组启动失败时请求取消其它未完成任务，已发生的元数据提交与初始化不回滚；请求取消也不等于已排空所有OpenRaft内部worker。
 
-`region_id` 不是配置项：生产 store_id、region_id 与 peer_id 由 Scheduler 统一 Allocator 在控制面装配中分配，bootstrap 在共享前以 `RegionMeta::interval(start, end, peer_id)` 逐项建立描述；一个描述恰好对应一个 LogStore、StateMachine、Raft 与 Peer，共享 DB 与 GlobalCtx，不共享 MVCC writer、revision 或 permit。启动前 Store 数据目录须不存在或为空，由部署方保证；无恢复语义（见[系统不变量](invariants.md)受信部署前提）。
+失败路径关闭并等待peer服务，已接受连接的IO随关闭/取消实际释放，半握手不会使组启动期限再次无界等待。内部装配不变量与运行错误的裁定见[系统不变量](invariants.md)及[错误合同](../conventions/error-handling.md)。Store按冷启动部署合同运行，业务快照用于运行中追赶而非旧目录恢复。
 
 ## 心跳与监督
 
-Store 心跳与 Region 心跳从真实 Peer/Raft 状态读取：Server 经 `NodeStorage::heartbeat_snapshot` 采集只读 `HeartbeatSnapshot`（region/peer 身份、epoch、leader/term、applied watermark、last-log），显式转换为 scheduler 模块的输入 DTO 后发出；Store 心跳的容量类数据来自 Server 与配置层面，不穿透 Peer/Raft。心跳间隔默认 Store 10 秒、Region 60 秒（`scheduler.store_heartbeat_interval_ms` 与 `scheduler.region_heartbeat_interval_ms` 暴露，测试用小值覆盖），两条流均消费响应。
+Peer从同源Raft metrics采集完整成员、leader/Store、复制目标进度，从AppliedView读取业务水位F；node根导出协议无关快照，server再转换为控制面DTO。进度排除leader自身，业务水位不使用Raft日志index替代。StoreHeartbeat继续由Server提供节点容量类输入。
 
-ACK 校验分两层：公共信封要求 header 存在、cluster 匹配、无业务错误；RPC 专属要求 RegionHeartbeat 的 region_id 匹配、StoreHeartbeat 的 store_state=UP 且时间字段可表示。通过校验才清零失败计数或开放 listener。每次 StoreHeartbeat 与每个 RegionHeartbeat 输入设 5 秒 ACK deadline，超时取消并重建流、计入连续失败；运行期断流以固定 1 秒退避重连，连续失败 5 次即 panic!。
+RegionHeartbeat仅由当前leader发送。建流后与发送前重新采集角色；建流和等待ACK都受角色guard保护，固定角色tick独立于报告周期。正常角色/term变化触发首报；失势取消旧等待、丢弃旧流并进入follower门禁，不计为网络失败。
 
-Server 持有两个心跳任务的 JoinSet，serve 同时 select gRPC、外部 shutdown 与任务完成，观测到心跳 panic 后 `resume_unwind` 传播；正常关闭先取消两个心跳循环并 await，最后释放 Scheduler 连接与 Node 资源，不泄漏无界队列。
+两条心跳流都消费并校验响应：公共信封检查cluster与错误，Region ACK检查对应Region，Store ACK检查节点状态与时间表示性。建立/交换均有ACK期限；运行断流按既定退避和连续失败边界终止节点。重试行动由[错误合同](../conventions/error-handling.md)维护。
+
+leader在首个有效Region ACK后开放client监听；成员已收敛的follower直接开放，初始leader在ACK前失势也走该路径。角色guard与门禁不会等待旧ACK永久阻塞。
+
+Server同时监督KV服务、心跳任务与peer服务：意外任务完成或panic传播为节点失败。正常退出取消并等待心跳任务，并关闭peer连接/服务；组内worker与DB的生命周期边界见[固定库结论](../domain/openraft.md#k10shutdown-不等于全任务排空或状态机-worker-join)。
 
 ## Scheduler 独立启动与请求流
 
-Scheduler 与 Server 是两个独立进程形态，启动共用同一 TcpSocket 两阶段机制（bind 与 listen 分离）：Scheduler 的 bind 先于元数据打开，Server 的 bind 先于任何 Scheduler 副作用；两者都在对外服务前的最后一步 listen——Server 额外要求首次 RegionHeartbeat ACK 通过。
+Scheduler先bind、打开元数据，再listen；Store先保留client/peer双socket，发现后提前开放复制入站，业务client按角色门禁最后开放。两类Store端点不能共用同一个“先ACK再listen”顺序。
 
 ```text
 scheduler main：Config::load → start(config)
@@ -79,13 +69,15 @@ scheduler main：Config::load → start(config)
 
 ## Go Client 发现与请求路径
 
-`New` 以 `Config.Endpoints` 为 Scheduler 引导地址，在有界发现（默认 5 秒，取 cfg.Context/DialTimeout 更早期限）内经 GetMembers 校验响应并绑定非零 cluster_id；失败关闭部分连接，不返回半构造 Client。普通调用按 key 走 compat 两阶段：
+客户端以Endpoints作为Scheduler引导地址，有界发现并绑定集群身份；失败关闭部分连接。普通请求先正规化业务参数，再发现完整覆盖目标范围的Region，最后绑定真实身份发往Store。
 
 - 阶段一（不依赖身份）：参数与形状正规化，产出路由 key 与完整有限范围；
 - 路由：按 key 查本地路由缓存，缺失或过期时经 Scheduler 查询刷新；leader 缺失在预算内等待，完整范围必须由同一 Region 覆盖；
 - 阶段二：把真实 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}` 绑定到原生请求，经 Store 的 `client_url` 发起数据 RPC（连接按身份/URL 复用，刷新不能使旧结果覆盖新状态）。
 
-尝试上限为 1+MaxUnaryRetries（零值 3 次总尝试），默认退避 50ms，有界等待可取消；每次调用合并原 context 与客户端关闭 context。读的 transport 失败与暂时拒绝可重试；写只重试确定未生效的拒绝，已发出的 transport 失败与 OutcomeUnknown 保守返回，不重放。响应 cluster 与绑定值不匹配时返回 `rpctypes.ErrClusterIDMismatch`，后续调用持续失败且不自动重绑定，调用方须新建 Client。`Endpoints()` 返回引导地址副本；`Close` 幂等并取消后台与在途等待、释放全部连接；`Ctx` 在关闭后结束。未实现的公开能力保持显式 panic/unavailable。
+失败RPC收到NotLeader时，已知Store hint直接用于下一次路由；无hint时重新发现。两条路径都只在该RPC使用的cache实例仍为当前项时修改，hint更新轮换实例但不占用metadata刷新序号，使已在途的新metadata仍能覆盖旧结果。旧RPC迟到的hint或失效动作不能清掉新route。
+
+刷新与重试共用原调用/关闭context、次数和退避预算。已发出的未知写不会因重路由重放；确定性与行动由[错误合同](../conventions/error-handling.md)裁定。响应集群身份不匹配使该Client永久失败，不能透明绑定新会话；Close取消在途等待并释放连接。
 
 ## 请求头与路由前提
 
@@ -110,7 +102,8 @@ gRPC task
             └─ admission 成功 → permit+receiver 立即移入 tokio::spawn 的完成任务（中间不得有任何 await）
                └─ 请求任务等待转交结果：
                    超时 / 结果丢失          → OutcomeUnknown{Timeout|ReplyLost}（不可区分已提交与否）
-                   Ok(Err(ClientWriteError)) → NotAdmitted（当前单 voter 普通 Txn 的追加前拒绝，可安全重试）
+                   ForwardToLeader           → NotLeader（该提案确定未提交，保留可得leader身份）
+                   其他确定拒绝               → NotAdmitted
                    Ok(Ok(Txn))               → TxnOutcome（RaftOutcome::Txn 解包）
                    Ok(Ok(RevisionReject))    → 仅此回执允许换号重提：首次外至多 3 次，同一逻辑请求
                                               持原 permit、共享原 deadline 重新入队；耗尽/取消/过期 → NotAdmitted
@@ -134,7 +127,9 @@ service::range → NodeStorage::range → Router::range → Peer::range
 └─ 扫描（显式目标过滤，响应头 revision = C）→ permit 归还（持到屏障真实终结并覆盖扫描全程）
 ```
 
-范围门禁消费已正规化的 Command：点查满足 start <= key < end；有限区间要求完整包含于本组范围，无上界区间不可能落在有限 Region 内。拒绝不裁剪、不跨组转发、被拒读不占 permit。等待/屏障失败 → `ReadUnavailable`；请求超时/取消只停止等待，不提前归还容量；批次成员各自保持原 deadline 与取消状态，一人终止不取消仍有效成员，必要时剩余预算内重组批次。已发出 peek 不复用给后到读；分配响应不能冒充新读 peek；取消不回滚已提交的 Advance。扫描只使用同一完整 `AppliedView` 中的 `MvccView`，按固定目标做历史过滤；分页固定原快照目标，不随后续响应头漂移。service 不直连 MVCC reader。revision 全局发号、Region 间共享同一序列；F 与 MVCC 视图按组独立。
+范围门禁消费已正规化的Command，要求点或完整有限区间落在本Region；拒绝不裁剪、不跨组转发、不占permit。Advance屏障的ForwardToLeader返回NotLeader，其余等待/屏障不可用保持ReadUnavailable；FutureRevision在屏障之前判定。调用方超时/取消只停止等待，容量持到屏障实际终结；同批其它有效成员继续，已发出peek不复用给后到读。取消不回滚已提交Advance。
+
+扫描只使用同一完整AppliedView的MVCC与F，历史/分页固定目标不随后续响应头漂移。revision由全局TSO发号，Region视图与水位按组独立；完整LogId核验保证屏障结果与发布点同源。
 
 ## apply 行为表（raft/state_machine.rs）
 
@@ -148,14 +143,27 @@ service::range → NodeStorage::range → Router::range → Peer::range
 
 Normal 臂类型穷尽，无非法变体分支。raft 层在批次末无条件经 ArcSwap 发布包含 MVCC 视图、last-applied、membership 与 watermark 的完整 `AppliedView`，发布先于 apply 返回；MVCC 自身不负责发布、不发号。revision 由 Scheduler TSO 全局发号、可以稀疏；有效命令（含空操作）以携带的 r 推进 F。
 
+## 逻辑快照与运行中追赶
+
+状态机在串行应用边界捕获同一点的opaque MVCC view、F、完整应用点与成员。独立builder物化全部历史版本（含墓碑），以标准逻辑payload流式编码到临时文件，完成文件同步、rename与目录同步后采纳为current；旧builder不覆盖更先进current。
+
+current元数据与打开的读取句柄必须属于同一版本，旧路径清理与并发传输不能使合法读取失去文件。临时路径guard跨阻塞编解码等待保留，失败或取消释放临时文件；正式current读取句柄关闭不删除文件。
+
+日志策略由OpenRaft触发构建与既有LogStore purge。落后learner不能从已purge日志补齐时，默认SnapshotTransport从current句柄分块发送；复制入站通过已登记组接收，offset/done/snapshot_id边界由库处理。收到完整数据后执行解码/既定校验、内存重建、文件持久化，再一次替换并发布完整业务视图；SnapshotMeta独占应用点与成员，payload保存逻辑版本。
+
+安装成功后以同一应用/成员基线继续append。错误路径保留原发布视图与current，临时状态不作为业务结果暴露；运行中追赶与Store冷启动使用不同生命周期，已有业务目录不用于恢复。
+
+
 ## 响应头组装
 
 成功路径经 `response_header` + `result_meta` 同次组装：`execution` 字段携带 `ResultMeta`（store_id、region_id、revision、raft_term；无 member_id，Go 兼容侧才把 store_id 映射为 MemberId）。失败路径 `ResponseHeader.error` 携带类型化信封（requested/actual、revision、cause、可得诊断），不含 execution/result，gRPC 仍返回 OK；只有 transport/codec 失败才返回 `tonic::Status`。没有成功结果不构造成功响应。
 
 ## 失败与退出语义
 
-启动装配的目录、DB、Raft 等运行操作失败直接返回错误，已创建资源随句柄释放；描述与登记的不变量破坏、`create_peer` 收到未描述 Region、peer_id 三方错配与 Scheduler 已有 Bootstrap 记录均按[系统不变量](invariants.md) fail-fast，启动错误经 `ConfigLoadError` 与唯一 `BootstrapError`（含 `Network`/`Scheduler` 类变体）及其下层 `RaftStartError` 保留实际可达来源，CLI 立即终止并输出 source 链。Region 启动失败/超时后请求取消其余启动 task 即返回，不等待收尾。serve 负责 gRPC 服务生命周期与心跳监督：退出后节点句柄随之释放，库内 core 与状态机任务随后自行退出并释放 DB 文件锁；心跳连续断流触发 panic! 时经 JoinSet 观测后 `resume_unwind` 传播，进程终止。进程不等待、不检测停止原因，也不会删除目录或执行恢复。
+启动运行失败保留实际来源，不变量破坏按系统边界fail-fast。AlreadyBootstrapped走匹配采纳或具名拒绝，不作无条件panic。节点启动失败请求取消其余组任务，并单独关闭/等待peer服务；已提交的元数据、目录和初始化不回滚，也不把取消当作所有库worker已结束。
+
+serve监督业务、心跳和peer任务，意外完成/panic终止节点；正常关闭收束本层服务与连接。库内worker与DB句柄遵循固定版本生命周期，Store不删除用户业务目录或执行旧数据恢复；冷启动器只清理自身创建的临时部署。
 
 ## 关键配置
 
-`Config` 仅在进程入口解析一次（`bin/server.rs::main` 的 `Config::load`）并移入 `GlobalCtx`，共享后不可变；组件不缓存配置字段或子配置。网络配置含 client 监听地址、client_url 与只登记的 peer_url；`[scheduler]` 节提供 endpoint 与两个心跳间隔毫秒字段（serde 默认 10000/60000）；URL/scheme/端口校验在 `server::start`，config 只解析。Router 每次由共享配置即时换算等待期限；Peer 构造时按 `admission_permits` 自建本组 Semaphore；请求 deadline 是运行状态，不是配置副本。schema 见 `server/src/config.rs`（`deny_unknown_fields`），配置文件见 `server/config/config.toml`。
+Config在进程入口解析一次后由共享上下文消费；组件不重新解析或缓存项目子配置。Raft将只读RaftConfig映射到框架配置，运行deadline与Semaphore属于组件运行状态。网络配置区分client/peer监听与独立通告地址，peer端点参与真实复制服务；schema保持严格未知字段，URL/端口组合由bootstrap校验。字段与默认值见源码，部署前提由[系统不变量](invariants.md)维护。

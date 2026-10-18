@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -134,9 +134,9 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
+- 修改：mvcc.rs根导出；state_machine.rs 的 MvccSnapshotView/MvccSnapshot/snapshot_view/into_snapshot/restore；State::records/restore；Backend::records/restore、DualTree::records/replay、assert_strictly_ascending；Prefix/Etcd/TripleMap对应实现；RevisionValueStore::iter；授权 state/state_machine 行为测试。DualTree借用迭代器避免每resource中间Vec；未保留新增 KeyIndex helper。
+- V1～V5：2026-10-18 `cargo test -p server` 退出0，120库+12真实socket集成通过，artifact://41；test_backends_snapshot_contract 与 test_snapshot_view_into_snapshot_restore_roundtrip 证明跨资源全历史/墓碑排序、点读/范围/count/版本世代、视图隔离与恢复后继续CAS。State/KeyIndex仍隐藏，imbl feature未改，无新网络/Raft依赖。
+- R1Reviewer 最终合并审查通过，移动后访问缺陷已修复并定向复核。Contract deviation：默认泛型 MvccSnapshotView<B=PrefixBackend> 沿用既有 MvccView 的局部实现模式，生产默认类型和opaque合同不变，由主 agent接受；错误上游假设：none。删除未授权静默跳过与无效/文案绑定测试，不放宽有效行为覆盖。
 
 ## Stop Conditions
 

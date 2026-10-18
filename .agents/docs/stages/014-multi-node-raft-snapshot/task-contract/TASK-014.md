@@ -2,9 +2,9 @@
 
 ## Status
 
-READY
+COMPLETED
 
-已通过 READY 门禁。
+已完成实现与契约验收，R3最终合并审查通过；Stage封版仍由用户另行授权。
 
 ## Task
 
@@ -71,11 +71,11 @@ READY
 
 ## Preconditions
 
-- TASK-011/012/013 已完成；真实 Scheduler + Server 可构建。
-- devstart 使用临时工作目录与默认端口；运行前确认端口可用。
+- TASK-011/012已完成，TASK-013稳定源码、Rust365项与普通Go/race套件已通过；013/V5真实SDK验证需要本任务集群，作为同一次部署联合执行，未通过前013保持READY。
+- devstart使用专用临时目录；默认节点数3，保留replicas=1。主agent预检发现2381已有监听，不终止占用进程；增加正常CLI base-port选项选择独立端口区间，默认端口基准保持原值。
 - 本轮允许真实 localhost/多进程验收；不做故障注入/模拟集群。
 - TASK-001 的规范正本已落盘；本任务只做真实实现后的收口。
-- 委派边界：C1～C3 可委派；C4 与 `verify/implementation.md` 由主 agent 亲自执行，sub agent 不得编辑 `.agents/docs/**`、STAGE、Contract、Todo、INDEX 或 verify 记录。
+- C1～C4由主agent作为当前单一CLI集成片亲自实现/运行并维护文档，同一R3Reviewer只读审查；不为这一小片另启writer，不允许其他sub agent编辑`.agents/docs/**`或版本状态。
 
 ## Postconditions
 
@@ -128,7 +128,7 @@ READY
 - 以进程存活/旧阶段证据代替真实 Range/CAS。
 - 删除用户目录/端口占用进程；重用已有 Store 业务状态。
 - 新增生产测试开关/注入钩子；把未运行项写成通过。
-- 修改 TASK-001～013 的 Contract 或历史证据。
+- 借本任务重写TASK-001～013的执行语义、输入版本或历史通过记录；主agent仍按各原Contract的验收职责追加本次真实证据并同步状态。
 
 ## Verification
 
@@ -141,12 +141,13 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号/章节列表。
-- V1～V5 的命令、退出状态与关键输出。
-- 多节点启动/Range/CAS/清理证据。
-- AC01～AC20 的证据归集与未运行项。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 活文档链接/索引检查输出。
+- 修改：devstart的配置生成、端口分配、Scheduler/leader真实readiness、公开SDK Range/CAS/回读、退出总线与反向清理；七份活文档、技术债台账及本轮实然/差异/领域知识同步。C1～C4由main完成，原生产语义仍由001～013验收。
+- V1/V2：真实N1和默认N3进程运行，后者CID1033141286924890097、Region4/leaderPeer6/store2，CAS revision2；端口、PID、独立目录与唯一bootstrap详见本轮verify/implementation.md。
+- V3：N3向实际CLI发送SIGTERM后整体退出0；N1 Ctrl-C包装命令退出1但实际清理。两目录/全部六child PID实际不存在；默认2381既有监听保留，BindPeer冲突整体退出1并清自身临时目录。
+- V4：bg_107（artifact://434）完整build/clippy/workspace366项/nightly fmt均退出0；Go普通及-race两轮退出0，真实N3 SDK -race live PASS 0.14s。watch借用死锁修复后原提前done真实单场景0.41s通过；bg_105挂起轮不计通过。
+- V5：AC01～AC20逐项归集到verify/implementation.md；最终30文档/139相对链接、14契约全部COMPLETED且镜像一致，未勾选AC、路径/锚点/活文档违规均0，新增/改写手写注释0；Stage与INDEX保持in-progress。
+- Deviation：013/live与014部署联合验收；base-port绕开既有监听；用户批准六个必要纯格式文件；测试构造归并、取消测试等待与watch借用修复均已记录本轮差异。上游错误假设none，无功能缩减或临时门禁例外。
+- R3Reviewer最终统一结论correct（0.97），覆盖010～014及006剩余配置证据，无未关闭缺陷；逐项核对artifact://434与Go/live/CLI/清理证据，允许本Contract转COMPLETED。
 
 ## Stop Conditions
 

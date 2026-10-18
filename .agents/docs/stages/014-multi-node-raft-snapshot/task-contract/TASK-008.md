@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -48,13 +48,13 @@ READY
 - Type / Structure：新增 `start_join(group, self_id, expected_peers: &BTreeMap<u64, PeerNode>, deadline) -> Result<(), RaftStartError>`。
 - Function / Method：`start_join`。
 - Current Behavior：无 join 路径。
-- Target Behavior：不调用 `initialize`；等待 leader、applied、最终 membership 的完整 peer 映射等于 `expected_peers`（voter 集合为 keys）；期间收到 append 不报错；超时返回具名错误。
+- Target Behavior：不调用 initialize；等待leader、最终完整peer映射和最终membership的完整LogId已应用，并已在AppliedView发布；不能只检查last_applied存在。全部等待共享同一deadline，外层预算覆盖initialize/成员变更/读屏障等await，期间正常接收append，期限到期具名拒绝。
 - Interface：I1。
 
 ### C3：RaftStartError
 
 - File：`server/src/raft.rs`（修改）。
-- Type / Structure：`Initialize`/`Linearizable` 的 `BasicNode` 改为 `PeerNode`；新增 `AddLearner { peer_id, #[source] source }`、`ChangeMembership { #[source] source }`、`CatchUp { peer_id }`、`MembershipWait { peer_id, #[source] source }`。
+- Type / Structure：`Initialize`/`Linearizable` 的 `BasicNode` 改为 `PeerNode`；新增 `AddLearner { peer_id, #[source] source }`、`ChangeMembership { #[source] source }`、`CatchUp { peer_id }`、`MembershipWait { peer_id, #[source] source }`、`Deadline { peer_id }`。Deadline对应共享预算到期，无伪造source。
 - Function / Method：不适用。
 - Current Behavior：现有 `Config`/`New`/`Initialize`/`LeaderWait`/`Linearizable`。
 - Target Behavior：不使用重复 `#[from]`（add_learner/change_membership 错误类型相同；MembershipWait 与 LeaderWait 同源）；调用点显式 `map_err` 保留操作上下文；错误保留 OpenRaft 来源。
@@ -85,7 +85,7 @@ READY
 
 ## Owns
 
-- C1～C4；`server/src/bootstrap/node.rs` 的期限来源行；`server/tests/unit/raft.rs`、`server/tests/unit/peer.rs`、`server/tests/unit/bootstrap/region.rs` 的受影响用例。
+- C1～C4；bootstrap/node.rs期限来源；tests/unit/raft.rs、peer.rs、bootstrap/region.rs；最小 Peer::start(deadline) 消费者迁移包含 tests/unit/node.rs、tests/unit/node/global_ctx.rs、tests/unit/node/router.rs。迁移须保持原业务行为断言；引用已由 rust-analyzer 核对。
 
 ## Does Not Own
 
@@ -136,10 +136,10 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 与 TASK-006/007 的真实 socket 联调证据引用。
+- 修改：raft.rs 的 start_bootstrap/start_join/membership_complete/membership_applied/remaining/startup_timeout/RaftStartError；peer.rs::start；bootstrap/region.rs期限贯穿、bootstrap/node.rs期限来源；全部Peer::start测试调用迁移；真实三组、join应用门禁、不可达learner/期限/映射错配/N1行为测试。
+- V1～V5：第四次 `cargo test -p server`退出0，153库+12真实socket集成通过（artifact://178）；含生产start三节点、真实成员BTreeMap初始化、learner追赶后一次提升、join最终完整LogId已应用且发布、N1、同deadline与正确source。stage集成窗口无中间编译交付。
+- R2Reviewer最终合并correct（0.97），全部发现关闭。主agent已读完整成员比较/应用发布门禁与共享timeout_at，生产无BTreeSet初始化、比较无轮询分配；bootstrap有线性屏障，join不调用。
+- Contract deviation：Deadline{peer_id}补足既有本地共享预算具名出口，已同步interfaces/Contract；额外测试消费者路径已最小授权。错误上游假设：none。与006/007真实socket联调见同一命令输出，快照配置证据属于006/010后续窗口。
 
 ## Stop Conditions
 

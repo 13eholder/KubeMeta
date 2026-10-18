@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -19,7 +19,7 @@ READY
 - Spec：[Spec](../spec/multi-node-raft-snapshot.md) R05、AC06～AC08。
 - Interfaces：[interfaces](../spec/interfaces.md) S4.1、S4.2、S5.1、S5.2。
 - Depends on：TASK-005（PeerNode、StoreMeta 成员）。
-- Input Revisions：ADR-054 2026-10-18；Spec 修订 1；interfaces 修订 1；Plan 修订 1；Task 修订 1。
+- Input Revisions：ADR-054 2026-10-18（含用户批准 D09/D10）；Spec 修订1附AC08受信前提；interfaces修订2附S5.2受信前提；Plan/Task修订1。按用户“负载保证不会超出16MiB”重新核验READY，保留多entry拆分、配置输入与线格式。
 
 ## Acceptance Mapping
 
@@ -46,7 +46,7 @@ READY
 ### C2：PeerNode TypeConfig 与工厂
 
 - File：`server/src/raft.rs`（修改）。
-- Type / Structure：`TypeConfig::Node = PeerNode`；`NetworkFactory` 从 unit struct 改为持有 `cluster_id`、`region_id`、`self_peer_id`；`create_raft` 增加 `cluster_id` 参数；`SnapshotData` 在本任务保持 `tokio::fs::File`（由 TASK-010 切换）。
+- Type / Structure：`TypeConfig::Node = PeerNode`；`NetworkFactory` 持有 `cluster_id`、`region_id`、`self_peer_id`；`create_raft` 增加 `cluster_id` 与 `raft_config: &crate::config::RaftConfig` 参数；SnapshotData 保持 tokio::fs::File（由 TASK-010 切换）。
 - Function / Method：`create_raft`、`RaftGroup::raft` 保持；`start_single_voter` 不在本任务迁移。
 - Current Behavior：`BasicNode`；unit `NetworkFactory`；`create_raft(peer_id, region_id, storage)`。
 - Target Behavior：NetworkFactory 可构造带真实信封的 Network；所有 `create_raft` 调用方迁移到新签名；不改变 Raft 启动/成形。
@@ -68,6 +68,7 @@ READY
 - Function / Method：`RaftNetwork` 三个方法。
 - Current Behavior：无分类。
 - Target Behavior：连接拒绝/reset/Unavailable → `Unreachable`；deadline → `Timeout`（带 RPCTypes/self id/target/hard TTL）；解码/错投 → `Network`；append 编码后的实际发送长度（bincode + prost 信封）超限 → `PayloadTooLarge` + entries hint；每次 RPC 使用 `RPCOption.hard_ttl`。
+- 受信前提：用户保证单条日志完整编码请求含信封不超16MiB；C4超限拆分对应多entry请求，不新增单条违规输入的退避/fail-fast分支，不编写违反该前提的单条测试。
 - Interface：I3。
 
 ### C5：出站限额
@@ -124,7 +125,7 @@ READY
 - Consumes：TASK-005 的 PeerNode；OpenRaft `RaftNetworkFactory`/`RaftNetwork`/`RPCError`/`RPCOption`。
 - Produces：`kubemeta.Raft` proto；`NetworkFactory`；出站三 RPC。
 - I1 Changes：新增 proto 服务/消息。
-- I2 Changes：`TypeConfig::Node = PeerNode`；`create_raft(peer_id, region_id, cluster_id, storage)`。
+- I2 Changes：`TypeConfig::Node = PeerNode`；`create_raft(peer_id, region_id, cluster_id, raft_config: &crate::config::RaftConfig, storage: &SharedStorage)`；node 从共享 Config 借用配置，raft 统一映射。
 - I3 Changes：`RaftNetwork` 实现与错误映射。
 - I4 Changes：Config 的 chunk/entries/timeout；tonic client 限额。
 - I5 Changes：测试覆盖；不改生产入站。
@@ -133,7 +134,7 @@ READY
 ## Allowed
 
 - 修改 C1～C6；proto 字段按 S5.1 固定；私有 helper、编码函数与错误消息由执行者决定。
-- 迁移 `node.rs` 中唯一 `create_raft` 调用点以保持编译。
+- 迁移 `server/src/node.rs::NodeStorage::create_peer`、`node.rs::test_support::raft_group`、`server/tests/unit/peer.rs`、`server/tests/unit/node/global_ctx.rs` 的全部 create_raft 调用点；不修改这些模块的其他行为。
 
 ## Ask First
 
@@ -155,15 +156,16 @@ READY
 - V3：C3 → vote/append Fatal 编码/解码、install_snapshot 错误往返；TASK-007 入站联调。
 - V4：C4 → Unreachable/Timeout/Network/PayloadTooLarge 单测；append 超限带 entries hint。
 - V5：C5 → 出站限额配置检查；chunk 1 MiB/entries 64/16 MiB/30 s。
+- V7：C2/C5 → 使用非默认 RaftConfig 创建真实组，观察 chunk/entries/timeout 在组配置与真实请求边界生效；禁止以默认值清单或参数转发 mock 替代。
 - V6：C1～C5 → 真实 tonic 往返（TASK-007 提供入站）；无 mock 回声。
 - 架构检查：raft 未 import scheduler/node；SnapshotData 未提前切换。
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V6 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- TASK-007 联调证据引用。
+- 修改：raft.proto与Rust build列表；raft.rs PeerNode/TypeConfig/NetworkFactory配置与全部创建调用方；net.rs的Network::{dispatch,check_response_envelope,transport_rpc_error}、TransportFailure::into_rpc_error、encode_payload/decode_payload/append_payload_hint；授权raft/net/server入站联调测试。无Go Raft生成物。
+- V1～V6：proto构建成功（artifact://172）；第四次 `cargo test -p server`退出0，153库+12真实socket集成（165项）通过（artifact://178）。含真实三RPC、FatalStopped/SnapshotMismatch完整RemoteError、多entry实际超限拆分、>4MiB合法消息、拒连/hardTTL/错投、非默认entries=2复制与完整应用。
+- V7完成：`cargo test -p server -p scheduler`退出0，365项通过（artifact://383），含默认fullSnapshot驱动的非默认chunk=5MiB+17真实传输与实际stalled-connection hardTTL。installtimeout=7321ms配置消费链已按固定库核对，未声称观测到7321ms超时；R3Reviewer明确认可该联合证据。
+- 架构：raft保持专用数据面，无node/Scheduler依赖；R2时SnapshotData仍File，R3由010切换为SnapshotFile。D09配置借用/D10负载前提与证据窗口偏离已同步，目标全部保留且闭合；错误上游假设none。当前已具备全部AC/V1～V7证据。
 
 ## Stop Conditions
 

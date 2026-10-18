@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁；属于 Scheduler 集成批次（与 TASK-003 共用检查点）。
 
@@ -132,10 +132,11 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表（含新增私有 helper）。
-- V1～V4 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 批次完成后回填 TASK-003 的 `Metadata::open` 证据引用。
+- 修改：meta_store.rs 的 V2 key/types、load_metadata/read_entries/verify_hard_state/commit_bootstrap；model.rs 的 BootstrapInput.peer_ids；metadata.rs 的 plan/publish/restore；授权 meta_store/metadata 测试。新增测试 helper 包含 bootstrap_v1_fixture/bootstrap_legacy_entry、region_record_peers/bootstrap_input_peers；原 peer/store_record fixture 已恢复。
+- V1～V4：2026-10-18 第三次 `cargo test -p scheduler` 退出0，157个库测试+17个真实 socket 集成测试通过，输出 artifact://37；含 N=3 持久恢复、V1拒绝、issued_end 等值拒绝、proof/claim 与非相邻重复 Store 拒绝后重开无 Bootstrap。
+- 架构：主 agent 已读 Metadata 字段与 plan_bootstrap，未持有/读取 Allocator；service 迁移由 TASK-003 同批消费；持久化 I/O/Join/fatal 路径不改。
+- R1Reviewer 最终合并审查通过，重复Store缺陷已定向复核关闭。早期编译/布局测试失败见 verify/implementation.md；删除实现布局绑定测试，保留真实恢复行为覆盖。
+- Contract deviation：none；错误上游假设：none。此为阶段验证证据，最终全量结果后续归集。
 
 ## Stop Conditions
 

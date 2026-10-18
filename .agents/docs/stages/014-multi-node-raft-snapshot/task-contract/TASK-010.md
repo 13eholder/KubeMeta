@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -19,7 +19,7 @@ READY
 - Spec：[Spec](../spec/multi-node-raft-snapshot.md) R07/R08、AC11～AC13。
 - Interfaces：[interfaces](../spec/interfaces.md) S6.1、S6.3、S4.1（SnapshotData 最终态）。
 - Depends on：TASK-004（snap_dir 配置）、TASK-008（Peer::start 已完成）、TASK-009（MVCC opaque 出口）。
-- Input Revisions：ADR-054 2026-10-18；Spec 修订 1；interfaces 修订 1；Plan 修订 1；Task 修订 1。
+- Input Revisions：ADR-054 2026-10-18（含用户批准 D09）；Spec 修订 1；interfaces 修订 2（S4.2 配置输入补全）；Plan/Task 修订 1。分派前已重新核验 READY；快照行为与 AC 不变。
 
 ## Acceptance Mapping
 
@@ -36,10 +36,11 @@ READY
 ### C1：SnapshotFile
 
 - File：`server/src/raft/snapshot.rs`（修改/新增类型）。
-- Type / Structure：`pub(crate) struct SnapshotFile { file: tokio::fs::File, path: PathBuf, remove_on_drop: bool }`；实现 `AsyncRead + AsyncWrite + AsyncSeek + Unpin`。
+- Type / Structure：`pub(crate) struct SnapshotFile { file: Option<tokio::fs::File>, path: PathBuf, remove_on_drop: bool }`；内部codec移交fd期间可为空，对外返回/trait调用时始终有句柄；实现 `AsyncRead + AsyncWrite + AsyncSeek + Unpin`。
 - Function / Method：`path()`、`into_std()`（可选）。
 - Current Behavior：`SnapshotData = tokio::fs::File`；无生命周期控制。
 - Target Behavior：临时句柄 `remove_on_drop = true`，Drop 删除；current 正式句柄 `false`，Drop 不删除；install 成功后 rename 并清零；不泄漏临时文件。
+- 编解码期间保留同一个path/Drop guard覆盖blocking任务等待，错误与future取消均清理temp；禁止unsafe移出Drop字段、虚拟替代文件或为codec复制完整payload。
 - Interface：I1。
 
 ### C2：SnapshotStore 与目录
@@ -96,6 +97,7 @@ READY
 ## Owns
 
 - C1～C5；`server/src/raft/snapshot.rs`、`server/src/raft/state_machine.rs`、`server/src/raft.rs` 的 SnapshotData/快照策略接线、`server/tests/unit/raft/state_machine.rs`。
+- create_raft消费者迁移：node.rs::create_peer/test_support::raft_group、tests/unit/peer.rs、tests/unit/node/global_ctx.rs；StateMachine::new消费者迁移：tests/unit/raft.rs、tests/unit/raft/state_machine.rs。引用已由rust-analyzer核对。必要时lib.rs仅最小re-export出现在公开RaftStartError来源中的SnapshotStoreError，不扩大其他出口。
 
 ## Does Not Own
 
@@ -116,7 +118,7 @@ READY
 - I1 Changes：`SnapshotData = SnapshotFile`；trait 实现。
 - I2 Changes：目录/snapshot_id/current 管理。
 - I3 Changes：`SnapshotStore::new -> Result`、`StateMachine::new(store)`、builder/install 目标行为。
-- I4 Changes：消费 `RaftConfig` 的 snapshot 字段；`create_raft` 增加 `snap_dir` 参数。
+- I4 Changes：沿用 TASK-006 的 RaftConfig 只读参数；最终 `create_raft(peer_id, region_id, cluster_id, snap_dir: &Path, raft_config: &crate::config::RaftConfig, storage: &SharedStorage)`；消费真实 snapshot_logs，transport 参数保持沿用输入。
 - Callers：TASK-011 网络 install_snapshot；TASK-014 e2e；现有测试 fixture 迁移 `StateMachine::new(store)`。
 
 ## Allowed
@@ -143,14 +145,15 @@ READY
 - V3：C4 → install 成功/失败、原子发布、applied_state、后续 append；无部分状态。
 - V4：C5 → LogsSinceLast 触发、purge 调用、旧文件清理、配置数值。
 - V5：C1～C5 → `cargo test -p server`；真实 Raft 组构建/安装（网络联调在 TASK-011）。
+- V6：承接TASK-006/V7的snapshot_chunk_bytes与install_snapshot_timeout_ms真实传输行为证据；可在现有tests/unit/server/raft.rs增加真实传输边界场景，或与TASK-011同一场景复用，不以字段拷贝/codec自回声替代。目标保留，证据窗口按真实引擎依赖后移。
 - 架构检查：启动路径不读旧快照；非空目录失败；payload 无 applied/membership 双源。
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 与 TASK-011 的联调证据引用。
+- 修改：snapshot.rs 的 SnapshotFile及handle/flush_pending/lend_std/reclaim_std等生命周期方法、SnapshotStore/目录错误、SnapshotBuilder、标准SnapshotPayload/codec与存储错误包装；state_machine.rs构建/接收/安装/current；raft.rs SnapshotData/错误/策略；lib最小错误出口、node/peer/global_ctx及StateMachine测试构造迁移。新增test_support::snapshot_store与unit machine/machine_in/region_dir。
+- V1～V5：第四轮 `cargo test -p server`退出0，169库+12真实socket集成（181项）通过，artifact://270；含临时/正式句柄、非空目录、同点meta/records/current、旧builder不能覆盖、真实codec恢复/历史墓碑世代/错误不部分发布与后续append，以及真实策略/purge/旧文件清理。
+- R3Reviewer对010当前范围correct（0.96），两个P1已关闭；主agent另修打开/清理竞态、流式所有权/取消guard与目录IO来源。Contract deviation：内部Option句柄安全转移（外部API/格式不变）、构造调用与最小公共错误出口已补授权，Extra帧层未接受并已删除。错误上游假设：none。
+- V6/联调完成：本次`cargo test -p server -p scheduler`365项通过（artifact://383）；011真实默认fullSnapshot证明非默认chunk、purge后空learner、历史/墓碑/世代、后续append及错误原子性。timeout采用配置消费源码链+本次真实hardTTL，未声称观测到7321ms超时。R3Reviewer对010/V6与011本批验收通过。
 
 ## Stop Conditions
 

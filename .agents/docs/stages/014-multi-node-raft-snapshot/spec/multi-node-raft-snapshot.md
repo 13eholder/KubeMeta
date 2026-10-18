@@ -2,7 +2,7 @@
 
 **版本**：修订 1
 **日期**：2026-10-18
-**状态**：待 reviewer 审查与用户批准；代码尚未实现。
+**状态**：AC01～AC20与全部Contract已完成，用户于2026-10-19批准封版，Stage为done。
 
 ## 1. 目标、用户与完成定义
 
@@ -101,6 +101,7 @@
 
 - 连接失败/reset/Unavailable → Unreachable；deadline → Timeout；解码/错投 → Network；append 编码超限 → PayloadTooLarge + entries hint。
 - 固定数值：gRPC 单条消息上限 16 MiB、`max_payload_entries = 64`、快照 chunk 1 MiB、`install_snapshot_timeout = 30 s`。append 超限检查必须按 bincode payload 加 prost 信封开销的实际发送长度计算，不能只看 entries 数。
+- 受信负载前提：用户保证单条日志的完整编码请求（含信封）不超过16MiB；不新增该前提之外的失败/退避分支。可拆分的多条日志仍以实际发送长度检验并通过 PayloadTooLarge 缩小批次。
 - 生产入站 `RaftServer` 与出站 client 双侧显式设置 `max_decoding_message_size`/`max_encoding_message_size`；入站限额由 TASK-007 验收，出站由 TASK-006 验收。
 - 证据：错误分类单测、超限拆分重发、快照 chunk 传输、生产服务端限额配置检查。
 
@@ -288,4 +289,4 @@ cd client/go && go test ./... && go test -race ./...
 
 ## 9. 当前状态与交付物
 
-ADR-054 与本 Spec 已获 StageSpecReviewer 审查通过；接口输入、Plan、Task 与全部 Task Contract 已形成，ContractReviewer 复审通过。实施审阅按 R1～R5 合并批次，代码与功能验收属于后续实施；本阶段保持 `draft`，不预填 COMPLETED 或功能通过状态。
+ADR-054、Spec、接口输入与全部Contract已完成审查和实施，R1/R2/R3合并审查通过；用户于2026-10-19批准封版，Stage为done。既有实现验收结果保留，本次不重跑实现验收。

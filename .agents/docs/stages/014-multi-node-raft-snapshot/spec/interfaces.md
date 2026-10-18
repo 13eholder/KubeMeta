@@ -1,7 +1,7 @@
 # 多节点 Raft 与快照共享接口输入
 
-**版本**：修订 1
-**状态**：候选接口已按当前源码核对；随 Spec 提交 reviewer 审查与用户批准，尚未改动代码。
+**版本**：修订 2（仅 S4.2 补 RaftConfig 显式输入；其余接口沿用修订 1）。
+**状态**：已通过 reviewer 审查并随计划获用户批准；作为冻结目标接口供实施任务消费，实际完成状态以 Contract 为准。
 
 本文件把 [ADR-054](../docs/adr/ADR-054-multi-node-raft-network-snapshot.md) 与 [Spec](./multi-node-raft-snapshot.md) 投影为具体 Rust/proto 出口和装配输入，不改变已批准语义。新增符号标为“拟新增”；签名是目标契约，不是实现占位代码。实现者可自由选择私有 helper 与函数体内组织，但消费者不得各自猜测不同签名。
 
@@ -28,14 +28,11 @@ pub(crate) struct ClusterConfig {
 }
 ```
 
-`Config::new` 保持现有 6 参数签名与单节点默认（`replicas = 1`、`bootstrap = true`、`peer_listen_address` 取回环 0 端口的测试默认），避免破坏现有公开调用方。拟新增多节点构造入口：
+`Config::new` 保持现有 6 参数签名与单节点默认（`replicas = 1`、`bootstrap = true`、`peer_listen_address` 取回环 0 端口的测试默认），避免破坏现有公开调用方。测试专用多节点构造入口复用已有 `NetworkConfig`，将网络输入归为一组：
 
 ```rust
 pub(crate) fn new_cluster(
-    client_listen_address: SocketAddr,
-    client_url: String,
-    peer_listen_address: SocketAddr,
-    peer_url: String,
+    network: NetworkConfig,
     scheduler_endpoint: String,
     cluster: ClusterConfig,
     data_dir: PathBuf,
@@ -301,9 +298,11 @@ MembershipWait {
     #[source]
     source: openraft::metrics::WaitError,
 },
+Deadline { peer_id: u64 },
 ```
 
 `add_learner` 与 `change_membership` 的错误类型相同，两个 `#[from]` 会生成冲突的 `From` 实现；`MembershipWait(#[from] WaitError)` 也会与现有 `LeaderWait(#[from] WaitError)` 冲突。各调用点显式 `map_err` 构造带操作上下文的变体。实际泛型以 OpenRaft 0.9.25 签名为准，契约实现前再核对。
+外层共享启动预算到期使用 `Deadline { peer_id }`，不构造虚假的 OpenRaft source；已观察到的原生失败保留原来源。
 
 `PeerNode` 定义由 TASK-005 引入并在 `server/src/lib.rs` 增加 `pub use raft::{PeerNode, RaftStartError};`，使其成为可达公共类型；TASK-005 写集包含 `server/src/lib.rs`。
 
@@ -317,11 +316,12 @@ pub(crate) async fn create_raft(
     region_id: u64,
     cluster_id: u64,
     snap_dir: &std::path::Path,
+    raft_config: &crate::config::RaftConfig,
     storage: &SharedStorage,
 ) -> Result<RaftGroup, RaftStartError>;
 ```
 
-`NetworkFactory` 从 unit struct 改为持有 `cluster_id`、`region_id`、`self_peer_id`。`create_raft` 分两阶段：TASK-006 增加 `cluster_id` 并保持 `SnapshotData = tokio::fs::File`；TASK-010 再增加 `snap_dir` 并切换 `SnapshotData = SnapshotFile`。
+`NetworkFactory` 从 unit struct 改为持有 `cluster_id`、`region_id`、`self_peer_id`。`create_raft` 分两阶段：TASK-006 增加 `cluster_id` 和 `raft_config: &RaftConfig` 并保持 `SnapshotData = tokio::fs::File`；TASK-010 再增加 `snap_dir` 并切换 `SnapshotData = SnapshotFile`。RaftConfig 只读借用来自共享 Config，raft 层完成 OpenRaft 配置映射，不读取文件或复制整份配置；node 与所有测试调用方同步迁移。此补充由用户明确选择，见 ADR D09。
 
 拟新增（替换 `start_single_voter` 的生产入口，测试保留单 voter 兼容包装）：
 
@@ -417,6 +417,7 @@ Go 生成列表不加入该 proto（客户端不消费 Raft 数据面）；Rust 
 - `new_client(target, node: &PeerNode)` 用 `peer_url` 建 lazy `Channel`；URL 非法时在调用处返回 `Network`。
 - 请求 payload bincode；vote/append 响应按 `Fatal<u64>` 编码；install_snapshot 响应按 `RaftError<u64, InstallSnapshotError>` 编码。`Fatal` 投影是线格式收窄选择：`openraft::error::Infallible` 在 serde feature 下可序列化，但 `APIError(Infallible)` 不可构造；`into_fatal().unwrap()` 只投影真实可能发生的 Fatal。
 - 固定数值：gRPC 单条消息上限 16 MiB、`max_payload_entries = 64`、快照 chunk 1 MiB、`install_snapshot_timeout = 30 s`。`PayloadTooLarge` 自检按 bincode payload 加 prost 信封开销的实际发送长度计算，取客户端/服务端实际生效的最小值。
+- 用户批准的负载前提：单条日志完整编码请求（含信封）不超16MiB；PayloadTooLarge 拆分验收面向多entry，不新增不可拆分超限时的容错分支。
 - 每次 RPC 使用 `RPCOption` 的 hard TTL；出站 client 由 TASK-006 显式设置 tonic 消息上限，生产入站 `RaftServer` 由 TASK-007 显式设置 max encoding/decoding。
 
 ### S5.3 入站
@@ -443,7 +444,7 @@ encode result; unknown region -> Status::unavailable
 
 ```rust
 pub(crate) struct SnapshotFile {
-    file: tokio::fs::File,
+    file: Option<tokio::fs::File>,
     path: std::path::PathBuf,
     remove_on_drop: bool,
 }
@@ -455,6 +456,7 @@ impl SnapshotFile {
 ```
 
 实现 `AsyncRead + AsyncWrite + AsyncSeek + Unpin`。`begin_receiving_snapshot` 创建 `incoming-<snapshot_id>.snap` 并设 `remove_on_drop = true`；`get_current_snapshot` 打开正式文件并设 `false`；install 成功后 rename 并清零。
+内部句柄仅在codec拥有fd期间暂空；所有对外返回的SnapshotFile均持有有效句柄，临时路径的清理guard跨blocking任务等待保留。该私有表示调整支持安全移动Drop类型，不改变SnapshotData或快照格式。
 
 ### S6.2 MVCC 出口
 
@@ -579,6 +581,8 @@ message NotLeader {
   optional uint64 leader_peer_id = 2;
 }
 ```
+
+`Error.kind` 的既有 tag 为2～14，新增 `NotLeader not_leader = 15`；保留所有原有编号和变体。
 
 Go `compat` 分类为 `RefreshMetadata` + `NotApplied`；client route 可用 `leader_store_id` 更新。
 

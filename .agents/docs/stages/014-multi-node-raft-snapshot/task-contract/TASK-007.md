@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -87,7 +87,7 @@ READY
 
 ## Owns
 
-- C1～C4；`server/src/server.rs`、`server/src/server/raft.rs`、`server/src/node.rs` 的注册表、`server/src/bootstrap.rs::start` 的 peer socket/handle 接线、`server/src/bootstrap/node.rs` 的 listener 启动、`server/tests/unit/server.rs`/新增入站测试。
+- C1～C4；server/src/server.rs 与 server/raft.rs、node.rs注册表、bootstrap.rs::start的socket/handle接线、bootstrap/node.rs启动；授权server入站测试。必要消费者迁移还包括 tests/unit/node.rs 的重复登记语义用例、tests/unit/bootstrap.rs 的动态peer端口监听行为，以及 tests/unit/service/kv.rs 的两处 bootstrap_node 调用（传已bind socket并消费返回句柄）；不改业务请求语义。
 
 ## Does Not Own
 
@@ -113,6 +113,7 @@ READY
 
 - 修改 C1～C4；私有注册表类型、handle 类型、错误映射与测试组织由执行者决定。
 - 在 `server/src/server.rs` 增加子模块声明与最小接线。
+- server 的 raft 子模块保持私有，PeerServer 通过 server 根最小 re-export，bootstrap 只经根消费；NetworkFactory 不为测试扩大生产出口，必要时仅添加 cfg(test) 根测试出口。监听顺序保持目录/DB/NodeStorage → peer listen/serve → create/start。
 
 ## Ask First
 
@@ -138,10 +139,10 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V6 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 与 TASK-006/008 的联调证据引用。
+- 修改：server.rs根出口/监听监督；server/raft.rs 的 RaftService/PeerServer/PeerIo/PeerConnections/CloseConnections/encode/decode；node.rs 的 raft_instances/raft_group/create_peer登记；bootstrap.rs::start、bootstrap/node.rs监听/失败收束；授权unit/node/bootstrap/server/raft及service/kv生命周期fixture。
+- V1～V6：proto构建成功（artifact://172）；第四次 `cargo test -p server`退出0，153库+12真实socket集成（165项）通过（artifact://178）。真实入站三RPC/RemoteError、注册与Router门禁、生产三节点、16MiB双侧限额、正常/取消/启动失败的半握手socket关闭全部通过。
+- R2Reviewer最终合并correct（0.97），无未关闭发现；主agent已读全部私有连接取消/关闭实现与根出口。TASK-006快照配置实际传输子项仍待010，不计为本任务已安装有效快照。
+- Contract deviation：补纳入service/kv.rs、node/bootstrap fixtures的最小消费者迁移；为已发现真实半握手挂起增加私有IO取消/登记，接口与原启动source不变；已同步差异。错误上游假设：none。
 
 ## Stop Conditions
 

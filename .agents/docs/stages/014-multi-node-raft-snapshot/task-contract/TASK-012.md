@@ -2,7 +2,7 @@
 
 ## Status
 
-READY
+COMPLETED
 
 已通过 READY 门禁。
 
@@ -19,7 +19,7 @@ READY
 - Spec：[Spec](../spec/multi-node-raft-snapshot.md) R09、AC15、AC16、AC18。
 - Interfaces：[interfaces](../spec/interfaces.md) S2.3、S7.1。
 - Depends on：TASK-003（Scheduler 心跳校验）、TASK-008（成形/成员收敛）、TASK-010（`create_raft` 调用点迁移的 `node.rs` 写集顺序）。
-- Input Revisions：ADR-054 2026-10-18；Spec 修订 1；interfaces 修订 1；Plan 修订 1；Task 修订 1。
+- Input Revisions：ADR-054 2026-10-18 D06/D07；Spec修订1；interfaces修订2 S7.1（形状未变）；Plan/Task修订1。TASK-010构造迁移已交接并通过181项server测试；分派前按冻结共享输入重新核验READY。
 
 ## Acceptance Mapping
 
@@ -85,7 +85,8 @@ READY
 
 ## Owns
 
-- C1～C4；`server/src/node.rs` 心跳类型、`server/src/peer.rs::heartbeat_snapshot`、`server/src/server.rs` 心跳/门禁、`server/src/scheduler.rs` 心跳 DTO、`server/tests/unit/server.rs`、`server/tests/unit/scheduler.rs`。
+- C1～C4；node.rs心跳类型、peer.rs::heartbeat_snapshot、server.rs心跳/门禁、scheduler.rs心跳DTO、tests/unit/server.rs与scheduler.rs；现有tests/unit/node.rs和peer.rs的心跳行为用例最小迁移。HeartbeatSnapshot与采集调用方已由rust-analyzer核对；只改心跳目标，不改PeerError/执行路径（随后TASK-013拥有）。
+- `server/tests/unit/scheduler/test_support.rs` 仅记录真实RegionHeartbeat请求，以及既有Proxy的Tso/GetRegion转发，支持真实角色/写入场景；不新增drop/delay/fake响应模式，不修改StoreHeartbeat既有语义。
 
 ## Does Not Own
 
@@ -137,10 +138,10 @@ READY
 
 ## Required Evidence
 
-- 修改文件与符号列表。
-- V1～V5 的命令、退出状态与关键断言结果。
-- Contract deviation 或 `none`；与真实代码冲突的上游假设或 `none`。
-- 真实 leader/follower 心跳日志或 Scheduler 记录证据。
+- 修改node/peer心跳类型与采集、server.rs的heartbeat_identity/is_heartbeat_leader/listener_gate_open/guarded_by_leadership/region_heartbeat_loop/wait_for_region_change/DTO转换、scheduler.rs输入/编码；授权node/peer/server/scheduler测试与Proxy观测转发；新增server/cluster.rs共享真实三Store fixture。
+- V1～V5：`cargo test -p server -p scheduler`退出0（artifact://383），174项Scheduler+191项Server，共365通过；真实记录证明仅leader上报、完整成员与leader Store、进度排除self、F与实际写revision相等；正常elect后的实际新leader首报、验证/旧错误回归通过。
+- V4为真实角色变化驱动同生产guard释放pending operation，加follower gate及真实TCP listener联合证据；建流和ACK两处接线均已核对，未制造或声称观测wire延迟ACK。R3Reviewer明确认可方案并按本次运行验收correct（0.97）。
+- Contract deviation：补Proxy与共享真实fixture最小权限；旧非法TSO/未登记/串行启动fixture、纯编码与默认方向绑定已修/删，不弱化生产不变量。错误上游假设none；只读快照无Scheduler DTO，StoreHeartbeat语义不变。
 
 ## Stop Conditions
 
