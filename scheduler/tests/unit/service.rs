@@ -17,7 +17,7 @@ use crate::model::IssuedId;
 use crate::tso::TsoAllocator;
 
 const CLUSTER: u64 = 7;
-const ADVERTISE: &str = "http://scheduler:2379";
+const ADVERTISE: &str = "127.0.0.1:2379";
 const ISSUED_END: u64 = 16;
 
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -98,7 +98,7 @@ async fn open_with(dir: &Path, record: AllocatorRecord) -> Fixture {
 async fn bootstrapped(fixture: &Fixture) {
     fixture
         .metadata
-        .put_store(issued(&fixture.allocator, 2), client(2), peer_url(2))
+        .put_store(issued(&fixture.allocator, 2), client(2), peer_address(2))
         .await
         .unwrap();
     fixture
@@ -133,23 +133,23 @@ fn issued(allocator: &Allocator, value: u64) -> IssuedId {
     allocator.require_issued(meta(value)).unwrap()
 }
 
-fn url(value: &str) -> CanonicalUrl {
-    CanonicalUrl::parse(value).unwrap()
+fn address(value: &str) -> CanonicalAddress {
+    CanonicalAddress::parse(value).unwrap()
 }
 
-fn client(who: u64) -> CanonicalUrl {
-    url(&format!("http://store-{who}:2379"))
+fn client(who: u64) -> CanonicalAddress {
+    address(&format!("10.0.0.{who}:2379"))
 }
 
-fn peer_url(who: u64) -> CanonicalUrl {
-    url(&format!("http://store-{who}:2380"))
+fn peer_address(who: u64) -> CanonicalAddress {
+    address(&format!("10.0.0.{who}:2380"))
 }
 
 fn store_record(who: u64) -> StoreRecord {
     StoreRecord {
         id: store_id(who),
-        client_url: client(who),
-        peer_url: peer_url(who),
+        client_address: client(who),
+        peer_address: peer_address(who),
     }
 }
 
@@ -183,8 +183,8 @@ fn route_record(region: u64, peer: u64, store: u64) -> RegionRoute {
 fn native_store(who: u64) -> native::Store {
     native::Store {
         store_id: who,
-        client_url: format!("http://store-{who}:2379"),
-        peer_url: format!("http://store-{who}:2380"),
+        client_address: format!("10.0.0.{who}:2379"),
+        peer_address: format!("10.0.0.{who}:2380"),
     }
 }
 
@@ -404,8 +404,8 @@ fn test_decode_store() {
 
     let zero = native::Store {
         store_id: 0,
-        client_url: "http://store-2:2379".to_owned(),
-        peer_url: "http://store-2:2380".to_owned(),
+        client_address: "10.0.0.2:2379".to_owned(),
+        peer_address: "10.0.0.2:2380".to_owned(),
     };
     assert_eq!(
         decode_field(decode_store(Some(zero)).unwrap_err()),
@@ -413,32 +413,32 @@ fn test_decode_store() {
     );
 
     let mut invalid = native_store(2);
-    invalid.client_url = "http://store-2".to_owned();
+    invalid.client_address = "10.0.0.2".to_owned();
     assert_eq!(
         decode_field(decode_store(Some(invalid)).unwrap_err()),
-        "store.client_url"
+        "store.client_address"
     );
 
     let mut invalid = native_store(2);
-    invalid.client_url = "ftp://store-2:2379".to_owned();
+    invalid.client_address = "ftp://10.0.0.2:2379".to_owned();
     assert_eq!(
         decode_field(decode_store(Some(invalid)).unwrap_err()),
-        "store.client_url"
+        "store.client_address"
     );
 
     let mut invalid = native_store(2);
-    invalid.peer_url = "http://store-2:2380/path".to_owned();
+    invalid.peer_address = "10.0.0.2:2380/path".to_owned();
     assert_eq!(
         decode_field(decode_store(Some(invalid)).unwrap_err()),
-        "store.peer_url"
+        "store.peer_address"
     );
 
-    let mut shouting = native_store(2);
-    shouting.client_url = "http://STORE-2:2379".to_owned();
-    let (id, decoded_client, decoded_peer) = decode_store(Some(shouting)).unwrap();
+    let mut noncanonical = native_store(2);
+    noncanonical.client_address = "10.0.0.2:002379".to_owned();
+    let (id, decoded_client, decoded_peer) = decode_store(Some(noncanonical)).unwrap();
     assert_eq!(id, meta(2));
     assert_eq!(decoded_client, client(2));
-    assert_eq!(decoded_peer, peer_url(2));
+    assert_eq!(decoded_peer, peer_address(2));
 }
 
 #[tokio::test]
@@ -811,13 +811,10 @@ fn test_request_error_kinds() {
     assert_eq!(store_not_found(&not_found), 9);
 
     let occupied = request_error(RequestError::AddressOccupied {
-        url: client(2),
+        address: client(2),
         owner: store_id(2),
     });
-    assert_eq!(
-        address_occupied(&occupied),
-        (client(2).as_str().to_owned(), 2)
-    );
+    assert_eq!(address_occupied(&occupied), (client(2).to_string(), 2));
 
     let winner = request_error(RequestError::AlreadyBootstrapped(BootstrapRecord {
         store_id: store_id(2),
@@ -1470,7 +1467,7 @@ async fn test_put_store_rpc() {
     assert!(response.store.is_none());
 
     let mut conflicting = native_store(3);
-    conflicting.client_url = client(2).as_str().to_owned();
+    conflicting.client_address = client(2).to_string();
     let response = scheduler
         .put_store(Request::new(native::PutStoreRequest {
             header: request_header(CLUSTER),
@@ -1481,12 +1478,12 @@ async fn test_put_store_rpc() {
         .into_inner();
     assert_eq!(
         address_occupied(&response_error(response.header)),
-        (client(2).as_str().to_owned(), 2)
+        (client(2).to_string(), 2)
     );
     assert!(response.store.is_none());
 
     let mut conflicting = native_store(3);
-    conflicting.peer_url = peer_url(2).as_str().to_owned();
+    conflicting.peer_address = peer_address(2).to_string();
     let response = scheduler
         .put_store(Request::new(native::PutStoreRequest {
             header: request_header(CLUSTER),
@@ -1497,7 +1494,7 @@ async fn test_put_store_rpc() {
         .into_inner();
     assert_eq!(
         address_occupied(&response_error(response.header)),
-        (peer_url(2).as_str().to_owned(), 2)
+        (peer_address(2).to_string(), 2)
     );
     assert!(response.store.is_none());
 
@@ -1512,7 +1509,7 @@ async fn test_put_store_rpc() {
     assert_eq!(argument_field(&response_error(response.header)), "store");
 
     let mut invalid = native_store(3);
-    invalid.client_url = "http://store-3".to_owned();
+    invalid.client_address = "10.0.0.3".to_owned();
     let response = scheduler
         .put_store(Request::new(native::PutStoreRequest {
             header: request_header(CLUSTER),
@@ -1523,7 +1520,7 @@ async fn test_put_store_rpc() {
         .into_inner();
     assert_eq!(
         argument_field(&response_error(response.header)),
-        "store.client_url"
+        "store.client_address"
     );
 }
 
@@ -1725,7 +1722,7 @@ async fn bootstrapped_n3(fixture: &Fixture) {
             .put_store(
                 issued(&fixture.allocator, store),
                 client(store),
-                peer_url(store),
+                peer_address(store),
             )
             .await
             .unwrap();

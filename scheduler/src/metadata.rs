@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use bytes::Bytes;
 use tokio::sync::Mutex;
 
-use crate::config::{CanonicalUrl, Config};
+use crate::config::{CanonicalAddress, Config};
 use crate::error::{
     CorruptState, FatalError, FatalState, HardStateOperation, MetaStoreError, OperationError,
     RequestError, StartupError,
@@ -48,7 +48,7 @@ struct PublishedMetadata {
 #[derive(Default)]
 struct StoreRegistry {
     by_id: BTreeMap<StoreId, StoreEntry>,
-    url_owner: HashMap<CanonicalUrl, StoreId>,
+    address_owner: HashMap<CanonicalAddress, StoreId>,
 }
 
 struct StoreEntry {
@@ -64,10 +64,10 @@ impl StoreRegistry {
                 record.id.get()
             )));
         }
-        for url in [&record.client_url, &record.peer_url] {
-            if self.url_owner.insert(url.clone(), record.id).is_some() {
+        for address in [&record.client_address, &record.peer_address] {
+            if self.address_owner.insert(*address, record.id).is_some() {
                 return Err(CorruptState::new(format!(
-                    "store {} url is claimed twice",
+                    "store {} address is claimed twice",
                     record.id.get()
                 )));
             }
@@ -161,7 +161,7 @@ impl Metadata {
         let published = restore(loaded)?;
         let member = SchedulerMemberRecord {
             id: SCHEDULER_MEMBER_ID,
-            url: config.advertise_url().clone(),
+            address: *config.advertise_address(),
         };
         Ok((
             Arc::new(Self {
@@ -238,13 +238,13 @@ impl Metadata {
     pub(crate) async fn put_store(
         self: &Arc<Self>,
         store_id: IssuedId,
-        client_url: CanonicalUrl,
-        peer_url: CanonicalUrl,
+        client_address: CanonicalAddress,
+        peer_address: CanonicalAddress,
     ) -> Result<StoreRecord, OperationError> {
         let metadata = Arc::clone(self);
         let task = tokio::spawn(async move {
             metadata
-                .put_store_committed(store_id, client_url, peer_url)
+                .put_store_committed(store_id, client_address, peer_address)
                 .await
         });
         join_commit(task, &self.fatal, HardStateOperation::PutStore).await
@@ -473,13 +473,13 @@ impl Metadata {
     async fn put_store_committed(
         &self,
         store_id: IssuedId,
-        client_url: CanonicalUrl,
-        peer_url: CanonicalUrl,
+        client_address: CanonicalAddress,
+        peer_address: CanonicalAddress,
     ) -> Result<StoreRecord, OperationError> {
         let _commit = self.commit.lock().await;
         self.ensure_serving().map_err(OperationError::Fatal)?;
         let plan = self
-            .plan_store(store_id, client_url, peer_url)
+            .plan_store(store_id, client_address, peer_address)
             .map_err(OperationError::Request)?;
         let record = match plan {
             StorePlan::Unchanged(record) => return Ok(record),
@@ -487,8 +487,8 @@ impl Metadata {
         };
         let persisted = PersistedStoreV1 {
             store_id: record.id.get(),
-            client_url: record.client_url.as_str().to_owned(),
-            peer_url: record.peer_url.as_str().to_owned(),
+            client_address: record.client_address.to_string(),
+            peer_address: record.peer_address.to_string(),
         };
         if let Err(source) = self.store.commit_store(persisted).await {
             return Err(OperationError::Fatal(
@@ -502,24 +502,24 @@ impl Metadata {
     fn plan_store(
         &self,
         store_id: IssuedId,
-        client_url: CanonicalUrl,
-        peer_url: CanonicalUrl,
+        client_address: CanonicalAddress,
+        peer_address: CanonicalAddress,
     ) -> Result<StorePlan, RequestError> {
-        if client_url == peer_url {
+        if client_address == peer_address {
             return Err(RequestError::InvalidArgument {
-                field: "client_url",
-                reason: "store urls must differ".to_string(),
+                field: "client_address",
+                reason: "store addresses must differ".to_string(),
             });
         }
         let record = StoreRecord {
             id: StoreId::from(store_id.meta_id()),
-            client_url,
-            peer_url,
+            client_address,
+            peer_address,
         };
         let published = self.published.read().unwrap();
         match published.claims.get(&store_id.meta_id()).copied() {
             None => {
-                check_url_availability(&published.stores, &record, None)?;
+                check_address_availability(&published.stores, &record, None)?;
                 Ok(StorePlan::Commit(record))
             }
             Some(IdKind::Store) => {
@@ -530,7 +530,7 @@ impl Metadata {
                 if entry.record == record {
                     return Ok(StorePlan::Unchanged(record));
                 }
-                check_url_availability(&published.stores, &record, Some(record.id))?;
+                check_address_availability(&published.stores, &record, Some(record.id))?;
                 Ok(StorePlan::Commit(record))
             }
             Some(_) => Err(RequestError::InvalidArgument {
@@ -689,8 +689,8 @@ impl Metadata {
             .map(|entry| std::mem::replace(&mut entry.record, record.clone()));
         match previous {
             Some(previous) => {
-                stores.url_owner.remove(&previous.client_url);
-                stores.url_owner.remove(&previous.peer_url);
+                stores.address_owner.remove(&previous.client_address);
+                stores.address_owner.remove(&previous.peer_address);
             }
             None => {
                 claims.insert(record.id.meta_id(), IdKind::Store);
@@ -704,9 +704,9 @@ impl Metadata {
             }
         }
         stores
-            .url_owner
-            .insert(record.client_url.clone(), record.id);
-        stores.url_owner.insert(record.peer_url.clone(), record.id);
+            .address_owner
+            .insert(record.client_address, record.id);
+        stores.address_owner.insert(record.peer_address, record.id);
     }
 
     fn publish_bootstrap(&self, record: &BootstrapRecord, peer_ids: &[PeerId]) {
@@ -741,17 +741,17 @@ async fn join_commit<T>(
     }
 }
 
-fn check_url_availability(
+fn check_address_availability(
     stores: &StoreRegistry,
     record: &StoreRecord,
     owner: Option<StoreId>,
 ) -> Result<(), RequestError> {
-    for url in [&record.client_url, &record.peer_url] {
-        if let Some(found) = stores.url_owner.get(url)
+    for address in [&record.client_address, &record.peer_address] {
+        if let Some(found) = stores.address_owner.get(address)
             && Some(*found) != owner
         {
             return Err(RequestError::AddressOccupied {
-                url: url.clone(),
+                address: *address,
                 owner: *found,
             });
         }
@@ -798,8 +798,12 @@ fn restore(loaded: LoadedMetadata) -> Result<PublishedMetadata, CorruptState> {
         let meta_id = checked_meta_id(store.store_id, "store")?;
         let record = StoreRecord {
             id: StoreId::from(meta_id),
-            client_url: canonical_url(&store.client_url, store.store_id, "client_url")?,
-            peer_url: canonical_url(&store.peer_url, store.store_id, "peer_url")?,
+            client_address: canonical_address(
+                &store.client_address,
+                store.store_id,
+                "client_address",
+            )?,
+            peer_address: canonical_address(&store.peer_address, store.store_id, "peer_address")?,
         };
         claim(&mut claims, meta_id, IdKind::Store)?;
         stores.insert(record)?;
@@ -847,9 +851,13 @@ fn checked_meta_id(value: u64, kind: &str) -> Result<MetaId, CorruptState> {
         .map_err(|_| CorruptState::new(format!("{kind} id {value} is not a valid metadata id")))
 }
 
-fn canonical_url(raw: &str, store_id: u64, role: &str) -> Result<CanonicalUrl, CorruptState> {
-    CanonicalUrl::parse(raw)
-        .map_err(|_| CorruptState::new(format!("store {store_id} {role} is not a valid url")))
+fn canonical_address(
+    raw: &str,
+    store_id: u64,
+    role: &str,
+) -> Result<CanonicalAddress, CorruptState> {
+    CanonicalAddress::parse(raw)
+        .map_err(|_| CorruptState::new(format!("store {store_id} {role} is not a valid address")))
 }
 
 fn claim(

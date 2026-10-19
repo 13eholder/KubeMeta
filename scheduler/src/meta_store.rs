@@ -10,7 +10,7 @@ use kubemeta_rocksdb::{Db, IteratorMode, ReadOptions, WriteBatch};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::config::CanonicalUrl;
+use crate::config::CanonicalAddress;
 use crate::error::{CorruptState, MetaStoreError, StartupError};
 use crate::model::{ClusterId, MetaId};
 
@@ -51,8 +51,8 @@ pub(crate) struct TsoRecord {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PersistedStoreV1 {
     pub(crate) store_id: u64,
-    pub(crate) client_url: String,
-    pub(crate) peer_url: String,
+    pub(crate) client_address: String,
+    pub(crate) peer_address: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -412,20 +412,22 @@ fn verify_hard_state(
         ));
     }
     let mut store_ids = HashSet::with_capacity(stores.len());
-    let mut urls = HashSet::with_capacity(stores.len() * 2);
+    let mut addresses = HashSet::with_capacity(stores.len() * 2);
     for store in stores {
         check_id("store", store.store_id, allocator.issued_end)?;
-        if store.client_url == store.peer_url {
+        if store.client_address == store.peer_address {
             return Err(CorruptState::new(format!(
-                "store {} uses one url for both roles",
+                "store {} uses one address for both roles",
                 store.store_id
             )));
         }
-        check_url(&store.client_url, store.store_id, "client_url")?;
-        check_url(&store.peer_url, store.store_id, "peer_url")?;
-        if !urls.insert(store.client_url.as_str()) || !urls.insert(store.peer_url.as_str()) {
+        check_address(&store.client_address, store.store_id, "client_address")?;
+        check_address(&store.peer_address, store.store_id, "peer_address")?;
+        if !addresses.insert(store.client_address.as_str())
+            || !addresses.insert(store.peer_address.as_str())
+        {
             return Err(CorruptState::new(format!(
-                "store {} url is already claimed",
+                "store {} address is already claimed",
                 store.store_id
             )));
         }
@@ -499,12 +501,13 @@ fn check_id(kind: &str, id: u64, issued_end: u64) -> Result<(), CorruptState> {
     Ok(())
 }
 
-fn check_url(url: &str, store_id: u64, role: &str) -> Result<(), CorruptState> {
-    let canonical = CanonicalUrl::parse(url)
-        .map_err(|_| CorruptState::new(format!("store {store_id} {role} is not a valid url")))?;
-    if canonical.as_str() != url {
+fn check_address(address: &str, store_id: u64, role: &str) -> Result<(), CorruptState> {
+    let canonical = CanonicalAddress::parse(address).map_err(|_| {
+        CorruptState::new(format!("store {store_id} {role} is not a valid address"))
+    })?;
+    if canonical.to_string() != address {
         return Err(CorruptState::new(format!(
-            "store {store_id} {role} is not a canonical url"
+            "store {store_id} {role} is not a canonical address"
         )));
     }
     Ok(())

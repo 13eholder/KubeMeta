@@ -8,6 +8,6 @@ mod server;
 mod service;
 mod tso;
 
-pub use config::{CONFIG_FILE, Config};
-pub use error::{ConfigError, ConfigLoadError, ServeError, StartupError, UrlError};
+pub use config::{CONFIG_FILE, CanonicalAddress, Config};
+pub use error::{AddressError, ConfigError, ConfigLoadError, ServeError, StartupError};
 pub use server::{Server, start};

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use crate::config::CanonicalUrl;
+use crate::config::CanonicalAddress;
 
 pub(crate) const SCHEDULER_MEMBER_ID: u64 = 1;
 
@@ -155,14 +155,14 @@ impl IdRange {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SchedulerMemberRecord {
     pub(crate) id: u64,
-    pub(crate) url: CanonicalUrl,
+    pub(crate) address: CanonicalAddress,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StoreRecord {
     pub(crate) id: StoreId,
-    pub(crate) client_url: CanonicalUrl,
-    pub(crate) peer_url: CanonicalUrl,
+    pub(crate) client_address: CanonicalAddress,
+    pub(crate) peer_address: CanonicalAddress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

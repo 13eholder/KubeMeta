@@ -36,8 +36,8 @@ fn cluster_id(value: u64) -> ClusterId {
 fn store_fixture(store_id: u64) -> PersistedStoreV1 {
     PersistedStoreV1 {
         store_id,
-        client_url: format!("http://store-{store_id}:2379"),
-        peer_url: format!("http://store-{store_id}:2380"),
+        client_address: format!("10.0.0.{store_id}:2379"),
+        peer_address: format!("10.0.0.{store_id}:2380"),
     }
 }
 
@@ -489,8 +489,8 @@ async fn test_load_store_id_zero() {
     let dir = TempDir::new("store-id-zero");
     let record = PersistedStoreV1 {
         store_id: 0,
-        client_url: "http://store-0:2379".to_string(),
-        peer_url: "http://store-0:2380".to_string(),
+        client_address: "10.0.0.0:2379".to_string(),
+        peer_address: "10.0.0.0:2380".to_string(),
     };
     raw_write(
         dir.path(),
@@ -520,12 +520,12 @@ async fn test_load_store_above_issued_end() {
 }
 
 #[tokio::test]
-async fn test_load_store_url_without_explicit_port() {
-    let dir = TempDir::new("store-url-no-port");
+async fn test_load_store_address_without_explicit_port() {
+    let dir = TempDir::new("store-address-no-port");
     let record = PersistedStoreV1 {
         store_id: 2,
-        client_url: "http://store-2".to_string(),
-        peer_url: "http://store-2:2380".to_string(),
+        client_address: "10.0.0.2".to_string(),
+        peer_address: "10.0.0.2:2380".to_string(),
     };
     raw_write(
         dir.path(),
@@ -536,16 +536,16 @@ async fn test_load_store_url_without_explicit_port() {
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
-    assert!(detail.contains("not a valid url"));
+    assert!(detail.contains("not a valid address"));
 }
 
 #[tokio::test]
-async fn test_load_store_url_not_canonical() {
-    let dir = TempDir::new("store-url-not-canonical");
+async fn test_load_store_address_not_canonical() {
+    let dir = TempDir::new("store-address-not-canonical");
     let record = PersistedStoreV1 {
         store_id: 2,
-        client_url: "http://127.0.0.1:2379/".to_string(),
-        peer_url: "http://127.0.0.1:2380".to_string(),
+        client_address: "127.0.0.1:02379".to_string(),
+        peer_address: "127.0.0.1:2380".to_string(),
     };
     raw_write(
         dir.path(),
@@ -560,12 +560,12 @@ async fn test_load_store_url_not_canonical() {
 }
 
 #[tokio::test]
-async fn test_load_store_url_shared_between_roles() {
-    let dir = TempDir::new("store-url-one-role");
+async fn test_load_store_address_shared_between_roles() {
+    let dir = TempDir::new("store-address-one-role");
     let record = PersistedStoreV1 {
         store_id: 2,
-        client_url: "http://127.0.0.1:2379".to_string(),
-        peer_url: "http://127.0.0.1:2379".to_string(),
+        client_address: "127.0.0.1:2379".to_string(),
+        peer_address: "127.0.0.1:2379".to_string(),
     };
     raw_write(
         dir.path(),
@@ -580,11 +580,11 @@ async fn test_load_store_url_shared_between_roles() {
 }
 
 #[tokio::test]
-async fn test_load_store_url_claimed_by_other_store() {
-    let dir = TempDir::new("store-url-claimed");
+async fn test_load_store_address_claimed_by_other_store() {
+    let dir = TempDir::new("store-address-claimed");
     let first = store_fixture(2);
     let mut second = store_fixture(3);
-    second.client_url = first.peer_url.clone();
+    second.client_address = first.peer_address.clone();
     raw_write(
         dir.path(),
         &[
@@ -866,8 +866,8 @@ async fn test_commit_store_reload() {
     );
     assert_eq!(loaded.stores.len(), 1);
     assert_eq!(loaded.stores[0].store_id, 2);
-    assert_eq!(loaded.stores[0].client_url, "http://store-2:2379");
-    assert_eq!(loaded.stores[0].peer_url, "http://store-2:2380");
+    assert_eq!(loaded.stores[0].client_address, "10.0.0.2:2379");
+    assert_eq!(loaded.stores[0].peer_address, "10.0.0.2:2380");
     assert!(loaded.bootstrap.is_none());
 }
 

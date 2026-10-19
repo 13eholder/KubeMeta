@@ -10,7 +10,7 @@ use std::time::Instant;
 use super::*;
 
 const CLUSTER: u64 = 7;
-const ADVERTISE: &str = "http://scheduler:2379";
+const ADVERTISE: &str = "127.0.0.1:2379";
 const ISSUED_END: u64 = 16;
 
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -60,23 +60,23 @@ fn issued(value: u64) -> IssuedId {
     IssuedId::new(meta(value))
 }
 
-fn url(value: &str) -> CanonicalUrl {
-    CanonicalUrl::parse(value).unwrap()
+fn address(value: &str) -> CanonicalAddress {
+    CanonicalAddress::parse(value).unwrap()
 }
 
-fn client(id: u64) -> CanonicalUrl {
-    url(&format!("http://store-{id}:2379"))
+fn client(id: u64) -> CanonicalAddress {
+    address(&format!("10.0.0.{id}:2379"))
 }
 
-fn peer(id: u64) -> CanonicalUrl {
-    url(&format!("http://store-{id}:2380"))
+fn peer(id: u64) -> CanonicalAddress {
+    address(&format!("10.0.0.{id}:2380"))
 }
 
 fn store_record(id: u64) -> StoreRecord {
     StoreRecord {
         id: store_id(id),
-        client_url: client(id),
-        peer_url: peer(id),
+        client_address: client(id),
+        peer_address: peer(id),
     }
 }
 
@@ -175,9 +175,11 @@ async fn bootstrap_error(metadata: &Arc<Metadata>, input: BootstrapInput) -> Ope
     }
 }
 
-fn occupied(result: Result<StoreRecord, OperationError>) -> (CanonicalUrl, StoreId) {
+fn occupied(result: Result<StoreRecord, OperationError>) -> (CanonicalAddress, StoreId) {
     match result {
-        Err(OperationError::Request(RequestError::AddressOccupied { url, owner })) => (url, owner),
+        Err(OperationError::Request(RequestError::AddressOccupied { address, owner })) => {
+            (address, owner)
+        }
         other => panic!("expected address conflict, got {other:?}"),
     }
 }
@@ -220,7 +222,7 @@ async fn test_open_initializes_empty_hard_state() {
     );
     assert_eq!(metadata.cluster_id(), ClusterId::try_from(CLUSTER).unwrap());
     assert_eq!(metadata.member().id, SCHEDULER_MEMBER_ID);
-    assert_eq!(metadata.member().url.as_str(), ADVERTISE);
+    assert_eq!(metadata.member().address.to_string(), ADVERTISE);
     assert!(!metadata.is_bootstrapped());
     assert!(metadata.all_stores().is_empty());
     assert!(metadata.get_store(store_id(2)).is_err());
@@ -231,7 +233,7 @@ async fn test_open_initializes_empty_hard_state() {
         assert!(published.bootstrap.is_none());
         assert!(published.claims.is_empty());
         assert!(published.stores.by_id.is_empty());
-        assert!(published.stores.url_owner.is_empty());
+        assert!(published.stores.address_owner.is_empty());
         assert!(published.regions.by_id.is_empty());
         assert!(published.regions.by_start.is_empty());
     }
@@ -262,7 +264,7 @@ async fn test_open_restores_hard_state_and_current_member() {
     drop(metadata);
 
     let (metadata, _fatal, allocator) =
-        open_config(&config(dir.path(), CLUSTER, "http://scheduler:2380")).await;
+        open_config(&config(dir.path(), CLUSTER, "127.0.0.1:2380")).await;
     assert_eq!(
         allocator,
         AllocatorRecord {
@@ -270,7 +272,7 @@ async fn test_open_restores_hard_state_and_current_member() {
             reserved_end: ISSUED_END
         }
     );
-    assert_eq!(metadata.member().url.as_str(), "http://scheduler:2380");
+    assert_eq!(metadata.member().address.to_string(), "127.0.0.1:2380");
     assert!(metadata.is_bootstrapped());
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), store);
     assert_eq!(metadata.all_stores(), vec![store]);
@@ -289,10 +291,13 @@ async fn test_open_restores_hard_state_and_current_member() {
         assert_eq!(published.claims.get(&meta(3)), Some(&IdKind::Region));
         assert_eq!(published.claims.get(&meta(4)), Some(&IdKind::Peer));
         assert_eq!(
-            published.stores.url_owner.get(&client(2)),
+            published.stores.address_owner.get(&client(2)),
             Some(&store_id(2))
         );
-        assert_eq!(published.stores.url_owner.get(&peer(2)), Some(&store_id(2)));
+        assert_eq!(
+            published.stores.address_owner.get(&peer(2)),
+            Some(&store_id(2))
+        );
     }
     assert_eq!(
         metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap(),
@@ -341,11 +346,7 @@ async fn test_put_store_registers_and_is_idempotent() {
     assert_eq!(metadata.all_stores(), vec![expected.clone()]);
     assert_eq!(
         metadata
-            .put_store(
-                issued(2),
-                expected.client_url.clone(),
-                expected.peer_url.clone()
-            )
+            .put_store(issued(2), expected.client_address, expected.peer_address)
             .await
             .unwrap(),
         expected
@@ -354,10 +355,13 @@ async fn test_put_store_registers_and_is_idempotent() {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.claims.get(&meta(2)), Some(&IdKind::Store));
         assert_eq!(
-            published.stores.url_owner.get(&client(2)),
+            published.stores.address_owner.get(&client(2)),
             Some(&store_id(2))
         );
-        assert_eq!(published.stores.url_owner.get(&peer(2)), Some(&store_id(2)));
+        assert_eq!(
+            published.stores.address_owner.get(&peer(2)),
+            Some(&store_id(2))
+        );
     }
     drop(metadata);
 
@@ -383,12 +387,12 @@ async fn test_put_store_relocates_same_id() {
         .unwrap();
     let moved = StoreRecord {
         id: store_id(2),
-        client_url: url("http://moved:2379"),
-        peer_url: url("http://moved:2380"),
+        client_address: address("127.0.0.2:2379"),
+        peer_address: address("127.0.0.2:2380"),
     };
     assert_eq!(
         metadata
-            .put_store(issued(2), moved.client_url.clone(), moved.peer_url.clone())
+            .put_store(issued(2), moved.client_address, moved.peer_address)
             .await
             .unwrap(),
         moved
@@ -396,30 +400,26 @@ async fn test_put_store_relocates_same_id() {
     assert_eq!(metadata.all_stores(), vec![moved.clone()]);
     {
         let published = metadata.published.read().unwrap();
-        assert_eq!(published.stores.url_owner.get(&client(2)), None);
-        assert_eq!(published.stores.url_owner.get(&peer(2)), None);
+        assert_eq!(published.stores.address_owner.get(&client(2)), None);
+        assert_eq!(published.stores.address_owner.get(&peer(2)), None);
         assert_eq!(
-            published.stores.url_owner.get(&moved.client_url),
+            published.stores.address_owner.get(&moved.client_address),
             Some(&store_id(2))
         );
         assert_eq!(
-            published.stores.url_owner.get(&moved.peer_url),
+            published.stores.address_owner.get(&moved.peer_address),
             Some(&store_id(2))
         );
         assert_eq!(published.claims.len(), 1);
     }
     let swapped = StoreRecord {
         id: store_id(2),
-        client_url: moved.peer_url.clone(),
-        peer_url: moved.client_url.clone(),
+        client_address: moved.peer_address,
+        peer_address: moved.client_address,
     };
     assert_eq!(
         metadata
-            .put_store(
-                issued(2),
-                swapped.client_url.clone(),
-                swapped.peer_url.clone()
-            )
+            .put_store(issued(2), swapped.client_address, swapped.peer_address)
             .await
             .unwrap(),
         swapped
@@ -436,7 +436,7 @@ async fn test_put_store_relocates_same_id() {
     let (metadata, _allocator) = reopen(dir.path()).await;
     assert_eq!(metadata.all_stores(), vec![store_record(2)]);
     assert_eq!(
-        metadata.get_store(store_id(2)).unwrap().client_url,
+        metadata.get_store(store_id(2)).unwrap().client_address,
         client(2)
     );
 }
@@ -527,11 +527,10 @@ async fn test_put_store_rejects_id_claimed_by_region() {
 async fn test_put_store_concurrent_url_claim_has_single_winner() {
     let dir = TempDir::new("put-store-concurrent-claim");
     let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
-    let contested = url("http://contested:2379");
+    let contested = address("127.0.0.3:2379");
     let mut tasks = Vec::new();
     for id in 2..10u64 {
         let metadata = Arc::clone(&metadata);
-        let contested = contested.clone();
         tasks.push(tokio::spawn(async move {
             metadata.put_store(issued(id), contested, peer(id)).await
         }));
@@ -546,7 +545,7 @@ async fn test_put_store_concurrent_url_claim_has_single_winner() {
         .iter()
         .find_map(|result| result.as_ref().ok().cloned())
         .unwrap();
-    assert_eq!(winner.client_url, contested);
+    assert_eq!(winner.client_address, contested);
     for result in &results {
         if let Err(error) = result {
             assert!(
@@ -591,7 +590,7 @@ async fn test_put_store_concurrent_same_record() {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.claims.len(), 1);
         assert_eq!(published.stores.by_id.len(), 1);
-        assert_eq!(published.stores.url_owner.len(), 2);
+        assert_eq!(published.stores.address_owner.len(), 2);
     }
     drop(metadata);
 

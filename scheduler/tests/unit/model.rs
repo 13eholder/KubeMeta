@@ -67,10 +67,10 @@ fn test_bootstrap_record_equality() {
 
 #[test]
 fn test_scheduler_member_record_equality() {
-    let record = member(SCHEDULER_MEMBER_ID, "http://127.0.0.1:2380");
-    assert_eq!(record, member(1, "http://127.0.0.1:2380"));
-    assert_ne!(record, member(2, "http://127.0.0.1:2380"));
-    assert_ne!(record, member(1, "http://127.0.0.1:2381"));
+    let record = member(SCHEDULER_MEMBER_ID, "127.0.0.1:2380");
+    assert_eq!(record, member(1, "127.0.0.1:2380"));
+    assert_ne!(record, member(2, "127.0.0.1:2380"));
+    assert_ne!(record, member(1, "127.0.0.1:2381"));
 }
 
 fn store_id(id: u64) -> StoreId {
@@ -100,9 +100,9 @@ fn bootstrap(store: u64, region: RegionRecord) -> BootstrapRecord {
     }
 }
 
-fn member(id: u64, url: &str) -> SchedulerMemberRecord {
+fn member(id: u64, address: &str) -> SchedulerMemberRecord {
     SchedulerMemberRecord {
         id,
-        url: CanonicalUrl::parse(url).unwrap(),
+        address: CanonicalAddress::parse(address).unwrap(),
     }
 }

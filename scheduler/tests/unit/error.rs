@@ -4,8 +4,8 @@ use super::*;
 
 #[test]
 fn test_corrupt_state_message() {
-    let state = CorruptState::new("store url is not canonical");
-    let expected = "corrupt scheduler hard state: store url is not canonical";
+    let state = CorruptState::new("store address is not canonical");
+    let expected = "corrupt scheduler hard state: store address is not canonical";
     assert_eq!(state.to_string(), expected);
 }
 

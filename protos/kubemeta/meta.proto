@@ -21,8 +21,8 @@ message Peer {
 
 message Store {
   uint64 store_id = 1;
-  string client_url = 2;
-  string peer_url = 3;
+  string client_address = 2;
+  string peer_address = 3;
 }
 
 enum StoreState {

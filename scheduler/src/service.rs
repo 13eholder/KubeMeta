@@ -13,7 +13,7 @@ use tonic::codegen::tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::allocator::Allocator;
-use crate::config::CanonicalUrl;
+use crate::config::CanonicalAddress;
 use crate::error::{FatalError, OperationError, RequestError};
 use crate::metadata::Metadata;
 use crate::model::{
@@ -65,7 +65,7 @@ impl SchedulerService for Scheduler {
             header: Some(response_header(cluster_id, None)),
             members: vec![native::SchedulerMember {
                 id: member.id,
-                address: member.url.as_str().to_owned(),
+                address: member.address.to_string(),
             }],
             leader_member_id: Some(member.id),
         }))
@@ -153,7 +153,7 @@ impl SchedulerService for Scheduler {
         if let Err(error) = request_cluster(header, cluster_id) {
             return Ok(Response::new(put_store_error(cluster_id, error)));
         }
-        let (store_id, client_url, peer_url) = match decode_store(request.store) {
+        let (store_id, client_address, peer_address) = match decode_store(request.store) {
             Ok(store) => store,
             Err(error) => return Ok(Response::new(put_store_error(cluster_id, error))),
         };
@@ -161,7 +161,11 @@ impl SchedulerService for Scheduler {
             Ok(issued) => issued,
             Err(error) => return Ok(Response::new(put_store_error(cluster_id, error))),
         };
-        match self.metadata.put_store(issued, client_url, peer_url).await {
+        match self
+            .metadata
+            .put_store(issued, client_address, peer_address)
+            .await
+        {
             Ok(record) => Ok(Response::new(native::PutStoreResponse {
                 header: Some(response_header(cluster_id, None)),
                 store: Some(encode_store(record)),
@@ -600,15 +604,11 @@ fn request_error(error: RequestError) -> native::Error {
                 store_id: id.get(),
             })),
         },
-        RequestError::AddressOccupied { url, owner } => native::Error {
-            message: format!(
-                "address {} is occupied by store {}",
-                url.as_str(),
-                owner.get()
-            ),
+        RequestError::AddressOccupied { address, owner } => native::Error {
+            message: format!("address {address} is occupied by store {}", owner.get()),
             kind: Some(native::error::Kind::AddressOccupied(
                 native::AddressOccupied {
-                    address: url.as_str().to_owned(),
+                    address: address.to_string(),
                     owner_store_id: owner.get(),
                 },
             )),
@@ -815,7 +815,7 @@ fn decode_peer_id(value: u64, field: &'static str) -> Result<PeerId, RequestErro
 
 fn decode_store(
     store: Option<native::Store>,
-) -> Result<(MetaId, CanonicalUrl, CanonicalUrl), RequestError> {
+) -> Result<(MetaId, CanonicalAddress, CanonicalAddress), RequestError> {
     let Some(store) = store else {
         return Err(RequestError::InvalidArgument {
             field: "store",
@@ -823,13 +823,13 @@ fn decode_store(
         });
     };
     let id = decode_meta_id(store.store_id, "store.store_id")?;
-    let client_url = decode_url(&store.client_url, "store.client_url")?;
-    let peer_url = decode_url(&store.peer_url, "store.peer_url")?;
-    Ok((id, client_url, peer_url))
+    let client_address = decode_address(&store.client_address, "store.client_address")?;
+    let peer_address = decode_address(&store.peer_address, "store.peer_address")?;
+    Ok((id, client_address, peer_address))
 }
 
-fn decode_url(input: &str, field: &'static str) -> Result<CanonicalUrl, RequestError> {
-    CanonicalUrl::parse(input).map_err(|error| RequestError::InvalidArgument {
+fn decode_address(input: &str, field: &'static str) -> Result<CanonicalAddress, RequestError> {
+    CanonicalAddress::parse(input).map_err(|error| RequestError::InvalidArgument {
         field,
         reason: error.to_string(),
     })
@@ -1020,8 +1020,8 @@ fn scheduler_time_unix_ms() -> Result<i64, Status> {
 fn encode_store(record: StoreRecord) -> native::Store {
     native::Store {
         store_id: record.id.get(),
-        client_url: record.client_url.as_str().to_owned(),
-        peer_url: record.peer_url.as_str().to_owned(),
+        client_address: record.client_address.to_string(),
+        peer_address: record.peer_address.to_string(),
     }
 }
 

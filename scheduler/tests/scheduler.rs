@@ -16,7 +16,7 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
 const CLUSTER: u64 = 11;
-const ADVERTISE: &str = "http://127.0.0.1:2380";
+const ADVERTISE: &str = "127.0.0.1:2380";
 const STORE: u64 = 2;
 const REGION: u64 = 3;
 const PEER: u64 = 4;
@@ -250,19 +250,19 @@ fn header() -> Option<native::RequestHeader> {
     cluster_header(CLUSTER)
 }
 
-fn store_with(store_id: u64, client_url: &str, peer_url: &str) -> native::Store {
+fn store_with(store_id: u64, client_address: &str, peer_address: &str) -> native::Store {
     native::Store {
         store_id,
-        client_url: client_url.to_owned(),
-        peer_url: peer_url.to_owned(),
+        client_address: client_address.to_owned(),
+        peer_address: peer_address.to_owned(),
     }
 }
 
 fn store_record(store_id: u64) -> native::Store {
     store_with(
         store_id,
-        &format!("http://store-{store_id}:2379"),
-        &format!("http://store-{store_id}:2380"),
+        &format!("10.0.0.{store_id}:2379"),
+        &format!("10.0.0.{store_id}:2380"),
     )
 }
 
@@ -648,7 +648,7 @@ async fn test_store_lifecycle() {
     success(response.header);
     assert_eq!(response.stores, vec![store_record(STORE)]);
 
-    let relocated = store_with(STORE, "http://store-2b:2379", "http://store-2b:2380");
+    let relocated = store_with(STORE, "10.0.0.20:2379", "10.0.0.20:2380");
     let response = client.put_store(put_store_request(relocated.clone())).await;
     success(response.header);
     assert_eq!(response.store, Some(relocated.clone()));
@@ -656,7 +656,7 @@ async fn test_store_lifecycle() {
     success(response.header);
     assert_eq!(response.store, Some(relocated.clone()));
 
-    let vacated = store_with(3, "http://store-2:2379", "http://store-2:2380");
+    let vacated = store_with(3, "10.0.0.2:2379", "10.0.0.2:2380");
     let response = client.put_store(put_store_request(vacated.clone())).await;
     success(response.header);
     assert_eq!(response.store, Some(vacated.clone()));
@@ -664,35 +664,35 @@ async fn test_store_lifecycle() {
     let response = client
         .put_store(put_store_request(store_with(
             4,
-            "http://store-2b:2379",
-            "http://store-4:2380",
+            "10.0.0.20:2379",
+            "10.0.0.4:2380",
         )))
         .await;
     assert_eq!(
         address_occupied(&failure(response.header)),
-        ("http://store-2b:2379".to_owned(), STORE)
+        ("10.0.0.20:2379".to_owned(), STORE)
     );
 
     let response = client
         .put_store(put_store_request(store_with(
             4,
-            "http://store-4:2379",
-            "http://store-2:2379",
+            "10.0.0.4:2379",
+            "10.0.0.2:2379",
         )))
         .await;
     assert_eq!(
         address_occupied(&failure(response.header)),
-        ("http://store-2:2379".to_owned(), 3)
+        ("10.0.0.2:2379".to_owned(), 3)
     );
 
     let response = client
         .put_store(put_store_request(store_with(
             4,
-            "http://store-4:2379",
-            "http://store-4:2379",
+            "10.0.0.4:2379",
+            "10.0.0.4:2379",
         )))
         .await;
-    assert_eq!(argument_field(&failure(response.header)), "client_url");
+    assert_eq!(argument_field(&failure(response.header)), "client_address");
 
     let response = client.put_store(put_store_request(store_record(9))).await;
     assert_eq!(argument_field(&failure(response.header)), "id");
@@ -1484,7 +1484,7 @@ async fn test_concurrent_put_store_conflict() {
     success(response.header);
     assert_eq!((response.first_id, response.count), (1, 2));
 
-    let shared = store_with(0, "http://store-x:2379", "http://store-x:2380");
+    let shared = store_with(0, "10.0.0.99:2379", "10.0.0.99:2380");
     let mut first = Client::connect(running.address).await;
     let mut second = Client::connect(running.address).await;
     let (a, b) = tokio::join!(
@@ -1499,25 +1499,21 @@ async fn test_concurrent_put_store_conflict() {
     );
     let winner = match (error_of(&a.header), error_of(&b.header)) {
         (None, Some(error)) => {
-            assert_eq!(address_occupied(&error), (shared.client_url.clone(), 1));
+            assert_eq!(address_occupied(&error), (shared.client_address.clone(), 1));
             1
         }
         (Some(error), None) => {
-            assert_eq!(address_occupied(&error), (shared.client_url.clone(), 2));
+            assert_eq!(address_occupied(&error), (shared.client_address.clone(), 2));
             2
         }
-        _ => panic!("concurrent url claim must have exactly one winner"),
+        _ => panic!("concurrent address claim must have exactly one winner"),
     };
 
     let response = client.all_stores(header()).await;
     success(response.header);
     assert_eq!(
         response.stores,
-        vec![store_with(
-            winner,
-            "http://store-x:2379",
-            "http://store-x:2380"
-        )]
+        vec![store_with(winner, "10.0.0.99:2379", "10.0.0.99:2380")]
     );
 
     running.stop().await.unwrap();

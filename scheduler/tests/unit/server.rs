@@ -14,7 +14,7 @@ use super::*;
 use crate::error::{HardStateOperation, MetaStoreError};
 
 const CLUSTER: u64 = 7;
-const ADVERTISE: &str = "http://scheduler:2380";
+const ADVERTISE: &str = "127.0.0.1:2380";
 
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 

@@ -1,15 +1,13 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::Deserialize;
-use url::{Host, Url};
 
-use crate::error::{ConfigError, ConfigLoadError, UrlError};
+use crate::error::{AddressError, ConfigError, ConfigLoadError};
 use crate::model::ClusterId;
 
 pub const CONFIG_FILE: &str = "scheduler/config/config.toml";
@@ -19,7 +17,7 @@ pub const CONFIG_FILE: &str = "scheduler/config/config.toml";
 struct RawConfig {
     cluster_id: u64,
     listen_address: SocketAddr,
-    advertise_url: String,
+    advertise_address: String,
     data_dir: PathBuf,
     #[serde(default = "default_id_window")]
     id_window: u64,
@@ -33,7 +31,7 @@ fn default_id_window() -> u64 {
 pub struct Config {
     cluster_id: ClusterId,
     listen_address: SocketAddr,
-    advertise_url: CanonicalUrl,
+    advertise_address: CanonicalAddress,
     data_dir: PathBuf,
     id_window: NonZeroU64,
 }
@@ -47,15 +45,15 @@ impl Config {
     pub fn new(
         cluster_id: u64,
         listen_address: SocketAddr,
-        advertise_url: &str,
+        advertise_address: &str,
         data_dir: PathBuf,
         id_window: u64,
     ) -> Result<Self, ConfigError> {
         Ok(Self {
             cluster_id: checked_cluster_id(cluster_id)?,
             listen_address,
-            advertise_url: CanonicalUrl::parse(advertise_url)
-                .map_err(ConfigError::InvalidAdvertiseUrl)?,
+            advertise_address: CanonicalAddress::parse(advertise_address)
+                .map_err(ConfigError::InvalidAdvertiseAddress)?,
             data_dir,
             id_window: NonZeroU64::new(id_window).ok_or(ConfigError::InvalidIdWindow)?,
         })
@@ -69,8 +67,8 @@ impl Config {
         self.listen_address
     }
 
-    pub(crate) fn advertise_url(&self) -> &CanonicalUrl {
-        &self.advertise_url
+    pub(crate) fn advertise_address(&self) -> &CanonicalAddress {
+        &self.advertise_address
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -86,7 +84,7 @@ impl Config {
         Ok(Self::new(
             raw.cluster_id,
             raw.listen_address,
-            &raw.advertise_url,
+            &raw.advertise_address,
             raw.data_dir,
             raw.id_window,
         )?)
@@ -97,81 +95,31 @@ fn checked_cluster_id(value: u64) -> Result<ClusterId, ConfigError> {
     ClusterId::try_from(value).map_err(|_| ConfigError::InvalidClusterId)
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct CanonicalUrl(Arc<str>);
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CanonicalAddress(SocketAddrV4);
 
-impl CanonicalUrl {
-    pub(crate) fn parse(input: &str) -> Result<Self, UrlError> {
-        let url = Url::parse(input)?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(UrlError::UnsupportedScheme);
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(UrlError::UserInfoNotAllowed);
-        }
-        let path = url.path();
-        if !path.is_empty() && path != "/" {
-            return Err(UrlError::PathNotAllowed);
-        }
-        if url.query().is_some() {
-            return Err(UrlError::QueryNotAllowed);
-        }
-        if url.fragment().is_some() {
-            return Err(UrlError::FragmentNotAllowed);
-        }
-        let host = match url.host() {
-            Some(Host::Ipv6(address)) => format!("[{address}]"),
-            Some(Host::Ipv4(address)) => address.to_string(),
-            Some(Host::Domain(domain)) => domain.to_string(),
-            None => return Err(UrlError::MissingHost),
-        };
-        validate_explicit_port(input)?;
-        let port = url
-            .port_or_known_default()
-            .ok_or(UrlError::MissingExplicitPort)?;
-        let scheme = url.scheme();
-        Ok(Self(Arc::from(format!("{scheme}://{host}:{port}"))))
+impl CanonicalAddress {
+    pub fn parse(input: &str) -> Result<Self, AddressError> {
+        Ok(Self(input.parse().map_err(AddressError::Parse)?))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
+    pub fn port(&self) -> u16 {
+        self.0.port()
+    }
+
+    pub fn socket_addr(&self) -> SocketAddrV4 {
+        self.0
+    }
+
+    pub fn with_port(self, port: u16) -> Self {
+        Self(SocketAddrV4::new(*self.0.ip(), port))
     }
 }
 
-fn validate_explicit_port(input: &str) -> Result<(), UrlError> {
-    let authority = raw_authority(input).ok_or(UrlError::MissingExplicitPort)?;
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let port = if let Some(rest) = host_port.strip_prefix('[') {
-        let (address, after) = rest.split_once(']').ok_or(UrlError::MissingExplicitPort)?;
-        if address.contains('%') {
-            return Err(UrlError::ZoneIdNotAllowed);
-        }
-        after
-            .strip_prefix(':')
-            .ok_or(UrlError::MissingExplicitPort)?
-    } else {
-        host_port
-            .rsplit_once(':')
-            .map(|(_, port)| port)
-            .ok_or(UrlError::MissingExplicitPort)?
-    };
-    if port.is_empty() {
-        return Err(UrlError::MissingExplicitPort);
+impl std::fmt::Display for CanonicalAddress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
     }
-    if port.parse::<u16>().is_err() {
-        return Err(UrlError::InvalidExplicitPort);
-    }
-    Ok(())
-}
-
-fn raw_authority(input: &str) -> Option<&str> {
-    let (_, after_scheme) = input.split_once("://")?;
-    let end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    Some(&after_scheme[..end])
 }
 
 #[cfg(test)]

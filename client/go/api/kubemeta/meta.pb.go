@@ -226,8 +226,8 @@ func (x *Peer) GetStoreId() uint64 {
 type Store struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StoreId       uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
-	ClientUrl     string                 `protobuf:"bytes,2,opt,name=client_url,json=clientUrl,proto3" json:"client_url,omitempty"`
-	PeerUrl       string                 `protobuf:"bytes,3,opt,name=peer_url,json=peerUrl,proto3" json:"peer_url,omitempty"`
+	ClientAddress string                 `protobuf:"bytes,2,opt,name=client_address,json=clientAddress,proto3" json:"client_address,omitempty"`
+	PeerAddress   string                 `protobuf:"bytes,3,opt,name=peer_address,json=peerAddress,proto3" json:"peer_address,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -269,16 +269,16 @@ func (x *Store) GetStoreId() uint64 {
 	return 0
 }
 
-func (x *Store) GetClientUrl() string {
+func (x *Store) GetClientAddress() string {
 	if x != nil {
-		return x.ClientUrl
+		return x.ClientAddress
 	}
 	return ""
 }
 
-func (x *Store) GetPeerUrl() string {
+func (x *Store) GetPeerAddress() string {
 	if x != nil {
-		return x.PeerUrl
+		return x.PeerAddress
 	}
 	return ""
 }
@@ -610,12 +610,11 @@ const file_kubemeta_meta_proto_rawDesc = "" +
 	"\aend_key\x18\x02 \x01(\fR\x06endKey\":\n" +
 	"\x04Peer\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\x04R\x06peerId\x12\x19\n" +
-	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"\\\n" +
+	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"l\n" +
 	"\x05Store\x12\x19\n" +
-	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x1d\n" +
-	"\n" +
-	"client_url\x18\x02 \x01(\tR\tclientUrl\x12\x19\n" +
-	"\bpeer_url\x18\x03 \x01(\tR\apeerUrl\"\xa2\x01\n" +
+	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12%\n" +
+	"\x0eclient_address\x18\x02 \x01(\tR\rclientAddress\x12!\n" +
+	"\fpeer_address\x18\x03 \x01(\tR\vpeerAddress\"\xa2\x01\n" +
 	"\x06Region\x12\x1b\n" +
 	"\tregion_id\x18\x01 \x01(\x04R\bregionId\x12(\n" +
 	"\x05range\x18\x02 \x01(\v2\x12.kubemeta.IntervalR\x05range\x12+\n" +

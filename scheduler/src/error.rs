@@ -5,39 +5,21 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::watch;
 
-use crate::config::CanonicalUrl;
+use crate::config::CanonicalAddress;
 use crate::model::{BootstrapRecord, ClusterId, RegionEpoch, RegionId, StoreId};
 
 #[derive(Debug, thiserror::Error)]
-pub enum UrlError {
+pub enum AddressError {
     #[error(transparent)]
-    Parse(#[from] url::ParseError),
-    #[error("URL scheme must be http or https")]
-    UnsupportedScheme,
-    #[error("URL host is required")]
-    MissingHost,
-    #[error("URL must contain an explicit port")]
-    MissingExplicitPort,
-    #[error("URL port is invalid")]
-    InvalidExplicitPort,
-    #[error("URL user information is not allowed")]
-    UserInfoNotAllowed,
-    #[error("URL path must be empty or /")]
-    PathNotAllowed,
-    #[error("URL query is not allowed")]
-    QueryNotAllowed,
-    #[error("URL fragment is not allowed")]
-    FragmentNotAllowed,
-    #[error("IPv6 zone id is not allowed")]
-    ZoneIdNotAllowed,
+    Parse(#[from] std::net::AddrParseError),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cluster_id must be non-zero")]
     InvalidClusterId,
-    #[error("invalid advertise_url")]
-    InvalidAdvertiseUrl(#[source] UrlError),
+    #[error("invalid advertise_address")]
+    InvalidAdvertiseAddress(#[source] AddressError),
     #[error("id_window must be non-zero")]
     InvalidIdWindow,
 }
@@ -128,7 +110,7 @@ pub(crate) enum RequestError {
     },
     StoreNotFound(StoreId),
     AddressOccupied {
-        url: CanonicalUrl,
+        address: CanonicalAddress,
         owner: StoreId,
     },
     AlreadyBootstrapped(BootstrapRecord),

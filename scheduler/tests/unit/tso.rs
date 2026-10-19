@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::error::{FatalState, OperationError};
 
 const CLUSTER: u64 = 7;
-const ADVERTISE: &str = "http://scheduler:2379";
+const ADVERTISE: &str = "127.0.0.1:2379";
 
 static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
