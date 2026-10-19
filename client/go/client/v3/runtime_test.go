@@ -90,7 +90,7 @@ type schedulerStub struct {
 
 	mu           sync.Mutex
 	cluster      uint64
-	storeURL     string
+	storeAddress string
 	route        *native.RegionRoute
 	regionErr    *native.Error
 	leaderAbsent int
@@ -152,7 +152,7 @@ func (s *schedulerStub) GetRegion(_ context.Context, req *native.GetRegionReques
 func (s *schedulerStub) GetStore(_ context.Context, req *native.GetStoreRequest) (*native.GetStoreResponse, error) {
 	s.mu.Lock()
 	s.stores++
-	cluster, url := s.cluster, s.storeURL
+	cluster, address := s.cluster, s.storeAddress
 	s.mu.Unlock()
 	if req.GetHeader().GetClusterId() != cluster {
 		return &native.GetStoreResponse{Header: &native.ResponseHeader{
@@ -162,7 +162,7 @@ func (s *schedulerStub) GetStore(_ context.Context, req *native.GetStoreRequest)
 	}
 	return &native.GetStoreResponse{
 		Header: &native.ResponseHeader{ClusterId: cluster},
-		Store:  &native.Store{StoreId: req.GetStoreId(), ClientUrl: url, PeerUrl: "http://127.0.0.1:2381"},
+		Store:  &native.Store{StoreId: req.GetStoreId(), ClientAddress: address, PeerAddress: "127.0.0.1:2381"},
 	}, nil
 }
 
@@ -313,7 +313,7 @@ func newClusterStub(t *testing.T, clusterID uint64) *clusterStub {
 	cluster.endpoint = startStubServer(t, func(server *grpc.Server) {
 		native.RegisterSchedulerServer(server, cluster.scheduler)
 	})
-	cluster.scheduler.storeURL = cluster.storeAddr
+	cluster.scheduler.storeAddress = cluster.storeAddr
 	return cluster
 }
 

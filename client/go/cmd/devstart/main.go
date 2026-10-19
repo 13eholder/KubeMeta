@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -56,10 +55,6 @@ func (o launchOptions) validate() error {
 
 func (o launchOptions) schedulerAddress() string {
 	return fmt.Sprintf("127.0.0.1:%d", o.basePort+1)
-}
-
-func (o launchOptions) schedulerURL() string {
-	return "http://" + o.schedulerAddress()
 }
 
 func (o launchOptions) clientAddress(index int) string {
@@ -160,15 +155,15 @@ func run(options launchOptions) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("cluster_id=%d\nscheduler_url=%s\nscheduler_pid=%d\nreplicas=%d\nwork_dir=%s\n",
-		clusterID, options.schedulerURL(), scheduler.cmd.Process.Pid, options.replicas, workDir)
+	fmt.Printf("cluster_id=%d\nscheduler_address=%s\nscheduler_pid=%d\nreplicas=%d\nwork_dir=%s\n",
+		clusterID, options.schedulerAddress(), scheduler.cmd.Process.Pid, options.replicas, workDir)
 	for index, server := range children[1:] {
-		fmt.Printf("server[%d]_pid=%d client_url=http://%s peer_url=http://%s bootstrap=%t data_dir=%s snap_dir=%s\n",
+		fmt.Printf("server[%d]_pid=%d client_address=%s peer_address=%s bootstrap=%t data_dir=%s snap_dir=%s\n",
 			index, server.cmd.Process.Pid, options.clientAddress(index), options.peerAddress(index), index == 0,
 			filepath.Join(server.cmd.Dir, "data"), filepath.Join(server.cmd.Dir, "snap"))
 	}
-	fmt.Printf("region_id=%d leader_peer_id=%d leader_store_id=%d leader_client_url=%s\nrange_cas_revision=%d\n",
-		proof.regionID, proof.leaderPeer, proof.leaderStore, proof.clientURL, proof.revision)
+	fmt.Printf("region_id=%d leader_peer_id=%d leader_store_id=%d leader_client_address=%s\nrange_cas_revision=%d\n",
+		proof.regionID, proof.leaderPeer, proof.leaderStore, proof.clientAddress, proof.revision)
 	select {
 	case sig := <-sigCh:
 		fmt.Printf("received %s; stopping children\n", sig)
@@ -273,11 +268,11 @@ func waitSchedulerReady(scheduler *child, clusterID uint64, options launchOption
 }
 
 type clusterReadiness struct {
-	regionID    uint64
-	leaderPeer  uint64
-	leaderStore uint64
-	clientURL   string
-	revision    int64
+	regionID      uint64
+	leaderPeer    uint64
+	leaderStore   uint64
+	clientAddress string
+	revision      int64
 }
 
 func waitServersReady(children []*child, clusterID uint64, options launchOptions, sigCh chan os.Signal) (clusterReadiness, error) {
@@ -313,8 +308,8 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 		if err != nil || !responseOK(storeResponse.GetHeader(), clusterID) {
 			return false
 		}
-		endpoint, err := url.Parse(storeResponse.GetStore().GetClientUrl())
-		if err != nil || endpoint.Scheme != "http" || endpoint.Host == "" {
+		clientAddress := storeResponse.GetStore().GetClientAddress()
+		if clientAddress == "" {
 			return false
 		}
 		dialer := net.Dialer{Timeout: probeTimeout}
@@ -348,7 +343,7 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 		}
 		proof = clusterReadiness{
 			regionID: route.GetRegion().GetRegionId(), leaderPeer: route.GetLeader().GetPeerId(),
-			leaderStore: leaderStore, clientURL: endpoint.String(), revision: written.Header.Revision,
+			leaderStore: leaderStore, clientAddress: clientAddress, revision: written.Header.Revision,
 		}
 		return true
 	})
@@ -449,17 +444,15 @@ func resolveBinary(envKey, name string) (string, error) {
 
 func renderSchedulerConfig(clusterID uint64, dataDir string, options launchOptions) []byte {
 	return []byte(fmt.Sprintf(
-		"cluster_id = %d\nlisten_address = %q\nadvertise_url = %q\ndata_dir = %q\n",
-		clusterID, options.schedulerAddress(), options.schedulerURL(), dataDir,
+		"cluster_id = %d\nlisten_address = %q\nadvertise_address = %q\ndata_dir = %q\n",
+		clusterID, options.schedulerAddress(), options.schedulerAddress(), dataDir,
 	))
 }
 
 func renderServerConfig(dataDir, snapDir string, options launchOptions, index int) []byte {
 	return []byte(fmt.Sprintf(`[network]
-client_listen_address = %q
-peer_listen_address = %q
-client_url = %q
-peer_url = %q
+client_address = %q
+peer_address = %q
 
 [scheduler]
 endpoint = %q
@@ -475,8 +468,8 @@ bootstrap = %t
 [storage]
 data_dir = %q
 snap_dir = %q
-`, options.clientAddress(index), options.peerAddress(index), "http://"+options.clientAddress(index),
-		"http://"+options.peerAddress(index), options.schedulerURL(), options.replicas, index == 0, dataDir, snapDir))
+`, options.clientAddress(index), options.peerAddress(index), options.schedulerAddress(),
+		options.replicas, index == 0, dataDir, snapDir))
 }
 
 func removeWorkDir(path string) {

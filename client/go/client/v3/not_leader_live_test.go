@@ -38,12 +38,12 @@ func liveFollowerClient(ctx context.Context, t *testing.T, client *Client, follo
 	if header == nil || header.GetError() != nil || header.GetClusterId() != client.cluster {
 		t.Fatalf("live GetStore(%d) header = %+v, want an error-free header for the bound cluster %d", followerStore, header, client.cluster)
 	}
-	if resp.GetStore().GetClientUrl() == "" {
-		t.Fatalf("live GetStore(%d) response carries no client url", followerStore)
+	if resp.GetStore().GetClientAddress() == "" {
+		t.Fatalf("live GetStore(%d) response carries no client address", followerStore)
 	}
-	target, err := dialTarget(resp.GetStore().GetClientUrl())
+	target, err := dialTarget(resp.GetStore().GetClientAddress())
 	if err != nil {
-		t.Fatalf("dialTarget(%q) error = %v", resp.GetStore().GetClientUrl(), err)
+		t.Fatalf("dialTarget(%q) error = %v", resp.GetStore().GetClientAddress(), err)
 	}
 	conn, err := client.storeConn(target)
 	if err != nil {

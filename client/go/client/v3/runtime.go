@@ -41,8 +41,8 @@ type regionRoute struct {
 }
 
 type storeTarget struct {
-	url string
-	seq uint64
+	address string
+	seq     uint64
 }
 
 type routeCache struct {
@@ -309,7 +309,7 @@ func (c *Client) storeTarget(storeID uint64) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return target.url, true
+	return target.address, true
 }
 
 func (c *Client) nextStoreSeq() uint64 {
@@ -319,13 +319,13 @@ func (c *Client) nextStoreSeq() uint64 {
 	return c.storeSeq
 }
 
-func (c *Client) putStoreTarget(storeID uint64, url string, seq uint64) {
+func (c *Client) putStoreTarget(storeID uint64, address string, seq uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if current, ok := c.stores[storeID]; ok && seq <= current.seq {
 		return
 	}
-	c.stores[storeID] = storeTarget{url: url, seq: seq}
+	c.stores[storeID] = storeTarget{address: address, seq: seq}
 }
 
 func (c *Client) storeConn(target string) (*grpc.ClientConn, error) {
@@ -499,11 +499,11 @@ func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClie
 		if err := c.checkCluster(header); err != nil {
 			return nil, permanentFailure(err)
 		}
-		url := resp.GetStore().GetClientUrl()
-		if url == "" {
-			return nil, permanentFailure(protocolFailure("get store response is missing the store client url"))
+		address := resp.GetStore().GetClientAddress()
+		if address == "" {
+			return nil, permanentFailure(protocolFailure("get store response is missing the store client address"))
 		}
-		target, err = dialTarget(url)
+		target, err = dialTarget(address)
 		if err != nil {
 			return nil, permanentFailure(err)
 		}
