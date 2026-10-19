@@ -48,7 +48,7 @@ impl RaftGroup {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerNode {
     pub(crate) store_id: u64,
-    pub(crate) peer_url: String,
+    pub(crate) peer_address: String,
 }
 
 openraft::declare_raft_types!(

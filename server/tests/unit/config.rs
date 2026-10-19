@@ -5,11 +5,10 @@ use super::*;
 
 const VALID_TOML: &str = r#"
             [network]
-            client_listen_address = "127.0.0.1:2379"
-            client_url = "http://127.0.0.1:2379"
-            peer_url = "http://127.0.0.1:2381"
+            client_address = "127.0.0.1:2379"
+            peer_address = "127.0.0.1:2381"
             [scheduler]
-            endpoint = "http://127.0.0.1:2380"
+            endpoint = "127.0.0.1:2380"
             [node]
             [storage]
             data_dir = "/tmp/kube-meta/data"
@@ -18,10 +17,9 @@ const VALID_TOML: &str = r#"
 
 fn new_config() -> Config {
     Config::new(
-        "127.0.0.1:2379".parse().unwrap(),
-        "http://127.0.0.1:2379".to_string(),
-        "http://127.0.0.1:2381".to_string(),
-        "http://127.0.0.1:2380".to_string(),
+        "127.0.0.1:2379".to_string(),
+        "127.0.0.1:2381".to_string(),
+        "127.0.0.1:2380".to_string(),
         PathBuf::from("/tmp/kube-meta/data"),
         PathBuf::from("/tmp/kube-meta/snapshots"),
     )
@@ -31,25 +29,19 @@ fn new_config() -> Config {
 fn test_config_client_endpoint_fields() {
     let contents = r#"
             [network]
-            client_listen_address = "127.0.0.1:2379"
-            client_url = "http://10.0.0.1:12379"
-            peer_url = "http://10.0.0.1:12381"
+            client_address = "10.0.0.1:12379"
+            peer_address = "10.0.0.1:12381"
             [scheduler]
-            endpoint = "http://10.0.0.1:12380"
+            endpoint = "10.0.0.1:12380"
             [node]
             [storage]
             data_dir = "/tmp/kube-meta/data"
             snap_dir = "/tmp/kube-meta/snapshots"
         "#;
     let config = Config::from_toml(contents).unwrap();
-    assert_eq!(
-        config.network.client_listen_address,
-        "127.0.0.1:2379".parse().unwrap()
-    );
-    // 监听地址与通告 URL 相互独立，均原样保存。
-    assert_eq!(config.network.client_url, "http://10.0.0.1:12379");
-    assert_eq!(config.network.peer_url, "http://10.0.0.1:12381");
-    assert_eq!(config.scheduler.endpoint, "http://10.0.0.1:12380");
+    assert_eq!(config.network.client_address, "10.0.0.1:12379");
+    assert_eq!(config.network.peer_address, "10.0.0.1:12381");
+    assert_eq!(config.scheduler.endpoint, "10.0.0.1:12380");
 }
 
 #[test]
@@ -57,10 +49,10 @@ fn test_config_listen_address_rejected() {
     let contents = r#"
             [network]
             listen_address = "127.0.0.1:2379"
-            client_url = "http://127.0.0.1:2379"
-            peer_url = "http://127.0.0.1:2381"
+            client_address = "127.0.0.1:2379"
+            peer_address = "127.0.0.1:2381"
             [scheduler]
-            endpoint = "http://127.0.0.1:2380"
+            endpoint = "127.0.0.1:2380"
             [storage]
             data_dir = "/tmp/kube-meta/data"
             snap_dir = "/tmp/kube-meta/snapshots"
@@ -113,13 +105,9 @@ fn test_node_absent_fields_default() {
 #[test]
 fn test_config_new_fields() {
     let config = new_config();
-    assert_eq!(
-        config.network.client_listen_address,
-        "127.0.0.1:2379".parse().unwrap()
-    );
-    assert_eq!(config.network.client_url, "http://127.0.0.1:2379");
-    assert_eq!(config.network.peer_url, "http://127.0.0.1:2381");
-    assert_eq!(config.scheduler.endpoint, "http://127.0.0.1:2380");
+    assert_eq!(config.network.client_address, "127.0.0.1:2379");
+    assert_eq!(config.network.peer_address, "127.0.0.1:2381");
+    assert_eq!(config.scheduler.endpoint, "127.0.0.1:2380");
     assert_eq!(config.scheduler.store_heartbeat_interval_ms, 10_000);
     assert_eq!(config.scheduler.region_heartbeat_interval_ms, 60_000);
     assert_eq!(config.node.command_timeout_ms, 3000);

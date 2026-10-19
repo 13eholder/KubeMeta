@@ -57,7 +57,7 @@ impl SchedulerHarness {
         let config = scheduler::Config::new(
             cluster_id,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            "http://127.0.0.1:2380",
+            "127.0.0.1:2380",
             dir.path().to_path_buf(),
             1_000,
         )
@@ -80,8 +80,7 @@ impl SchedulerHarness {
     }
 
     pub(crate) fn endpoint(&self) -> String {
-        let address = self.address;
-        format!("http://{address}")
+        self.address.to_string()
     }
 
     pub(crate) async fn serve(&mut self) {
@@ -151,7 +150,7 @@ pub(crate) struct Proxy {
 
 impl Proxy {
     pub(crate) fn new(endpoint: &str) -> Self {
-        let channel = Endpoint::from_shared(endpoint.to_owned())
+        let channel = Endpoint::from_shared(format!("http://{endpoint}"))
             .expect("proxy target endpoint must be valid")
             .connect_lazy();
         Self {
@@ -162,7 +161,7 @@ impl Proxy {
     }
 
     async fn client(&self) -> Result<SchedulerClient<Channel>, Status> {
-        let endpoint = Endpoint::from_shared(self.endpoint.clone())
+        let endpoint = Endpoint::from_shared(format!("http://{}", self.endpoint))
             .expect("proxy target endpoint must be valid");
         endpoint
             .connect()

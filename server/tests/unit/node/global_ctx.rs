@@ -166,7 +166,7 @@ async fn test_region_descriptors_invalid() {
 fn test_peer_node_serde() {
     let node = crate::PeerNode {
         store_id: 9,
-        peer_url: String::from("http://127.0.0.1:2381"),
+        peer_address: String::from("127.0.0.1:2381"),
     };
     let encoded = bincode::serde::encode_to_vec(&node, bincode::config::standard()).unwrap();
     let (decoded, consumed) = bincode::serde::decode_from_slice::<crate::PeerNode, _>(
@@ -178,10 +178,10 @@ fn test_peer_node_serde() {
     assert_eq!(decoded, node);
 }
 
-fn peer_node(store_id: u64, peer_url: &str) -> crate::PeerNode {
+fn peer_node(store_id: u64, peer_address: &str) -> crate::PeerNode {
     crate::PeerNode {
         store_id,
-        peer_url: String::from(peer_url),
+        peer_address: String::from(peer_address),
     }
 }
 
@@ -189,9 +189,9 @@ fn peer_node(store_id: u64, peer_url: &str) -> crate::PeerNode {
 fn test_add_region_with_peers() {
     let mut meta = StoreMeta::new(1, 5);
     let peers = BTreeMap::from([
-        (11, peer_node(5, "http://127.0.0.1:1")),
-        (12, peer_node(6, "http://127.0.0.1:2")),
-        (13, peer_node(7, "http://127.0.0.1:3")),
+        (11, peer_node(5, "127.0.0.1:1")),
+        (12, peer_node(6, "127.0.0.1:2")),
+        (13, peer_node(7, "127.0.0.1:3")),
     ]);
     let region = RegionMeta::with_peers(
         Bytes::copy_from_slice(b"a"),
@@ -224,8 +224,8 @@ fn test_add_region_rejects_invalid_peers() {
             end.clone(),
             99,
             BTreeMap::from([
-                (11, peer_node(5, "http://127.0.0.1:1")),
-                (12, peer_node(6, "http://127.0.0.1:2")),
+                (11, peer_node(5, "127.0.0.1:1")),
+                (12, peer_node(6, "127.0.0.1:2")),
             ]),
         ),
     );
@@ -237,8 +237,8 @@ fn test_add_region_rejects_invalid_peers() {
             end.clone(),
             11,
             BTreeMap::from([
-                (11, peer_node(6, "http://127.0.0.1:1")),
-                (12, peer_node(7, "http://127.0.0.1:2")),
+                (11, peer_node(6, "127.0.0.1:1")),
+                (12, peer_node(7, "127.0.0.1:2")),
             ]),
         ),
     );
@@ -250,8 +250,8 @@ fn test_add_region_rejects_invalid_peers() {
             end.clone(),
             11,
             BTreeMap::from([
-                (11, peer_node(5, "http://127.0.0.1:1")),
-                (12, peer_node(5, "http://127.0.0.1:2")),
+                (11, peer_node(5, "127.0.0.1:1")),
+                (12, peer_node(5, "127.0.0.1:2")),
             ]),
         ),
     );
@@ -262,10 +262,7 @@ fn test_add_region_rejects_invalid_peers() {
             start,
             end,
             11,
-            BTreeMap::from([
-                (11, peer_node(5, "http://127.0.0.1:1")),
-                (12, peer_node(6, "")),
-            ]),
+            BTreeMap::from([(11, peer_node(5, "127.0.0.1:1")), (12, peer_node(6, ""))]),
         ),
     );
     assert!(meta.regions().is_empty());

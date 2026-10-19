@@ -132,8 +132,8 @@ impl StoreMeta {
             );
             if region.peers.len() > 1 {
                 assert!(
-                    !node.peer_url.is_empty(),
-                    "region {region_id} peers must advertise non-empty peer urls"
+                    !node.peer_address.is_empty(),
+                    "region {region_id} peers must advertise non-empty peer addresses"
                 );
             }
         }

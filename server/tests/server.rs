@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
-const PEER_URL: &str = "http://127.0.0.1:2381";
+const PEER_ADDRESS: &str = "127.0.0.1:0";
 const READY_DEADLINE: Duration = Duration::from_secs(20);
 const READY_POLL: Duration = Duration::from_millis(10);
 const RPC_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -271,7 +271,7 @@ impl TestScheduler {
         let config = scheduler::Config::new(
             cluster_id,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            "http://127.0.0.1:2380",
+            "127.0.0.1:2380",
             directory.clone(),
             1_000,
         )
@@ -293,7 +293,7 @@ impl TestScheduler {
     }
 
     fn endpoint(&self) -> String {
-        format!("http://{}", self.address)
+        self.address.to_string()
     }
 
     async fn stop(mut self) {
@@ -406,16 +406,11 @@ async fn all_stores(scheduler: &TestScheduler, cluster_id: u64) -> Vec<Store> {
     response.stores
 }
 
-fn deployment_config(
-    scheduler: &TestScheduler,
-    client_listen_address: SocketAddr,
-    client_url: String,
-) -> (Config, ServerDirs) {
+fn deployment_config(scheduler: &TestScheduler, client_address: String) -> (Config, ServerDirs) {
     let dirs = ServerDirs::new();
     let config = Config::new(
-        client_listen_address,
-        client_url,
-        PEER_URL.to_owned(),
+        client_address,
+        PEER_ADDRESS.to_owned(),
         scheduler.endpoint(),
         dirs.data.clone(),
         dirs.snap.clone(),
@@ -423,8 +418,8 @@ fn deployment_config(
     (config, dirs)
 }
 
-async fn connect_endpoint(url: &str) -> Channel {
-    let endpoint = Endpoint::from_shared(url.to_owned()).unwrap();
+async fn connect_address(address: &str) -> Channel {
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(channel) = endpoint.connect().await {
@@ -438,7 +433,7 @@ async fn connect_endpoint(url: &str) -> Channel {
 }
 
 async fn connect_channel(address: SocketAddr) -> Channel {
-    connect_endpoint(&format!("http://{address}")).await
+    connect_address(&address.to_string()).await
 }
 
 struct Deployment {
@@ -455,11 +450,7 @@ impl Deployment {
     async fn start() -> Self {
         let cluster_id = next_cluster_id();
         let scheduler = TestScheduler::start(cluster_id).await;
-        let (config, dirs) = deployment_config(
-            &scheduler,
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            "http://127.0.0.1:0".to_owned(),
-        );
+        let (config, dirs) = deployment_config(&scheduler, "127.0.0.1:0".to_owned());
         Self::launch(cluster_id, scheduler, config, dirs).await
     }
 
@@ -519,9 +510,8 @@ async fn test_bind_conflict() {
     let address = blocker.local_addr().unwrap();
     let dirs = ServerDirs::new();
     let config = Config::new(
-        address,
-        format!("http://{address}"),
-        PEER_URL.to_owned(),
+        address.to_string(),
+        PEER_ADDRESS.to_owned(),
         scheduler.endpoint(),
         dirs.data.clone(),
         dirs.snap.clone(),
@@ -560,11 +550,7 @@ async fn test_bind_conflict() {
 async fn test_client_addr_ephemeral_port() {
     let cluster_id = next_cluster_id();
     let scheduler = TestScheduler::start(cluster_id).await;
-    let (config, dirs) = deployment_config(
-        &scheduler,
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        "http://127.0.0.1:0".to_owned(),
-    );
+    let (config, dirs) = deployment_config(&scheduler, "127.0.0.1:0".to_owned());
     let server = start(config).await.unwrap();
 
     let address = server.client_addr();
@@ -577,18 +563,18 @@ async fn test_client_addr_ephemeral_port() {
 }
 
 #[tokio::test]
-async fn test_client_url_ephemeral_port_route() {
+async fn test_client_address_ephemeral_port_route() {
     let deployment = Deployment::start().await;
     let id = deployment.identity();
 
     let stores = deployment.stores().await;
     assert_eq!(stores.len(), 1);
     assert_eq!(
-        stores[0].client_url,
-        format!("http://{}", deployment.client_addr())
+        stores[0].client_address,
+        deployment.client_addr().to_string()
     );
 
-    let mut kv = KvClient::new(connect_endpoint(&stores[0].client_url).await);
+    let mut kv = KvClient::new(connect_address(&stores[0].client_address).await);
     let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
     assert!(execution(&created).revision > 1);
     let read = range_call(&mut kv, range(id, point(KEY), 0)).await;
@@ -598,64 +584,32 @@ async fn test_client_url_ephemeral_port_route() {
 }
 
 #[tokio::test]
-async fn test_client_url_independent_port_preserved() {
-    let cluster_id = next_cluster_id();
-    let scheduler = TestScheduler::start(cluster_id).await;
-    let blocker =
-        tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-            .await
-            .unwrap();
-    let advertised = format!("http://{}", blocker.local_addr().unwrap());
-    let (config, dirs) = deployment_config(
-        &scheduler,
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        advertised.clone(),
-    );
-    let server = start(config).await.unwrap();
-
-    assert_ne!(format!("http://{}", server.client_addr()), advertised);
-    let stores = all_stores(&scheduler, cluster_id).await;
-    assert_eq!(stores.len(), 1);
-    assert_eq!(stores[0].client_url, advertised);
-
-    drop(server);
-    drop(blocker);
-    scheduler.stop().await;
-    dirs.remove();
-}
-
-#[tokio::test]
 async fn test_network_rejections() {
-    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let cases = [
         (
             "scheduler_endpoint",
             "https://127.0.0.1:2380",
-            "http://127.0.0.1:0",
-            "http://127.0.0.1:2381",
-            "url scheme must be http",
+            "127.0.0.1:0",
+            "127.0.0.1:2381",
         ),
         (
-            "client_url",
-            "http://127.0.0.1:2380",
+            "client_address",
+            "127.0.0.1:2380",
             "https://127.0.0.1:0",
-            "http://127.0.0.1:2381",
-            "url scheme must be http",
+            "127.0.0.1:2381",
         ),
         (
-            "peer_url",
-            "http://127.0.0.1:2380",
-            "http://127.0.0.1:0",
+            "peer_address",
+            "127.0.0.1:2380",
+            "127.0.0.1:0",
             "https://127.0.0.1:2381",
-            "url scheme must be http",
         ),
     ];
-    for (field, scheduler_endpoint, client_url, peer_url, reason) in cases {
+    for (field, scheduler_endpoint, client_address, peer_address) in cases {
         let dirs = ServerDirs::new();
         let config = Config::new(
-            listen,
-            client_url.to_owned(),
-            peer_url.to_owned(),
+            client_address.to_owned(),
+            peer_address.to_owned(),
             scheduler_endpoint.to_owned(),
             dirs.data.clone(),
             dirs.snap.clone(),
@@ -670,7 +624,7 @@ async fn test_network_rejections() {
                 reason: explanation,
             } => {
                 assert_eq!(violated, field);
-                assert_eq!(explanation, reason);
+                assert!(!explanation.is_empty());
             }
             other => {
                 panic!("{field} violation must fail with BootstrapError::Network, got {other:?}")

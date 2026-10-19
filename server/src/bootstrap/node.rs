@@ -30,7 +30,9 @@ pub(crate) async fn bootstrap_node(
     let region_timeout = Duration::from_millis(config.raft.region_start_timeout_ms);
     let ctx = Arc::new(GlobalCtx { config, store_meta });
     let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, tso));
-    let peer_address = ctx.config.network.peer_listen_address;
+    let peer_address = peer_socket
+        .local_addr()
+        .expect("bound peer socket exposes its local address");
     let listener =
         peer_socket
             .listen(LISTEN_BACKLOG)

@@ -1,5 +1,4 @@
 use std::fs;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -35,15 +34,8 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkConfig {
-    pub(crate) client_listen_address: SocketAddr,
-    #[serde(default = "default_peer_listen_address")]
-    pub(crate) peer_listen_address: SocketAddr,
-    pub(crate) client_url: String,
-    pub(crate) peer_url: String,
-}
-
-fn default_peer_listen_address() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 0))
+    pub(crate) client_address: String,
+    pub(crate) peer_address: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -189,19 +181,16 @@ impl Config {
     /// 构造与配置文件同形的可信配置；等待期限与容量按默认值。
     /// 监听地址与通告 URL 由调用方独立提供并原样保存，不互相推导。
     pub fn new(
-        client_listen_address: SocketAddr,
-        client_url: String,
-        peer_url: String,
+        client_address: String,
+        peer_address: String,
         scheduler_endpoint: String,
         data_dir: PathBuf,
         snap_dir: PathBuf,
     ) -> Self {
         Self::from_parts(
             NetworkConfig {
-                client_listen_address,
-                peer_listen_address: default_peer_listen_address(),
-                client_url,
-                peer_url,
+                client_address,
+                peer_address,
             },
             ClusterConfig::default(),
             scheduler_endpoint,

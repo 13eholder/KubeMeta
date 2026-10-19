@@ -15,7 +15,7 @@ fn vote(term: u64, node_id: u64) -> Vote<u64> {
 }
 
 #[test]
-fn test_invalid_peer_url() {
+fn test_invalid_peer_address() {
     let network = Network::new(
         7,
         3,
@@ -23,7 +23,7 @@ fn test_invalid_peer_url() {
         12,
         &PeerNode {
             store_id: 77,
-            peer_url: String::from("not a url"),
+            peer_address: String::from("not an address"),
         },
     );
     assert!(network.client.is_err());
@@ -211,7 +211,7 @@ async fn test_vote_connection_refused() {
         12,
         &PeerNode {
             store_id: 77,
-            peer_url: format!("http://{address}"),
+            peer_address: format!("{address}"),
         },
     );
     let error = network
@@ -234,7 +234,7 @@ async fn test_vote_hard_ttl_stalled_connection() {
         12,
         &PeerNode {
             store_id: 77,
-            peer_url: format!("http://{}", listener.local_addr().unwrap()),
+            peer_address: listener.local_addr().unwrap().to_string(),
         },
     );
     let ttl = Duration::from_millis(35);

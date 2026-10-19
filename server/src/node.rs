@@ -159,10 +159,9 @@ pub(crate) mod test_support {
     /// 同 crate 测试共享的完整配置：唯一临时目录与默认等待期限/容量。
     pub(crate) fn configs() -> Config {
         Config::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            String::from("http://127.0.0.1:2379"),
-            String::from("http://127.0.0.1:2381"),
-            String::from("http://127.0.0.1:2380"),
+            String::from("127.0.0.1:2379"),
+            String::from("127.0.0.1:2381"),
+            String::from("127.0.0.1:2380"),
             unique_dir("data"),
             unique_dir("snap"),
         )
@@ -226,7 +225,7 @@ pub(crate) mod test_support {
         let config = ::scheduler::Config::new(
             cluster_id,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            "http://127.0.0.1:2380",
+            "127.0.0.1:2380",
             directory.clone(),
             1_000,
         )
@@ -247,7 +246,7 @@ pub(crate) mod test_support {
             result
         });
 
-        let endpoint = format!("http://{address}");
+        let endpoint = format!("{address}");
         let mut client =
             crate::scheduler::Client::connect(&endpoint).expect("scheduler endpoint must be valid");
         client

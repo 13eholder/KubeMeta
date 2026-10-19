@@ -77,8 +77,8 @@ async fn test_serve_serves_dynamic_identity_and_exits() {
     let dir = TempDir::new("server-serve");
     let config = server_config(
         scheduler.endpoint(),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -133,9 +133,9 @@ async fn test_client_endpoint_waits_for_the_first_region_heartbeat_ack() {
     let (address, _proxying) = proxy.served().await;
     let dir = TempDir::new("server-ack");
     let config = server_config(
-        format!("http://{address}"),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        format!("{address}"),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -171,9 +171,9 @@ async fn test_consecutive_heartbeat_failures_panic_through_serve() {
     let (address, _proxying) = proxy.served().await;
     let dir = TempDir::new("server-panic");
     let config = server_config(
-        format!("http://{address}"),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        format!("{address}"),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -240,9 +240,9 @@ async fn test_shutdown_stops_heartbeat_tasks() {
     let (address, _proxying) = proxy.served().await;
     let dir = TempDir::new("server-shutdown");
     let config = server_config(
-        format!("http://{address}"),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        format!("{address}"),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -331,7 +331,7 @@ async fn two_voter_formation() -> (
                 index as u64 + 1,
                 PeerNode {
                     store_id: (index as u64 + 1) * 10,
-                    peer_url: format!("http://{}", socket.local_addr().unwrap()),
+                    peer_address: socket.local_addr().unwrap().to_string(),
                 },
             )
         })

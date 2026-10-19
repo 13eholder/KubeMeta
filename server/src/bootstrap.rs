@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bytes::Bytes;
+use scheduler::CanonicalAddress;
 use tokio::net::TcpSocket;
 use tokio::time::{Instant, sleep};
 
@@ -39,26 +40,30 @@ pub async fn start(config: Config) -> Result<Server, BootstrapError> {
     if let Some((field, reason)) = network_violation(&config.network, &config.scheduler.endpoint) {
         return Err(BootstrapError::Network { field, reason });
     }
-    let address = config.network.client_listen_address;
-    let socket = bind_client_socket(&config.network)
+    let client_address = CanonicalAddress::parse(&config.network.client_address)
+        .expect("client address was validated before binding");
+    let address = SocketAddr::from(client_address.socket_addr());
+    let socket = bind_client_socket(client_address)
         .map_err(|source| BootstrapError::BindClient { address, source })?;
     let local_addr = socket
         .local_addr()
         .map_err(|source| BootstrapError::BindClient { address, source })?;
-    let client_url = advertised_client_url(&config.network, local_addr);
-    let peer_address = config.network.peer_listen_address;
+    let client_address = advertised_client_address(client_address, local_addr);
+    let peer_address = CanonicalAddress::parse(&config.network.peer_address)
+        .expect("peer address was validated before binding");
+    let bound_peer_address = SocketAddr::from(peer_address.socket_addr());
     let peer_socket =
-        bind_peer_socket(&config.network).map_err(|source| BootstrapError::BindPeer {
-            address: peer_address,
+        bind_peer_socket(peer_address).map_err(|source| BootstrapError::BindPeer {
+            address: bound_peer_address,
             source,
         })?;
     let peer_local_addr = peer_socket
         .local_addr()
         .map_err(|source| BootstrapError::BindPeer {
-            address: peer_address,
+            address: bound_peer_address,
             source,
         })?;
-    let peer_url = advertised_peer_url(&config.network, peer_local_addr);
+    let peer_address = advertised_peer_address(peer_address, peer_local_addr);
 
     let mut scheduler = Client::connect(&config.scheduler.endpoint).map_err(|source| {
         BootstrapError::Scheduler {
@@ -84,7 +89,7 @@ pub async fn start(config: Config) -> Result<Server, BootstrapError> {
             })?;
     let store_id = store_ids.first_id;
     scheduler
-        .put_store(store_id, &client_url, &peer_url)
+        .put_store(store_id, &client_address, &peer_address)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::PutStore,
@@ -157,7 +162,7 @@ async fn bootstrap_topology(
             peer_id,
             PeerNode {
                 store_id: store.store_id,
-                peer_url: store.peer_url.clone(),
+                peer_address: store.peer_address.clone(),
             },
         );
     }
@@ -241,7 +246,7 @@ async fn adopt_existing(
             peer.peer_id,
             PeerNode {
                 store_id: peer.store_id,
-                peer_url: urls[&peer.store_id].peer_url.clone(),
+                peer_address: urls[&peer.store_id].peer_address.clone(),
             },
         );
     }
@@ -305,7 +310,7 @@ async fn join_topology(
             peer.peer_id,
             PeerNode {
                 store_id: peer.store_id,
-                peer_url: urls[&peer.store_id].peer_url.clone(),
+                peer_address: urls[&peer.store_id].peer_address.clone(),
             },
         );
     }
@@ -378,86 +383,49 @@ async fn wait_for_region(scheduler: &mut Client) -> Result<RegionRoute, Bootstra
 }
 
 /// 只执行 `TcpSocket::bind`，不调用 listen，先于任何 Scheduler 副作用。
-fn bind_client_socket(network: &NetworkConfig) -> std::io::Result<TcpSocket> {
-    let socket = match network.client_listen_address {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
-    };
-    socket.bind(network.client_listen_address)?;
+fn bind_client_socket(address: CanonicalAddress) -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from(address.socket_addr()))?;
     Ok(socket)
 }
 
-fn bind_peer_socket(network: &NetworkConfig) -> std::io::Result<TcpSocket> {
-    let socket = match network.peer_listen_address {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
-    };
-    socket.bind(network.peer_listen_address)?;
+fn bind_peer_socket(address: CanonicalAddress) -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from(address.socket_addr()))?;
     Ok(socket)
 }
 
 fn network_violation(
     network: &NetworkConfig,
     scheduler_endpoint: &str,
-) -> Option<(&'static str, &'static str)> {
-    if matches!(url_port(&network.peer_url), Some("0")) && network.peer_listen_address.port() != 0 {
-        return Some((
-            "peer_url",
-            "peer url port 0 requires peer listen address port 0",
-        ));
+) -> Option<(&'static str, String)> {
+    if let Err(error) = CanonicalAddress::parse(scheduler_endpoint) {
+        return Some(("scheduler_endpoint", error.to_string()));
     }
-    let schemes = [
-        ("scheduler_endpoint", scheduler_endpoint),
-        ("client_url", network.client_url.as_str()),
-        ("peer_url", network.peer_url.as_str()),
-    ];
-    for (field, url) in schemes {
-        if !matches!(url.split_once("://"), Some(("http", _rest))) {
-            return Some((field, "url scheme must be http"));
-        }
+    if let Err(error) = CanonicalAddress::parse(&network.client_address) {
+        return Some(("client_address", error.to_string()));
+    }
+    if let Err(error) = CanonicalAddress::parse(&network.peer_address) {
+        return Some(("peer_address", error.to_string()));
     }
     None
 }
 
-fn advertised_client_url(network: &NetworkConfig, local_addr: SocketAddr) -> String {
-    if network.client_listen_address.port() != 0
-        || !matches!(url_port(&network.client_url), Some("0"))
-    {
-        return network.client_url.clone();
+fn advertised_client_address(
+    address: CanonicalAddress,
+    local_addr: SocketAddr,
+) -> CanonicalAddress {
+    if address.port() != 0 {
+        return address;
     }
-    replace_zero_port(&network.client_url, local_addr.port())
+    address.with_port(local_addr.port())
 }
 
-fn advertised_peer_url(network: &NetworkConfig, local_addr: SocketAddr) -> String {
-    if network.peer_listen_address.port() != 0 || !matches!(url_port(&network.peer_url), Some("0"))
-    {
-        return network.peer_url.clone();
+fn advertised_peer_address(address: CanonicalAddress, local_addr: SocketAddr) -> CanonicalAddress {
+    if address.port() != 0 {
+        return address;
     }
-    replace_zero_port(&network.peer_url, local_addr.port())
-}
-
-fn replace_zero_port(url: &str, port: u16) -> String {
-    let (scheme, rest) = url
-        .split_once("://")
-        .expect("client url carries an http scheme");
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, suffix) = rest.split_at(authority_end);
-    let host = authority
-        .strip_suffix(":0")
-        .expect("client url advertises port 0");
-    format!("{scheme}://{host}:{port}{suffix}")
-}
-
-fn url_port(url: &str) -> Option<&str> {
-    let (_, rest) = url.split_once("://")?;
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (_, tail) = rest.split_once(']')?;
-        return tail.strip_prefix(':');
-    }
-    let (_, port) = authority.rsplit_once(':')?;
-    Some(port)
+    address.with_port(local_addr.port())
 }
 
 /// 启动失败：保留 client bind、目录、数据库或具体 Region 的实际来源。
@@ -506,10 +474,7 @@ pub enum BootstrapError {
     RegionTimeout { region_id: u64 },
 
     #[error("invalid network config {field}: {reason}")]
-    Network {
-        field: &'static str,
-        reason: &'static str,
-    },
+    Network { field: &'static str, reason: String },
 
     #[error("scheduler {operation} failed")]
     Scheduler {

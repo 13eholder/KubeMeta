@@ -66,11 +66,12 @@ impl Network {
         target: u64,
         node: &PeerNode,
     ) -> Self {
-        let client = Endpoint::from_shared(node.peer_url.clone()).map(|endpoint| {
-            RaftClient::new(endpoint.connect_lazy())
-                .max_decoding_message_size(MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_MESSAGE_BYTES)
-        });
+        let client =
+            Endpoint::from_shared(format!("http://{}", node.peer_address)).map(|endpoint| {
+                RaftClient::new(endpoint.connect_lazy())
+                    .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_MESSAGE_BYTES)
+            });
         Self {
             cluster_id,
             region_id,
@@ -104,7 +105,7 @@ impl Network {
             Ok(client) => client.clone(),
             Err(source) => {
                 return Err(TransportFailure::Network {
-                    message: format!("invalid peer url for node {}: {source}", self.target),
+                    message: format!("invalid peer address for node {}: {source}", self.target),
                 });
             }
         };

@@ -56,7 +56,7 @@ async fn inbound_node(initialize: bool) -> Inbound {
         .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .unwrap();
     let address = socket.local_addr().unwrap();
-    let peer_url = format!("http://{address}");
+    let peer_address = format!("{address}");
 
     let config = configs();
     let mut store_meta = StoreMeta::new(CLUSTER, 1);
@@ -71,14 +71,14 @@ async fn inbound_node(initialize: bool) -> Inbound {
                     1,
                     PeerNode {
                         store_id: 1,
-                        peer_url: peer_url.clone(),
+                        peer_address: peer_address.clone(),
                     },
                 ),
                 (
                     2,
                     PeerNode {
                         store_id: 2,
-                        peer_url: String::from("http://127.0.0.1:1"),
+                        peer_address: String::from("127.0.0.1:1"),
                     },
                 ),
             ]),
@@ -111,14 +111,14 @@ async fn inbound_node(initialize: bool) -> Inbound {
 
 type Outbound = <NetworkFactory as RaftNetworkFactory<TypeConfig>>::Network;
 
-async fn outbound(cluster_id: u64, self_peer_id: u64, target: u64, peer_url: &str) -> Outbound {
+async fn outbound(cluster_id: u64, self_peer_id: u64, target: u64, peer_address: &str) -> Outbound {
     let mut factory = NetworkFactory::new(cluster_id, 1, self_peer_id);
     factory
         .new_client(
             target,
             &PeerNode {
                 store_id: target,
-                peer_url: peer_url.to_owned(),
+                peer_address: peer_address.to_owned(),
             },
         )
         .await
@@ -127,7 +127,7 @@ async fn outbound(cluster_id: u64, self_peer_id: u64, target: u64, peer_url: &st
 #[tokio::test]
 async fn test_inbound_append_entries_dispatch() {
     let inbound = inbound().await;
-    let mut network = outbound(CLUSTER, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let response = network
         .append_entries(
             AppendEntriesRequest {
@@ -159,7 +159,7 @@ async fn test_inbound_append_entries_dispatch() {
 #[tokio::test]
 async fn test_inbound_vote_dispatch() {
     let inbound = inbound_node(false).await;
-    let mut network = outbound(CLUSTER, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let group = inbound.node.raft_group(1).unwrap();
     assert!(group.raft().metrics().borrow().last_log_index.is_none());
     let candidate_vote = Vote::new(9, 2);
@@ -180,7 +180,7 @@ async fn test_inbound_vote_dispatch() {
 #[tokio::test]
 async fn test_inbound_install_snapshot_dispatch() {
     let inbound = inbound().await;
-    let mut network = outbound(CLUSTER, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let expected_vote = inbound
         .node
         .raft_group(1)
@@ -203,7 +203,7 @@ async fn test_inbound_install_snapshot_dispatch() {
                                 1,
                                 PeerNode {
                                     store_id: 1,
-                                    peer_url: String::new(),
+                                    peer_address: String::new(),
                                 },
                             )]),
                         ),
@@ -231,7 +231,7 @@ async fn test_inbound_unknown_region_unavailable() {
             1,
             &PeerNode {
                 store_id: 1,
-                peer_url: format!("http://{}", inbound.address),
+                peer_address: inbound.address.to_string(),
             },
         )
         .await;
@@ -250,7 +250,7 @@ async fn test_inbound_unknown_region_unavailable() {
 #[tokio::test]
 async fn test_inbound_wrong_cluster_rejected() {
     let inbound = inbound().await;
-    let mut network = outbound(CLUSTER + 1, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER + 1, 2, 1, &inbound.address.to_string()).await;
     let error = network
         .vote(
             openraft::raft::VoteRequest::new(Vote::new(9, 2), None),
@@ -265,7 +265,7 @@ async fn test_inbound_wrong_cluster_rejected() {
 #[tokio::test]
 async fn test_inbound_misdirected_peer_rejected() {
     let inbound = inbound().await;
-    let mut network = outbound(CLUSTER, 99, 99, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 99, 99, &inbound.address.to_string()).await;
     let error = network
         .vote(
             openraft::raft::VoteRequest::new(Vote::new(9, 2), None),
@@ -388,7 +388,7 @@ async fn test_formation_bootstrap_and_join() {
                 index as u64 + 1,
                 PeerNode {
                     store_id: index as u64 + 1,
-                    peer_url: format!("http://{}", socket.local_addr().unwrap()),
+                    peer_address: socket.local_addr().unwrap().to_string(),
                 },
             )
         })
@@ -460,7 +460,7 @@ async fn test_inbound_stopped_raft_remote_errors() {
         .shutdown()
         .await
         .unwrap();
-    let mut network = outbound(CLUSTER, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let vote_error = network
         .vote(
             openraft::raft::VoteRequest::new(Vote::new(9, 2), None),
@@ -526,7 +526,7 @@ fn snapshot_request(offset: u64) -> InstallSnapshotRequest<TypeConfig> {
 #[tokio::test]
 async fn test_inbound_snapshot_offset_remote_error() {
     let inbound = inbound().await;
-    let mut network = outbound(CLUSTER, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let request = snapshot_request(64);
     let expected_id = request.meta.snapshot_id.clone();
     let error = network
@@ -552,7 +552,7 @@ async fn test_inbound_snapshot_offset_remote_error() {
 #[tokio::test]
 async fn test_append_oversized_batch_split() {
     let inbound = inbound_node(false).await;
-    let mut network = outbound(CLUSTER, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let group = inbound.node.raft_group(1).unwrap();
     let base = LogId::new(CommittedLeaderId::new(9, 2), 0);
     let peers = inbound.node.store_meta().regions()[&1].peers.clone();
@@ -680,7 +680,7 @@ async fn test_join_waits_for_final_membership_apply() {
         .clone();
     let previous = group.reader().load().last_applied().unwrap();
     let final_log = LogId::new(CommittedLeaderId::new(9, 2), previous.index + 1);
-    let mut network = outbound(CLUSTER, 2, 1, &format!("http://{}", inbound.address)).await;
+    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let response = network
         .append_entries(
             AppendEntriesRequest {
@@ -802,7 +802,7 @@ async fn test_nondefault_payload_entries_real_replication() {
                 index as u64 + 1,
                 PeerNode {
                     store_id: index as u64 + 1,
-                    peer_url: format!("http://{}", socket.local_addr().unwrap()),
+                    peer_address: socket.local_addr().unwrap().to_string(),
                 },
             )
         })
@@ -921,7 +921,7 @@ async fn empty_server() -> (
 ) {
     let config = configs();
     let storage = SharedStorage::open(&unique_dir("peer-supervision")).unwrap();
-    let scheduler = crate::scheduler::Client::connect("http://127.0.0.1:1").unwrap();
+    let scheduler = crate::scheduler::Client::connect("127.0.0.1:1").unwrap();
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
     let node = Arc::new(NodeStorage::new(
         Arc::new(GlobalCtx {
@@ -1076,7 +1076,7 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
                 1,
                 PeerNode {
                     store_id: 1,
-                    peer_url: format!("http://{address}"),
+                    peer_address: format!("{address}"),
                 },
             )]),
         ),

@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
+use scheduler::CanonicalAddress;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
@@ -75,8 +76,8 @@ pub(crate) struct PeerInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoreRecord {
     pub(crate) store_id: u64,
-    pub(crate) client_url: String,
-    pub(crate) peer_url: String,
+    pub(crate) client_address: String,
+    pub(crate) peer_address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,7 +212,7 @@ impl Client {
     }
 
     pub(crate) fn connect_with(endpoint: &str, policy: ClientPolicy) -> Result<Self, Error> {
-        let channel = Endpoint::from_shared(endpoint.to_owned())
+        let channel = Endpoint::from_shared(format!("http://{endpoint}"))
             .map_err(Error::Endpoint)?
             .connect_lazy();
         Ok(Self {
@@ -288,16 +289,16 @@ impl Client {
     pub(crate) async fn put_store(
         &mut self,
         store_id: u64,
-        client_url: &str,
-        peer_url: &str,
+        client_address: &CanonicalAddress,
+        peer_address: &CanonicalAddress,
     ) -> Result<(), Error> {
         let header = self.request_header();
         let request = native::PutStoreRequest {
             header: Some(header),
             store: Some(native::Store {
                 store_id,
-                client_url: client_url.to_owned(),
-                peer_url: peer_url.to_owned(),
+                client_address: client_address.to_string(),
+                peer_address: peer_address.to_string(),
             }),
         };
         let mut attempt = 0;
@@ -672,8 +673,8 @@ fn decode_store(store: native::Store) -> Result<StoreRecord, Error> {
     }
     Ok(StoreRecord {
         store_id: store.store_id,
-        client_url: store.client_url,
-        peer_url: store.peer_url,
+        client_address: store.client_address,
+        peer_address: store.peer_address,
     })
 }
 

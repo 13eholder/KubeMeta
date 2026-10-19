@@ -32,12 +32,10 @@ pub(crate) async fn serve_three_stores(
     for (index, directory) in directories.iter().enumerate() {
         let mut config = Config::new_cluster(
             crate::config::NetworkConfig {
-                client_listen_address: "127.0.0.1:0".parse().unwrap(),
-                client_url: "http://127.0.0.1:0".to_owned(),
-                peer_listen_address: "127.0.0.1:0".parse().unwrap(),
-                peer_url: "http://127.0.0.1:0".to_owned(),
+                client_address: "127.0.0.1:0".to_owned(),
+                peer_address: "127.0.0.1:0".to_owned(),
             },
-            format!("http://{proxy_address}"),
+            proxy_address.to_string(),
             ClusterConfig {
                 replicas: 3,
                 bootstrap: index == 0,

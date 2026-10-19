@@ -87,14 +87,14 @@ async fn test_bootstrap_unreachable_learner_deadline() {
             1,
             PeerNode {
                 store_id: 1,
-                peer_url: "http://127.0.0.1:1".to_owned(),
+                peer_address: "127.0.0.1:1".to_owned(),
             },
         ),
         (
             2,
             PeerNode {
                 store_id: 2,
-                peer_url: format!("http://{}", listener.local_addr().unwrap()),
+                peer_address: listener.local_addr().unwrap().to_string(),
             },
         ),
     ]);
@@ -158,7 +158,7 @@ async fn test_single_voter_published_membership() {
     let group = raft_group().await;
     let node = PeerNode {
         store_id: 17,
-        peer_url: "http://127.0.0.1:2381".to_owned(),
+        peer_address: "127.0.0.1:2381".to_owned(),
     };
     let peers = BTreeMap::from([(1, node)]);
     start_bootstrap(&group, 1, &peers, Instant::now() + Duration::from_secs(5))

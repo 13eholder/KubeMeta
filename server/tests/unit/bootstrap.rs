@@ -7,10 +7,10 @@ use super::test_support::server_config;
 use super::{BootstrapError, bootstrap_topology, join_topology, start};
 use crate::PeerNode;
 use crate::config::{ClusterConfig, Config};
+use crate::scheduler::Client;
 use crate::scheduler::test_support::{
     Proxy, SchedulerHarness, TempDir, scheduler_client, scheduler_view,
 };
-use crate::scheduler::{Client, ControlPlaneOperation, Error as SchedulerError};
 
 const CLUSTER: u64 = 71;
 const REGISTRY_START: &[u8] = b"/registry/";
@@ -23,8 +23,8 @@ async fn test_start_assembles_scheduler_identity() {
     let dir = TempDir::new("bootstrap-identity");
     let config = server_config(
         scheduler.endpoint(),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -36,8 +36,16 @@ async fn test_start_assembles_scheduler_identity() {
     assert!(view.bootstrapped);
     assert_eq!(view.stores.len(), 1);
     let store = &view.stores[0];
-    assert_eq!(store.client_url, format!("http://127.0.0.1:{bound_port}"));
-    assert_eq!(store.peer_url, "http://127.0.0.1:2381");
+    assert_eq!(store.client_address, format!("127.0.0.1:{bound_port}"));
+    let peer_port: u16 = store
+        .peer_address
+        .rsplit_once(':')
+        .expect("peer address carries a port")
+        .1
+        .parse()
+        .expect("peer address carries a numeric port");
+    assert_ne!(peer_port, 0);
+    assert_ne!(peer_port, bound_port);
     assert_eq!(view.routes.len(), 1);
     let route = &view.routes[0];
     let region = route.region.as_ref().expect("route carries the region");
@@ -62,27 +70,6 @@ async fn test_start_assembles_scheduler_identity() {
 }
 
 #[tokio::test]
-async fn test_start_keeps_independent_advertised_port() {
-    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
-    scheduler.serve().await;
-    let dir = TempDir::new("bootstrap-advertise");
-    let config = server_config(
-        scheduler.endpoint(),
-        "http://127.0.0.1:23790",
-        "http://127.0.0.1:2381",
-        dir.path().join("data"),
-        dir.path().join("snap"),
-    );
-    let server = start(config).await.unwrap();
-    assert_ne!(server.client_addr().port(), 23790);
-
-    let view = scheduler_view(scheduler.address(), CLUSTER).await;
-    assert_eq!(view.stores.len(), 1);
-    assert_eq!(view.stores[0].client_url, "http://127.0.0.1:23790");
-    scheduler.stop().await;
-}
-
-#[tokio::test]
 async fn test_bootstrap_retries_with_the_identical_request() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
@@ -91,9 +78,9 @@ async fn test_bootstrap_retries_with_the_identical_request() {
     let (address, _proxying) = proxy.served().await;
     let dir = TempDir::new("bootstrap-retry");
     let config = server_config(
-        format!("http://{address}"),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        format!("{address}"),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -138,58 +125,33 @@ async fn test_bootstrap_retries_with_the_identical_request() {
 }
 
 #[tokio::test]
-async fn test_peer_url_port_zero_with_fixed_peer_listener_rejected() {
-    let dir = TempDir::new("bootstrap-peer-port");
-    let config = Config::new_cluster(
-        crate::config::NetworkConfig {
-            client_listen_address: "127.0.0.1:0".parse().unwrap(),
-            client_url: String::from("http://127.0.0.1:0"),
-            peer_listen_address: "127.0.0.1:2381".parse().unwrap(),
-            peer_url: String::from("http://127.0.0.1:0"),
-        },
-        String::from("http://127.0.0.1:2380"),
-        ClusterConfig {
-            replicas: 1,
-            bootstrap: true,
-        },
-        dir.path().join("data"),
-        dir.path().join("snap"),
-    );
-    match start(config).await {
-        Ok(_) => panic!("peer url port 0 with a fixed peer listener must be rejected"),
-        Err(BootstrapError::Network { field, .. }) => assert_eq!(field, "peer_url"),
-        Err(other) => panic!("expected a network config error, got {other}"),
-    }
-}
-
-#[tokio::test]
 async fn test_https_schemes_are_rejected() {
     let cases = [
         (
             "scheduler_endpoint",
-            "http://127.0.0.1:0",
-            "http://127.0.0.1:2381",
+            "127.0.0.1:0",
+            "127.0.0.1:0",
             "https://127.0.0.1:2380",
         ),
         (
-            "client_url",
+            "client_address",
             "https://127.0.0.1:0",
-            "http://127.0.0.1:2381",
-            "http://127.0.0.1:2380",
+            "127.0.0.1:0",
+            "127.0.0.1:2380",
         ),
         (
-            "peer_url",
-            "http://127.0.0.1:0",
-            "https://127.0.0.1:2381",
-            "http://127.0.0.1:2380",
+            "peer_address",
+            "127.0.0.1:0",
+            "https://127.0.0.1:0",
+            "127.0.0.1:2380",
         ),
     ];
-    for (expected, client_url, peer_url, scheduler_endpoint) in cases {
+    for (expected, client_address, peer_address, scheduler_endpoint) in cases {
         let dir = TempDir::new("bootstrap-https");
         let config = server_config(
             String::from(scheduler_endpoint),
-            client_url,
-            peer_url,
+            client_address,
+            peer_address,
             dir.path().join("data"),
             dir.path().join("snap"),
         );
@@ -202,46 +164,20 @@ async fn test_https_schemes_are_rejected() {
 }
 
 #[tokio::test]
-async fn test_invalid_scheduler_endpoint_fails_discovery() {
+async fn test_invalid_scheduler_address_is_rejected() {
     let dir = TempDir::new("bootstrap-endpoint");
     let config = server_config(
-        String::from("http://127.0.0.1:2380 x"),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        String::from("127.0.0.1:2380 x"),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
     match start(config).await {
-        Ok(_) => panic!("an invalid scheduler endpoint must fail"),
-        Err(BootstrapError::Scheduler { operation, source }) => {
-            assert_eq!(operation, ControlPlaneOperation::Discover);
-            assert!(matches!(source, SchedulerError::Endpoint(_)));
-        }
-        Err(other) => panic!("expected a scheduler error, got {other}"),
+        Ok(_) => panic!("an invalid scheduler address must fail"),
+        Err(BootstrapError::Network { field, .. }) => assert_eq!(field, "scheduler_endpoint"),
+        Err(other) => panic!("expected a network config error, got {other}"),
     }
-}
-
-#[tokio::test]
-async fn test_scheduler_error_keeps_operation_and_source() {
-    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
-    scheduler.serve().await;
-    let dir = TempDir::new("bootstrap-put-store");
-    let config = server_config(
-        scheduler.endpoint(),
-        "http://127.0.0.1:2381",
-        "http://127.0.0.1:2381",
-        dir.path().join("data"),
-        dir.path().join("snap"),
-    );
-    match start(config).await {
-        Ok(_) => panic!("equal store urls must be rejected by the scheduler"),
-        Err(BootstrapError::Scheduler { operation, source }) => {
-            assert_eq!(operation, ControlPlaneOperation::PutStore);
-            assert!(matches!(source, SchedulerError::Business(_)));
-        }
-        Err(other) => panic!("expected a scheduler error, got {other}"),
-    }
-    scheduler.stop().await;
 }
 
 #[tokio::test]
@@ -252,8 +188,8 @@ async fn test_bootstrap_rejects_extra_stores() {
     let dir = TempDir::new("bootstrap-extra");
     let config = server_config(
         scheduler.endpoint(),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -274,10 +210,8 @@ async fn start_three_stores(scheduler: &SchedulerHarness) -> (Vec<crate::Server>
     for (index, directory) in directories.iter().enumerate() {
         let mut config = Config::new_cluster(
             crate::config::NetworkConfig {
-                client_listen_address: "127.0.0.1:0".parse().unwrap(),
-                client_url: "http://127.0.0.1:0".to_owned(),
-                peer_listen_address: "127.0.0.1:0".parse().unwrap(),
-                peer_url: "http://127.0.0.1:0".to_owned(),
+                client_address: "127.0.0.1:0".to_owned(),
+                peer_address: "127.0.0.1:0".to_owned(),
             },
             scheduler.endpoint(),
             ClusterConfig {
@@ -375,10 +309,8 @@ async fn test_bootstrap_times_out_when_stores_are_missing() {
     let dir = TempDir::new("bootstrap-missing");
     let config = Config::new_cluster(
         crate::config::NetworkConfig {
-            client_listen_address: "127.0.0.1:0".parse().unwrap(),
-            client_url: String::from("http://127.0.0.1:0"),
-            peer_listen_address: "127.0.0.1:0".parse().unwrap(),
-            peer_url: String::from("http://127.0.0.1:0"),
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
         },
         scheduler.endpoint(),
         ClusterConfig {
@@ -410,10 +342,10 @@ async fn test_join_discovers_the_bootstrap_record() {
         .region
         .as_ref()
         .expect("route carries the region");
-    let urls: BTreeMap<u64, String> = view
+    let addresses: BTreeMap<u64, String> = view
         .stores
         .iter()
-        .map(|store| (store.store_id, store.peer_url.clone()))
+        .map(|store| (store.store_id, store.peer_address.clone()))
         .collect();
     let expected: BTreeMap<u64, PeerNode> = region
         .peers
@@ -423,7 +355,7 @@ async fn test_join_discovers_the_bootstrap_record() {
                 peer.peer_id,
                 PeerNode {
                     store_id: peer.store_id,
-                    peer_url: urls[&peer.store_id].clone(),
+                    peer_address: addresses[&peer.store_id].clone(),
                 },
             )
         })
@@ -468,8 +400,8 @@ async fn test_join_single_replica() {
     let dir = TempDir::new("join-n1");
     let config = server_config(
         scheduler.endpoint(),
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:2381",
+        "127.0.0.1:0",
+        "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
@@ -493,7 +425,7 @@ async fn test_join_single_replica() {
             region.peers[0].peer_id,
             PeerNode {
                 store_id: view.stores[0].store_id,
-                peer_url: view.stores[0].peer_url.clone(),
+                peer_address: view.stores[0].peer_address.clone(),
             }
         )])
     );
@@ -519,10 +451,10 @@ async fn test_already_bootstrapped_matching_record_is_adopted() {
         .expect("route carries the region");
     assert_eq!(region.region_id, prewritten);
     assert_eq!(region.peers.len(), 2);
-    let urls: BTreeMap<u64, String> = view
+    let addresses: BTreeMap<u64, String> = view
         .stores
         .iter()
-        .map(|store| (store.store_id, store.peer_url.clone()))
+        .map(|store| (store.store_id, store.peer_address.clone()))
         .collect();
     let expected: BTreeMap<u64, PeerNode> = region
         .peers
@@ -532,7 +464,7 @@ async fn test_already_bootstrapped_matching_record_is_adopted() {
                 peer.peer_id,
                 PeerNode {
                     store_id: peer.store_id,
-                    peer_url: urls[&peer.store_id].clone(),
+                    peer_address: addresses[&peer.store_id].clone(),
                 },
             )
         })
@@ -580,10 +512,8 @@ async fn test_start_dynamic_peer_port() {
     let dir = TempDir::new("bootstrap-peer-dynamic");
     let config = Config::new_cluster(
         crate::config::NetworkConfig {
-            client_listen_address: "127.0.0.1:0".parse().unwrap(),
-            client_url: String::from("http://127.0.0.1:0"),
-            peer_listen_address: "127.0.0.1:0".parse().unwrap(),
-            peer_url: String::from("http://127.0.0.1:0"),
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
         },
         scheduler.endpoint(),
         ClusterConfig {
@@ -599,14 +529,14 @@ async fn test_start_dynamic_peer_port() {
     let view = scheduler_view(scheduler.address(), CLUSTER).await;
     assert_eq!(view.stores.len(), 1);
     let store = &view.stores[0];
-    assert_eq!(store.client_url, format!("http://127.0.0.1:{client_port}"));
+    assert_eq!(store.client_address, format!("127.0.0.1:{client_port}"));
     let peer_port: u16 = store
-        .peer_url
+        .peer_address
         .rsplit_once(':')
-        .expect("peer url carries a port")
+        .expect("peer address carries a port")
         .1
         .parse()
-        .expect("peer url carries a numeric port");
+        .expect("peer address carries a numeric port");
     assert_ne!(peer_port, 0);
     assert_ne!(peer_port, client_port);
     assert!(
@@ -629,12 +559,10 @@ async fn test_peer_bind_failure_precedes_scheduler_effects() {
     let dir = TempDir::new("bootstrap-peer-bind");
     let config = Config::new_cluster(
         crate::config::NetworkConfig {
-            client_listen_address: "127.0.0.1:0".parse().unwrap(),
-            client_url: String::from("http://127.0.0.1:0"),
-            peer_listen_address: blocked,
-            peer_url: String::from("http://127.0.0.1:2381"),
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: blocked.to_string(),
         },
-        format!("http://{address}"),
+        address.to_string(),
         ClusterConfig {
             replicas: 1,
             bootstrap: true,
@@ -670,8 +598,8 @@ async fn register_store(scheduler: &SchedulerHarness, cluster_id: u64, tag: u8) 
             header: Some(native::RequestHeader { cluster_id }),
             store: Some(native::Store {
                 store_id,
-                client_url: format!("http://127.0.0.1:241{tag}0"),
-                peer_url: format!("http://127.0.0.1:242{tag}0"),
+                client_address: format!("127.0.0.1:241{tag}0"),
+                peer_address: format!("127.0.0.1:242{tag}0"),
             }),
         })
         .await

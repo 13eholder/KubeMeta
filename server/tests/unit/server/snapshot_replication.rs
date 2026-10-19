@@ -73,8 +73,8 @@ impl Replica {
         chunks: Option<Arc<Mutex<Vec<Chunk>>>>,
     ) -> Self {
         assert_eq!(
-            peers[&id].peer_url,
-            format!("http://{}", socket.local_addr().unwrap())
+            peers[&id].peer_address,
+            socket.local_addr().unwrap().to_string()
         );
         let mut config = configs();
         config.raft.snapshot_logs = 100_000;
@@ -149,7 +149,7 @@ impl Replica {
         self.group().raft().shutdown().await.unwrap();
         let address = self.node.store_meta().regions()[&1].peers
             [&self.group().raft().metrics().borrow().id]
-            .peer_url
+            .peer_address
             .clone();
         let (shutdown, task) = self.server.into_parts();
         drop(shutdown);
@@ -158,11 +158,7 @@ impl Replica {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(
-            TcpStream::connect(address.trim_start_matches("http://"))
-                .await
-                .is_err()
-        );
+        assert!(TcpStream::connect(address).await.is_err());
         drop(self.node);
         self.tso.close().await;
         for path in [self.data_dir, self.snap_dir] {
@@ -189,7 +185,7 @@ fn sockets() -> (BTreeMap<u64, PeerNode>, Vec<TcpSocket>) {
                 id,
                 PeerNode {
                     store_id: id,
-                    peer_url: format!("http://{}", socket.local_addr().unwrap()),
+                    peer_address: socket.local_addr().unwrap().to_string(),
                 },
             )
         })
@@ -529,7 +525,7 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
     history(&source).await;
     let (second, second_bytes) = payload(&source).await;
     assert_ne!(first.snapshot_id, second.snapshot_id);
-    let mut network = outbound(CLUSTER, 1, 2, &peers[&2].peer_url).await;
+    let mut network = outbound(CLUSTER, 1, 2, &peers[&2].peer_address).await;
     let split = first_bytes.len() / 2;
     send(
         &mut network,
@@ -641,7 +637,7 @@ async fn test_snapshot_premature_done_preserves_published_state() {
     let target = learner.group();
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;
     let (first, bytes) = payload(&source).await;
-    let mut network = outbound(CLUSTER, 1, 2, &peers[&2].peer_url).await;
+    let mut network = outbound(CLUSTER, 1, 2, &peers[&2].peer_address).await;
     send(&mut network, &source, &first, 0, &bytes, true)
         .await
         .unwrap();
@@ -710,7 +706,7 @@ async fn test_snapshot_envelope_rejections_leave_receiver_empty() {
         to_peer_id: 2,
     };
     let mut client = native::raft_client::RaftClient::new(
-        tonic::transport::Endpoint::from_shared(peers[&2].peer_url.clone())
+        tonic::transport::Endpoint::from_shared(format!("http://{}", peers[&2].peer_address))
             .unwrap()
             .connect_lazy(),
     );

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
+use scheduler::CanonicalAddress;
 use tokio::net::TcpListener;
 use tonic::Status;
 
@@ -140,7 +141,7 @@ async fn test_response_timeout_is_reported_as_deadline_exceeded() {
         rpc_deadline: Duration::from_millis(50),
         retry_backoff: Duration::from_millis(20),
     };
-    let mut client = Client::connect_with(&format!("http://{address}"), policy).unwrap();
+    let mut client = Client::connect_with(&format!("{address}"), policy).unwrap();
     let error = match client.get_members().await {
         Ok(()) => panic!("a silent endpoint must not answer discovery"),
         Err(error) => error,
@@ -157,7 +158,7 @@ fn test_retry_classification() {
     assert!(!Error::Business(Box::new(invalid_request())).is_retryable());
     assert!(!Error::Protocol("response header is missing").is_retryable());
 
-    let endpoint = match Client::connect("http://127.0.0.1:2379 x") {
+    let endpoint = match Client::connect("127.0.0.1:2379 x") {
         Ok(_) => panic!("an invalid endpoint must not build a client"),
         Err(error) => error,
     };
@@ -505,12 +506,10 @@ async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
     let mut stores = Vec::new();
     for index in 0..3u64 {
         let store_id = client.alloc_id(1).await.unwrap().first_id;
+        let client_address = CanonicalAddress::parse(&format!("127.0.0.1:254{index}0")).unwrap();
+        let peer_address = CanonicalAddress::parse(&format!("127.0.0.1:255{index}0")).unwrap();
         client
-            .put_store(
-                store_id,
-                &format!("http://127.0.0.1:254{index}0"),
-                &format!("http://127.0.0.1:255{index}0"),
-            )
+            .put_store(store_id, &client_address, &peer_address)
             .await
             .unwrap();
         stores.push(store_id);
@@ -591,12 +590,10 @@ async fn test_bootstrap_multi_peer_roundtrip() {
     let mut stores = Vec::new();
     for index in 0..3u64 {
         let store_id = client.alloc_id(1).await.unwrap().first_id;
+        let client_address = CanonicalAddress::parse(&format!("127.0.0.1:250{index}0")).unwrap();
+        let peer_address = CanonicalAddress::parse(&format!("127.0.0.1:251{index}0")).unwrap();
         client
-            .put_store(
-                store_id,
-                &format!("http://127.0.0.1:250{index}0"),
-                &format!("http://127.0.0.1:251{index}0"),
-            )
+            .put_store(store_id, &client_address, &peer_address)
             .await
             .unwrap();
         stores.push(store_id);
@@ -651,7 +648,7 @@ async fn test_bootstrap_multi_peer_roundtrip() {
 }
 
 #[tokio::test]
-async fn test_get_stores_return_registered_urls() {
+async fn test_get_stores_return_registered_addresses() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
     let mut client = Client::connect(&scheduler.endpoint()).unwrap();
@@ -659,16 +656,16 @@ async fn test_get_stores_return_registered_urls() {
     let mut expected = Vec::new();
     for index in 0..2u64 {
         let store_id = client.alloc_id(1).await.unwrap().first_id;
-        let client_url = format!("http://127.0.0.1:252{index}0");
-        let peer_url = format!("http://127.0.0.1:253{index}0");
+        let client_address = CanonicalAddress::parse(&format!("127.0.0.1:252{index}0")).unwrap();
+        let peer_address = CanonicalAddress::parse(&format!("127.0.0.1:253{index}0")).unwrap();
         client
-            .put_store(store_id, &client_url, &peer_url)
+            .put_store(store_id, &client_address, &peer_address)
             .await
             .unwrap();
         expected.push(StoreRecord {
             store_id,
-            client_url,
-            peer_url,
+            client_address: client_address.to_string(),
+            peer_address: peer_address.to_string(),
         });
     }
     let mut records = client.get_all_stores().await.unwrap();
