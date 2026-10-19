@@ -16,7 +16,7 @@ fn far_deadline() -> Instant {
 fn route(region_id: u64) -> CommandMeta {
     CommandMeta {
         region_id,
-        epoch: RegionEpoch::initial(),
+        epoch: RegionEpoch::default(),
     }
 }
 
@@ -317,7 +317,7 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     let before = node.heartbeat_snapshot(1);
     assert_eq!(before.region_id, 1);
     assert_eq!(before.peer_id, 1);
-    assert_eq!(before.epoch, RegionEpoch::initial());
+    assert_eq!(before.epoch, RegionEpoch::default());
     assert_eq!(before.leader_id, None);
     assert_eq!(before.leader_store_id, None);
     assert_eq!(before.leader_term, 0);
@@ -337,7 +337,7 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert_eq!(after.watermark, first.revision);
     assert_eq!(
         after.watermark,
-        node.raft_group(1).unwrap().reader().load().watermark()
+        node.raft_group(1).unwrap().view().watermark()
     );
     assert_eq!(
         after.peers,

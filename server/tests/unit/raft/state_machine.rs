@@ -114,10 +114,11 @@ async fn test_apply_batch() {
     };
     assert_eq!(outcome.revision, 10);
     assert_eq!(outcome.raft_term, 1);
-    // 批次末一次发布：视图已含数据、applied 与 membership 同源。
+    // 批次末一次发布：视图已含数据与 applied。
     let view = reader.load();
     assert_eq!(view.watermark(), 10);
-    assert_eq!(view.membership().membership(), &membership);
+    let (_, applied_membership) = machine.applied_state().await.unwrap();
+    assert_eq!(applied_membership.membership(), &membership);
     assert_eq!(
         view.last_applied(),
         Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 3))
@@ -255,7 +256,8 @@ async fn test_apply_membership() {
     assert_eq!(results.len(), 1);
     assert!(matches!(results[0], RaftOutcome::None));
     let view = reader.load();
-    assert_eq!(view.membership().membership(), &membership);
+    let (_, applied_membership) = machine.applied_state().await.unwrap();
+    assert_eq!(applied_membership.membership(), &membership);
     assert_eq!(view.last_applied().map(|log| log.index), Some(1));
     assert_eq!(view.watermark(), 0);
 }
@@ -312,7 +314,8 @@ async fn test_advance_publishes_monotonic_watermark_with_control_entries() {
     ));
     let view = reader.load();
     assert_eq!(view.watermark(), 20);
-    assert_eq!(view.membership().membership(), &membership);
+    let (_, applied_membership) = machine.applied_state().await.unwrap();
+    assert_eq!(applied_membership.membership(), &membership);
     assert_eq!(
         view.last_applied(),
         Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 6))
@@ -483,7 +486,6 @@ async fn test_install_snapshot_publishes_restored_state_and_appends() {
     let view = reader.load();
     assert_eq!(view.watermark(), 12);
     assert_eq!(view.last_applied(), snapshot.meta.last_log_id);
-    assert_eq!(view.membership().membership(), &membership);
     assert_eq!(
         point(&view, key, 10).unwrap().value.as_deref(),
         Some(b"v1".as_slice())

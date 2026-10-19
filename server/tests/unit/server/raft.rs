@@ -163,7 +163,7 @@ async fn test_inbound_vote_dispatch() {
     let group = inbound.node.raft_group(1).unwrap();
     assert!(group.raft().metrics().borrow().last_log_index.is_none());
     let candidate_vote = Vote::new(9, 2);
-    let candidate_last_log = group.reader().load().last_applied();
+    let candidate_last_log = group.view().last_applied();
     let response = network
         .vote(
             openraft::raft::VoteRequest::new(candidate_vote, candidate_last_log),
@@ -435,10 +435,10 @@ async fn test_formation_bootstrap_and_join() {
         assert!(target.is_some());
         assert!(metrics.last_applied >= target);
         let group = node.raft_group(1).unwrap();
-        let view = group.reader().load();
+        let view = group.view();
         assert!(view.last_applied() >= target);
-        assert_eq!(view.membership().log_id(), &target);
-        assert!(view.membership().nodes().eq(peers.iter()));
+        assert_eq!(metrics.membership_config.log_id(), &target);
+        assert!(metrics.membership_config.nodes().eq(peers.iter()));
     }
     for (_, node, server, tso) in formed {
         node.raft_group(1).unwrap().raft().shutdown().await.unwrap();
@@ -550,123 +550,6 @@ async fn test_inbound_snapshot_offset_remote_error() {
 }
 
 #[tokio::test]
-async fn test_append_oversized_batch_split() {
-    let inbound = inbound_node(false).await;
-    let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
-    let group = inbound.node.raft_group(1).unwrap();
-    let base = LogId::new(CommittedLeaderId::new(9, 2), 0);
-    let peers = inbound.node.store_meta().regions()[&1].peers.clone();
-    let prefix_response = network
-        .append_entries(
-            AppendEntriesRequest {
-                vote: Vote::new_committed(9, 2),
-                prev_log_id: None,
-                entries: vec![openraft::Entry {
-                    log_id: base,
-                    payload: openraft::EntryPayload::Membership(Membership::new(
-                        vec![BTreeSet::from([2])],
-                        peers,
-                    )),
-                }],
-                leader_commit: Some(base),
-            },
-            RPCOption::new(RPC_TTL),
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(prefix_response, AppendEntriesResponse::Success),
-        "{prefix_response:?}"
-    );
-    group
-        .raft()
-        .wait(Some(RPC_TTL))
-        .metrics(
-            |metrics| metrics.last_applied == Some(base),
-            "learner membership prefix",
-        )
-        .await
-        .unwrap();
-    {
-        let metrics = group.raft().metrics();
-        let metrics = metrics.borrow();
-        assert_eq!(metrics.state, openraft::ServerState::Learner);
-        assert!(metrics.membership_config.membership().voter_ids().eq([2]));
-    }
-    let value = Bytes::from(vec![42; 9 * 1024 * 1024]);
-    let entries = || -> Vec<_> {
-        (0..2)
-            .map(|index| openraft::Entry {
-                log_id: LogId::new(CommittedLeaderId::new(9, 2), base.index + index + 1),
-                payload: openraft::EntryPayload::Normal(crate::command::RaftCommand::Txn {
-                    revision: index as i64 + 2,
-                    command: crate::command::TxnCommand {
-                        key: Bytes::from_static(b"/registry/pods/default/large"),
-                        option: crate::command::TxnOption::IfModRevision(0),
-                        success: crate::command::TxnSuccess::Put(crate::command::PutCommand {
-                            value: value.clone(),
-                            lease_id: 0,
-                        }),
-                        failure: crate::command::TxnFailure::ReadCurrent,
-                    },
-                }),
-            })
-            .collect()
-    };
-    let error = network
-        .append_entries(
-            AppendEntriesRequest {
-                vote: Vote::new_committed(9, 2),
-                prev_log_id: Some(base),
-                entries: entries(),
-                leader_commit: None,
-            },
-            RPCOption::new(RPC_TTL),
-        )
-        .await
-        .unwrap_err();
-    let RPCError::PayloadTooLarge(too_large) = error else {
-        panic!("encoded multi-entry request must require splitting");
-    };
-    assert_eq!(too_large.entries_hint(), 1);
-    let mut previous = Some(base);
-    for entry in entries() {
-        let log_id = entry.log_id;
-        let response = network
-            .append_entries(
-                AppendEntriesRequest {
-                    vote: Vote::new_committed(9, 2),
-                    prev_log_id: previous,
-                    entries: vec![entry],
-                    leader_commit: None,
-                },
-                RPCOption::new(RPC_TTL),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(response, AppendEntriesResponse::Success),
-            "{response:?}"
-        );
-        previous = Some(log_id);
-    }
-    group
-        .raft()
-        .wait(Some(RPC_TTL))
-        .metrics(
-            |metrics| metrics.last_log_index == Some(base.index + 2),
-            "split append logs",
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        group.raft().metrics().borrow().vote,
-        Vote::new_committed(9, 2)
-    );
-    inbound.close().await;
-}
-
-#[tokio::test]
 async fn test_join_waits_for_final_membership_apply() {
     let inbound = inbound().await;
     let group = inbound.node.raft_group(1).unwrap();
@@ -678,7 +561,7 @@ async fn test_join_waits_for_final_membership_apply() {
         .unwrap()
         .peers
         .clone();
-    let previous = group.reader().load().last_applied().unwrap();
+    let previous = group.view().last_applied().unwrap();
     let final_log = LogId::new(CommittedLeaderId::new(9, 2), previous.index + 1);
     let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let response = network
@@ -709,7 +592,7 @@ async fn test_join_waits_for_final_membership_apply() {
         )
         .await
         .unwrap();
-    assert_eq!(group.reader().load().last_applied(), Some(previous));
+    assert_eq!(group.view().last_applied(), Some(previous));
     let joining_group = group.clone();
     let mut joining = tokio::spawn(async move {
         crate::raft::start_join(&joining_group, 1, &peers, Instant::now() + RPC_TTL).await
@@ -732,9 +615,12 @@ async fn test_join_waits_for_final_membership_apply() {
         .await
         .unwrap();
     joining.await.unwrap().unwrap();
-    let view = group.reader().load();
+    let view = group.view();
     assert_eq!(view.last_applied(), Some(final_log));
-    assert_eq!(*view.membership().log_id(), Some(final_log));
+    assert_eq!(
+        *group.raft().metrics().borrow().membership_config.log_id(),
+        Some(final_log)
+    );
     inbound.close().await;
 }
 
@@ -819,9 +705,7 @@ async fn test_nondefault_payload_entries_real_replication() {
     let service = RaftServer::new(ObservedRaft {
         service: RaftService::new(follower.clone()),
         batches: batches.clone(),
-    })
-    .max_decoding_message_size(MAX_MESSAGE_BYTES)
-    .max_encoding_message_size(MAX_MESSAGE_BYTES);
+    });
     let (shutdown, signal) = oneshot::channel::<()>();
     let follower_task = tokio::spawn(
         TonicServer::builder()
@@ -851,7 +735,7 @@ async fn test_nondefault_payload_entries_real_replication() {
             .await
             .unwrap();
     }
-    let target = group.reader().load().last_applied().unwrap();
+    let target = group.view().last_applied().unwrap();
     tokio::time::timeout(
         RPC_TTL,
         group.raft().add_learner(2, peers[&2].clone(), true),
@@ -869,7 +753,7 @@ async fn test_nondefault_payload_entries_real_replication() {
         )
         .await
         .unwrap();
-    assert_eq!(follower_group.reader().load().watermark(), 9);
+    assert_eq!(follower_group.view().watermark(), 9);
     {
         let batches = batches.lock().unwrap();
         assert!(batches.contains(&2));
@@ -884,34 +768,6 @@ async fn test_nondefault_payload_entries_real_replication() {
     task.await.unwrap().unwrap();
     leader_tso.close().await;
     follower_tso.close().await;
-}
-
-#[tokio::test]
-async fn test_inbound_message_limit() {
-    let inbound = inbound().await;
-    let group = inbound.node.raft_group(1).unwrap();
-    let before = group.reader().load().last_applied();
-    let mut client = native::raft_client::RaftClient::new(
-        tonic::transport::Endpoint::from_shared(format!("http://{}", inbound.address))
-            .unwrap()
-            .connect_lazy(),
-    )
-    .max_encoding_message_size(MAX_MESSAGE_BYTES + 1024);
-    let error = client
-        .append_entries(native::RaftAppendEntriesRequest {
-            envelope: Some(native::RaftEnvelope {
-                cluster_id: CLUSTER,
-                region_id: 1,
-                from_peer_id: 2,
-                to_peer_id: 1,
-            }),
-            payload: Bytes::from(vec![0; MAX_MESSAGE_BYTES + 1]),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::OutOfRange);
-    assert_eq!(group.reader().load().last_applied(), before);
-    inbound.close().await;
 }
 
 async fn empty_server() -> (

@@ -29,7 +29,7 @@ fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
 fn meta(region_id: u64) -> CommandMeta {
     CommandMeta {
         region_id,
-        epoch: RegionEpoch::initial(),
+        epoch: RegionEpoch::default(),
     }
 }
 
@@ -395,7 +395,7 @@ async fn test_peer_empty_latest_range_advances_watermark_and_negative_is_empty()
         .unwrap();
     assert_eq!(latest.revision, 4);
     assert!(latest.result.kvs.is_empty());
-    assert_eq!(peer.raft_group.reader().load().watermark(), 4);
+    assert_eq!(peer.raft_group.view().watermark(), 4);
 
     let negative = peer
         .range(
@@ -566,7 +566,7 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
         let metrics = metrics.borrow();
         assert_eq!(snapshot.region_id, 1);
         assert_eq!(snapshot.peer_id, 42);
-        assert_eq!(snapshot.epoch, RegionEpoch::initial());
+        assert_eq!(snapshot.epoch, RegionEpoch::default());
         assert_eq!(snapshot.leader_id, Some(42));
         assert_eq!(snapshot.leader_id, metrics.current_leader);
         assert_eq!(snapshot.leader_term, metrics.current_term);
@@ -583,10 +583,7 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
         assert!(snapshot.progress.is_empty());
     }
     assert_eq!(snapshot.watermark, write.revision);
-    assert_eq!(
-        snapshot.watermark,
-        peer.raft_group.reader().load().watermark()
-    );
+    assert_eq!(snapshot.watermark, peer.raft_group.view().watermark());
     fixture.close().await;
 }
 
@@ -611,7 +608,7 @@ async fn test_peer_without_leader_rejects_write_and_read_barrier() {
             .unwrap_err(),
         expected
     );
-    assert_eq!(peer.raft_group.reader().load().watermark(), 0);
+    assert_eq!(peer.raft_group.view().watermark(), 0);
 
     peer.raft_group.raft().shutdown().await.unwrap();
     fixture.close().await;

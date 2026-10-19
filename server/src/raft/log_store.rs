@@ -1,9 +1,3 @@
-//! RaftLogStore：Region 命名空间内的 Raft 日志与元数据存储。
-//!
-//! 持 region_id 与共享 `kubemeta_rocksdb::Db`，meta/log CF 与 Region 优先
-//! key 布局落盘；value 用 bincode 编码。openraft 对同一存储实例的调用在
-//! 内部单协程定序，本实现直接同步调用 RocksDB，不加执行环境。
-
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;

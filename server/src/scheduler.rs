@@ -459,7 +459,6 @@ impl Client {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn get_store(&mut self, store_id: u64) -> Result<StoreRecord, Error> {
         let mut attempt = 0;
         loop {

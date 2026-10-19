@@ -43,7 +43,7 @@ impl RegionMeta {
                 start,
                 end: Some(end),
             },
-            epoch: RegionEpoch::initial(),
+            epoch: RegionEpoch::default(),
             peer_id,
             peers: BTreeMap::from([(peer_id, PeerNode::default())]),
         }
@@ -60,7 +60,7 @@ impl RegionMeta {
                 start,
                 end: Some(end),
             },
-            epoch: RegionEpoch::initial(),
+            epoch: RegionEpoch::default(),
             peer_id,
             peers,
         }

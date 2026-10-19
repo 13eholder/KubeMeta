@@ -7,7 +7,7 @@ pub(crate) struct RevisionValueStore(imbl::OrdMap<i64, KeyValue>);
 impl RevisionValueStore {
     pub(crate) fn insert(&mut self, value: KeyValue) {
         let revision = value.mod_revision;
-        self.0.insert(revision, value).unwrap();
+        self.0.insert(revision, value);
     }
 
     pub(crate) fn get(&self, revision: i64) -> Option<&KeyValue> {

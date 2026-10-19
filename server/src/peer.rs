@@ -1,12 +1,3 @@
-//! Peer：可 Clone 的 Region 执行句柄。
-//!
-//! `RaftGroup`/`GlobalCtx` 共享同一底层，clone 即取用；
-//! admission Semaphore 由构造时按共享 Config 的容量自建，同组 clone 共享。
-//! 写路径的 raft 回执由不可取消的完成任务持有 admission permit 至其终结：
-//! openraft 内部通道无界且消费不检查 receiver 存活，请求任务取消只停止等待，
-//! 不得提前释放 permit。读屏障由独立完成任务持有 permit 至其终结，
-//! 随结果转交请求任务后继续覆盖同步扫描全程。
-
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -199,7 +190,7 @@ impl Peer {
             leader_id: metrics.current_leader,
             leader_store_id,
             leader_term: metrics.current_term,
-            watermark: self.raft_group.reader().load().watermark(),
+            watermark: self.raft_group.view().watermark(),
             leader_last_log_index: metrics.last_log_index,
             progress,
         }

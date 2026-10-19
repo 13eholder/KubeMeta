@@ -13,13 +13,10 @@ use std::time::Duration;
 
 use log_store::RaftLogStore;
 pub(crate) use log_store::SharedStorage;
-pub(crate) use net::MAX_MESSAGE_BYTES;
-#[cfg(not(test))]
-use net::NetworkFactory;
-#[cfg(test)]
 pub(crate) use net::NetworkFactory;
 use openraft::ChangeMembers;
 use openraft::metrics::RaftMetrics;
+use serde::{Deserialize, Serialize};
 pub(crate) use snapshot::SnapshotStore;
 pub use snapshot::SnapshotStoreError;
 use state_machine::StateMachine;
@@ -27,29 +24,7 @@ pub(crate) use state_machine::ViewReader;
 use tokio::time::Instant;
 
 use crate::command::{RaftCommand, RaftOutcome};
-
-/// 单组 Raft 与同源发布视图的读取句柄；clone 共享同一底层实例。
-#[derive(Clone)]
-pub(crate) struct RaftGroup {
-    raft: openraft::Raft<TypeConfig>,
-    view_reader: ViewReader,
-}
-
-impl RaftGroup {
-    pub(crate) fn raft(&self) -> &openraft::Raft<TypeConfig> {
-        &self.raft
-    }
-
-    pub(crate) fn reader(&self) -> &ViewReader {
-        &self.view_reader
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PeerNode {
-    pub(crate) store_id: u64,
-    pub(crate) peer_address: String,
-}
+use crate::raft::state_machine::AppliedView;
 
 openraft::declare_raft_types!(
 pub(crate) TypeConfig:
@@ -61,6 +36,31 @@ pub(crate) TypeConfig:
     SnapshotData = snapshot::SnapshotFile,
     AsyncRuntime = openraft::TokioRuntime,
 );
+
+type RaftNode = openraft::Raft<TypeConfig>;
+
+/// 单组 Raft 与同源发布视图的读取句柄；clone 共享同一底层实例。
+#[derive(Clone)]
+pub(crate) struct RaftGroup {
+    raft: RaftNode,
+    view_reader: ViewReader,
+}
+
+impl RaftGroup {
+    pub(crate) fn raft(&self) -> &RaftNode {
+        &self.raft
+    }
+
+    pub(crate) fn view(&self) -> Arc<AppliedView> {
+        self.view_reader.load()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerNode {
+    pub(crate) store_id: u64,
+    pub(crate) peer_address: String,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RaftStartError {
@@ -160,7 +160,7 @@ fn membership_applied(
     membership_complete(metrics, expected)
         && target.is_some()
         && metrics.last_applied >= target
-        && group.reader().load().last_applied() >= target
+        && group.view().last_applied() >= target
 }
 
 fn startup_timeout(peer_id: u64) -> RaftStartError {

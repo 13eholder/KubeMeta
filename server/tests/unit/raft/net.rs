@@ -178,27 +178,6 @@ fn test_transport_failure_rpc_error_mapping() {
     ));
 }
 
-#[test]
-fn test_append_payload_hint() {
-    let envelope = native::RaftEnvelope {
-        cluster_id: 7,
-        region_id: 3,
-        from_peer_id: 11,
-        to_peer_id: 12,
-    };
-    let under = native::RaftAppendEntriesRequest {
-        envelope: Some(envelope),
-        payload: bytes::Bytes::from(vec![0u8; MAX_MESSAGE_BYTES - 1024]),
-    };
-    assert_eq!(append_payload_hint(&under, 10), None);
-
-    let over = native::RaftAppendEntriesRequest {
-        envelope: Some(envelope),
-        payload: bytes::Bytes::from(vec![0u8; MAX_MESSAGE_BYTES + 1024]),
-    };
-    assert_eq!(append_payload_hint(&over, 10), Some(5));
-}
-
 #[tokio::test]
 async fn test_vote_connection_refused() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

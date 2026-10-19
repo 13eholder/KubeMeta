@@ -100,7 +100,7 @@ impl PeerExecution {
             command,
             deadline,
             replacements: 0,
-            observed_watermark: raft.reader().load().watermark(),
+            observed_watermark: raft.view().watermark(),
             _permit: permit,
             reply,
             alive,
@@ -134,7 +134,7 @@ impl PeerExecution {
             completed: false,
         };
         let job = ReadJob {
-            observed_watermark: raft.reader().load().watermark(),
+            observed_watermark: raft.view().watermark(),
             command,
             deadline,
             _permit: permit,
@@ -353,8 +353,7 @@ async fn run_write_batch(
                                 } else {
                                     let mut job = job;
                                     job.replacements += 1;
-                                    job.observed_watermark =
-                                        completion_raft.reader().load().watermark();
+                                    job.observed_watermark = completion_raft.view().watermark();
                                     completion_coordinator.enqueue(
                                         job,
                                         completion_raft,
@@ -389,7 +388,7 @@ async fn allocate_write_batch(
             .map(|job| job.observed_watermark)
             .max()
             .unwrap_or(0);
-        let min_revision = raft.reader().load().watermark().max(observed_watermark);
+        let min_revision = raft.view().watermark().max(observed_watermark);
         let count = u32::try_from(jobs.len())
             .ok()
             .and_then(NonZeroU32::new)
@@ -636,7 +635,7 @@ async fn process_read_batch(
         .map(|job| job.observed_watermark)
         .max()
         .unwrap_or(0);
-    let min_revision = raft.reader().load().watermark().max(observed_watermark);
+    let min_revision = raft.view().watermark().max(observed_watermark);
     let current_revision = loop {
         prune_read_jobs(&mut jobs);
         if jobs.is_empty() {
@@ -694,7 +693,7 @@ async fn process_read_batch(
         return;
     }
 
-    let mut view = raft.reader().load();
+    let mut view = raft.view();
     prune_read_jobs(&mut eligible);
     if eligible.is_empty() {
         return;
@@ -754,7 +753,7 @@ async fn process_read_batch(
             watermark >= required_revision,
             "successful advance outcome must cover its requested revision"
         );
-        view = raft.reader().load();
+        view = raft.view();
         assert!(
             view.last_applied().is_some_and(|log| log >= log_id),
             "published view must include the complete advance LogId"

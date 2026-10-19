@@ -471,7 +471,7 @@ async fn test_region_heartbeats_are_leader_only_with_full_state() {
         .unwrap();
     let route = CommandMeta {
         region_id: leader.region_id,
-        epoch: RegionEpoch::initial(),
+        epoch: RegionEpoch::default(),
     };
     let log_index = leader
         .node
@@ -492,7 +492,7 @@ async fn test_region_heartbeats_are_leader_only_with_full_state() {
         .txn(
             CommandMeta {
                 region_id: leader.region_id,
-                epoch: RegionEpoch::initial(),
+                epoch: RegionEpoch::default(),
             },
             put_txn(b"/registry/pods/default/p", b"v"),
         )

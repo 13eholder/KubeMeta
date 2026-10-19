@@ -22,7 +22,7 @@ use tonic::transport::server::{Connected, TcpConnectInfo, TcpIncoming};
 use tonic::{Request, Response, Status};
 
 use crate::node::NodeStorage;
-use crate::raft::{MAX_MESSAGE_BYTES, RaftGroup, TypeConfig};
+use crate::raft::{RaftGroup, TypeConfig};
 
 pub(crate) struct RaftService {
     node: Arc<NodeStorage>,
@@ -295,9 +295,7 @@ pub(crate) struct PeerServer {
 impl PeerServer {
     pub(crate) fn serve(listener: TcpListener, node: Arc<NodeStorage>) -> Self {
         let (shutdown, signal) = oneshot::channel::<()>();
-        let service = RaftServer::new(RaftService::new(node))
-            .max_decoding_message_size(MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let service = RaftServer::new(RaftService::new(node));
         let connections = Arc::new(Mutex::new(PeerConnections::default()));
         let incoming_connections = connections.clone();
         let incoming = TcpIncoming::from(listener).map(move |result| {

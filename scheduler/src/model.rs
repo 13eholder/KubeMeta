@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Instant;
 

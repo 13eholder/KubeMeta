@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::fs;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroU64;

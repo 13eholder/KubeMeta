@@ -34,7 +34,7 @@ fn ctx() -> Arc<GlobalCtx> {
 fn route(region_id: u64) -> CommandMeta {
     CommandMeta {
         region_id,
-        epoch: RegionEpoch::initial(),
+        epoch: RegionEpoch::default(),
     }
 }
 
@@ -125,7 +125,7 @@ async fn test_router_epoch_mismatch_rejected() {
             PeerError::EpochMismatch {
                 region_id: 1,
                 requested_epoch: epoch,
-                current_epoch: RegionEpoch::initial(),
+                current_epoch: RegionEpoch::default(),
             }
         );
         let read = router
@@ -137,14 +137,14 @@ async fn test_router_epoch_mismatch_rejected() {
             PeerError::EpochMismatch {
                 region_id: 1,
                 requested_epoch: epoch,
-                current_epoch: RegionEpoch::initial(),
+                current_epoch: RegionEpoch::default(),
             }
         );
     }
 
     assert_eq!(
         ctx.store_meta.regions().get(&1).map(|region| region.epoch),
-        Some(RegionEpoch::initial())
+        Some(RegionEpoch::default())
     );
     let write = router
         .txn(route(1), put_txn(b"/registry/pods/default/p", b"v"))

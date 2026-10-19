@@ -4,20 +4,17 @@ use std::time::Duration;
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::raft_client::RaftClient;
 use openraft::error::{
-    Fatal, InstallSnapshotError, NetworkError, PayloadTooLarge, RPCError, RaftError, RemoteError,
-    Timeout, Unreachable,
+    Fatal, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Timeout,
+    Unreachable,
 };
 use openraft::network::{RPCOption, RPCTypes, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use prost::Message as _;
 use tonic::transport::{Channel, Endpoint};
 
 use super::{PeerNode, TypeConfig};
-
-pub(crate) const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct NetworkFactory {
     cluster_id: u64,
@@ -66,12 +63,8 @@ impl Network {
         target: u64,
         node: &PeerNode,
     ) -> Self {
-        let client =
-            Endpoint::from_shared(format!("http://{}", node.peer_address)).map(|endpoint| {
-                RaftClient::new(endpoint.connect_lazy())
-                    .max_decoding_message_size(MAX_MESSAGE_BYTES)
-                    .max_encoding_message_size(MAX_MESSAGE_BYTES)
-            });
+        let client = Endpoint::from_shared(format!("http://{}", node.peer_address))
+            .map(|endpoint| RaftClient::new(endpoint.connect_lazy()));
         Self {
             cluster_id,
             region_id,
@@ -203,13 +196,6 @@ fn classify_status(
     }
 }
 
-fn append_payload_hint(request: &native::RaftAppendEntriesRequest, entries: usize) -> Option<u64> {
-    if request.encoded_len() <= MAX_MESSAGE_BYTES {
-        return None;
-    }
-    Some((entries / 2).max(1) as u64)
-}
-
 fn encode_payload<T: serde::Serialize>(value: &T) -> Result<bytes::Bytes, TransportFailure> {
     bincode::serde::encode_to_vec(value, bincode::config::standard())
         .map(bytes::Bytes::from)
@@ -238,11 +224,6 @@ impl RaftNetwork<TypeConfig> for Network {
             envelope: Some(self.envelope()),
             payload,
         };
-        if let Some(hint) = append_payload_hint(&request, rpc.entries.len()) {
-            return Err(RPCError::PayloadTooLarge(
-                PayloadTooLarge::new_entries_hint(hint),
-            ));
-        }
         let response = self
             .dispatch(RPCTypes::AppendEntries, hard_ttl, |mut client| async move {
                 client.append_entries(request).await

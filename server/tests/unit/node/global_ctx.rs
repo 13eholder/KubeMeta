@@ -20,7 +20,7 @@ fn interval(peer_id: u64, start: &[u8], end: Option<&[u8]>) -> RegionMeta {
             start: Bytes::copy_from_slice(start),
             end: end.map(Bytes::copy_from_slice),
         },
-        epoch: RegionEpoch::initial(),
+        epoch: RegionEpoch::default(),
         peer_id,
         peers: BTreeMap::from([(peer_id, crate::PeerNode::default())]),
     }
@@ -33,7 +33,7 @@ fn far_deadline() -> Instant {
 fn route(region_id: u64) -> CommandMeta {
     CommandMeta {
         region_id,
-        epoch: RegionEpoch::initial(),
+        epoch: RegionEpoch::default(),
     }
 }
 
@@ -72,7 +72,7 @@ async fn test_region_descriptors_invalid() {
         8,
         RegionMeta {
             key_range: KeyRange::Point(Bytes::copy_from_slice(b"n")),
-            epoch: RegionEpoch::initial(),
+            epoch: RegionEpoch::default(),
             peer_id: 8,
             peers: BTreeMap::from([(8, crate::PeerNode::default())]),
         },
@@ -96,7 +96,7 @@ async fn test_region_descriptors_invalid() {
     );
     assert_eq!(
         meta.regions().get(&7).map(|region| region.epoch),
-        Some(RegionEpoch::initial())
+        Some(RegionEpoch::default())
     );
     assert_eq!(meta.regions().get(&7).map(|region| region.peer_id), Some(7));
     meta.add_region(9, interval(9, b"m", Some(b"z")));
@@ -203,7 +203,7 @@ fn test_add_region_with_peers() {
     let stored = meta.regions().get(&7).expect("region is described");
     assert_eq!(stored.peer_id, 11);
     assert_eq!(stored.peers.keys().collect::<Vec<_>>(), vec![&11, &12, &13]);
-    assert_eq!(stored.epoch, RegionEpoch::initial());
+    assert_eq!(stored.epoch, RegionEpoch::default());
 }
 
 #[test]

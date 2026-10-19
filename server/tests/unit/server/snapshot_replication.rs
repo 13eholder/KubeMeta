@@ -8,7 +8,7 @@ use crate::command::{
 use crate::raft::RaftGroup;
 
 const WAIT: Duration = Duration::from_secs(30);
-const CHUNK_BYTES: usize = 5 * 1024 * 1024 + 17;
+const CHUNK_BYTES: usize = 2 * 1024 * 1024 + 17;
 const INSTALL_TIMEOUT_MS: u64 = 7_321;
 const KEY: &[u8] = b"/registry/pods/default/history";
 
@@ -101,9 +101,7 @@ impl Replica {
             let service = RaftServer::new(ObservedRaft {
                 service: RaftService::new(node.clone()),
                 chunks,
-            })
-            .max_decoding_message_size(MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+            });
             let (shutdown, signal) = oneshot::channel();
             let connections = Arc::new(Mutex::new(PeerConnections::default()));
             let incoming_connections = connections.clone();
@@ -259,8 +257,7 @@ async fn history(group: &RaftGroup) {
 
 fn values(group: &RaftGroup, key: &[u8], revision: i64) -> Vec<KeyValue> {
     group
-        .reader()
-        .load()
+        .view()
         .range(
             &RangeCommand::new(
                 Bytes::copy_from_slice(key),
@@ -300,7 +297,7 @@ fn assert_history(group: &RaftGroup) {
 }
 
 async fn snapshot(group: &RaftGroup) -> openraft::Snapshot<TypeConfig> {
-    let target = group.reader().load().last_applied();
+    let target = group.view().last_applied();
     group.raft().trigger().snapshot().await.unwrap();
     group
         .raft()
@@ -313,11 +310,12 @@ async fn snapshot(group: &RaftGroup) -> openraft::Snapshot<TypeConfig> {
         .unwrap();
     let snapshot = group.raft().get_snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.meta.last_log_id, target);
-    assert_eq!(
-        &snapshot.meta.last_membership,
-        group.reader().load().membership()
-    );
+    assert_eq!(&snapshot.meta.last_membership, &membership(group));
     snapshot
+}
+
+fn membership(group: &RaftGroup) -> StoredMembership<u64, PeerNode> {
+    (*group.raft().metrics().borrow().membership_config).clone()
 }
 
 async fn payload(group: &RaftGroup) -> (SnapshotMeta<u64, PeerNode>, Vec<u8>) {
@@ -350,9 +348,9 @@ async fn installed(group: &RaftGroup, meta: &SnapshotMeta<u64, PeerNode>) {
         )
         .await
         .unwrap();
-    let view = group.reader().load();
+    let view = group.view();
     assert_eq!(view.last_applied(), meta.last_log_id);
-    assert_eq!(view.membership(), &meta.last_membership);
+    assert_eq!(membership(group), meta.last_membership);
 }
 
 async fn send(
@@ -427,12 +425,12 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
     let learner = Replica::open(2, &peers, learner_socket, Some(chunks.clone())).await;
     let target = learner.group();
     assert!(target.raft().metrics().borrow().last_log_index.is_none());
-    assert!(target.reader().load().last_applied().is_none());
+    assert!(target.view().last_applied().is_none());
     tokio::time::timeout(WAIT, source.raft().add_learner(2, peers[&2].clone(), true))
         .await
         .unwrap()
         .unwrap();
-    let expected = source.reader().load();
+    let expected = source.view();
     target
         .raft()
         .wait(Some(WAIT))
@@ -443,13 +441,10 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
         .await
         .unwrap();
     assert_eq!(target.raft().metrics().borrow().snapshot, Some(purged));
-    assert_eq!(target.reader().load().watermark(), 35);
-    assert_eq!(
-        target.reader().load().last_applied(),
-        expected.last_applied()
-    );
-    assert_eq!(target.reader().load().membership(), expected.membership());
-    assert!(target.reader().load().membership().nodes().eq(peers.iter()));
+    assert_eq!(target.view().watermark(), 35);
+    assert_eq!(target.view().last_applied(), expected.last_applied());
+    assert_eq!(membership(&target), membership(&source));
+    assert!(membership(&target).nodes().eq(peers.iter()));
     assert_history(&target);
     for key in [
         b"/registry/pods/default/large".as_slice(),
@@ -476,7 +471,6 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
             assert_eq!(chunk.done, index + 1 == chunks.len());
             if !chunk.done {
                 assert_eq!(chunk.bytes, CHUNK_BYTES);
-                assert!(chunk.bytes > 4 * 1024 * 1024);
             }
             offset += chunk.bytes as u64;
         }
@@ -491,7 +485,7 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
         Some(Bytes::from_static(b"after-snapshot")),
     )
     .await;
-    let after = source.reader().load();
+    let after = source.view();
     target
         .raft()
         .wait(Some(WAIT))
@@ -501,9 +495,9 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
         )
         .await
         .unwrap();
-    assert_eq!(target.reader().load().last_applied(), after.last_applied());
-    assert_eq!(target.reader().load().membership(), after.membership());
-    assert_eq!(target.reader().load().watermark(), 40);
+    assert_eq!(target.view().last_applied(), after.last_applied());
+    assert_eq!(membership(&target), membership(&source));
+    assert_eq!(target.view().watermark(), 40);
     assert_eq!(values(&target, KEY, 40), values(&source, KEY, 40));
     assert_history(&target);
     drop(source);
@@ -562,8 +556,8 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
     assert_eq!(mismatch.expect.offset, 0);
     assert_eq!(mismatch.got.id, second.snapshot_id);
     assert_eq!(mismatch.got.offset, split as u64);
-    assert!(target.reader().load().last_applied().is_none());
-    assert_eq!(target.reader().load().watermark(), 0);
+    assert!(target.view().last_applied().is_none());
+    assert_eq!(target.view().watermark(), 0);
     assert!(values(&target, KEY, 25).is_empty());
     let split = second_bytes.len() / 2;
     send(
@@ -598,13 +592,10 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
     )
     .await
     .unwrap();
-    assert!(target.reader().load().last_applied().is_none());
-    assert_eq!(target.reader().load().watermark(), 0);
+    assert!(target.view().last_applied().is_none());
+    assert_eq!(target.view().watermark(), 0);
     assert!(values(&target, KEY, 25).is_empty());
-    assert_eq!(
-        target.reader().load().membership(),
-        &StoredMembership::default()
-    );
+    assert_eq!(membership(&target), StoredMembership::default());
     assert!(target.raft().get_snapshot().await.unwrap().is_none());
     send(
         &mut network,
@@ -617,7 +608,7 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
     .await
     .unwrap();
     installed(&target, &second).await;
-    assert_eq!(target.reader().load().watermark(), 25);
+    assert_eq!(target.view().watermark(), 25);
     assert_history(&target);
     assert!(incoming(&learner.snap_dir).is_empty());
     drop(network);
@@ -644,7 +635,8 @@ async fn test_snapshot_premature_done_preserves_published_state() {
     installed(&target, &first).await;
     let current = target.raft().get_snapshot().await.unwrap().unwrap();
     let current_path = current.snapshot.path().to_path_buf();
-    let before = target.reader().load();
+    let before = target.view();
+    let before_membership = membership(&target);
     let before_values = values(&target, KEY, 2);
     write(&source, 5, KEY, 2, Some(Bytes::from(vec![0x7a; 64 * 1024]))).await;
     let (second, bytes) = payload(&source).await;
@@ -665,9 +657,9 @@ async fn test_snapshot_premature_done_preserves_published_state() {
         remote.source,
         RaftError::Fatal(openraft::error::Fatal::StorageError(_))
     ));
-    assert_eq!(target.reader().load().watermark(), before.watermark());
-    assert_eq!(target.reader().load().last_applied(), before.last_applied());
-    assert_eq!(target.reader().load().membership(), before.membership());
+    assert_eq!(target.view().watermark(), before.watermark());
+    assert_eq!(target.view().last_applied(), before.last_applied());
+    assert_eq!(membership(&target), before_membership);
     assert_eq!(values(&target, KEY, 5), before_values);
     assert!(current_path.exists());
     assert!(pending.iter().all(|path| !path.exists()));
@@ -742,8 +734,8 @@ async fn test_snapshot_envelope_rejections_leave_receiver_empty() {
             .await
             .unwrap_err();
         assert_eq!(error.code(), code);
-        assert!(target.reader().load().last_applied().is_none());
-        assert_eq!(target.reader().load().watermark(), 0);
+        assert!(target.view().last_applied().is_none());
+        assert_eq!(target.view().watermark(), 0);
         assert!(incoming(&learner.snap_dir).is_empty());
     }
     let error = client

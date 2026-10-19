@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

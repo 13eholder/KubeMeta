@@ -23,35 +23,6 @@ pub(crate) struct AppliedView {
     mvcc: MvccView,
     watermark: i64,
     last_applied: Option<LogId<NodeId>>,
-    membership: StoredMembership<NodeId, Node>,
-}
-
-impl AppliedView {
-    pub(crate) fn watermark(&self) -> i64 {
-        self.watermark
-    }
-
-    pub(crate) fn last_applied(&self) -> Option<LogId<NodeId>> {
-        self.last_applied
-    }
-
-    #[cfg(test)]
-    pub(crate) fn membership(&self) -> &StoredMembership<NodeId, Node> {
-        &self.membership
-    }
-
-    pub(crate) fn range(
-        &self,
-        command: &RangeCommand,
-        read_revision: i64,
-        response_revision: i64,
-    ) -> RangeOutcome {
-        RangeOutcome {
-            revision: response_revision,
-            raft_term: self.last_applied.map_or(0, |log| log.leader_id.term),
-            result: self.mvcc.range(command, read_revision),
-        }
-    }
 }
 
 /// 持有发布点的并发Reader,加载最近一次完整发布的不可变视图
@@ -76,6 +47,29 @@ pub(crate) struct StateMachine {
     published: Arc<ArcSwap<AppliedView>>,
 }
 
+impl AppliedView {
+    pub(crate) fn watermark(&self) -> i64 {
+        self.watermark
+    }
+
+    pub(crate) fn last_applied(&self) -> Option<LogId<NodeId>> {
+        self.last_applied
+    }
+
+    pub(crate) fn range(
+        &self,
+        command: &RangeCommand,
+        read_revision: i64,
+        response_revision: i64,
+    ) -> RangeOutcome {
+        RangeOutcome {
+            revision: response_revision,
+            raft_term: self.last_applied.map_or(0, |log| log.leader_id.term),
+            result: self.mvcc.range(command, read_revision),
+        }
+    }
+}
+
 impl StateMachine {
     /// 创建空状态机；发布点从空视图开始。
     pub(crate) fn new(store: SnapshotStore) -> Self {
@@ -84,7 +78,6 @@ impl StateMachine {
             mvcc: mvcc.view(),
             watermark: 0,
             last_applied: None,
-            membership: StoredMembership::default(),
         }));
         Self {
             store,
@@ -109,7 +102,6 @@ impl StateMachine {
             mvcc: self.mvcc.view(),
             watermark: self.watermark,
             last_applied: self.applied,
-            membership: self.membership.clone(),
         }));
     }
 }

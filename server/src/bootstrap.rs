@@ -1,6 +1,3 @@
-//! 顶层启动编排：client 端点绑定先于任何目录、DB 或 Raft 副作用，
-//! 全部启动失败收敛到唯一 [`BootstrapError`]。
-
 mod region;
 
 pub(crate) mod node;

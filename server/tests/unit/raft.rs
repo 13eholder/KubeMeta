@@ -37,7 +37,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         .unwrap();
     let route = CommandMeta {
         region_id: 1,
-        epoch: RegionEpoch::initial(),
+        epoch: RegionEpoch::default(),
     };
     let key = Bytes::from_static(b"/registry/pods/default/p");
     // 先经真实路径提交一条日志，屏障水位必然为 Some。
@@ -149,7 +149,7 @@ async fn test_expired_bootstrap_does_not_initialize() {
             .log_id()
             .is_none()
     );
-    assert!(group.reader().load().last_applied().is_none());
+    assert!(group.view().last_applied().is_none());
     group.raft().shutdown().await.unwrap();
 }
 
@@ -165,10 +165,12 @@ async fn test_single_voter_published_membership() {
         .await
         .unwrap();
     group.raft().ensure_linearizable().await.unwrap();
-    let view = group.reader().load();
-    assert!(view.membership().nodes().eq(peers.iter()));
-    assert!(view.membership().log_id().is_some());
-    assert!(view.last_applied() >= *view.membership().log_id());
+    let view = group.view();
+    let metrics = group.raft().metrics();
+    let metrics = metrics.borrow();
+    assert!(metrics.membership_config.nodes().eq(peers.iter()));
+    assert!(metrics.membership_config.log_id().is_some());
+    assert!(view.last_applied() >= *metrics.membership_config.log_id());
     group.raft().shutdown().await.unwrap();
 }
 
@@ -196,7 +198,7 @@ async fn test_join_without_leader_does_not_initialize() {
             .log_id()
             .is_none()
     );
-    assert!(group.reader().load().last_applied().is_none());
+    assert!(group.view().last_applied().is_none());
     group.raft().shutdown().await.unwrap();
 }
 
@@ -271,7 +273,7 @@ async fn test_snapshot_policy_builds_purges_and_cleans_files() {
             .unwrap()
             .is_empty()
     );
-    let view = group.reader().load();
+    let view = group.view();
     assert_eq!(view.watermark(), 1505);
     assert_eq!(view.last_applied(), last_acknowledged);
     let region_dir = snap_root.join("1");
