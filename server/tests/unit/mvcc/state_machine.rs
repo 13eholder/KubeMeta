@@ -167,7 +167,7 @@ fn test_view_uses_explicit_read_revision() {
 }
 
 #[test]
-fn test_snapshot_view_into_snapshot_restore_roundtrip() {
+fn test_view_snapshot_restore_roundtrip() {
     let mut machine = MvccStateMachine::<PrefixBackend>::new();
     let pod = b"/registry/pods/default/pod-a";
     let secret = b"/registry/secrets/default/s";
@@ -192,12 +192,12 @@ fn test_snapshot_view_into_snapshot_restore_roundtrip() {
         TxnResult::AppliedPut(Some(_))
     ));
 
-    let view: crate::mvcc::MvccSnapshotView<PrefixBackend> = machine.snapshot_view();
+    let view: crate::mvcc::MvccView<PrefixBackend> = machine.view();
     assert!(matches!(
         machine.apply_txn(create_txn(b"/registry/pods/default/late", b"late"), 60),
         TxnResult::AppliedPut(Some(_))
     ));
-    let MvccSnapshot { records } = view.into_snapshot();
+    let MvccSnapshot { records } = view.snapshot();
     assert_eq!(
         records.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
         vec![10, 20, 30, 40, 50]

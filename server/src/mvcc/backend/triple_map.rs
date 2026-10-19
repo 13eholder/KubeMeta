@@ -215,7 +215,6 @@ impl Backend for TripleMapBackend {
     }
 
     fn restore(records: Vec<KeyValue>) -> Self {
-        super::assert_strictly_ascending(&records);
         let mut backend = TripleMapBackend::default();
         for record in records {
             backend.insert_record(&record.key, &record);

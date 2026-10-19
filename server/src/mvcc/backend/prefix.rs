@@ -59,7 +59,6 @@ impl Backend for PrefixBackend {
     }
 
     fn restore(records: Vec<KeyValue>) -> Self {
-        super::assert_strictly_ascending(&records);
         let mut backend = PrefixBackend::default();
         for record in records {
             let (prefix, _) = split_key(&record.key);

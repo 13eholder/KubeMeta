@@ -1,11 +1,11 @@
-//! MVCC 键值存储：多版本事务执行器（MvccStateMachine）与不可变读取视图（MvccView）。
+//! # MVCC内存状态机模块
+//!
+//! `mvcc` 模块使用COW机制分离读写,MvccStateMachine是唯一的写者,MvccView是轻量级只读句柄,
+//! MvccSnapshot是内存级快照
 
 mod backend;
 mod key_index;
 mod revision_value;
-mod state;
 mod state_machine;
-mod view;
 
-pub(crate) use state_machine::{MvccSnapshot, MvccSnapshotView, MvccStateMachine};
-pub(crate) use view::MvccView;
+pub(crate) use state_machine::{MvccSnapshot, MvccStateMachine, MvccView};

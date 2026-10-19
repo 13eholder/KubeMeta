@@ -10,9 +10,6 @@ pub(crate) struct KeyIndex(imbl::OrdMap<Bytes, KeyHistory>);
 
 #[derive(Debug, Clone)]
 struct KeyHistory {
-    /// key 最新一次写入的 revision，对齐 etcd KeyIndex 的 modified。
-    #[allow(dead_code)]
-    modified_revision: i64,
     generations: Vec<Generation>,
 }
 
@@ -20,7 +17,6 @@ struct KeyHistory {
 impl Default for KeyHistory {
     fn default() -> Self {
         Self {
-            modified_revision: 0,
             generations: vec![Generation::default()],
         }
     }
@@ -65,7 +61,6 @@ impl KeyIndex {
         }
         generation.version += 1;
         generation.revisions.push(revision);
-        history.modified_revision = revision;
     }
 
     pub(crate) fn tombstone(&mut self, key: &[u8], revision: i64) {
@@ -77,7 +72,6 @@ impl KeyIndex {
             .expect("KeyHistory should always have at least one Generation");
         generation.version += 1;
         generation.revisions.push(revision);
-        history.modified_revision = revision;
         history.generations.push(Generation::default());
     }
 

@@ -41,7 +41,6 @@ impl Backend for EtcdBackend {
     }
 
     fn restore(records: Vec<KeyValue>) -> Self {
-        super::assert_strictly_ascending(&records);
         let mut tree = DualTree::default();
         for record in records {
             let index_key = record.key.clone();

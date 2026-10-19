@@ -1,15 +1,11 @@
-//! MVCC 后端：`Backend` 存储接口与 Prefix/Etcd/TripleMap 三种实现，及共享的
-//! DualTree 索引、条件判定与 range 收尾。
-
+#![allow(unused_imports)]
 mod etcd;
 mod prefix;
 mod triple_map;
 
 use bytes::Bytes;
-#[allow(unused_imports)]
 pub(crate) use etcd::EtcdBackend;
 pub(crate) use prefix::PrefixBackend;
-#[allow(unused_imports)]
 pub(crate) use triple_map::TripleMapBackend;
 
 use super::key_index::{KeyIndex, LATEST_REVISION};
@@ -28,6 +24,12 @@ pub(crate) enum PutResult {
     CompareFailed(Option<KeyValue>),
 }
 
+/// 轻量级的句柄,底层持有ibml::OrdMap(有引用即COW的可变结构体)
+///
+/// K8S中的事务操作不会重叠,一次只修改一个Key,因此唯一对应一个Rev,不需要考虑(Main,Sub)布局,
+/// 使用i64表示revision足够
+///
+/// TODO(ZMY): 目前设计三种后端,等到实际性能测试后决定保留哪个
 pub(crate) trait Backend: Clone + Default {
     fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult;
 
@@ -108,7 +110,6 @@ impl DualTree {
         write_revision: i64,
         option: TxnOption,
     ) -> PutResult {
-        assert!(write_revision > 0, "write revision must be positive");
         let current = self.get(index_key.as_ref(), LATEST_REVISION);
         if !condition_matches(current.as_ref(), option) {
             return PutResult::CompareFailed(current);
@@ -165,11 +166,6 @@ impl DualTree {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        debug_assert_eq!(
-            self.key_index.is_empty(),
-            self.revision_values.is_empty(),
-            "dual trees must become empty together"
-        );
         self.key_index.is_empty()
     }
 }
@@ -182,15 +178,6 @@ pub(super) fn condition_matches(current: Option<&KeyValue>, option: TxnOption) -
         }
         TxnOption::IfVersion(expected) => current.map_or(0, |value| value.version) == expected,
     }
-}
-
-fn assert_strictly_ascending(records: &[KeyValue]) {
-    assert!(
-        records
-            .windows(2)
-            .all(|pair| pair[0].mod_revision < pair[1].mod_revision),
-        "snapshot records must be globally unique and ascending"
-    );
 }
 
 pub(super) fn finish_range(

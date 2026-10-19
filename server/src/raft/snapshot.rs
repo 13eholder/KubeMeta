@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt, R
 
 use super::TypeConfig;
 use crate::command::KeyValue;
-use crate::mvcc::MvccSnapshotView;
+use crate::mvcc::MvccView;
 
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
 type Node = <TypeConfig as openraft::RaftTypeConfig>::Node;
@@ -301,7 +301,7 @@ fn snapshot_newer(
 
 pub(crate) struct SnapshotBuilder {
     store: SnapshotStore,
-    view: Option<MvccSnapshotView>,
+    view: Option<MvccView>,
     watermark: i64,
     applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, Node>,
@@ -310,7 +310,7 @@ pub(crate) struct SnapshotBuilder {
 impl SnapshotBuilder {
     pub(super) fn new(
         store: SnapshotStore,
-        view: MvccSnapshotView,
+        view: MvccView,
         watermark: i64,
         applied: Option<LogId<NodeId>>,
         membership: StoredMembership<NodeId, Node>,
@@ -335,7 +335,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
             format_version: SNAPSHOT_FORMAT_VERSION,
             region_id: self.store.region_id(),
             watermark: self.watermark,
-            records: view.into_snapshot().records,
+            records: view.snapshot().records,
         };
         let meta = SnapshotMeta {
             last_log_id: self.applied,

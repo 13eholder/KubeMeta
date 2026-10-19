@@ -23,7 +23,6 @@ pub(crate) struct AppliedView {
     mvcc: MvccView,
     watermark: i64,
     last_applied: Option<LogId<NodeId>>,
-    #[allow(dead_code)]
     membership: StoredMembership<NodeId, Node>,
 }
 
@@ -170,7 +169,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         SnapshotBuilder::new(
             self.store.clone(),
-            self.mvcc.snapshot_view(),
+            self.mvcc.view(),
             self.watermark,
             self.applied,
             self.membership.clone(),
