@@ -7,7 +7,6 @@ mod snapshot;
 mod state_machine;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +16,8 @@ pub(crate) use net::NetworkFactory;
 use openraft::ChangeMembers;
 use openraft::metrics::RaftMetrics;
 use serde::{Deserialize, Serialize};
+pub(crate) use snapshot::SnapshotManager;
+#[cfg(test)]
 pub(crate) use snapshot::SnapshotStore;
 pub use snapshot::SnapshotStoreError;
 use state_machine::StateMachine;
@@ -113,13 +114,17 @@ pub(crate) async fn create_raft(
     peer_id: u64,
     region_id: u64,
     cluster_id: u64,
-    snap_dir: &Path,
+    snapshot_manager: &SnapshotManager,
     raft_config: &crate::config::RaftConfig,
     storage: &SharedStorage,
 ) -> Result<RaftGroup, RaftStartError> {
     let log_store: RaftLogStore = storage.log_store(region_id);
-    let snapshot_store = SnapshotStore::new(region_id, snap_dir.to_path_buf())
-        .map_err(|source| RaftStartError::SnapshotStore { source })?;
+    let snapshot_store = match snapshot_manager.get(region_id) {
+        Some(store) => store,
+        None => snapshot_manager
+            .create_store(region_id)
+            .map_err(|source| RaftStartError::SnapshotStore { source })?,
+    };
     let state_machine = StateMachine::new(snapshot_store);
     let view_reader = state_machine.reader();
     let config = openraft::Config {

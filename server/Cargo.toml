@@ -19,6 +19,8 @@ toml.workspace = true
 thiserror.workspace = true
 openraft.workspace = true
 bincode.workspace = true
+crc32fast.workspace = true
+fs-err.workspace = true
 kubemeta-rocksdb.workspace = true
 anyhow.workspace = true
 scheduler = { path = "../scheduler" }

@@ -17,7 +17,7 @@ use crate::command::{
     CommandMeta, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
 };
 use crate::peer::Peer;
-use crate::raft::{RaftGroup, RaftStartError, SharedStorage, create_raft};
+use crate::raft::{RaftGroup, RaftStartError, SharedStorage, SnapshotManager, create_raft};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeartbeatPeer {
@@ -51,6 +51,7 @@ pub(crate) struct NodeStorage {
     ctx: Arc<GlobalCtx>,
     router: Arc<Router>,
     raft_groups: RwLock<BTreeMap<u64, RaftGroup>>,
+    snapshot_manager: SnapshotManager,
     tso: crate::scheduler::TsoClient,
 }
 
@@ -60,12 +61,14 @@ impl NodeStorage {
         storage: SharedStorage,
         tso: crate::scheduler::TsoClient,
     ) -> Self {
+        let snapshot_manager = SnapshotManager::new(ctx.config.storage.snap_dir.clone());
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
         Self {
             storage,
             ctx,
             router,
             raft_groups: RwLock::new(BTreeMap::new()),
+            snapshot_manager,
             tso,
         }
     }
@@ -79,7 +82,7 @@ impl NodeStorage {
             peer_id,
             region_id,
             self.ctx.store_meta.cluster_id,
-            &self.ctx.config.storage.snap_dir,
+            &self.snapshot_manager,
             &self.ctx.config.raft,
             &self.storage,
         )
@@ -171,13 +174,16 @@ pub(crate) mod test_support {
     pub(crate) async fn raft_group() -> crate::raft::RaftGroup {
         let config = configs();
         let storage = crate::raft::SharedStorage::open(&unique_dir("raft")).unwrap();
-        super::create_raft(1, 1, 1, &config.storage.snap_dir, &config.raft, &storage)
+        let snapshot_manager = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
+        super::create_raft(1, 1, 1, &snapshot_manager, &config.raft, &storage)
             .await
             .unwrap()
     }
 
     pub(crate) fn snapshot_store(region_id: u64) -> crate::raft::SnapshotStore {
-        crate::raft::SnapshotStore::new(region_id, unique_dir("snap")).unwrap()
+        crate::raft::SnapshotManager::new(unique_dir("snap"))
+            .create_store(region_id)
+            .unwrap()
     }
 
     pub(crate) struct TsoFixture {

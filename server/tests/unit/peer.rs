@@ -12,7 +12,7 @@ use crate::command::{
 };
 use crate::node::test_support::{TsoFixture, configs, raft_group, tso_fixture, unique_dir};
 use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
-use crate::raft::{SharedStorage, create_raft};
+use crate::raft::{SharedStorage, SnapshotManager, create_raft};
 
 fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
     TxnCommand {
@@ -91,16 +91,10 @@ async fn peer_with_identity(peer_id: u64) -> (Peer, TsoFixture) {
     let ctx = ctx_with_region(peer_id, b"/registry/", b"/registry0");
     let config = configs();
     let storage = SharedStorage::open(&unique_dir("raft")).unwrap();
-    let raft_group = create_raft(
-        peer_id,
-        1,
-        1,
-        &config.storage.snap_dir,
-        &config.raft,
-        &storage,
-    )
-    .await
-    .unwrap();
+    let snapshot_manager = SnapshotManager::new(config.storage.snap_dir.clone());
+    let raft_group = create_raft(peer_id, 1, 1, &snapshot_manager, &config.raft, &storage)
+        .await
+        .unwrap();
     (
         Peer::new(peer_id, 1, ctx, raft_group, fixture.client()),
         fixture,

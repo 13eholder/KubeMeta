@@ -127,7 +127,7 @@ async fn test_bootstrap_unreachable_learner_deadline() {
 }
 
 #[tokio::test]
-async fn test_expired_bootstrap_does_not_initialize() {
+async fn test_expired_bootstrap() {
     let group = raft_group().await;
     let result = start_bootstrap(
         &group,
@@ -153,29 +153,8 @@ async fn test_expired_bootstrap_does_not_initialize() {
     group.raft().shutdown().await.unwrap();
 }
 
-// #[tokio::test]
-// async fn test_single_voter_published_membership() {
-//     let group = raft_group().await;
-//     let node = PeerNode {
-//         store_id: 17,
-//         peer_address: "127.0.0.1:2381".to_owned(),
-//     };
-//     let peers = BTreeMap::from([(1, node)]);
-//     start_bootstrap(&group, 1, &peers, Instant::now() + Duration::from_secs(5))
-//         .await
-//         .unwrap();
-//     group.raft().ensure_linearizable().await.unwrap();
-//     let view = group.view();
-//     let metrics = group.raft().metrics();
-//     let metrics = metrics.borrow();
-//     assert!(metrics.membership_config.nodes().eq(peers.iter()));
-//     assert!(metrics.membership_config.log_id().is_some());
-//     assert!(view.last_applied() >= *metrics.membership_config.log_id());
-//     group.raft().shutdown().await.unwrap();
-// }
-
 #[tokio::test]
-async fn test_join_without_leader_does_not_initialize() {
+async fn test_join_without_leader() {
     let group = raft_group().await;
     let peers = BTreeMap::from([(1, PeerNode::default())]);
     let result = start_join(
@@ -203,30 +182,15 @@ async fn test_join_without_leader_does_not_initialize() {
 }
 
 #[tokio::test]
-async fn test_create_raft_rejects_non_empty_snapshot_dir() {
-    let snap_root = unique_dir("snap");
-    let region_dir = snap_root.join("1");
-    std::fs::create_dir_all(&region_dir).unwrap();
-    std::fs::write(region_dir.join("stale.snap"), b"stale").unwrap();
-    let config = configs();
-    let storage = SharedStorage::open(&unique_dir("raft")).unwrap();
-    assert!(matches!(
-        create_raft(1, 1, 1, &snap_root, &config.raft, &storage).await,
-        Err(RaftStartError::SnapshotStore {
-            source: crate::raft::SnapshotStoreError::NonEmptyDir { .. },
-        })
-    ));
-}
-
-#[tokio::test]
-async fn test_snapshot_policy_builds_purges_and_cleans_files() {
+async fn test_snapshot_policy() {
     let snap_root = unique_dir("snap");
     let raft_config = crate::config::RaftConfig {
         snapshot_logs: 500,
         ..crate::config::RaftConfig::default()
     };
     let storage = SharedStorage::open(&unique_dir("raft")).unwrap();
-    let group = create_raft(1, 1, 1, &snap_root, &raft_config, &storage)
+    let snapshot_manager = SnapshotManager::new(snap_root.clone());
+    let group = create_raft(1, 1, 1, &snapshot_manager, &raft_config, &storage)
         .await
         .unwrap();
     start_bootstrap(
@@ -286,4 +250,13 @@ async fn test_snapshot_policy_builds_purges_and_cleans_files() {
     assert!(names[0].ends_with(".snap"));
     assert!(!names[0].starts_with("incoming-"));
     group.raft().shutdown().await.unwrap();
+    drop(group);
+    drop(snapshot_manager);
+    let recovered_manager = SnapshotManager::new(snap_root.clone());
+    let recovered = create_raft(1, 1, 1, &recovered_manager, &raft_config, &storage)
+        .await
+        .unwrap();
+    assert_eq!(recovered.view().watermark(), 1505);
+    assert_eq!(recovered.view().last_applied(), last_acknowledged);
+    recovered.raft().shutdown().await.unwrap();
 }

@@ -75,9 +75,12 @@ fn encode_value<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, LogStoreErr
 fn decode_value<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, LogStoreError> {
     let (value, consumed) =
         bincode::serde::decode_from_slice(bytes, standard()).map_err(LogStoreError::Decode)?;
-    if consumed != bytes.len() {
-        return Err(LogStoreError::TrailingBytes);
-    }
+    assert_eq!(
+        consumed,
+        bytes.len(),
+        "decoded raft record has trailing bytes"
+    );
+
     Ok(value)
 }
 
@@ -317,12 +320,10 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
 pub(crate) enum LogStoreError {
     #[error(transparent)]
     Db(#[from] kubemeta_rocksdb::Error),
-    #[error("encode raft record: {0}")]
+    #[error("failed to encode raft record: {0}")]
     Encode(#[source] bincode::error::EncodeError),
-    #[error("decode raft record: {0}")]
+    #[error("failed to decode raft record: {0}")]
     Decode(#[source] bincode::error::DecodeError),
-    #[error("decoded raft record has trailing bytes")]
-    TrailingBytes,
 }
 
 fn read_vote_ctx(error: LogStoreError) -> StorageError<NodeId> {

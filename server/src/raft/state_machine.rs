@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -8,8 +9,8 @@ use openraft::{
 
 use super::TypeConfig;
 use super::snapshot::{
-    SNAPSHOT_FORMAT_VERSION, SnapshotBuilder, SnapshotFile, SnapshotStore, decode_payload,
-    invalid_snapshot_error, read_snapshot_error, write_snapshot_error,
+    PublishOutcome, SnapshotBuilder, SnapshotData, SnapshotDataMeta, SnapshotFile, SnapshotStore,
+    decode_payload, invalid_snapshot_error, read_snapshot_error, write_snapshot_error,
 };
 use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnOutcome};
 use crate::mvcc::{MvccSnapshot, MvccStateMachine, MvccView};
@@ -45,6 +46,7 @@ pub(crate) struct StateMachine {
     applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, Node>,
     published: Arc<ArcSwap<AppliedView>>,
+    recovered: bool,
 }
 
 impl AppliedView {
@@ -86,6 +88,7 @@ impl StateMachine {
             applied: None,
             membership: StoredMembership::default(),
             published,
+            recovered: false,
         }
     }
 
@@ -104,6 +107,48 @@ impl StateMachine {
             last_applied: self.applied,
         }));
     }
+
+    async fn recover_snapshot(&mut self) -> Result<(), StorageError<NodeId>> {
+        if self.recovered {
+            return Ok(());
+        }
+        if let Some((meta, mut file)) = self
+            .store
+            .open_current()
+            .map_err(|error| read_snapshot_error(None, &error))?
+        {
+            let signature = Some(meta.signature());
+            let file = file
+                .lend_std()
+                .await
+                .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
+            let (payload, _) = tokio::task::spawn_blocking(move || decode_payload(file))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+                .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
+            payload
+                .validate(&meta, self.store.region_id())
+                .map_err(|message| invalid_snapshot_error(signature, message))?;
+            self.restore_snapshot(&meta, payload);
+        }
+        self.recovered = true;
+        Ok(())
+    }
+
+    fn restore_snapshot(&mut self, meta: &SnapshotMeta<NodeId, Node>, payload: SnapshotData) {
+        let SnapshotData {
+            meta: data_meta,
+            records,
+        } = payload;
+
+        self.mvcc = MvccStateMachine::restore(MvccSnapshot { records });
+        self.watermark = data_meta.watermark;
+        self.applied = meta.last_log_id;
+        self.membership = meta.last_membership.clone();
+        self.recovered = true;
+        self.publish();
+    }
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
@@ -112,6 +157,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, Node>), StorageError<NodeId>> {
+        self.recover_snapshot().await?;
         Ok((self.applied, self.membership.clone()))
     }
 
@@ -159,13 +205,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        SnapshotBuilder::new(
-            self.store.clone(),
-            self.mvcc.view(),
-            self.watermark,
-            self.applied,
-            self.membership.clone(),
-        )
+        let meta = SnapshotMeta {
+            last_log_id: self.applied,
+            last_membership: self.membership.clone(),
+            snapshot_id: String::new(),
+        };
+        let payload = SnapshotData {
+            meta: SnapshotDataMeta {
+                snapshot_meta: meta,
+                region_id: self.store.region_id(),
+                watermark: self.watermark,
+            },
+            records: self.mvcc.view().snapshot().records,
+        };
+        SnapshotBuilder::new(self.store.clone(), payload)
     }
 
     async fn begin_receiving_snapshot(
@@ -173,7 +226,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     ) -> Result<Box<SnapshotFile>, StorageError<NodeId>> {
         let file = self
             .store
-            .create_temp()
+            .begin_receive()
             .await
             .map_err(|error| write_snapshot_error(None, &error))?;
         Ok(Box::new(file))
@@ -185,50 +238,39 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         snapshot: Box<SnapshotFile>,
     ) -> Result<(), StorageError<NodeId>> {
         let signature = Some(meta.signature());
-        let file = *snapshot;
-        let (payload, mut file) = decode_payload(file)
+        let mut file = *snapshot;
+        let std_file = file
+            .lend_std()
             .await
             .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
-        if payload.format_version != SNAPSHOT_FORMAT_VERSION {
-            return Err(invalid_snapshot_error(
-                signature.clone(),
-                format!(
-                    "unsupported snapshot format version {}",
-                    payload.format_version
-                ),
-            ));
-        }
-        if payload.region_id != self.store.region_id() {
-            return Err(invalid_snapshot_error(
-                signature.clone(),
-                format!(
-                    "snapshot region {} does not match local region {}",
-                    payload.region_id,
-                    self.store.region_id()
-                ),
-            ));
-        }
-        let mvcc = MvccStateMachine::restore(MvccSnapshot {
-            records: payload.records,
-        });
-        let path = self.store.install_path(meta);
-        file.sync_all()
+
+        let (payload, std_file) = tokio::task::spawn_blocking(move || decode_payload(std_file))
             .await
-            .map_err(|error| write_snapshot_error(signature.clone(), &error))?;
-        file.rename_to(&path)
-            .map_err(|error| write_snapshot_error(signature.clone(), &error))?;
-        self.store
-            .sync_dir()
-            .map_err(|error| write_snapshot_error(signature, &error))?;
-        file.set_keep();
-        if let Some(stale) = self.store.adopt_installed(meta.clone(), path) {
-            let _ = std::fs::remove_file(&stale);
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
+
+        file.reclaim_std(std_file);
+
+        payload
+            .validate(meta, self.store.region_id())
+            .map_err(|message| invalid_snapshot_error(signature.clone(), message))?;
+
+        match self
+            .store
+            .commit(file, meta)
+            .await
+            .map_err(|error| write_snapshot_error(signature.clone(), &error))?
+        {
+            PublishOutcome::Published => {}
+            PublishOutcome::Obsolete => {
+                return Err(invalid_snapshot_error(
+                    signature,
+                    "snapshot is not newer than current".to_string(),
+                ));
+            }
         }
-        self.mvcc = mvcc;
-        self.watermark = payload.watermark;
-        self.applied = meta.last_log_id;
-        self.membership = meta.last_membership.clone();
-        self.publish();
+        self.restore_snapshot(meta, payload);
         Ok(())
     }
 

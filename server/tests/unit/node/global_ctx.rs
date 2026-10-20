@@ -12,7 +12,7 @@ use crate::command::{
 };
 use crate::node::test_support;
 use crate::peer::{Peer, PeerError};
-use crate::raft::{SharedStorage, create_raft};
+use crate::raft::{SharedStorage, SnapshotManager, create_raft};
 
 fn interval(peer_id: u64, start: &[u8], end: Option<&[u8]>) -> RegionMeta {
     RegionMeta {
@@ -111,7 +111,8 @@ async fn test_region_descriptors_invalid() {
     let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let config = test_support::configs();
-    let raft_group = create_raft(7, 7, 1, &config.storage.snap_dir, &config.raft, &storage)
+    let snapshot_manager = SnapshotManager::new(config.storage.snap_dir.clone());
+    let raft_group = create_raft(7, 7, 1, &snapshot_manager, &config.raft, &storage)
         .await
         .unwrap();
     let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group, fixture.client());

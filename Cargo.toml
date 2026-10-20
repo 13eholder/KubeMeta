@@ -47,6 +47,8 @@ toml = "0.9.8"
 openraft = { version = "=0.9.25", features = ["storage-v2", "serde"] }
 bincode = { version = "2", features = ["serde"] }
 rust-rocksdb = { version = "0.25", default-features = false }
+crc32fast = "1"
+fs-err = { version = "3", features = ["tokio"] }
 # 本地依赖
 kubemeta-proto = { path = "crates/kubemeta-proto" }
 kubemeta-rocksdb = { path = "crates/kubemeta-rocksdb" }
