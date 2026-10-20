@@ -10,7 +10,8 @@ use openraft::{
 use super::TypeConfig;
 use super::snapshot::{
     PublishOutcome, SnapshotBuilder, SnapshotData, SnapshotDataMeta, SnapshotFile, SnapshotStore,
-    decode_payload, invalid_snapshot_error, read_snapshot_error, write_snapshot_error,
+    decode_payload, invalid_snapshot_error, read_snapshot_error, validate_meta,
+    write_snapshot_error,
 };
 use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnOutcome};
 use crate::mvcc::{MvccSnapshot, MvccStateMachine, MvccView};
@@ -127,8 +128,7 @@ impl StateMachine {
                 .map_err(io::Error::other)
                 .and_then(|result| result)
                 .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
-            payload
-                .validate(&meta, self.store.region_id())
+            validate_meta(&payload.meta, &meta, self.store.region_id())
                 .map_err(|message| invalid_snapshot_error(signature, message))?;
             self.restore_snapshot(&meta, payload);
         }
@@ -252,8 +252,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 
         file.reclaim_std(std_file);
 
-        payload
-            .validate(meta, self.store.region_id())
+        validate_meta(&payload.meta, meta, self.store.region_id())
             .map_err(|message| invalid_snapshot_error(signature.clone(), message))?;
 
         match self

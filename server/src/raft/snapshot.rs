@@ -15,7 +15,7 @@ pub(crate) use builder::SnapshotBuilder;
 pub(crate) use file::SnapshotFile;
 #[cfg(test)]
 pub(super) use format::encode_payload;
-pub(super) use format::{SnapshotData, SnapshotDataMeta, decode_payload};
+pub(super) use format::{SnapshotData, SnapshotDataMeta, decode_payload, validate_meta};
 pub(super) use store::PublishOutcome;
 pub(crate) use store::{SnapshotManager, SnapshotStore};
 

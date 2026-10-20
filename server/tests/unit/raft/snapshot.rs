@@ -190,6 +190,38 @@ fn test_snapshot_payload_checksum_roundtrip() {
 }
 
 #[test]
+fn test_read_meta_header_only() {
+    let (store, _) = store_in("snap");
+    let mut meta = meta_at(7);
+    meta.snapshot_id = store.snapshot_id(meta.last_log_id);
+    let payload = SnapshotData {
+        meta: SnapshotDataMeta {
+            snapshot_meta: meta.clone(),
+            region_id: 7,
+            watermark: 9,
+        },
+        records: Vec::new(),
+    };
+    let file = store.create_temp_file().unwrap();
+    let file = encode_payload(file, payload).unwrap();
+    let path = file.path().to_path_buf();
+    drop(file);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.pop();
+    std::fs::write(&path, bytes).unwrap();
+
+    let file = fs_err::File::open(&path).unwrap();
+    let header = super::format::read_meta(file).unwrap();
+    assert_eq!(header.snapshot_meta, meta);
+    assert_eq!(header.region_id, 7);
+    assert_eq!(header.watermark, 9);
+
+    let file = fs_err::File::open(&path).unwrap();
+    assert!(decode_payload(file).is_err());
+}
+
+#[test]
 fn test_snapshot_payload_rejects_bad_checksum() {
     let (store, _) = store_in("snap");
     let mut meta = meta_at(7);

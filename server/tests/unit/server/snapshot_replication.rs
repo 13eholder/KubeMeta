@@ -5,7 +5,7 @@ use crate::command::{
     DeleteCommand, KeyValue, PutCommand, RaftCommand, RaftOutcome, RangeCommand, RangeOption,
     TxnCommand, TxnFailure, TxnOption, TxnSuccess,
 };
-use crate::raft::RaftGroup;
+use crate::raft::{RaftGroup, wire};
 
 const WAIT: Duration = Duration::from_secs(30);
 const CHUNK_BYTES: usize = 2 * 1024 * 1024 + 17;
@@ -45,7 +45,8 @@ impl Raft for ObservedRaft {
         &self,
         request: Request<native::RaftInstallSnapshotRequest>,
     ) -> Result<Response<native::RaftInstallSnapshotResponse>, Status> {
-        let rpc: InstallSnapshotRequest<TypeConfig> = decode(&request.get_ref().payload)?;
+        let rpc = wire::decode_install_snapshot_request(&request.get_ref().payload)
+            .map_err(wire_status)?;
         self.chunks.lock().unwrap().push(Chunk {
             envelope: request.get_ref().envelope.unwrap(),
             meta: rpc.meta,
@@ -683,7 +684,7 @@ async fn test_snapshot_envelope_rejections_leave_receiver_empty() {
     let target = learner.group();
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;
     let (meta, bytes) = payload(&source).await;
-    let payload = encode(&InstallSnapshotRequest::<TypeConfig> {
+    let payload = wire::encode_install_snapshot_request(&InstallSnapshotRequest::<TypeConfig> {
         vote: source.raft().metrics().borrow().vote,
         meta,
         offset: 0,

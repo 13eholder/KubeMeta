@@ -3,9 +3,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use bytes::Bytes;
-use openraft::error::RPCError;
+use openraft::error::{InstallSnapshotError, RPCError, RaftError};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+};
 use openraft::{CommittedLeaderId, LogId, Membership, SnapshotMeta, StoredMembership, Vote};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpSocket, TcpStream};
@@ -15,7 +17,7 @@ use super::*;
 use crate::config::ClusterConfig;
 use crate::node::test_support::{configs, unique_dir};
 use crate::node::{GlobalCtx, NodeStorage, RegionMeta, StoreMeta};
-use crate::raft::{NetworkFactory, PeerNode, SharedStorage};
+use crate::raft::{NetworkFactory, PeerNode, SharedStorage, TypeConfig};
 
 const CLUSTER: u64 = 5;
 const RPC_TTL: Duration = Duration::from_secs(5);
@@ -659,7 +661,8 @@ impl Raft for ObservedRaft {
         &self,
         request: Request<native::RaftAppendEntriesRequest>,
     ) -> Result<Response<native::RaftAppendEntriesResponse>, Status> {
-        let rpc: AppendEntriesRequest<TypeConfig> = decode(&request.get_ref().payload)?;
+        let rpc =
+            wire::decode_append_entries_request(&request.get_ref().payload).map_err(wire_status)?;
         self.batches.lock().unwrap().push(rpc.entries.len());
         self.service.append_entries(request).await
     }

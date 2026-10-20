@@ -20,23 +20,21 @@ pub(in crate::raft) struct SnapshotData {
     pub(in crate::raft) records: Vec<KeyValue>,
 }
 
-impl SnapshotData {
-    pub(in crate::raft) fn validate(
-        &self,
-        meta: &SnapshotMeta<NodeId, Node>,
-        region_id: u64,
-    ) -> Result<(), String> {
-        if self.meta.region_id != region_id {
-            return Err(format!(
-                "snapshot region {} does not match local region {region_id}",
-                self.meta.region_id
-            ));
-        }
-        if self.meta.snapshot_meta != *meta {
-            return Err("snapshot payload metadata does not match OpenRaft metadata".to_string());
-        }
-        Ok(())
+pub(in crate::raft) fn validate_meta(
+    actual: &SnapshotDataMeta,
+    meta: &SnapshotMeta<NodeId, Node>,
+    region_id: u64,
+) -> Result<(), String> {
+    if actual.region_id != region_id {
+        return Err(format!(
+            "snapshot region {} does not match local region {region_id}",
+            actual.region_id
+        ));
     }
+    if actual.snapshot_meta != *meta {
+        return Err("snapshot payload metadata does not match OpenRaft metadata".to_string());
+    }
+    Ok(())
 }
 
 struct CrcWriter<W> {
@@ -93,6 +91,11 @@ impl<R: io::Read> io::Read for CrcReader<R> {
         self.hasher.update(&buf[..read]);
         Ok(read)
     }
+}
+
+pub(super) fn read_meta(file: fs_err::File) -> io::Result<SnapshotDataMeta> {
+    let mut reader = std::io::BufReader::new(file);
+    bincode::serde::decode_from_std_read(&mut reader, standard()).map_err(io::Error::other)
 }
 
 pub(in crate::raft) fn encode_payload(

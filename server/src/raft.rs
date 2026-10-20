@@ -5,6 +5,7 @@ mod log_store;
 mod net;
 mod snapshot;
 mod state_machine;
+pub(crate) mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

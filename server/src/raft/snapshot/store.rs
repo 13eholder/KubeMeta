@@ -4,11 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bincode::config::standard;
 use openraft::{LogId, SnapshotMeta};
 
 use super::file::{SnapshotFile, TempPath};
-use super::format::{SnapshotData, SnapshotDataMeta, encode_payload};
+use super::format::{SnapshotData, SnapshotDataMeta, encode_payload, read_meta};
 use super::{Node, NodeId, SnapshotStoreError};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -96,43 +95,53 @@ impl SnapshotStore {
 
         let (file_stem, file_term, file_index, file_snap_id) = snapshot_file_id(&path)?;
         let file = fs_err::File::open(&path)?;
-        let mut reader = std::io::BufReader::new(file);
 
-        let meta: SnapshotDataMeta = bincode::serde::decode_from_std_read(&mut reader, standard())
-            .map_err(|e| SnapshotStoreError::InvalidSnapshot {
-                path: path.clone(),
-                message: format!("failed to decode snapshot data: {}", e),
-            })?;
+        let meta = read_meta(file).map_err(|e| SnapshotStoreError::InvalidSnapshot {
+            path: path.clone(),
+            message: format!("failed to decode snapshot data: {}", e),
+        })?;
 
-        if meta.region_id != region_id {
-            return Err(SnapshotStoreError::InvalidSnapshot {
-                path,
-                message: format!(
-                    "snapshot region {} does not match directory region {region_id}",
-                    meta.region_id
-                ),
-            });
-        }
-        let (meta_term, meta_index) = meta
-            .snapshot_meta
-            .last_log_id
-            .map_or((0, 0), |log| (log.leader_id.term, log.index));
-
-        let file_name = path.to_string_lossy().to_string();
-        if (file_term, file_index) != (meta_term, meta_index) {
-            return Err(SnapshotStoreError::InvalidSnapshot {
-                path,
-                message: format!(
-                    "snapshot {file_name} term/index {file_term}/{file_index} does not match metadata term/index {meta_term}/{meta_index}"
-                ),
-            });
-        }
+        validate_location(&meta, region_id, file_term, file_index, path)?;
         let key = SnapshotKey {
             last_log_id: meta.snapshot_meta.last_log_id,
             snapshot_id: file_stem,
         };
         Ok((key, meta.snapshot_meta, file_snap_id))
     }
+}
+
+fn validate_location(
+    meta: &SnapshotDataMeta,
+    region_id: u64,
+    file_term: u64,
+    file_index: u64,
+    path: PathBuf,
+) -> Result<(), SnapshotStoreError> {
+    if meta.region_id != region_id {
+        return Err(SnapshotStoreError::InvalidSnapshot {
+            path,
+            message: format!(
+                "snapshot region {} does not match directory region {region_id}",
+                meta.region_id
+            ),
+        });
+    }
+
+    let (meta_term, meta_index) = meta
+        .snapshot_meta
+        .last_log_id
+        .map_or((0, 0), |log| (log.leader_id.term, log.index));
+
+    if (file_term, file_index) != (meta_term, meta_index) {
+        let file_name = path.to_string_lossy().to_string();
+        return Err(SnapshotStoreError::InvalidSnapshot {
+            path,
+            message: format!(
+                "snapshot {file_name} term/index {file_term}/{file_index} does not match metadata term/index {meta_term}/{meta_index}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl SnapshotManager {

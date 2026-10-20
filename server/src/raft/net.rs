@@ -4,8 +4,7 @@ use std::time::Duration;
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::raft_client::RaftClient;
 use openraft::error::{
-    Fatal, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Timeout,
-    Unreachable,
+    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Timeout, Unreachable,
 };
 use openraft::network::{RPCOption, RPCTypes, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -14,7 +13,7 @@ use openraft::raft::{
 };
 use tonic::transport::{Channel, Endpoint};
 
-use super::{PeerNode, TypeConfig};
+use super::{PeerNode, TypeConfig, wire};
 
 pub(crate) struct NetworkFactory {
     cluster_id: u64,
@@ -196,20 +195,10 @@ fn classify_status(
     }
 }
 
-fn encode_payload<T: serde::Serialize>(value: &T) -> Result<bytes::Bytes, TransportFailure> {
-    bincode::serde::encode_to_vec(value, bincode::config::standard())
-        .map(bytes::Bytes::from)
-        .map_err(|error| TransportFailure::Network {
-            message: format!("bincode encode failed: {error}"),
-        })
-}
-
-fn decode_payload<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, TransportFailure> {
-    bincode::serde::decode_from_slice(payload, bincode::config::standard())
-        .map(|(value, _)| value)
-        .map_err(|error| TransportFailure::Network {
-            message: format!("bincode decode failed: {error}"),
-        })
+fn wire_transport_error(error: wire::WireError) -> TransportFailure {
+    TransportFailure::Network {
+        message: error.to_string(),
+    }
 }
 
 impl RaftNetwork<TypeConfig> for Network {
@@ -219,7 +208,9 @@ impl RaftNetwork<TypeConfig> for Network {
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, PeerNode, RaftError<u64>>> {
         let hard_ttl = option.hard_ttl();
-        let payload = encode_payload(&rpc).map_err(|failure| self.transport_rpc_error(failure))?;
+        let payload = wire::encode_append_entries_request(&rpc)
+            .map_err(wire_transport_error)
+            .map_err(|failure| self.transport_rpc_error(failure))?;
         let request = native::RaftAppendEntriesRequest {
             envelope: Some(self.envelope()),
             payload,
@@ -232,9 +223,9 @@ impl RaftNetwork<TypeConfig> for Network {
             .map_err(|failure| self.transport_rpc_error(failure))?;
         self.check_response_envelope(&response.envelope)
             .map_err(|failure| self.transport_rpc_error(failure))?;
-        let decoded: Result<AppendEntriesResponse<u64>, Fatal<u64>> =
-            decode_payload(&response.payload)
-                .map_err(|failure| self.transport_rpc_error(failure))?;
+        let decoded = wire::decode_append_entries_response(&response.payload)
+            .map_err(wire_transport_error)
+            .map_err(|failure| self.transport_rpc_error(failure))?;
         decoded.map_err(|fatal| {
             RPCError::RemoteError(RemoteError::new_with_node(
                 self.target,
@@ -250,7 +241,9 @@ impl RaftNetwork<TypeConfig> for Network {
         option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, PeerNode, RaftError<u64>>> {
         let hard_ttl = option.hard_ttl();
-        let payload = encode_payload(&rpc).map_err(|failure| self.transport_rpc_error(failure))?;
+        let payload = wire::encode_vote_request(&rpc)
+            .map_err(wire_transport_error)
+            .map_err(|failure| self.transport_rpc_error(failure))?;
         let request = native::RaftVoteRequest {
             envelope: Some(self.envelope()),
             payload,
@@ -263,7 +256,8 @@ impl RaftNetwork<TypeConfig> for Network {
             .map_err(|failure| self.transport_rpc_error(failure))?;
         self.check_response_envelope(&response.envelope)
             .map_err(|failure| self.transport_rpc_error(failure))?;
-        let decoded: Result<VoteResponse<u64>, Fatal<u64>> = decode_payload(&response.payload)
+        let decoded = wire::decode_vote_response(&response.payload)
+            .map_err(wire_transport_error)
             .map_err(|failure| self.transport_rpc_error(failure))?;
         decoded.map_err(|fatal| {
             RPCError::RemoteError(RemoteError::new_with_node(
@@ -283,7 +277,8 @@ impl RaftNetwork<TypeConfig> for Network {
         RPCError<u64, PeerNode, RaftError<u64, InstallSnapshotError>>,
     > {
         let hard_ttl = option.hard_ttl();
-        let payload = encode_payload(&rpc)
+        let payload = wire::encode_install_snapshot_request(&rpc)
+            .map_err(wire_transport_error)
             .map_err(|failure| failure.into_rpc_error(self.self_peer_id, self.target))?;
         let request = native::RaftInstallSnapshotRequest {
             envelope: Some(self.envelope()),
@@ -299,9 +294,9 @@ impl RaftNetwork<TypeConfig> for Network {
             .map_err(|failure| failure.into_rpc_error(self.self_peer_id, self.target))?;
         self.check_response_envelope(&response.envelope)
             .map_err(|failure| failure.into_rpc_error(self.self_peer_id, self.target))?;
-        let decoded: Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>> =
-            decode_payload(&response.payload)
-                .map_err(|failure| failure.into_rpc_error(self.self_peer_id, self.target))?;
+        let decoded = wire::decode_install_snapshot_response(&response.payload)
+            .map_err(wire_transport_error)
+            .map_err(|failure| failure.into_rpc_error(self.self_peer_id, self.target))?;
         decoded.map_err(|source| {
             RPCError::RemoteError(RemoteError::new_with_node(
                 self.target,

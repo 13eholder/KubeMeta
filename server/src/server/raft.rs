@@ -5,13 +5,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::raft_server::{Raft, RaftServer};
-use openraft::error::{InstallSnapshotError, RaftError};
-use openraft::raft::{
-    AppendEntriesRequest, InstallSnapshotRequest, InstallSnapshotResponse, VoteRequest,
-};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -22,7 +17,7 @@ use tonic::transport::server::{Connected, TcpConnectInfo, TcpIncoming};
 use tonic::{Request, Response, Status};
 
 use crate::node::NodeStorage;
-use crate::raft::{RaftGroup, TypeConfig};
+use crate::raft::{RaftGroup, wire};
 
 pub(crate) struct RaftService {
     node: Arc<NodeStorage>,
@@ -74,16 +69,8 @@ impl RaftService {
     }
 }
 
-fn encode<T: serde::Serialize>(value: &T) -> Result<Bytes, Status> {
-    bincode::serde::encode_to_vec(value, bincode::config::standard())
-        .map(Bytes::from)
-        .map_err(|error| Status::invalid_argument(format!("bincode encode failed: {error}")))
-}
-
-fn decode<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, Status> {
-    bincode::serde::decode_from_slice(payload, bincode::config::standard())
-        .map(|(value, _)| value)
-        .map_err(|error| Status::invalid_argument(format!("bincode decode failed: {error}")))
+fn wire_status(error: wire::WireError) -> Status {
+    Status::invalid_argument(error.to_string())
 }
 
 #[tonic::async_trait]
@@ -94,13 +81,13 @@ impl Raft for RaftService {
     ) -> Result<Response<native::RaftVoteResponse>, Status> {
         let request = request.into_inner();
         let (region_id, local_peer_id, from_peer_id, group) = self.route(&request.envelope)?;
-        let rpc: VoteRequest<u64> = decode(&request.payload)?;
+        let rpc = wire::decode_vote_request(&request.payload).map_err(wire_status)?;
         let result = group
             .raft()
             .vote(rpc)
             .await
             .map_err(|error| error.into_fatal().unwrap());
-        let payload = encode(&result)?;
+        let payload = wire::encode_vote_response(&result).map_err(wire_status)?;
         Ok(Response::new(native::RaftVoteResponse {
             envelope: Some(native::RaftEnvelope {
                 cluster_id: self.node.store_meta().cluster_id,
@@ -118,13 +105,13 @@ impl Raft for RaftService {
     ) -> Result<Response<native::RaftAppendEntriesResponse>, Status> {
         let request = request.into_inner();
         let (region_id, local_peer_id, from_peer_id, group) = self.route(&request.envelope)?;
-        let rpc: AppendEntriesRequest<TypeConfig> = decode(&request.payload)?;
+        let rpc = wire::decode_append_entries_request(&request.payload).map_err(wire_status)?;
         let result = group
             .raft()
             .append_entries(rpc)
             .await
             .map_err(|error| error.into_fatal().unwrap());
-        let payload = encode(&result)?;
+        let payload = wire::encode_append_entries_response(&result).map_err(wire_status)?;
         Ok(Response::new(native::RaftAppendEntriesResponse {
             envelope: Some(native::RaftEnvelope {
                 cluster_id: self.node.store_meta().cluster_id,
@@ -142,10 +129,9 @@ impl Raft for RaftService {
     ) -> Result<Response<native::RaftInstallSnapshotResponse>, Status> {
         let request = request.into_inner();
         let (region_id, local_peer_id, from_peer_id, group) = self.route(&request.envelope)?;
-        let rpc: InstallSnapshotRequest<TypeConfig> = decode(&request.payload)?;
-        let result: Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>> =
-            group.raft().install_snapshot(rpc).await;
-        let payload = encode(&result)?;
+        let rpc = wire::decode_install_snapshot_request(&request.payload).map_err(wire_status)?;
+        let result = group.raft().install_snapshot(rpc).await;
+        let payload = wire::encode_install_snapshot_response(&result).map_err(wire_status)?;
         Ok(Response::new(native::RaftInstallSnapshotResponse {
             envelope: Some(native::RaftEnvelope {
                 cluster_id: self.node.store_meta().cluster_id,

@@ -1,9 +1,8 @@
 use std::time::Duration;
 
-use openraft::error::{Fatal, InstallSnapshotError, RPCError, RaftError, SnapshotMismatch};
+use openraft::error::{RPCError, RaftError};
 use openraft::network::RPCTypes;
-use openraft::raft::{AppendEntriesResponse, InstallSnapshotResponse, VoteResponse};
-use openraft::{CommittedLeaderId, LeaderId, LogId, SnapshotSegmentId, Vote};
+use openraft::{LeaderId, Vote};
 
 use super::*;
 
@@ -27,89 +26,6 @@ fn test_invalid_peer_address() {
         },
     );
     assert!(network.client.is_err());
-}
-
-#[test]
-fn test_vote_wire_projection_roundtrip() {
-    let granted = VoteResponse {
-        vote: vote(2, 4),
-        vote_granted: true,
-        last_log_id: Some(LogId::new(CommittedLeaderId::new(2, 4), 9)),
-    };
-    let ok: Result<VoteResponse<u64>, Fatal<u64>> = Ok(granted);
-    let payload = encode_payload(&ok).unwrap();
-    assert_eq!(
-        decode_payload::<Result<VoteResponse<u64>, Fatal<u64>>>(&payload).unwrap(),
-        ok
-    );
-
-    let fatal: Result<VoteResponse<u64>, Fatal<u64>> = Err(Fatal::Stopped);
-    let payload = encode_payload(&fatal).unwrap();
-    assert_eq!(
-        decode_payload::<Result<VoteResponse<u64>, Fatal<u64>>>(&payload).unwrap(),
-        fatal
-    );
-}
-
-#[test]
-fn test_append_wire_projection_roundtrip() {
-    let ok: Result<AppendEntriesResponse<u64>, Fatal<u64>> = Ok(
-        AppendEntriesResponse::PartialSuccess(Some(LogId::new(CommittedLeaderId::new(3, 5), 12))),
-    );
-    let payload = encode_payload(&ok).unwrap();
-    assert_eq!(
-        decode_payload::<Result<AppendEntriesResponse<u64>, Fatal<u64>>>(&payload).unwrap(),
-        ok
-    );
-
-    let fatal: Result<AppendEntriesResponse<u64>, Fatal<u64>> = Err(Fatal::Panicked);
-    let payload = encode_payload(&fatal).unwrap();
-    assert_eq!(
-        decode_payload::<Result<AppendEntriesResponse<u64>, Fatal<u64>>>(&payload).unwrap(),
-        fatal
-    );
-}
-
-#[test]
-fn test_install_snapshot_error_roundtrip() {
-    let error: Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>> = Err(
-        RaftError::APIError(InstallSnapshotError::SnapshotMismatch(SnapshotMismatch {
-            expect: SnapshotSegmentId {
-                id: String::from("3-12-1"),
-                offset: 0,
-            },
-            got: SnapshotSegmentId {
-                id: String::from("9-9-9"),
-                offset: 64,
-            },
-        })),
-    );
-    let payload = encode_payload(&error).unwrap();
-    match decode_payload::<
-        Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>>,
-    >(&payload)
-    .unwrap()
-    {
-        Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(
-            mismatch,
-        ))) => {
-            assert_eq!(mismatch.expect.id, "3-12-1");
-            assert_eq!(mismatch.got.id, "9-9-9");
-            assert_eq!(mismatch.got.offset, 64);
-        }
-        other => panic!("snapshot mismatch must survive the wire, got {other:?}"),
-    }
-
-    let ok: Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>> =
-        Ok(InstallSnapshotResponse { vote: vote(4, 5) });
-    let payload = encode_payload(&ok).unwrap();
-    assert_eq!(
-        decode_payload::<
-            Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>>,
-        >(&payload)
-        .unwrap(),
-        ok
-    );
 }
 
 #[test]
