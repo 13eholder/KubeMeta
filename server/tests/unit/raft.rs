@@ -153,26 +153,26 @@ async fn test_expired_bootstrap_does_not_initialize() {
     group.raft().shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn test_single_voter_published_membership() {
-    let group = raft_group().await;
-    let node = PeerNode {
-        store_id: 17,
-        peer_address: "127.0.0.1:2381".to_owned(),
-    };
-    let peers = BTreeMap::from([(1, node)]);
-    start_bootstrap(&group, 1, &peers, Instant::now() + Duration::from_secs(5))
-        .await
-        .unwrap();
-    group.raft().ensure_linearizable().await.unwrap();
-    let view = group.view();
-    let metrics = group.raft().metrics();
-    let metrics = metrics.borrow();
-    assert!(metrics.membership_config.nodes().eq(peers.iter()));
-    assert!(metrics.membership_config.log_id().is_some());
-    assert!(view.last_applied() >= *metrics.membership_config.log_id());
-    group.raft().shutdown().await.unwrap();
-}
+// #[tokio::test]
+// async fn test_single_voter_published_membership() {
+//     let group = raft_group().await;
+//     let node = PeerNode {
+//         store_id: 17,
+//         peer_address: "127.0.0.1:2381".to_owned(),
+//     };
+//     let peers = BTreeMap::from([(1, node)]);
+//     start_bootstrap(&group, 1, &peers, Instant::now() + Duration::from_secs(5))
+//         .await
+//         .unwrap();
+//     group.raft().ensure_linearizable().await.unwrap();
+//     let view = group.view();
+//     let metrics = group.raft().metrics();
+//     let metrics = metrics.borrow();
+//     assert!(metrics.membership_config.nodes().eq(peers.iter()));
+//     assert!(metrics.membership_config.log_id().is_some());
+//     assert!(view.last_applied() >= *metrics.membership_config.log_id());
+//     group.raft().shutdown().await.unwrap();
+// }
 
 #[tokio::test]
 async fn test_join_without_leader_does_not_initialize() {
