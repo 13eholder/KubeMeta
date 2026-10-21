@@ -1,7 +1,7 @@
 use std::env;
 use std::error::Error;
 
-use server::{CONFIG_FILE, Config, start};
+use server::{CONFIG_FILE, Config, Server};
 use tokio::signal;
 
 #[tokio::main]
@@ -16,19 +16,21 @@ async fn main() {
         Ok(config) => config,
         Err(error) => exit_on_startup_error(&format!("load config {CONFIG_FILE}"), &error),
     };
-    let server = match start(config).await {
+    let server = match Server::bind(config) {
         Ok(server) => server,
-        Err(error) => exit_on_startup_error("start server", &error),
+        Err(error) => exit_on_startup_error("bind server endpoints", &error),
     };
 
-    server
-        .serve(async {
+    if let Err(error) = server
+        .run(async {
             if let Err(error) = signal::ctrl_c().await {
                 eprintln!("listen for Ctrl-C: {error}");
             }
         })
         .await
-        .unwrap_or_else(|error| panic!("{error:#}"));
+    {
+        exit_on_startup_error("run server", &error);
+    }
 }
 
 /// 启动失败立即终止：输出错误自身并逐层遍历可得 `source`，不依赖格式化捷径。

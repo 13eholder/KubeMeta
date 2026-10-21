@@ -241,11 +241,10 @@ impl SnapshotStore {
         let final_path = self.snap_file_path(&meta.snapshot_id);
         let std_file = file.lend_std().await?;
         let store = self.clone();
-        let std_file = tokio::task::spawn_blocking(move || {
-            store.persist(std_file, temp_path, final_path, Ok)
-        })
-        .await
-        .map_err(io::Error::other)??;
+        let std_file =
+            tokio::task::spawn_blocking(move || store.persist(std_file, temp_path, final_path, Ok))
+                .await
+                .map_err(io::Error::other)??;
 
         file.reclaim_std(std_file);
 

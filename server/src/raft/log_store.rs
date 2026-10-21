@@ -94,6 +94,20 @@ impl SharedStorage {
     pub(super) fn log_store(&self, region_id: u64) -> RaftLogStore {
         RaftLogStore::new(region_id, Arc::clone(&self.db))
     }
+
+    pub(crate) fn region_has_state(&self, region_id: u64) -> Result<bool, RaftStateError> {
+        let store = self.log_store(region_id);
+        let last_purged: Option<LogId<NodeId>> = store
+            .read_meta(META_LAST_PURGED)
+            .map_err(|source| RaftStateError::Read { region_id, source })?;
+        if last_purged.is_some() {
+            return Ok(true);
+        }
+        Ok(store
+            .last_entry()
+            .map_err(|source| RaftStateError::Read { region_id, source })?
+            .is_some())
+    }
 }
 
 impl RaftLogStore {
@@ -326,6 +340,16 @@ pub(crate) enum LogStoreError {
     Decode(#[source] bincode::error::DecodeError),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RaftStateError {
+    #[error("read persisted raft state for region {region_id}")]
+    Read {
+        region_id: u64,
+        #[source]
+        source: LogStoreError,
+    },
+}
+
 fn read_vote_ctx(error: LogStoreError) -> StorageError<NodeId> {
     StorageIOError::read_vote(&error).into()
 }
@@ -341,3 +365,7 @@ fn read_logs_ctx(error: LogStoreError) -> StorageError<NodeId> {
 fn write_logs_ctx(error: LogStoreError) -> StorageError<NodeId> {
     StorageIOError::write_logs(&error).into()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/raft/log_store.rs"]
+mod tests;

@@ -151,12 +151,12 @@ async fn open_issued(dir: &Path) -> (Arc<Metadata>, Arc<FatalState>, AllocatorRe
     let (metadata, fatal, _initial) = open(dir).await;
     metadata
         .persist_allocator(AllocatorRecord {
-            issued_end: ISSUED_END
+            issued_end: ISSUED_END,
         })
         .await
         .unwrap();
     let allocator = AllocatorRecord {
-        issued_end: ISSUED_END
+        issued_end: ISSUED_END,
     };
     (metadata, fatal, allocator)
 }
@@ -218,12 +218,7 @@ async fn wait_for_bootstrap(metadata: &Metadata) {
 async fn test_open_initializes_empty_hard_state() {
     let dir = TempDir::new("open-empty");
     let (metadata, _fatal, allocator) = open(dir.path()).await;
-    assert_eq!(
-        allocator,
-        AllocatorRecord {
-            issued_end: 1
-        }
-    );
+    assert_eq!(allocator, AllocatorRecord { issued_end: 1 });
     assert_eq!(metadata.cluster_id(), ClusterId::try_from(CLUSTER).unwrap());
     assert_eq!(metadata.member().id, SCHEDULER_MEMBER_ID);
     assert_eq!(metadata.member().address.to_string(), ADVERTISE);
@@ -244,12 +239,7 @@ async fn test_open_initializes_empty_hard_state() {
     drop(metadata);
 
     let (metadata, allocator) = reopen(dir.path()).await;
-    assert_eq!(
-        allocator,
-        AllocatorRecord {
-            issued_end: 1
-        }
-    );
+    assert_eq!(allocator, AllocatorRecord { issued_end: 1 });
     assert!(!metadata.is_bootstrapped());
 }
 
@@ -969,7 +959,7 @@ async fn test_poison_stops_hard_writes_without_publishing() {
 
     let error = metadata
         .persist_allocator(AllocatorRecord {
-            issued_end: ISSUED_END * 2
+            issued_end: ISSUED_END * 2,
         })
         .await
         .unwrap_err();
@@ -1018,9 +1008,7 @@ async fn test_persist_allocator_serializes_with_put_store() {
         let metadata = Arc::clone(&metadata);
         async move {
             metadata
-                .persist_allocator(AllocatorRecord {
-                    issued_end: 9
-                })
+                .persist_allocator(AllocatorRecord { issued_end: 9 })
                 .await
         }
     });
@@ -1034,12 +1022,7 @@ async fn test_persist_allocator_serializes_with_put_store() {
     drop(metadata);
 
     let (metadata, allocator) = reopen(dir.path()).await;
-    assert_eq!(
-        allocator,
-        AllocatorRecord {
-            issued_end: 9
-        }
-    );
+    assert_eq!(allocator, AllocatorRecord { issued_end: 9 });
     assert_eq!(metadata.all_stores(), vec![record]);
 }
 

@@ -220,7 +220,7 @@ RPCOption 的 hard_ttl 通过方法读取，超时会使进行中的 RPC future 
 
 ## 项目对照与重新核实条件
 
-- 项目配置、网络与状态机接线见 [`server/src/raft.rs`](../../../server/src/raft.rs)，启动编排见 [`server/src/bootstrap.rs`](../../../server/src/bootstrap.rs)；部署前提与身份/发布不变量由[系统不变量](../architecture/invariants.md)维护。
-- 当前行为入口：[请求生命周期](../architecture/request-flow.md)。项目的 permit、完成任务、完整视图发布及 fresh-start 限制与库事实分开维护。
+- 项目配置、网络与状态机接线见 [`server/src/raft.rs`](../../../server/src/raft.rs)，端点bind/run与装配编排见 [`server/src/server.rs`](../../../server/src/server.rs)及[`server/src/bootstrap.rs`](../../../server/src/bootstrap.rs)；部署前提与身份/发布不变量由[系统不变量](../architecture/invariants.md)维护。
+- 生产代码不获取raw `RaftNode`：RaftGroup仅暴露metrics快照、`client_write_ff`、vote/append_entries/install_snapshot、shutdown与`core_stop_reason`窄能力；测试raw能力仅经`cfg(test)`的`raft_for_test`访问链取得。当前行为入口：[请求生命周期](../architecture/request-flow.md)。项目的permit、TaskSet完成任务、完整视图发布与恢复限制同库事实分开维护。
 - 升级 OpenRaft、改变 feature/runtime/responder、引入多节点/learner、实现快照或恢复、改变存储执行方式时，只重新核实受影响条目并更新本文；不因一个条目失效而重读整个库。
 - 跨节点故障恢复、任意错误安全重试、全局 exactly-once 与性能上界需要各自的适用条件和运行证据；超出已列条件时重新核实，不以缓存补猜。

@@ -396,9 +396,7 @@ fn tso_peek() -> native::TsoRequest {
     }
 }
 
-async fn next_tso(
-    responses: &mut tonic::Streaming<native::TsoResponse>,
-) -> native::TsoResponse {
+async fn next_tso(responses: &mut tonic::Streaming<native::TsoResponse>) -> native::TsoResponse {
     tokio::time::timeout(Duration::from_secs(3), responses.message())
         .await
         .expect("tso response arrives within 3s")

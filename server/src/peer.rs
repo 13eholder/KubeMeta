@@ -6,14 +6,40 @@ use tokio::time::Instant;
 use crate::command::{
     CommandMeta, KeyRange, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
 };
-use crate::node::{
-    GlobalCtx, HeartbeatPeer, HeartbeatProgress, HeartbeatSnapshot, RegionMeta, StoreMeta,
-};
+use crate::context::{NodeContext, RegionMeta, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
 use crate::scheduler::TsoClient;
+use crate::tasks::TaskSet;
 
 mod execution;
 use execution::PeerExecution;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeartbeatPeer {
+    pub(crate) peer_id: u64,
+    pub(crate) store_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeartbeatProgress {
+    pub(crate) peer_id: u64,
+    pub(crate) matched_index: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeartbeatSnapshot {
+    pub(crate) region_id: u64,
+    pub(crate) peer_id: u64,
+    pub(crate) store_id: u64,
+    pub(crate) epoch: RegionEpoch,
+    pub(crate) peers: Vec<HeartbeatPeer>,
+    pub(crate) leader_id: Option<u64>,
+    pub(crate) leader_store_id: Option<u64>,
+    pub(crate) leader_term: u64,
+    pub(crate) watermark: i64,
+    pub(crate) leader_last_log_index: Option<u64>,
+    pub(crate) progress: Vec<HeartbeatProgress>,
+}
 
 /// 写提议结果未知的真实分类；在发生处捕获。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,12 +105,32 @@ pub enum PeerError {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerStartMode {
+    Initialize,
+    Join,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RaftStopError {
+    #[error("raft core task did not stop cleanly")]
+    Join {
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    #[error("raft core stopped with a fatal error")]
+    Fatal {
+        #[from]
+        source: openraft::error::Fatal<u64>,
+    },
+}
+
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
     peer_id: u64,
     /// 共享节点上下文。
-    ctx: Arc<GlobalCtx>,
+    ctx: Arc<NodeContext>,
     raft_group: RaftGroup,
     execution: Arc<PeerExecution>,
 }
@@ -95,11 +141,16 @@ impl Peer {
     pub(crate) fn new(
         peer_id: u64,
         region_id: u64,
-        ctx: Arc<GlobalCtx>,
+        ctx: Arc<NodeContext>,
         raft_group: RaftGroup,
         tso: TsoClient,
+        tasks: Arc<TaskSet>,
     ) -> Self {
-        let execution = Arc::new(PeerExecution::new(ctx.config.node.admission_permits, tso));
+        let execution = Arc::new(PeerExecution::new(
+            ctx.config.node.admission_permits,
+            tso,
+            tasks,
+        ));
         let peer = Self {
             region_id,
             peer_id,
@@ -117,15 +168,83 @@ impl Peer {
         peer
     }
 
-    pub(crate) async fn start(&self, deadline: Instant) -> Result<(), RaftStartError> {
+    pub(crate) async fn start(
+        &self,
+        mode: PeerStartMode,
+        deadline: Instant,
+    ) -> Result<(), RaftStartError> {
         let peers = &self.region_meta().peers;
-        if self.ctx.config.cluster.bootstrap {
-            start_bootstrap(&self.raft_group, self.peer_id, peers, deadline).await?;
-        } else {
-            start_join(&self.raft_group, self.peer_id, peers, deadline).await?;
+        match mode {
+            PeerStartMode::Initialize => {
+                start_bootstrap(&self.raft_group, self.peer_id, peers, deadline).await?
+            }
+            PeerStartMode::Join => {
+                start_join(&self.raft_group, self.peer_id, peers, deadline).await?
+            }
         }
         self.assert_identity(&self.ctx.store_meta);
         Ok(())
+    }
+
+    pub(crate) fn close(&self) {
+        self.execution.close();
+    }
+
+    pub(crate) async fn stop(&self) -> Result<(), RaftStopError> {
+        self.raft_group
+            .shutdown()
+            .await
+            .map_err(|source| RaftStopError::Join { source })?;
+        match self.core_stop_reason().await {
+            None | Some(openraft::error::Fatal::Stopped) => Ok(()),
+            Some(source) => Err(RaftStopError::Fatal { source }),
+        }
+    }
+
+    pub(crate) async fn core_stop_reason(&self) -> Option<openraft::error::Fatal<u64>> {
+        self.raft_group.core_stop_reason().await
+    }
+
+    pub(crate) fn assert_membership(&self) {
+        let expected = &self.region_meta().peers;
+        let metrics = self.raft_group.metrics();
+        let membership = metrics.membership_config.membership();
+        assert!(
+            membership.get_joint_config().len() == 1 && membership.nodes().eq(expected.iter()),
+            "region {} formed membership {:?} does not match the described peers {:?}",
+            self.region_id,
+            membership,
+            expected
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raft_group_for_test(&self) -> &RaftGroup {
+        &self.raft_group
+    }
+
+    pub(crate) async fn vote(
+        &self,
+        rpc: openraft::raft::VoteRequest<u64>,
+    ) -> Result<openraft::raft::VoteResponse<u64>, openraft::error::RaftError<u64>> {
+        self.raft_group.vote(rpc).await
+    }
+
+    pub(crate) async fn append_entries(
+        &self,
+        rpc: openraft::raft::AppendEntriesRequest<crate::raft::TypeConfig>,
+    ) -> Result<openraft::raft::AppendEntriesResponse<u64>, openraft::error::RaftError<u64>> {
+        self.raft_group.append_entries(rpc).await
+    }
+
+    pub(crate) async fn install_snapshot(
+        &self,
+        rpc: openraft::raft::InstallSnapshotRequest<crate::raft::TypeConfig>,
+    ) -> Result<
+        openraft::raft::InstallSnapshotResponse<u64>,
+        openraft::error::RaftError<u64, openraft::error::InstallSnapshotError>,
+    > {
+        self.raft_group.install_snapshot(rpc).await
     }
 
     /// 本组 Region ID。
@@ -149,8 +268,7 @@ impl Peer {
     }
 
     pub(crate) fn heartbeat_snapshot(&self) -> HeartbeatSnapshot {
-        let metrics = self.raft_group.raft().metrics();
-        let metrics = metrics.borrow();
+        let metrics = self.raft_group.metrics();
         let peers: Vec<HeartbeatPeer> = metrics
             .membership_config
             .nodes()
@@ -197,7 +315,7 @@ impl Peer {
     }
 
     fn raft_node_id(&self) -> u64 {
-        self.raft_group.raft().metrics().borrow().id
+        self.raft_group.metrics().id
     }
 
     fn region_meta(&self) -> &RegionMeta {

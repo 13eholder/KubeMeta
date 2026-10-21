@@ -56,7 +56,12 @@ struct Fixture {
 }
 
 async fn open(dir: &Path) -> Fixture {
-    open_with(dir, AllocatorRecord { issued_end: ISSUED_END })
+    open_with(
+        dir,
+        AllocatorRecord {
+            issued_end: ISSUED_END,
+        },
+    )
     .await
 }
 
@@ -101,7 +106,10 @@ async fn bootstrapped(fixture: &Fixture) {
             region_id: issued(&fixture.allocator, 3),
             start_key: Bytes::from_static(b"/registry/"),
             end_key: Bytes::from_static(b"/registry0"),
-            epoch: RegionEpoch { version: 1, conf_ver: 1 },
+            epoch: RegionEpoch {
+                version: 1,
+                conf_ver: 1,
+            },
             peers: vec![IssuedPeer {
                 id: issued(&fixture.allocator, 4),
                 store_id: store_id(2),
@@ -450,7 +458,13 @@ async fn test_decode_bootstrap() {
     assert_eq!(input.region_id.meta_id(), meta(3));
     assert_eq!(input.start_key, Bytes::from_static(b"/registry/"));
     assert_eq!(input.end_key, Bytes::from_static(b"/registry0"));
-    assert_eq!(input.epoch, RegionEpoch { version: 1, conf_ver: 1 });
+    assert_eq!(
+        input.epoch,
+        RegionEpoch {
+            version: 1,
+            conf_ver: 1
+        }
+    );
     assert_eq!(
         input
             .peers
@@ -484,7 +498,11 @@ async fn test_decode_bootstrap() {
             .iter()
             .map(|peer| (peer.id.meta_id(), peer.store_id))
             .collect::<Vec<_>>(),
-        vec![(meta(6), store_id(2)), (meta(7), store_id(3)), (meta(8), store_id(4))]
+        vec![
+            (meta(6), store_id(2)),
+            (meta(7), store_id(3)),
+            (meta(8), store_id(4))
+        ]
     );
 
     let mut request = bootstrap_request(2, 3, 4);
@@ -706,7 +724,12 @@ fn test_decode_region_heartbeat() {
         peer_id: 5,
         store_id: 2,
     });
-    request.region.as_mut().unwrap().peers.sort_by_key(|peer| peer.peer_id);
+    request
+        .region
+        .as_mut()
+        .unwrap()
+        .peers
+        .sort_by_key(|peer| peer.peer_id);
     let heartbeat = decode_region_heartbeat(request).unwrap();
     assert_eq!(heartbeat.region.peers.len(), 2);
 }
@@ -1383,7 +1406,7 @@ async fn test_alloc_id_exhausted_rpc() {
     let fixture = open_with(
         dir.path(),
         AllocatorRecord {
-            issued_end: u64::MAX
+            issued_end: u64::MAX,
         },
     )
     .await;

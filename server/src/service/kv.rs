@@ -6,7 +6,8 @@ use kubemeta_proto::kubemeta::{self as native};
 use tonic::{Request, Response, Status};
 
 use crate::command::{KeyValue, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome, TxnResult};
-use crate::node::{NodeStorage, StoreMeta};
+use crate::context::StoreMeta;
+use crate::node::NodeStorage;
 use crate::service::{UnavailablePath, command_meta, peer_error, response_header, result_meta};
 
 mod convert;

@@ -1,63 +1,76 @@
 //! NodeStorage：节点级存储入口。
 //!
 //! 持节点共享上下文与 Router；节点身份与 Region 描述集中在唯一
-//! [`StoreMeta`]，与唯一 [`Config`](crate::config::Config) 一起经 [`GlobalCtx`] 共享，发布后
+//! [`StoreMeta`]，与唯一 [`Config`](crate::config::Config) 一起经 [`NodeContext`] 共享，发布后
 //! 不再修改。
 
-mod global_ctx;
 mod router;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-pub(crate) use global_ctx::{GlobalCtx, RegionMeta, StoreMeta};
 use router::Router;
+use tokio::time::Instant;
 
-use crate::command::{
-    CommandMeta, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
-};
-use crate::peer::Peer;
-use crate::raft::{RaftGroup, RaftStartError, SharedStorage, SnapshotManager, create_raft};
+use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use crate::context::{NodeContext, StoreMeta};
+use crate::peer::{HeartbeatSnapshot, Peer, PeerError, PeerStartMode, RaftStopError};
+use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
+use crate::tasks::{TaskSet, TaskSetError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HeartbeatPeer {
-    pub(crate) peer_id: u64,
-    pub(crate) store_id: u64,
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NodeStartError {
+    #[error("start plan does not match described regions (missing: {missing:?}, extra: {extra:?})")]
+    PlanMismatch { missing: Vec<u64>, extra: Vec<u64> },
+    #[error("start region {region_id}")]
+    Region {
+        region_id: u64,
+        #[source]
+        source: RaftStartError,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HeartbeatProgress {
-    pub(crate) peer_id: u64,
-    pub(crate) matched_index: Option<u64>,
+#[derive(Debug, thiserror::Error)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum NodeStopError {
+    #[error("stop region {region_id}")]
+    Region {
+        region_id: u64,
+        #[source]
+        source: RaftStopError,
+    },
+    #[error("managed data tasks did not drain cleanly")]
+    Tasks {
+        #[from]
+        source: TaskSetError,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HeartbeatSnapshot {
-    pub(crate) region_id: u64,
-    pub(crate) peer_id: u64,
-    pub(crate) store_id: u64,
-    pub(crate) epoch: RegionEpoch,
-    pub(crate) peers: Vec<HeartbeatPeer>,
-    pub(crate) leader_id: Option<u64>,
-    pub(crate) leader_store_id: Option<u64>,
-    pub(crate) leader_term: u64,
-    pub(crate) watermark: i64,
-    pub(crate) leader_last_log_index: Option<u64>,
-    pub(crate) progress: Vec<HeartbeatProgress>,
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NodeRuntimeError {
+    #[error("raft group for region {region_id} reached a fatal state")]
+    GroupFatal {
+        region_id: u64,
+        #[source]
+        source: openraft::error::Fatal<u64>,
+    },
 }
 
 pub(crate) struct NodeStorage {
     storage: SharedStorage,
-    ctx: Arc<GlobalCtx>,
+    ctx: Arc<NodeContext>,
     router: Arc<Router>,
-    raft_groups: RwLock<BTreeMap<u64, RaftGroup>>,
     snapshot_manager: SnapshotManager,
     tso: crate::scheduler::TsoClient,
+    tasks: Arc<TaskSet>,
+    stopping: AtomicBool,
 }
 
 impl NodeStorage {
     pub(crate) fn new(
-        ctx: Arc<GlobalCtx>,
+        ctx: Arc<NodeContext>,
         storage: SharedStorage,
         tso: crate::scheduler::TsoClient,
     ) -> Self {
@@ -67,13 +80,147 @@ impl NodeStorage {
             storage,
             ctx,
             router,
-            raft_groups: RwLock::new(BTreeMap::new()),
             snapshot_manager,
             tso,
+            tasks: Arc::new(TaskSet::new()),
+            stopping: AtomicBool::new(false),
         }
     }
 
-    pub(crate) async fn create_peer(&self, region_id: u64) -> Result<Peer, RaftStartError> {
+    pub(crate) async fn start(
+        &self,
+        plan: BTreeMap<u64, PeerStartMode>,
+    ) -> Result<(), NodeStartError> {
+        let regions = self.ctx.store_meta.regions();
+        let missing = regions
+            .keys()
+            .filter(|region_id| !plan.contains_key(region_id))
+            .copied()
+            .collect::<Vec<_>>();
+        let extra = plan
+            .keys()
+            .filter(|region_id| !regions.contains_key(region_id))
+            .copied()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() || !extra.is_empty() {
+            return Err(NodeStartError::PlanMismatch { missing, extra });
+        }
+        let mut staged = Vec::with_capacity(plan.len());
+        for (&region_id, mode) in &plan {
+            let peer = self
+                .assemble_peer(region_id)
+                .await
+                .map_err(|source| NodeStartError::Region { region_id, source })?;
+            self.router.stage(peer.clone());
+            staged.push((region_id, peer, *mode));
+        }
+        for (region_id, peer, mode) in staged {
+            let deadline = Instant::now()
+                + Duration::from_millis(self.ctx.config.raft.region_start_timeout_ms);
+            peer.start(mode, deadline)
+                .await
+                .map_err(|source| NodeStartError::Region { region_id, source })?;
+            self.router.register(peer);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn stop(&self) -> Result<(), NodeStopError> {
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let peers = self.router.peers();
+        for peer in &peers {
+            peer.close();
+        }
+        self.tasks.close_external_producers();
+        let mut first: Option<NodeStopError> = None;
+        for peer in &peers {
+            if let Err(source) = peer.stop().await {
+                let error = NodeStopError::Region {
+                    region_id: peer.region_id(),
+                    source,
+                };
+                if first.is_none() {
+                    first = Some(error);
+                }
+            }
+        }
+        let tasks = self
+            .tasks
+            .wait()
+            .await
+            .err()
+            .map(|source| NodeStopError::Tasks { source });
+        first.or(tasks).map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn finish_stop(&self) {
+        self.stopping.store(false, Ordering::Release);
+        self.router.clear();
+    }
+
+    pub(crate) async fn check_raft_groups(&self) -> Result<(), NodeRuntimeError> {
+        let stopping = self.stopping.load(Ordering::Acquire);
+        for peer in self.router.peers() {
+            if let Some(source) = peer.core_stop_reason().await {
+                if stopping && source == openraft::error::Fatal::Stopped {
+                    continue;
+                }
+                return Err(NodeRuntimeError::GroupFatal {
+                    region_id: peer.region_id(),
+                    source,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tasks(&self) -> Arc<TaskSet> {
+        Arc::clone(&self.tasks)
+    }
+
+    pub(crate) fn replication_peer(&self, region_id: u64) -> Option<Peer> {
+        self.router.peer(region_id)
+    }
+
+    pub(crate) async fn vote(
+        &self,
+        region_id: u64,
+        rpc: openraft::raft::VoteRequest<u64>,
+    ) -> Result<openraft::raft::VoteResponse<u64>, openraft::error::RaftError<u64>> {
+        self.replication_peer(region_id)
+            .expect("replication peer must stay registered while the peer listener serves it")
+            .vote(rpc)
+            .await
+    }
+
+    pub(crate) async fn append_entries(
+        &self,
+        region_id: u64,
+        rpc: openraft::raft::AppendEntriesRequest<crate::raft::TypeConfig>,
+    ) -> Result<openraft::raft::AppendEntriesResponse<u64>, openraft::error::RaftError<u64>> {
+        self.replication_peer(region_id)
+            .expect("replication peer must stay registered while the peer listener serves it")
+            .append_entries(rpc)
+            .await
+    }
+
+    pub(crate) async fn install_snapshot(
+        &self,
+        region_id: u64,
+        rpc: openraft::raft::InstallSnapshotRequest<crate::raft::TypeConfig>,
+    ) -> Result<
+        openraft::raft::InstallSnapshotResponse<u64>,
+        openraft::error::RaftError<u64, openraft::error::InstallSnapshotError>,
+    > {
+        self.replication_peer(region_id)
+            .expect("replication peer must stay registered while the peer listener serves it")
+            .install_snapshot(rpc)
+            .await
+    }
+
+    async fn assemble_peer(&self, region_id: u64) -> Result<Peer, RaftStartError> {
         let Some(region) = self.ctx.store_meta.regions().get(&region_id) else {
             panic!("region {region_id} is not described in shared store meta");
         };
@@ -87,30 +234,14 @@ impl NodeStorage {
             &self.storage,
         )
         .await?;
-        {
-            let mut groups = self.raft_groups.write().unwrap();
-            assert!(
-                !groups.contains_key(&region_id),
-                "region {region_id} already registered an inbound raft instance"
-            );
-            groups.insert(region_id, raft_group.clone());
-        }
         Ok(Peer::new(
             peer_id,
             region_id,
             Arc::clone(&self.ctx),
             raft_group,
             self.tso.clone(),
+            Arc::clone(&self.tasks),
         ))
-    }
-
-    pub(crate) fn raft_group(&self, region_id: u64) -> Option<RaftGroup> {
-        self.raft_groups.read().unwrap().get(&region_id).cloned()
-    }
-
-    pub(crate) fn add_peer(&self, peer: &Peer) {
-        peer.assert_identity(&self.ctx.store_meta);
-        self.router.register(peer.clone())
     }
 
     pub(crate) fn heartbeat_snapshot(&self, region_id: u64) -> HeartbeatSnapshot {
@@ -128,7 +259,10 @@ impl NodeStorage {
         &self,
         meta: CommandMeta,
         command: TxnCommand,
-    ) -> Result<TxnOutcome, crate::peer::PeerError> {
+    ) -> Result<TxnOutcome, PeerError> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(PeerError::Unavailable { diagnostic: None });
+        }
         self.router.txn(meta, command).await
     }
 
@@ -136,8 +270,21 @@ impl NodeStorage {
         &self,
         meta: CommandMeta,
         command: RangeCommand,
-    ) -> Result<RangeOutcome, crate::peer::PeerError> {
+    ) -> Result<RangeOutcome, PeerError> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(PeerError::Unavailable { diagnostic: None });
+        }
         self.router.range(meta, command).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_raft_group_for_test(
+        &self,
+        region_id: u64,
+    ) -> Option<crate::raft::RaftGroup> {
+        self.router
+            .peer(region_id)
+            .map(|peer| peer.raft_group_for_test().clone())
     }
 }
 

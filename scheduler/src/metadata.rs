@@ -552,9 +552,12 @@ impl Metadata {
             }
             None => {
                 claims.insert(record.id.meta_id(), IdKind::Store);
-                stores
-                    .by_id
-                    .insert(record.id, StoreEntry { record: record.clone() });
+                stores.by_id.insert(
+                    record.id,
+                    StoreEntry {
+                        record: record.clone(),
+                    },
+                );
             }
         }
         stores

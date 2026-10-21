@@ -1,12 +1,12 @@
 # 模块边界：封装单元与依赖禁令
 
-**最后核实**：2026-10-20
+**最后核实**：2026-10-22
 
 ## 核心规则
 
 - 顶层业务模块（如 service、node、peer、raft、mvcc、command）是封装边界；通过模块根的声明或 re-export 明确对外出口。
 - 内部子模块由所属顶层模块管理，可以按内部职责协作；禁止其他顶层模块经内部子模块路径依赖其实现。
-- 可见性默认 `pub(crate)`，但它只表示 Rust 可见范围，不自动授予对外 API 身份；当前 crate 对外入口经 `lib.rs` 导出 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`start`、`BootstrapError`、`RaftStartError`、`SchedulerError`、`ControlPlaneOperation`、`Server`。
+- 可见性默认 `pub(crate)`，但它只表示 Rust 可见范围，不自动授予对外 API 身份；当前 crate 对外入口经 `lib.rs` 导出 `Config`、`CONFIG_FILE`、`ConfigLoadError`、`Server`、`BindError`、`RunError`。
 - 返回值及其公开字段/方法也是出口契约的一部分；允许消费不透明返回值，不因此允许访问其私有实现或扩大导出面。
 - 封装同时限定功能、错误暴露与处理责任；读取内部实现的任务授权不改变代码依赖边界。
 
@@ -16,31 +16,33 @@
 
 | 调用/使用方 | 允许依赖的顶层模块 | 范围 |
 |---|---|---|
-| service | node、command、peer | 原生请求入口、领域转换、PeerError → native `Error` 信封编码；不直读 MVCC/Router 内部 |
-| peer | raft、command、scheduler（仅 TSO 窄句柄）、node 的 `GlobalCtx` | 持有 RaftGroup 与动态 peer 身份，按 bootstrap/join 角色成形；Raft 调用、读视图、NotLeader 领域映射；TSO 句柄仅取号/peek，不穿透网络实现；GlobalCtx 只读 Region 与 admission 配置 |
-| raft | mvcc、command、config（仅 RaftConfig 只读输入）、kubemeta-proto/tonic（仅 Raft 数据面） | 封装同源 Raft/reader、单组存储、成员成形、逻辑快照与完整视图发布；从共享配置借用并映射 OpenRaft 参数，不重新解析或复制 Config；仅 vote/append/install_snapshot 数据面传输，不承担 Scheduler 发现，不依赖 node/service/SchedulerClient |
+| service | context、node、command、peer | 原生请求入口、领域转换、PeerError → native `Error` 信封编码；不直读 MVCC/Router 内部 |
+| context | config、command | `NodeContext = Config + StoreMeta` 单 Arc 冻结共享；拥有 StoreMeta/RegionMeta/PeerNode与描述校验，不依赖运行时上层 |
+| peer | context、raft、command、scheduler（仅 TSO 窄句柄） | 持有 RaftGroup 与动态 peer 身份，按 `PeerStartMode` 参数成形；Raft 窄能力调用、读视图、NotLeader 领域映射、单组 close/stop；TSO 句柄仅取号/peek |
+| raft | context、mvcc、command、config（仅 RaftConfig 只读输入）、kubemeta-proto/tonic（仅 Raft 数据面） | 封装同源 Raft/reader、单组存储、成员成形、逻辑快照与完整视图发布；对外只暴露 metrics/client_write_ff/复制RPC/shutdown/core_stop_reason窄能力，生产 raw getter不存在 |
 | mvcc | command | 纯领域数据与执行，不依赖 raft 或协议层 |
+| tasks | 无其他顶层业务模块 | 节点级 TaskSet：登记/完成流/关闭生产者/稳定归零与单消费者语义；不感知业务类型 |
 | command、config | 无其他顶层业务模块 | 领域类型或配置 schema |
-| bootstrap（启动编排） | config、node、peer、raft、server、scheduler | 双 socket bind 先于 Scheduler；发现完整拓扑后装配节点，经模块根启动受监督 peer listener，再 create/start/add；最后组装 client socket 与 peer 服务句柄，不直接构造 LogStore、StateMachine 或 Peer |
-| server（网络与 gRPC 服务） | node、service、scheduler、raft（仅入站适配） | 按 Region 从 node 根只读注册表取得 RaftGroup，提供 peer 入站服务并监督生命周期；从 node 根采集协议无关心跳，显式转换 Scheduler DTO；按 leader/follower 门禁监听 client；不负责发现、发号或 DB 准备 |
-| scheduler（网络客户端模块） | 无其他顶层业务模块 | Scheduler 控制面 unary 与心跳双向流的 tonic 封装、类型化远端失败、单次 RPC deadline 与预算内重试、协议无关的心跳输入 DTO，以及 TSO 双向流窄句柄（allocate/peek，Clone 且复用已绑定 Channel/身份）；只依赖 proto/tonic 与自有类型，不依赖 node/peer/raft，不持有节点或 Raft 状态 |
-| node（节点装配与派发） | config、peer、raft、command | 经 `GlobalCtx` 提供节点共享上下文与 Region 描述；私有持有 TSO 窄句柄并在 `create_peer` 时按 Region 注入 Peer，句柄不进入 `GlobalCtx`；基于既有描述经 `create_peer` 只构造 Peer（peer_id 取自描述），由调用方独立 start，再由 `add_peer` 登记（登记前复核 peer_id 三方一致）；内部 Router 派发请求，模块根导出协议无关的只读 `HeartbeatSnapshot` 供 server 采集；不承担目录/DB 准备、网络绑定或 Raft 内部组件拼装 |
+| bootstrap（装配层） | config、context、node、peer、raft、scheduler、server | Scheduler 发现、目录/共享存储/NodeStorage/启动计划构造；消费 bind 本地地址与心跳配置类型，不启动 Peer、不操作 Raft、不 listen、不拥有停止流程 |
+| server（生命周期与网络服务） | bootstrap、node、service、scheduler、tasks、raft（仅 wire/入站类型） | `Server::bind`只保留双socket；run调用assemble、启动peer listener、经NodeStorage复制入口收vote/append/snapshot、监督心跳/client/TaskSet并统一收尾 |
+| scheduler（网络客户端模块） | 无其他顶层业务模块 | Scheduler 控制面 unary 与心跳双向流的 tonic 封装、类型化远端失败、单次 RPC deadline 与预算内重试、协议无关心跳输入 DTO，以及 TSO 双向流窄句柄；不持有节点或 Raft 状态 |
+| node（节点资源与派发） | context、peer、raft、command、tasks | 持有共享存储、SnapshotManager、TaskSet与唯一Router；start(plan)构造/stage/start/register全部Peer，stop聚合收尾；注入TSO句柄，汇集心跳；不承担网络绑定或控制面发现 |
 
 装配层只能消费白名单出口；新增依赖先批准再登记。raft 的 proto/tonic 依赖仅用于 Raft 数据面，控制面与 TSO 网络仍由 scheduler 模块拥有；mvcc 无网络依赖，node 仅注入 TSO 窄句柄与提供只读注册表/心跳。测试装配权限不能扩大生产依赖。
 
-node 保留 `node.rs` 作为模块根与 `NodeStorage` 定义；`node/global_ctx.rs` 管理 `GlobalCtx`、`StoreMeta`、`RegionMeta` 及描述校验，`node/router.rs` 管理注册表和请求派发。模块根导出 `GlobalCtx`、`StoreMeta`、`RegionMeta` 与协议无关的只读 `HeartbeatSnapshot`（region/peer 身份、epoch、leader/term、applied watermark 与 last-log）；其他顶层模块只经这些根出口消费能力，不依赖内部子模块路径。server 经 node 根的 `heartbeat_snapshot` 出口采集心跳状态并显式转换为 scheduler 模块的输入 DTO；心跳数据不穿透 Peer/Raft 内部，StoreHeartbeat 的容量类数据来自 Server 与配置层面。
+`context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，只依赖标准库与tokio同步原语，不感知写/读业务类型。
 
-启动编排由顶层 bootstrap 拥有：bootstrap.rs 负责网络配置、双 socket bind 与 Scheduler 完整拓扑发现；bootstrap/node.rs 负责目录、共享存储、先行 peer listener 与 Region 启动协调；bootstrap/region.rs 负责单 Region create → start → add。crate 根只 re-export 入口和错误，不持有编排函数体。
+启动切片由server与bootstrap共同完成且允许该双向引用：`Server::run`调用`bootstrap::assemble`取得AssembledNode，assemble消费server在bind期记录的本地地址与心跳配置类型；除此之外bootstrap不启动Peer、不listen、不操作Raft、不拥有停止流程。bootstrap/node.rs只准备目录与共享存储、读取`region_has_state`构造启动计划并构造NodeStorage。
 
-`server` crate 的 `scheduler` 模块承载 Scheduler 控制面、心跳与 TSO 的 tonic 客户端：封装控制面 unary 与心跳双向流，提供类型化远端失败、单次 RPC deadline 与统一预算内的重试执行器，并定义协议无关的心跳输入 DTO；它只依赖 proto/tonic 与自有类型，不依赖 node/peer/raft。TSO 以 Clone 窄句柄提供 allocate/peek：同一共享流至多一个未完成 exchange、有界序列化，取消已发出的 exchange 时废弃整条未完成流，不将迟到响应留给后续请求；运行期只使用调用方原 deadline。Server 采集 `HeartbeatSnapshot` 并显式转换为该 DTO，scheduler 模块只做网络编码。
+`server` crate 的 `scheduler` 模块承载 Scheduler 控制面、心跳与 TSO 的 tonic 客户端：封装控制面 unary 与心跳双向流，提供类型化远端失败、单次 RPC deadline 与统一预算内的重试执行器，并定义协议无关的心跳输入 DTO；它只依赖 proto/tonic 与自有类型，不依赖 node/peer/raft。TSO 以 Clone 窄句柄提供 allocate/peek：同一共享流至多一个未完成 exchange、有界序列化，取消已发出的 exchange 时废弃整条未完成流，不将迟到响应留给后续请求；运行期只使用调用方原 deadline。Server 采集心跳快照并显式转换为该 DTO，scheduler 模块只做网络编码。
 
-Router 及其供 node 调用的方法使用 `pub(super)`，不从 node 根导出；内部只依赖 peer、command 和节点共享上下文，按请求只读 `command_timeout_ms`，不调用节点装配。Router 另提供 `pub(super)` 的只读 Peer 出口（仅返回已登记 Peer 的克隆，供 `NodeStorage::heartbeat_snapshot` 汇集快照），不改变注册语义，出口可见性与 Router 其余方法同级。
+Router及其供node调用的方法使用`pub(super)`，不从node根导出。Router内部唯一`PeerState{peer,ready}`：stage核对静态描述/本地身份/Store归属后发布ready=false复制视图；register核对实际完整membership后发布业务ready。复制查找忽略ready，业务txn/range要求ready且epoch严格相等；重复stage/register与未stage register均fail-fast，不覆盖旧Peer。Router另提供全部Peer快照供停止、健康检查与心跳汇集。
 
-Raft 模块拥有 SnapshotManager 与 per-Region SnapStore；NodeStorage 在单 Store 生命周期持有一个 SnapshotManager，并向各 RaftGroup 注入对应 Region 的 SnapStore。StateMachine 使用 SnapStore 恢复/持久化 current，并拥有 MVCC、Raft applied state 与完整 AppliedView 发布。RaftGroup 的 Raft/reader 同源且私有，不开放跨模块重新配对；Peer 只持有完整 RaftGroup。MVCC 仅导出 opaque 快照视图与逻辑记录恢复，不暴露 State/KeyIndex。
+Raft模块拥有SnapshotManager与per-Region SnapStore；NodeStorage在单Store生命周期持有一个SnapshotManager，并向各RaftGroup注入对应Region的SnapStore。StateMachine使用SnapStore恢复/持久化current，并拥有MVCC、Raft applied state与完整AppliedView发布。RaftGroup的Raft/reader同源且私有，生产代码只经metrics/client_write_ff/复制RPC/shutdown/core_stop_reason窄能力取用；测试raw能力仅经`cfg(test)`的`raft_for_test`链取得。
 
-Peer 构造与 start 返回时复核三方身份。NodeStorage::create_peer 创建组、登记独立入站注册表并构造 Peer，不调用 start、不登记 Router；调用方独立完成 bootstrap/join 成形后再 add_peer。入站登记使 learner 等待期可接收复制，数据 Router 仍在 start 后开放。
+Peer构造、start返回与register三阶段复核身份；`PeerStartMode`只作为start参数，不写入Peer或NodeContext。NodeStorage.start在自身调用帧创建RaftGroup与Peer、先全部stage后逐组start/register；失败后已创建资源由Router持有并纳入NodeStorage.stop。Peer.close与接纳/admission/重入共用门禁，Peer.stop只停本组。
 
-`SharedStorage` 定义于 raft 的内部 `log_store` 子模块，经 raft 根导出供 node 持有；各 Region 的 LogStore 复用同一数据库，底层引擎是共享机制 crate 的 `kubemeta_rocksdb::Db`。共享 crate `kubemeta-rocksdb` 拥有打开、全部 CF 禁用压缩、同步批量写、pinned 点查与迭代机制，是 workspace 内唯一直接依赖 `rust-rocksdb` 的 package；server 与 scheduler 只经 `kubemeta_rocksdb::Db` 消费该机制，业务 CF 名称、key 布局与编码分别留在 server/scheduler，不能下沉到共享 crate。
+`SharedStorage`定义于raft的内部`log_store`子模块，经raft根导出供bootstrap准备与node持有；各Region的LogStore复用同一数据库，`region_has_state`只回答持久化Raft状态事实并保留来源。底层引擎是共享机制crate的`kubemeta_rocksdb::Db`；共享crate拥有打开、全部CF禁用压缩、同步批量写、pinned点查与迭代机制，是workspace内唯一直接依赖`rust-rocksdb`的package，业务CF名称、key布局与编码分别留在server/scheduler，不能下沉到共享crate。
 
 ## scheduler crate 模块边界
 
@@ -127,6 +129,6 @@ RaftOutcome::Txn(TxnOutcome { revision, raft_term: entry.log_id.leader_id.term, 
 - 共享 `PeerError` 经 peer/router/node 传递；不要求每个透传层额外包装一套错误类型。
 - `service` 将内部错误编码为类型化 native `Error` 放入 `ResponseHeader.error`（gRPC OK，错误响应不携带 execution/result）；wire 解码拒绝（缺必需字段/oneof、未知 enum、区间 `end <= start`、数值不可表示）同样走 `InvalidRequest` 信封；只有 transport/codec 失败才返回 `tonic::Status`。
 - raft/openraft 原生请求错误在 Peer 边界收敛，不直接漏给 service；config 暴露 `ConfigLoadError`，按类型保留配置文件读取的 `std::io::Error` 或 TOML 解析的 `toml::de::Error`。
-- 启动错误统一由 bootstrap 拥有：双端 bind/listen、目录/DB、Region 启动/期限、网络配置与 Scheduler 控制面失败保留操作与来源；拓扑不匹配具名拒绝，AlreadyBootstrapped 匹配采纳。具体行动模式见[错误处理约定](../conventions/error-handling.md)，装配不变量见[系统不变量](invariants.md)。公共错误由 crate 根最小导出。
+- 启动错误按生命周期分层：网络配置与bind失败进入公开不透明`BindError`；装配、目录/DB、Raft状态读取、Scheduler控制面、peer listen、Region启动与统一收尾失败进入公开不透明`RunError`并保留source链；拓扑不匹配具名拒绝，AlreadyBootstrapped匹配采纳。具体行动模式见[错误处理约定](../conventions/error-handling.md)，装配不变量见[系统不变量](invariants.md)。
 - 写结果三分支：成功 → outcome；未入队/原生确定拒绝 → `NotAdmitted`；admission 后超时/回执丢失 → `OutcomeUnknown`（不可区分已提交与否）。`RevisionReject` 是 Raft 围栏的内部无效果回执：允许同一逻辑请求在原 deadline 内换号替换提案，首次之外至多 3 次；取消、过期或次数耗尽后确定未生效归 `NotAdmitted`。读等待/屏障失败 → `ReadUnavailable`。
 - Go 兼容映射：`client/go/internal/compat` 先按类型化 kind 做确定性分类（NoEffect/ReadOnly/Unknown × None/RefreshMetadata/Temporary），再把明确变体映射为 etcd sentinel/status；未知或不相容错误保守处理，不重放未知写。

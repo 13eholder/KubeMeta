@@ -13,7 +13,8 @@ use openraft::raft::{
 };
 use tonic::transport::{Channel, Endpoint};
 
-use super::{PeerNode, TypeConfig, wire};
+use super::{TypeConfig, wire};
+use crate::context::PeerNode;
 
 pub(crate) struct NetworkFactory {
     cluster_id: u64,

@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
 use crate::command::{KeyRange, RegionEpoch};
 use crate::config::Config;
-use crate::raft::PeerNode;
 
 /// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 共享；发布后不可变。
-pub(crate) struct GlobalCtx {
+pub(crate) struct NodeContext {
     pub(crate) config: Config,
     pub(crate) store_meta: StoreMeta,
 }
@@ -31,6 +31,12 @@ pub(crate) struct RegionMeta {
     pub(crate) epoch: RegionEpoch,
     pub(crate) peer_id: u64,
     pub(crate) peers: BTreeMap<u64, PeerNode>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerNode {
+    pub(crate) store_id: u64,
+    pub(crate) peer_address: String,
 }
 
 impl RegionMeta {
@@ -170,5 +176,5 @@ fn bounded_interval(range: &KeyRange) -> Option<(&Bytes, &Bytes)> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/node/global_ctx.rs"]
+#[path = "../tests/unit/context.rs"]
 mod tests;

@@ -1,25 +1,24 @@
-mod region;
-
 pub(crate) mod node;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use scheduler::CanonicalAddress;
-use tokio::net::TcpSocket;
 use tokio::time::{Instant, sleep};
 
-use crate::config::{Config, NetworkConfig};
-use crate::node::{RegionMeta, StoreMeta};
-use crate::raft::{PeerNode, RaftStartError};
+use crate::config::Config;
+use crate::context::{PeerNode, RegionMeta, StoreMeta};
+use crate::node::NodeStorage;
+use crate::peer::PeerStartMode;
 use crate::scheduler::{
     BootstrapInput, Client, ControlPlaneOperation, Epoch, Error as SchedulerError, PeerInput,
     RegionRoute, StoreRecord,
 };
-use crate::server::{HeartbeatConfig, Server};
+use crate::server::{HeartbeatConfig, advertised_client_address, advertised_peer_address};
 
 const REGION_START: &[u8] = b"/registry/";
 const REGION_END: &[u8] = b"/registry0";
@@ -31,36 +30,28 @@ const INITIAL_EPOCH: Epoch = Epoch {
     conf_ver: 1,
 };
 
-/// 启动生产节点：先绑定 client 端点，再经 Scheduler 发现/分配/注册/Bootstrap
-/// 动态装配身份与 Region，最后组装持有未 listen socket 的 [`Server`]。
-pub async fn start(config: Config) -> Result<Server, BootstrapError> {
-    if let Some((field, reason)) = network_violation(&config.network, &config.scheduler.endpoint) {
-        return Err(BootstrapError::Network { field, reason });
-    }
-    let client_address = CanonicalAddress::parse(&config.network.client_address)
-        .expect("client address was validated before binding");
-    let address = SocketAddr::from(client_address.socket_addr());
-    let socket = bind_client_socket(client_address)
-        .map_err(|source| BootstrapError::BindClient { address, source })?;
-    let local_addr = socket
-        .local_addr()
-        .map_err(|source| BootstrapError::BindClient { address, source })?;
-    let client_address = advertised_client_address(client_address, local_addr);
-    let peer_address = CanonicalAddress::parse(&config.network.peer_address)
-        .expect("peer address was validated before binding");
-    let bound_peer_address = SocketAddr::from(peer_address.socket_addr());
-    let peer_socket =
-        bind_peer_socket(peer_address).map_err(|source| BootstrapError::BindPeer {
-            address: bound_peer_address,
-            source,
-        })?;
-    let peer_local_addr = peer_socket
-        .local_addr()
-        .map_err(|source| BootstrapError::BindPeer {
-            address: bound_peer_address,
-            source,
-        })?;
-    let peer_address = advertised_peer_address(peer_address, peer_local_addr);
+pub(crate) struct AssembledNode {
+    pub(crate) node: Arc<NodeStorage>,
+    pub(crate) plan: BTreeMap<u64, PeerStartMode>,
+    pub(crate) scheduler: Client,
+    pub(crate) heartbeats: HeartbeatConfig,
+}
+
+pub(crate) async fn assemble(
+    config: Config,
+    client_local_addr: SocketAddr,
+    peer_local_addr: SocketAddr,
+) -> Result<AssembledNode, BootstrapError> {
+    let client_address = advertised_client_address(
+        CanonicalAddress::parse(&config.network.client_address)
+            .expect("client address was validated before binding"),
+        client_local_addr,
+    );
+    let peer_address = advertised_peer_address(
+        CanonicalAddress::parse(&config.network.peer_address)
+            .expect("peer address was validated before binding"),
+        peer_local_addr,
+    );
 
     let mut scheduler = Client::connect(&config.scheduler.endpoint).map_err(|source| {
         BootstrapError::Scheduler {
@@ -112,15 +103,13 @@ pub async fn start(config: Config) -> Result<Server, BootstrapError> {
         Duration::from_millis(config.scheduler.store_heartbeat_interval_ms),
         Duration::from_millis(config.scheduler.region_heartbeat_interval_ms),
     );
-    let (node, peer_server) = node::bootstrap_node(config, store_meta, tso, peer_socket).await?;
-    Ok(Server::new(
-        socket,
-        local_addr,
+    let (node, plan) = node::bootstrap_node(config, store_meta, tso).await?;
+    Ok(AssembledNode {
         node,
+        plan,
         scheduler,
         heartbeats,
-        peer_server,
-    ))
+    })
 }
 
 struct DiscoveredRegion {
@@ -379,77 +368,9 @@ async fn wait_for_region(scheduler: &mut Client) -> Result<RegionRoute, Bootstra
     }
 }
 
-/// 只执行 `TcpSocket::bind`，不调用 listen，先于任何 Scheduler 副作用。
-fn bind_client_socket(address: CanonicalAddress) -> std::io::Result<TcpSocket> {
-    let socket = TcpSocket::new_v4()?;
-    socket.bind(SocketAddr::from(address.socket_addr()))?;
-    Ok(socket)
-}
-
-fn bind_peer_socket(address: CanonicalAddress) -> std::io::Result<TcpSocket> {
-    let socket = TcpSocket::new_v4()?;
-    socket.bind(SocketAddr::from(address.socket_addr()))?;
-    Ok(socket)
-}
-
-fn network_violation(
-    network: &NetworkConfig,
-    scheduler_endpoint: &str,
-) -> Option<(&'static str, String)> {
-    if let Err(error) = CanonicalAddress::parse(scheduler_endpoint) {
-        return Some(("scheduler_endpoint", error.to_string()));
-    }
-    if let Err(error) = CanonicalAddress::parse(&network.client_address) {
-        return Some(("client_address", error.to_string()));
-    }
-    if let Err(error) = CanonicalAddress::parse(&network.peer_address) {
-        return Some(("peer_address", error.to_string()));
-    }
-    None
-}
-
-fn advertised_client_address(
-    address: CanonicalAddress,
-    local_addr: SocketAddr,
-) -> CanonicalAddress {
-    if address.port() != 0 {
-        return address;
-    }
-    address.with_port(local_addr.port())
-}
-
-fn advertised_peer_address(address: CanonicalAddress, local_addr: SocketAddr) -> CanonicalAddress {
-    if address.port() != 0 {
-        return address;
-    }
-    address.with_port(local_addr.port())
-}
-
-/// 启动失败：保留 client bind、目录、数据库或具体 Region 的实际来源。
+/// 启动失败：保留目录、数据库、Raft 状态或调度拓扑的实际来源。
 #[derive(Debug, thiserror::Error)]
-#[allow(clippy::large_enum_variant)]
 pub enum BootstrapError {
-    #[error("bind client endpoint {address}")]
-    BindClient {
-        address: SocketAddr,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("bind peer endpoint {address}")]
-    BindPeer {
-        address: SocketAddr,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("listen peer endpoint {address}")]
-    ListenPeer {
-        address: SocketAddr,
-        #[source]
-        source: std::io::Error,
-    },
-
     #[error("prepare directory {path}")]
     PrepareDirectory {
         path: PathBuf,
@@ -460,18 +381,11 @@ pub enum BootstrapError {
     #[error("open rocksdb storage")]
     RocksDb(#[source] kubemeta_rocksdb::Error),
 
-    #[error("start region {region_id}")]
-    Region {
-        region_id: u64,
+    #[error("read persisted raft state")]
+    RaftState {
         #[source]
-        source: RaftStartError,
+        source: crate::raft::RaftStateError,
     },
-
-    #[error("region {region_id} startup timed out")]
-    RegionTimeout { region_id: u64 },
-
-    #[error("invalid network config {field}: {reason}")]
-    Network { field: &'static str, reason: String },
 
     #[error("scheduler {operation} failed")]
     Scheduler {

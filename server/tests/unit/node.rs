@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -7,7 +9,8 @@ use super::*;
 use crate::command::{
     PutCommand, RangeOption, RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
-use crate::peer::PeerError;
+use crate::context::{NodeContext, RegionMeta, StoreMeta};
+use crate::peer::{HeartbeatPeer, PeerError};
 
 fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -20,7 +23,7 @@ fn route(region_id: u64) -> CommandMeta {
     }
 }
 
-fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<GlobalCtx> {
+fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<NodeContext> {
     let config = test_support::configs();
     let mut store_meta = StoreMeta::new(1, 1);
     for &(region_id, start, end) in regions {
@@ -33,10 +36,10 @@ fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<GlobalCtx> {
             ),
         );
     }
-    Arc::new(GlobalCtx { config, store_meta })
+    Arc::new(NodeContext { config, store_meta })
 }
 
-fn node_with_context(ctx: Arc<GlobalCtx>, tso: crate::scheduler::TsoClient) -> Arc<NodeStorage> {
+fn node_with_context(ctx: Arc<NodeContext>, tso: crate::scheduler::TsoClient) -> Arc<NodeStorage> {
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
     Arc::new(NodeStorage::new(ctx, storage, tso))
 }
@@ -53,76 +56,179 @@ fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
     }
 }
 
+fn initialize_all(ctx: &Arc<NodeContext>) -> BTreeMap<u64, PeerStartMode> {
+    ctx.store_meta
+        .regions()
+        .keys()
+        .map(|&region_id| (region_id, PeerStartMode::Initialize))
+        .collect()
+}
+
+/// 启动计划必须恰好覆盖全部已描述 Region：缺失与多余都返回类型化错误。
 #[tokio::test]
-async fn test_reinitialized_region_returns_native_start_error() {
+async fn test_start_plan_mismatch() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(ctx, fixture.client());
-    let first = node.create_peer(1).await.unwrap();
-    first.start(far_deadline()).await.unwrap();
-    let error = first.start(far_deadline()).await.unwrap_err();
-    let RaftStartError::Initialize(initialize) = error else {
-        panic!("expected native initialize error, got {error:?}");
-    };
+    let node = node_with_context(Arc::clone(&ctx), fixture.client());
+
+    let error = node.start(BTreeMap::new()).await.unwrap_err();
     assert!(matches!(
-        initialize.api_error(),
-        Some(openraft::error::InitializeError::NotAllowed(_))
+        error,
+        NodeStartError::PlanMismatch {
+            ref missing,
+            ref extra,
+        } if missing == &vec![1] && extra.is_empty()
     ));
+    let error = node
+        .start(BTreeMap::from([
+            (1, PeerStartMode::Initialize),
+            (2, PeerStartMode::Join),
+        ]))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        NodeStartError::PlanMismatch {
+            ref missing,
+            ref extra,
+        } if missing.is_empty() && extra == &vec![2]
+    ));
+    assert!(node.registered_raft_group_for_test(1).is_none());
     fixture.close().await;
 }
 
+/// 部分启动失败（真实不可达成员）返回 Region 错误且组留驻 stage；stop
+/// 收尾后业务查找不可用、finish_stop 后按未登记处理，外部生产者保持关闭。
 #[tokio::test]
-#[should_panic(expected = "already registered an inbound raft instance")]
-async fn test_duplicate_raft_registration() {
-    let ctx = context_with_regions(&[(1, b"a", b"m")]);
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(ctx, fixture.client());
-    let _ = node.create_peer(1).await.unwrap();
-    let _ = node.create_peer(1).await.unwrap();
-}
-/// 创建/启动/登记分离：空节点与已创建未登记均不可路由，
-/// 显式启动后登记，真实写读成功。
-#[tokio::test]
-async fn test_peer_registration_visibility() {
-    let config = test_support::configs();
+async fn test_start_failure_keeps_staged_until_stop_cleanup() {
+    let mut config = test_support::configs();
+    config.raft.region_start_timeout_ms = 300;
     let mut store_meta = StoreMeta::new(1, 1);
     store_meta.add_region(
         1,
-        RegionMeta::interval(
+        RegionMeta::with_peers(
             Bytes::from_static(b"/registry/"),
             Bytes::from_static(b"/registry0"),
             1,
+            BTreeMap::from([
+                (
+                    1,
+                    crate::context::PeerNode {
+                        store_id: 1,
+                        peer_address: String::from("127.0.0.1:1"),
+                    },
+                ),
+                (
+                    2,
+                    crate::context::PeerNode {
+                        store_id: 2,
+                        peer_address: String::from("127.0.0.1:1"),
+                    },
+                ),
+            ]),
         ),
     );
-    let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let ctx = Arc::new(NodeContext { config, store_meta });
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    let node = NodeStorage::new(Arc::clone(&ctx), storage, fixture.client());
+    let node = node_with_context(Arc::clone(&ctx), fixture.client());
 
-    // 未描述的 Region 不能创建：fail-fast 发生在创建 Raft/触碰 DB 之前，
-    // 捕获 panic 后同一节点仍可继续装配。
-    let mut attempt = std::pin::pin!(node.create_peer(2));
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        std::future::Future::poll(attempt.as_mut(), &mut context)
-    }));
-    assert!(outcome.is_err(), "undescribed region must fail fast");
+    let error = node
+        .start(BTreeMap::from([(1, PeerStartMode::Initialize)]))
+        .await
+        .unwrap_err();
+    let NodeStartError::Region { region_id, source } = error else {
+        panic!("expected a region start error, got {error:?}");
+    };
+    assert_eq!(region_id, 1);
+    assert!(matches!(
+        source,
+        RaftStartError::CatchUp { peer_id: 2 } | RaftStartError::Deadline { peer_id: 1 }
+    ));
 
+    assert!(node.registered_raft_group_for_test(1).is_some());
+    let write = node
+        .txn(
+            route(1),
+            put_txn(Bytes::copy_from_slice(b"/registry/p"), b"v"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(write, PeerError::Unavailable { diagnostic: None });
+
+    assert!(node.check_raft_groups().await.is_ok());
+    node.stop().await.unwrap();
+    assert!(node.check_raft_groups().await.is_ok());
+    assert!(matches!(
+        node.tasks().spawn(None, |_| async {}),
+        Err(TaskSetError::Closed)
+    ));
+    let write = node
+        .txn(
+            route(1),
+            put_txn(Bytes::copy_from_slice(b"/registry/p"), b"v"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(write, PeerError::Unavailable { diagnostic: None });
+
+    node.finish_stop();
+    let write = node
+        .txn(
+            route(1),
+            put_txn(Bytes::copy_from_slice(b"/registry/p"), b"v"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(write, PeerError::RegionNotFound { region_id: 1 });
+    assert!(node.registered_raft_group_for_test(1).is_none());
+    fixture.close().await;
+}
+
+/// stage 后复制视图可用而业务查找不可用；完整 start 后业务真实写读。
+#[tokio::test]
+async fn test_peer_registration_visibility() {
+    let ctx = context_with_regions(&[(1, b"/registry/", b"/registry0")]);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let mut config = test_support::configs();
+    config.raft.region_start_timeout_ms = 1;
+    let staged_ctx = Arc::new(NodeContext {
+        config,
+        store_meta: {
+            let mut store_meta = StoreMeta::new(1, 1);
+            store_meta.add_region(
+                1,
+                RegionMeta::interval(
+                    Bytes::from_static(b"/registry/"),
+                    Bytes::from_static(b"/registry0"),
+                    1,
+                ),
+            );
+            store_meta
+        },
+    });
+    let storage = SharedStorage::open(&staged_ctx.config.storage.data_dir).unwrap();
+    let staged_node = NodeStorage::new(Arc::clone(&staged_ctx), storage, fixture.client());
+
+    // Join 无 leader 达到启动期限：失败不收尾，组留驻 stage。
+    assert!(matches!(
+        staged_node
+            .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+            .await,
+        Err(NodeStartError::Region { region_id: 1, .. })
+    ));
+    assert!(staged_node.registered_raft_group_for_test(1).is_some());
     let command = put_txn(Bytes::copy_from_slice(b"/registry/pods/default/p"), b"v");
-    // 元数据已描述但节点为空：请求不可达，是精确的注册 miss。
     assert_eq!(
-        node.txn(route(1), command.clone()).await.unwrap_err(),
-        PeerError::RegionNotFound { region_id: 1 }
+        staged_node
+            .txn(route(1), command.clone())
+            .await
+            .unwrap_err(),
+        PeerError::Unavailable { diagnostic: None }
     );
-    // 已创建未登记：仍不可达。
-    let peer = node.create_peer(1).await.unwrap();
-    assert_eq!(
-        node.txn(route(1), command.clone()).await.unwrap_err(),
-        PeerError::RegionNotFound { region_id: 1 }
-    );
-    // 创建不隐式启动；显式 start 成功后才登记。
-    peer.start(far_deadline()).await.unwrap();
-    node.add_peer(&peer);
+
+    // 完整 start：逐组启动并发布 ready，业务路径真实写读。
+    let node = node_with_context(Arc::clone(&ctx), fixture.client());
+    node.start(initialize_all(&ctx)).await.unwrap();
     let write = node.txn(route(1), command).await.unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
     let read = node
@@ -144,36 +250,13 @@ async fn test_peer_registration_visibility() {
 
 #[tokio::test]
 async fn test_multiple_regions_isolated() {
-    let config = test_support::configs();
-    let mut store_meta = StoreMeta::new(1, 1);
-    store_meta.add_region(
-        1,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/pods/"),
-            Bytes::from_static(b"/registry/pods0"),
-            1,
-        ),
-    );
-    store_meta.add_region(
-        2,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/services/"),
-            Bytes::from_static(b"/registry/services0"),
-            2,
-        ),
-    );
-    let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let ctx = context_with_regions(&[
+        (1, b"/registry/pods/", b"/registry/pods0"),
+        (2, b"/registry/services/", b"/registry/services0"),
+    ]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
-    let node = NodeStorage::new(Arc::clone(&ctx), storage, fixture.client());
-
-    // 逐项创建/启动/登记：组内状态独立，日志存储共享同一 DB。
-    let peer1 = node.create_peer(1).await.unwrap();
-    peer1.start(far_deadline()).await.unwrap();
-    node.add_peer(&peer1);
-    let peer2 = node.create_peer(2).await.unwrap();
-    peer2.start(far_deadline()).await.unwrap();
-    node.add_peer(&peer2);
+    let node = node_with_context(Arc::clone(&ctx), fixture.client());
+    node.start(initialize_all(&ctx)).await.unwrap();
 
     let a1 = node
         .txn(
@@ -305,14 +388,22 @@ async fn test_multiple_regions_isolated() {
     fixture.close().await;
 }
 
+/// stage 后未成形的组心跳为空视图；start 并 register 后心跳反映真实
+/// leader、水位与描述成员。
 #[tokio::test]
 async fn test_heartbeat_snapshot_reflects_registered_peer() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(ctx, fixture.client());
-    let peer = node.create_peer(1).await.unwrap();
-
-    node.add_peer(&peer);
+    let node = node_with_context(Arc::clone(&ctx), fixture.client());
+    let peer = Peer::new(
+        1,
+        1,
+        Arc::clone(&ctx),
+        test_support::raft_group().await,
+        fixture.client(),
+        Arc::new(TaskSet::new()),
+    );
+    node.router.stage(peer.clone());
 
     let before = node.heartbeat_snapshot(1);
     assert_eq!(before.region_id, 1);
@@ -326,7 +417,10 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert!(before.peers.is_empty());
     assert!(before.progress.is_empty());
 
-    peer.start(far_deadline()).await.unwrap();
+    peer.start(PeerStartMode::Initialize, far_deadline())
+        .await
+        .unwrap();
+    node.router.register(peer.clone());
     let first = node
         .txn(route(1), put_txn(Bytes::copy_from_slice(b"b"), b"v"))
         .await
@@ -337,7 +431,10 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert_eq!(after.watermark, first.revision);
     assert_eq!(
         after.watermark,
-        node.raft_group(1).unwrap().view().watermark()
+        node.registered_raft_group_for_test(1)
+            .unwrap()
+            .view()
+            .watermark()
     );
     assert_eq!(
         after.peers,
@@ -372,7 +469,7 @@ async fn test_heartbeat_snapshot_unregistered_region() {
 
 #[tokio::test]
 #[should_panic(expected = "peer identity mismatch")]
-async fn test_add_peer_rejects_identity_mismatch() {
+async fn test_stage_rejects_identity_mismatch() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut described = StoreMeta::new(1, 1);
     described.add_region(
@@ -383,7 +480,7 @@ async fn test_add_peer_rejects_identity_mismatch() {
             1,
         ),
     );
-    let peer_ctx = Arc::new(GlobalCtx {
+    let peer_ctx = Arc::new(NodeContext {
         config: test_support::configs(),
         store_meta: described,
     });
@@ -393,6 +490,7 @@ async fn test_add_peer_rejects_identity_mismatch() {
         peer_ctx,
         test_support::raft_group().await,
         fixture.client(),
+        Arc::new(TaskSet::new()),
     );
 
     let mut mismatched = StoreMeta::new(1, 1);
@@ -404,11 +502,11 @@ async fn test_add_peer_rejects_identity_mismatch() {
             9,
         ),
     );
-    let ctx = Arc::new(GlobalCtx {
+    let ctx = Arc::new(NodeContext {
         config: test_support::configs(),
         store_meta: mismatched,
     });
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
     let node = NodeStorage::new(ctx, storage, fixture.client());
-    node.add_peer(&peer);
+    node.router.stage(peer);
 }

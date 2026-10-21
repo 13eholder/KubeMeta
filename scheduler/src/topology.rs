@@ -38,8 +38,6 @@ impl BootstrapTopology {
         }
     }
 
-
-
     pub(crate) fn into_region_record(self) -> RegionRecord {
         RegionRecord {
             id: self.region_id,
@@ -54,7 +52,6 @@ impl BootstrapTopology {
 pub(crate) fn canonicalize_peers(peers: &mut [PeerRecord]) {
     peers.sort_by_key(|peer| peer.id);
 }
-
 
 pub(crate) fn validate(topology: &BootstrapTopology) -> Result<(), RequestError> {
     if topology.peers.is_empty() {

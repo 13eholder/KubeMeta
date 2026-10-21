@@ -7,7 +7,7 @@ use tonic::Request;
 
 use super::*;
 use crate::bootstrap::node::bootstrap_node;
-use crate::node::RegionMeta;
+use crate::context::RegionMeta;
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
 const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
@@ -179,22 +179,15 @@ fn range_result(response: &native::RangeResponse) -> &native::RangeResult {
 
 struct StoreFixture {
     tso: crate::node::test_support::TsoFixture,
-    peer: crate::server::PeerServer,
+    node: std::sync::Arc<crate::node::NodeStorage>,
 }
 
 impl StoreFixture {
     async fn close(self) {
-        let (shutdown, task) = self.peer.into_parts();
-        shutdown.unwrap().send(()).unwrap();
-        task.await.unwrap().unwrap();
+        self.node.stop().await.unwrap();
+        self.node.finish_stop();
         self.tso.close().await;
     }
-}
-
-fn peer_socket() -> tokio::net::TcpSocket {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    socket
 }
 
 async fn store() -> (KvStore, StoreFixture) {
@@ -209,10 +202,14 @@ async fn store() -> (KvStore, StoreFixture) {
         ),
     );
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let (node, peer) = bootstrap_node(config, store_meta, fixture.client(), peer_socket())
+    let (node, plan) = bootstrap_node(config, store_meta, fixture.client())
         .await
         .unwrap();
-    (KvStore::new(node), StoreFixture { tso: fixture, peer })
+    node.start(plan).await.unwrap();
+    (
+        KvStore::new(node.clone()),
+        StoreFixture { tso: fixture, node },
+    )
 }
 
 #[tokio::test]
@@ -608,10 +605,14 @@ async fn test_multiple_regions_response_identity() {
         ),
     );
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let (node, peer) = bootstrap_node(config, store_meta, fixture.client(), peer_socket())
+    let (node, plan) = bootstrap_node(config, store_meta, fixture.client())
         .await
         .unwrap();
-    let fixture = StoreFixture { tso: fixture, peer };
+    node.start(plan).await.unwrap();
+    let fixture = StoreFixture {
+        tso: fixture,
+        node: node.clone(),
+    };
     let store = KvStore::new(node.clone());
 
     let mut create_region2 = create(KEY2, b"v1");

@@ -59,7 +59,6 @@ fn bootstrap_fixture(store_id: u64, region_id: u64, peers: &[(u64, u64)]) -> Per
     }
 }
 
-
 fn versioned(version: u8, record: &impl Serialize) -> Vec<u8> {
     let mut value = vec![version];
     value.extend_from_slice(
@@ -180,12 +179,7 @@ async fn test_first_open_initializes_cluster_allocator_and_tso() {
         .await
         .unwrap();
     assert_eq!(loaded.cluster_id, cluster);
-    assert_eq!(
-        loaded.allocator,
-        AllocatorRecord {
-            issued_end: 1
-        }
-    );
+    assert_eq!(loaded.allocator, AllocatorRecord { issued_end: 1 });
     assert_eq!(loaded.tso, TsoRecord { reserved_end: 1 });
     assert!(loaded.stores.is_empty());
     assert!(loaded.bootstrap.is_none());
@@ -217,9 +211,7 @@ async fn test_reopen_same_cluster_restores_allocator() {
         .await
         .unwrap();
     store
-        .commit_allocator(AllocatorRecord {
-            issued_end: 5
-        })
+        .commit_allocator(AllocatorRecord { issued_end: 5 })
         .await
         .unwrap();
     store
@@ -232,12 +224,7 @@ async fn test_reopen_same_cluster_restores_allocator() {
         .await
         .unwrap();
     assert_eq!(loaded.cluster_id, cluster);
-    assert_eq!(
-        loaded.allocator,
-        AllocatorRecord {
-            issued_end: 5
-        }
-    );
+    assert_eq!(loaded.allocator, AllocatorRecord { issued_end: 5 });
     assert_eq!(loaded.tso, TsoRecord { reserved_end: 9 });
 }
 
@@ -330,10 +317,7 @@ async fn test_load_allocator_record_invalid() {
     assert!(detail.contains("allocator"));
 
     let zero_issued = TempDir::new("allocator-zero-issued");
-    raw_write(
-        zero_issued.path(),
-        &[cluster_entry(7), allocator_entry(0)],
-    );
+    raw_write(zero_issued.path(), &[cluster_entry(7), allocator_entry(0)]);
     let detail = corrupt_detail(open_error(zero_issued.path(), cluster_id(7)).await);
     assert!(detail.contains("issued_end"));
 
@@ -410,11 +394,7 @@ async fn test_load_tso_record_invalid() {
     value.push(0x00);
     raw_write(
         trailing.path(),
-        &[
-            cluster_entry(7),
-            allocator_entry(1),
-            (vec![TSO_KEY], value),
-        ],
+        &[cluster_entry(7), allocator_entry(1), (vec![TSO_KEY], value)],
     );
     let error = open_error(trailing.path(), cluster_id(7)).await;
     assert!(matches!(
@@ -504,11 +484,7 @@ async fn test_load_store_address_without_explicit_port() {
     };
     raw_write(
         dir.path(),
-        &[
-            cluster_entry(7),
-            allocator_entry(3),
-            store_entry(&record),
-        ],
+        &[cluster_entry(7), allocator_entry(3), store_entry(&record)],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
     assert!(detail.contains("not a valid address"));
@@ -524,11 +500,7 @@ async fn test_load_store_address_not_canonical() {
     };
     raw_write(
         dir.path(),
-        &[
-            cluster_entry(7),
-            allocator_entry(3),
-            store_entry(&record),
-        ],
+        &[cluster_entry(7), allocator_entry(3), store_entry(&record)],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
     assert!(detail.contains("canonical"));
@@ -544,11 +516,7 @@ async fn test_load_store_address_shared_between_roles() {
     };
     raw_write(
         dir.path(),
-        &[
-            cluster_entry(7),
-            allocator_entry(3),
-            store_entry(&record),
-        ],
+        &[cluster_entry(7), allocator_entry(3), store_entry(&record)],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
     assert!(detail.contains("both roles"));
@@ -712,9 +680,7 @@ async fn test_commit_bootstrap_n3_reload() {
         .await
         .unwrap();
     store
-        .commit_allocator(AllocatorRecord {
-            issued_end: 9
-        })
+        .commit_allocator(AllocatorRecord { issued_end: 9 })
         .await
         .unwrap();
     for store_id in [2u64, 3, 4] {
@@ -819,9 +785,7 @@ async fn test_commit_store_reload() {
         .await
         .unwrap();
     store
-        .commit_allocator(AllocatorRecord {
-            issued_end: 3
-        })
+        .commit_allocator(AllocatorRecord { issued_end: 3 })
         .await
         .unwrap();
     store.commit_store(store_fixture(2)).await.unwrap();
@@ -830,12 +794,7 @@ async fn test_commit_store_reload() {
     let (_reopened, loaded) = MetaStore::open(dir.path().to_path_buf(), cluster)
         .await
         .unwrap();
-    assert_eq!(
-        loaded.allocator,
-        AllocatorRecord {
-            issued_end: 3
-        }
-    );
+    assert_eq!(loaded.allocator, AllocatorRecord { issued_end: 3 });
     assert_eq!(loaded.stores.len(), 1);
     assert_eq!(loaded.stores[0].store_id, 2);
     assert_eq!(loaded.stores[0].client_address, "10.0.0.2:2379");
@@ -851,9 +810,7 @@ async fn test_commit_bootstrap_reload() {
         .await
         .unwrap();
     store
-        .commit_allocator(AllocatorRecord {
-            issued_end: 5
-        })
+        .commit_allocator(AllocatorRecord { issued_end: 5 })
         .await
         .unwrap();
     store.commit_store(store_fixture(2)).await.unwrap();
@@ -896,9 +853,7 @@ async fn test_load_ignores_unrecognized_keys() {
         .await
         .unwrap();
     store
-        .commit_allocator(AllocatorRecord {
-            issued_end: 2
-        })
+        .commit_allocator(AllocatorRecord { issued_end: 2 })
         .await
         .unwrap();
     drop(store);
@@ -913,10 +868,5 @@ async fn test_load_ignores_unrecognized_keys() {
     let (_reopened, loaded) = MetaStore::open(dir.path().to_path_buf(), cluster)
         .await
         .unwrap();
-    assert_eq!(
-        loaded.allocator,
-        AllocatorRecord {
-            issued_end: 2
-        }
-    );
+    assert_eq!(loaded.allocator, AllocatorRecord { issued_end: 2 });
 }

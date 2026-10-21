@@ -1,7 +1,7 @@
 //! Router：Region 注册表与直接派发。
 //!
 //! dispatch 读锁内精确匹配 region_id、clone Peer 后锁外调用；已登记组存活至
-//! 所有句柄释放。命令等待期限按共享 [`GlobalCtx`] 即时换算。
+//! 所有句柄释放。命令等待期限按共享 [`NodeContext`] 即时换算。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -10,29 +10,31 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
-use crate::node::GlobalCtx;
+use crate::context::NodeContext;
 use crate::peer::{Peer, PeerError};
 
 struct PeerState {
     peer: Peer,
+    ready: bool,
 }
 
 pub(super) struct Router {
     peers: RwLock<HashMap<u64, PeerState>>,
-    ctx: Arc<GlobalCtx>,
+    ctx: Arc<NodeContext>,
 }
 
 impl Router {
-    pub(super) fn new(ctx: Arc<GlobalCtx>) -> Self {
+    pub(super) fn new(ctx: Arc<NodeContext>) -> Self {
         Self {
             peers: RwLock::new(HashMap::new()),
             ctx,
         }
     }
 
-    /// 登记一个 Region 执行句柄；Region ID 取 Peer 自身，同 Region
+    /// 核对静态描述与本地身份后以 ready=false 登记复制视图；同 Region
     /// 重复登记是装配不变量破坏，直接 fail-fast 且不覆盖旧实例。
-    pub(super) fn register(&self, peer: Peer) {
+    pub(super) fn stage(&self, peer: Peer) {
+        peer.assert_identity(&self.ctx.store_meta);
         let region_id = peer.region_id();
         let mut peers = self.peers.write().expect("peer registry lock poisoned");
         if peers.contains_key(&region_id) {
@@ -40,12 +42,41 @@ impl Router {
             drop(peers);
             panic!("region {region_id} already registered");
         }
-        peers.insert(region_id, PeerState { peer });
+        peers.insert(region_id, PeerState { peer, ready: false });
+    }
+
+    pub(super) fn register(&self, peer: Peer) {
+        let region_id = peer.region_id();
+        let mut peers = self.peers.write().expect("peer registry lock poisoned");
+        let Some(state) = peers.get_mut(&region_id) else {
+            drop(peers);
+            panic!("region {region_id} is not staged");
+        };
+        if state.ready {
+            drop(peers);
+            panic!("region {region_id} is already ready");
+        }
+        peer.assert_membership();
+        state.ready = true;
     }
 
     pub(super) fn peer(&self, region_id: u64) -> Option<Peer> {
         let peers = self.peers.read().expect("peer registry lock poisoned");
         peers.get(&region_id).map(|state| state.peer.clone())
+    }
+
+    pub(super) fn peers(&self) -> Vec<Peer> {
+        let peers = self.peers.read().expect("peer registry lock poisoned");
+        let mut all: Vec<Peer> = peers.values().map(|state| state.peer.clone()).collect();
+        all.sort_by_key(|peer| peer.region_id());
+        all
+    }
+
+    pub(super) fn clear(&self) {
+        self.peers
+            .write()
+            .expect("peer registry lock poisoned")
+            .clear();
     }
 
     pub(super) async fn txn(
@@ -73,8 +104,9 @@ impl Router {
         Duration::from_millis(self.ctx.config.node.command_timeout_ms)
     }
 
-    /// 精确匹配 region_id 后 clone Peer、锁外调用；命中后请求 epoch 必须与
-    /// 不可变描述严格相等，更高或更低的请求值都不接受，也不回写描述。
+    /// 精确匹配 region_id 后 clone Peer、锁外调用；业务查找要求已 ready，
+    /// 请求 epoch 必须与不可变描述严格相等，更高或更低的请求值都不接受，
+    /// 也不回写描述。
     fn resolve(&self, meta: &CommandMeta) -> Result<Peer, PeerError> {
         let peers = self.peers.read().expect("peer registry lock poisoned");
         let state = peers
@@ -82,6 +114,9 @@ impl Router {
             .ok_or(PeerError::RegionNotFound {
                 region_id: meta.region_id,
             })?;
+        if !state.ready {
+            return Err(PeerError::Unavailable { diagnostic: None });
+        }
         let current_epoch = self
             .ctx
             .store_meta

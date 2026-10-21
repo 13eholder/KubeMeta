@@ -12,11 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log_store::RaftLogStore;
-pub(crate) use log_store::SharedStorage;
+pub(crate) use log_store::{RaftStateError, SharedStorage};
 pub(crate) use net::NetworkFactory;
 use openraft::ChangeMembers;
 use openraft::metrics::RaftMetrics;
-use serde::{Deserialize, Serialize};
 pub(crate) use snapshot::SnapshotManager;
 #[cfg(test)]
 pub(crate) use snapshot::SnapshotStore;
@@ -26,6 +25,7 @@ pub(crate) use state_machine::ViewReader;
 use tokio::time::Instant;
 
 use crate::command::{RaftCommand, RaftOutcome};
+use crate::context::PeerNode;
 use crate::raft::state_machine::AppliedView;
 
 openraft::declare_raft_types!(
@@ -48,20 +48,64 @@ pub(crate) struct RaftGroup {
     view_reader: ViewReader,
 }
 
+type ClientWriteReceipt =
+    tokio::sync::oneshot::Receiver<openraft::raft::ClientWriteResult<TypeConfig>>;
+
 impl RaftGroup {
-    pub(crate) fn raft(&self) -> &RaftNode {
+    #[cfg(test)]
+    pub(crate) fn raft_for_test(&self) -> &RaftNode {
         &self.raft
     }
 
     pub(crate) fn view(&self) -> Arc<AppliedView> {
         self.view_reader.load()
     }
-}
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerNode {
-    pub(crate) store_id: u64,
-    pub(crate) peer_address: String,
+    pub(crate) fn metrics(&self) -> RaftMetrics<u64, PeerNode> {
+        self.raft.metrics().borrow().clone()
+    }
+
+    pub(crate) async fn client_write_ff(
+        &self,
+        command: RaftCommand,
+    ) -> Result<ClientWriteReceipt, openraft::error::Fatal<u64>> {
+        self.raft.client_write_ff(command).await
+    }
+
+    pub(crate) async fn vote(
+        &self,
+        rpc: openraft::raft::VoteRequest<u64>,
+    ) -> Result<openraft::raft::VoteResponse<u64>, openraft::error::RaftError<u64>> {
+        self.raft.vote(rpc).await
+    }
+
+    pub(crate) async fn append_entries(
+        &self,
+        rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
+    ) -> Result<openraft::raft::AppendEntriesResponse<u64>, openraft::error::RaftError<u64>> {
+        self.raft.append_entries(rpc).await
+    }
+
+    pub(crate) async fn install_snapshot(
+        &self,
+        rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
+    ) -> Result<
+        openraft::raft::InstallSnapshotResponse<u64>,
+        openraft::error::RaftError<u64, openraft::error::InstallSnapshotError>,
+    > {
+        self.raft.install_snapshot(rpc).await
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<(), tokio::task::JoinError> {
+        self.raft.shutdown().await
+    }
+
+    pub(crate) async fn core_stop_reason(&self) -> Option<openraft::error::Fatal<u64>> {
+        if let Err(fatal) = &self.metrics().running_state {
+            return Some(fatal.clone());
+        }
+        self.raft.is_initialized().await.err()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -183,7 +227,7 @@ pub(crate) async fn start_bootstrap(
         return Err(startup_timeout(self_id));
     }
     let result = tokio::time::timeout_at(deadline, async {
-        let raft = group.raft();
+        let raft = &group.raft;
         let self_node = peers.get(&self_id).expect(
             "bootstrap peers must carry the local peer; enforced when describing the region",
         );
@@ -254,7 +298,7 @@ pub(crate) async fn start_join(
         return Err(startup_timeout(self_id));
     }
     let result = tokio::time::timeout_at(deadline, async {
-        let raft = group.raft();
+        let raft = &group.raft;
         raft.wait(Some(remaining(deadline)))
             .metrics(|m| m.current_leader.is_some(), "join leader")
             .await?;

@@ -2,7 +2,7 @@ use kubemeta_proto::kubemeta::{self as native, outcome_unknown};
 pub(crate) use kv::KvStore;
 
 use crate::command::{CommandMeta, KeyRange, RegionEpoch};
-use crate::node::StoreMeta;
+use crate::context::StoreMeta;
 use crate::peer::{OutcomeUnknownCause, PeerError};
 
 mod kv;

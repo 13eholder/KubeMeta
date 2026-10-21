@@ -11,8 +11,9 @@ use crate::command::{
     TxnOption, TxnResult, TxnSuccess,
 };
 use crate::node::test_support;
-use crate::peer::{Peer, PeerError};
+use crate::peer::{Peer, PeerError, PeerStartMode};
 use crate::raft::{SharedStorage, SnapshotManager, create_raft};
+use crate::tasks::TaskSet;
 
 fn interval(peer_id: u64, start: &[u8], end: Option<&[u8]>) -> RegionMeta {
     RegionMeta {
@@ -22,7 +23,7 @@ fn interval(peer_id: u64, start: &[u8], end: Option<&[u8]>) -> RegionMeta {
         },
         epoch: RegionEpoch::default(),
         peer_id,
-        peers: BTreeMap::from([(peer_id, crate::PeerNode::default())]),
+        peers: BTreeMap::from([(peer_id, crate::context::PeerNode::default())]),
     }
 }
 
@@ -74,7 +75,7 @@ async fn test_region_descriptors_invalid() {
             key_range: KeyRange::Point(Bytes::copy_from_slice(b"n")),
             epoch: RegionEpoch::default(),
             peer_id: 8,
-            peers: BTreeMap::from([(8, crate::PeerNode::default())]),
+            peers: BTreeMap::from([(8, crate::context::PeerNode::default())]),
         },
     );
     assert_add_region_panics(&mut meta, 8, interval(8, b"n", None));
@@ -104,7 +105,7 @@ async fn test_region_descriptors_invalid() {
 
     // 经历失败的同一 StoreMeta 直接共享并装配真实组：
     // log_store 与 Peer 使用同一 Region ID，key 落在该 Region 描述范围内。
-    let ctx = Arc::new(GlobalCtx {
+    let ctx = Arc::new(NodeContext {
         config: test_support::configs(),
         store_meta: meta,
     });
@@ -115,8 +116,17 @@ async fn test_region_descriptors_invalid() {
     let raft_group = create_raft(7, 7, 1, &snapshot_manager, &config.raft, &storage)
         .await
         .unwrap();
-    let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group, fixture.client());
-    peer.start(far_deadline()).await.unwrap();
+    let peer = Peer::new(
+        7,
+        7,
+        Arc::clone(&ctx),
+        raft_group,
+        fixture.client(),
+        Arc::new(TaskSet::new()),
+    );
+    peer.start(PeerStartMode::Initialize, far_deadline())
+        .await
+        .unwrap();
 
     let write = peer
         .txn(
@@ -165,12 +175,12 @@ async fn test_region_descriptors_invalid() {
 
 #[test]
 fn test_peer_node_serde() {
-    let node = crate::PeerNode {
+    let node = crate::context::PeerNode {
         store_id: 9,
         peer_address: String::from("127.0.0.1:2381"),
     };
     let encoded = bincode::serde::encode_to_vec(&node, bincode::config::standard()).unwrap();
-    let (decoded, consumed) = bincode::serde::decode_from_slice::<crate::PeerNode, _>(
+    let (decoded, consumed) = bincode::serde::decode_from_slice::<crate::context::PeerNode, _>(
         &encoded,
         bincode::config::standard(),
     )
@@ -179,8 +189,8 @@ fn test_peer_node_serde() {
     assert_eq!(decoded, node);
 }
 
-fn peer_node(store_id: u64, peer_address: &str) -> crate::PeerNode {
-    crate::PeerNode {
+fn peer_node(store_id: u64, peer_address: &str) -> crate::context::PeerNode {
+    crate::context::PeerNode {
         store_id,
         peer_address: String::from(peer_address),
     }

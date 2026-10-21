@@ -17,3 +17,4 @@
 | 013 | tso-integration | feat | done | scheduler、server、client/go；全局 TSO、Region 水位与读写切换 | 2026-10-17 — 2026-10-17 |
 | 014 | multi-node-raft-snapshot | feat | done | server、raft、scheduler、protos、client/go；多节点 Raft、快照与启动成形 | 2026-10-18 — 2026-10-19 |
 | 015 | manual-repo-cleanup | refactor | done | server、scheduler、crates（死码与抽象清理） | 2026-10-19 — 2026-10-21 |
+| 016 | raft-node-lifecycle | refactor | done | server（context、Router、NodeStorage、Peer、bootstrap、Server） | 2026-10-21 — 2026-10-22 |

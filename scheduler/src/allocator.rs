@@ -25,7 +25,9 @@ impl Allocator {
         persisted: AllocatorRecord,
     ) -> Result<Arc<Self>, CorruptState> {
         if persisted.issued_end == 0 {
-            return Err(CorruptState::new("allocator record requires issued_end >= 1"));
+            return Err(CorruptState::new(
+                "allocator record requires issued_end >= 1",
+            ));
         }
         let allocator = Self {
             metadata,

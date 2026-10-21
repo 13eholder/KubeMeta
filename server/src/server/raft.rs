@@ -17,7 +17,7 @@ use tonic::transport::server::{Connected, TcpConnectInfo, TcpIncoming};
 use tonic::{Request, Response, Status};
 
 use crate::node::NodeStorage;
-use crate::raft::{RaftGroup, wire};
+use crate::raft::wire;
 
 pub(crate) struct RaftService {
     node: Arc<NodeStorage>,
@@ -28,10 +28,7 @@ impl RaftService {
         Self { node }
     }
 
-    fn route(
-        &self,
-        envelope: &Option<native::RaftEnvelope>,
-    ) -> Result<(u64, u64, u64, RaftGroup), Status> {
+    fn route(&self, envelope: &Option<native::RaftEnvelope>) -> Result<(u64, u64, u64), Status> {
         let Some(envelope) = envelope else {
             return Err(Status::invalid_argument("raft request carries no envelope"));
         };
@@ -42,12 +39,12 @@ impl RaftService {
                 self.node.store_meta().cluster_id
             )));
         }
-        let Some(group) = self.node.raft_group(envelope.region_id) else {
+        if self.node.replication_peer(envelope.region_id).is_none() {
             return Err(Status::unavailable(format!(
                 "region {} is not served by this node",
                 envelope.region_id
             )));
-        };
+        }
         let region = self
             .node
             .store_meta()
@@ -60,12 +57,7 @@ impl RaftService {
                 envelope.to_peer_id, envelope.region_id, region.peer_id
             )));
         }
-        Ok((
-            envelope.region_id,
-            region.peer_id,
-            envelope.from_peer_id,
-            group,
-        ))
+        Ok((envelope.region_id, region.peer_id, envelope.from_peer_id))
     }
 }
 
@@ -80,11 +72,11 @@ impl Raft for RaftService {
         request: Request<native::RaftVoteRequest>,
     ) -> Result<Response<native::RaftVoteResponse>, Status> {
         let request = request.into_inner();
-        let (region_id, local_peer_id, from_peer_id, group) = self.route(&request.envelope)?;
+        let (region_id, local_peer_id, from_peer_id) = self.route(&request.envelope)?;
         let rpc = wire::decode_vote_request(&request.payload).map_err(wire_status)?;
-        let result = group
-            .raft()
-            .vote(rpc)
+        let result = self
+            .node
+            .vote(region_id, rpc)
             .await
             .map_err(|error| error.into_fatal().unwrap());
         let payload = wire::encode_vote_response(&result).map_err(wire_status)?;
@@ -104,11 +96,11 @@ impl Raft for RaftService {
         request: Request<native::RaftAppendEntriesRequest>,
     ) -> Result<Response<native::RaftAppendEntriesResponse>, Status> {
         let request = request.into_inner();
-        let (region_id, local_peer_id, from_peer_id, group) = self.route(&request.envelope)?;
+        let (region_id, local_peer_id, from_peer_id) = self.route(&request.envelope)?;
         let rpc = wire::decode_append_entries_request(&request.payload).map_err(wire_status)?;
-        let result = group
-            .raft()
-            .append_entries(rpc)
+        let result = self
+            .node
+            .append_entries(region_id, rpc)
             .await
             .map_err(|error| error.into_fatal().unwrap());
         let payload = wire::encode_append_entries_response(&result).map_err(wire_status)?;
@@ -128,9 +120,9 @@ impl Raft for RaftService {
         request: Request<native::RaftInstallSnapshotRequest>,
     ) -> Result<Response<native::RaftInstallSnapshotResponse>, Status> {
         let request = request.into_inner();
-        let (region_id, local_peer_id, from_peer_id, group) = self.route(&request.envelope)?;
+        let (region_id, local_peer_id, from_peer_id) = self.route(&request.envelope)?;
         let rpc = wire::decode_install_snapshot_request(&request.payload).map_err(wire_status)?;
-        let result = group.raft().install_snapshot(rpc).await;
+        let result = self.node.install_snapshot(region_id, rpc).await;
         let payload = wire::encode_install_snapshot_response(&result).map_err(wire_status)?;
         Ok(Response::new(native::RaftInstallSnapshotResponse {
             envelope: Some(native::RaftEnvelope {

@@ -2,17 +2,16 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use bytes::Bytes;
+
 use bincode::config;
+use bytes::Bytes;
 use kubemeta_rocksdb::{Db, IteratorMode, ReadOptions, WriteBatch};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::CanonicalAddress;
 use crate::error::{CorruptState, MetaStoreError, StartupError};
-use crate::model::{
-    ClusterId, MetaId, PeerId, PeerRecord, RegionEpoch, RegionId, StoreId,
-};
+use crate::model::{ClusterId, MetaId, PeerId, PeerRecord, RegionEpoch, RegionId, StoreId};
 use crate::topology::{BootstrapTopology, validate};
 
 const META_CF: &str = "meta";
@@ -27,7 +26,6 @@ const RECORD_VERSION: u8 = 1;
 
 const INITIAL_ISSUED_END: u64 = 1;
 const INITIAL_TSO_RESERVED_END: i64 = 1;
-
 
 pub(crate) struct MetaStore {
     db: Arc<Db>,

@@ -10,9 +10,10 @@ use crate::command::{
     CommandMeta, PutCommand, RaftCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand,
     TxnFailure, TxnOption, TxnSuccess,
 };
+use crate::context::{NodeContext, RegionMeta, StoreMeta};
 use crate::node::test_support::{configs, raft_group, snapshot_store, unique_dir};
-use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
-use crate::peer::Peer;
+use crate::peer::{Peer, PeerStartMode};
+use crate::tasks::TaskSet;
 
 /// 屏障按完整 LogId 比较：旧 leader 的高 index 视图仍须 fail-fast。
 #[tokio::test]
@@ -28,13 +29,23 @@ async fn test_read_barrier_rejects_stale_leader_view() {
             1,
         ),
     );
-    let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let ctx = Arc::new(NodeContext { config, store_meta });
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut group = raft_group().await;
-    let live = Peer::new(1, 1, Arc::clone(&ctx), group.clone(), fixture.client());
-    live.start(Instant::now() + Duration::from_secs(60))
-        .await
-        .unwrap();
+    let live = Peer::new(
+        1,
+        1,
+        Arc::clone(&ctx),
+        group.clone(),
+        fixture.client(),
+        Arc::new(TaskSet::new()),
+    );
+    live.start(
+        PeerStartMode::Initialize,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
     let route = CommandMeta {
         region_id: 1,
         epoch: RegionEpoch::default(),
@@ -68,7 +79,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         .await
         .unwrap();
 
-    let peer = Peer::new(1, 1, ctx, group, fixture.client());
+    let peer = Peer::new(1, 1, ctx, group, fixture.client(), Arc::new(TaskSet::new()));
     peer.range(
         route,
         Instant::now() + Duration::from_secs(60),
@@ -104,7 +115,7 @@ async fn test_bootstrap_unreachable_learner_deadline() {
         result,
         Err(RaftStartError::CatchUp { peer_id: 2 }) | Err(RaftStartError::Deadline { peer_id: 1 })
     ));
-    let metrics = group.raft().metrics();
+    let metrics = group.raft_for_test().metrics();
     let metrics = metrics.borrow();
     assert_eq!(
         metrics
@@ -123,7 +134,7 @@ async fn test_bootstrap_unreachable_learner_deadline() {
         vec![1]
     );
     drop(metrics);
-    group.raft().shutdown().await.unwrap();
+    group.raft_for_test().shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -142,7 +153,7 @@ async fn test_expired_bootstrap() {
     ));
     assert!(
         group
-            .raft()
+            .raft_for_test()
             .metrics()
             .borrow()
             .membership_config
@@ -150,7 +161,7 @@ async fn test_expired_bootstrap() {
             .is_none()
     );
     assert!(group.view().last_applied().is_none());
-    group.raft().shutdown().await.unwrap();
+    group.raft_for_test().shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -170,7 +181,7 @@ async fn test_join_without_leader() {
     ));
     assert!(
         group
-            .raft()
+            .raft_for_test()
             .metrics()
             .borrow()
             .membership_config
@@ -178,7 +189,18 @@ async fn test_join_without_leader() {
             .is_none()
     );
     assert!(group.view().last_applied().is_none());
-    group.raft().shutdown().await.unwrap();
+    group.raft_for_test().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_core_stop_reason_observes_lifecycle() {
+    let group = raft_group().await;
+    assert_eq!(group.core_stop_reason().await, None);
+    group.shutdown().await.unwrap();
+    assert_eq!(
+        group.core_stop_reason().await,
+        Some(openraft::error::Fatal::Stopped)
+    );
 }
 
 #[tokio::test]
@@ -205,7 +227,7 @@ async fn test_snapshot_policy() {
     for revision in 1..=1505 {
         last_acknowledged = Some(
             group
-                .raft()
+                .raft_for_test()
                 .client_write(RaftCommand::Advance { revision })
                 .await
                 .unwrap()
@@ -213,7 +235,7 @@ async fn test_snapshot_policy() {
         );
     }
     group
-        .raft()
+        .raft_for_test()
         .wait(Some(Duration::from_secs(60)))
         .metrics(
             |metrics| {
@@ -224,7 +246,7 @@ async fn test_snapshot_policy() {
         .await
         .unwrap();
     let (snapshot, purged) = {
-        let metrics = group.raft().metrics();
+        let metrics = group.raft_for_test().metrics();
         let metrics = metrics.borrow();
         (metrics.snapshot.unwrap(), metrics.purged.unwrap())
     };
@@ -249,7 +271,7 @@ async fn test_snapshot_policy() {
     assert_eq!(names.len(), 1);
     assert!(names[0].ends_with(".snap"));
     assert!(!names[0].starts_with("incoming-"));
-    group.raft().shutdown().await.unwrap();
+    group.raft_for_test().shutdown().await.unwrap();
     drop(group);
     drop(snapshot_manager);
     let recovered_manager = SnapshotManager::new(snap_root.clone());
@@ -258,5 +280,5 @@ async fn test_snapshot_policy() {
         .unwrap();
     assert_eq!(recovered.view().watermark(), 1505);
     assert_eq!(recovered.view().last_applied(), last_acknowledged);
-    recovered.raft().shutdown().await.unwrap();
+    recovered.raft_for_test().shutdown().await.unwrap();
 }

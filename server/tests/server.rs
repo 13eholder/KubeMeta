@@ -1,3 +1,4 @@
+use std::error::Error as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -17,7 +18,7 @@ use kubemeta_proto::kubemeta::{
     RangeResponse, RangeResult, RegionContext, RegionEpoch, RequestHeader, ResultMeta,
     ScanRegionsRequest, Store,
 };
-use server::{BootstrapError, Config, start};
+use server::{Config, RunError, Server};
 use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
@@ -442,7 +443,7 @@ struct Deployment {
     dirs: ServerDirs,
     scheduler: TestScheduler,
     shutdown: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    task: tokio::task::JoinHandle<Result<(), RunError>>,
 }
 
 impl Deployment {
@@ -459,10 +460,10 @@ impl Deployment {
         config: Config,
         dirs: ServerDirs,
     ) -> Self {
-        let server = start(config).await.unwrap();
+        let server = Server::bind(config).unwrap();
         let address = server.client_addr();
         let (shutdown, receiver) = oneshot::channel();
-        let task = tokio::spawn(server.serve(async move {
+        let task = tokio::spawn(server.run(async move {
             let _ = receiver.await;
         }));
         let identity = wait_until_route(&scheduler, cluster_id).await;
@@ -516,28 +517,27 @@ async fn test_bind_conflict() {
         dirs.snap.clone(),
     );
 
-    let error = match start(config.clone()).await {
-        Ok(_) => panic!("occupied listener address must be rejected"),
-        Err(error) => error,
-    };
-    let source = match error {
-        BootstrapError::BindClient {
-            address: bound_address,
-            source,
-        } => {
-            assert_eq!(bound_address, address);
-            source
+    let error = Server::bind(config.clone()).unwrap_err();
+    let mut source = error.source();
+    let io_source = loop {
+        match source {
+            Some(cause) if cause.is::<std::io::Error>() => {
+                break cause.downcast_ref::<std::io::Error>().unwrap();
+            }
+            Some(cause) => source = cause.source(),
+            None => panic!("bind failure must carry an io source"),
         }
-        other => panic!(
-            "occupied listener address must fail with BootstrapError::BindClient, got {other:?}"
-        ),
     };
-    assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
+    assert_eq!(io_source.kind(), std::io::ErrorKind::AddrInUse);
     assert!(!dirs.data.exists());
     assert!(!dirs.snap.exists());
+    assert!(
+        all_stores(&scheduler, cluster_id).await.is_empty(),
+        "bind must not touch the scheduler"
+    );
 
     drop(blocker);
-    let server = start(config).await.unwrap();
+    let server = Server::bind(config).unwrap();
     assert_eq!(server.client_addr(), address);
     drop(server);
     scheduler.stop().await;
@@ -550,7 +550,7 @@ async fn test_client_addr_ephemeral_port() {
     let cluster_id = next_cluster_id();
     let scheduler = TestScheduler::start(cluster_id).await;
     let (config, dirs) = deployment_config(&scheduler, "127.0.0.1:0".to_owned());
-    let server = start(config).await.unwrap();
+    let server = Server::bind(config).unwrap();
 
     let address = server.client_addr();
     assert!(address.ip().is_loopback());
@@ -613,22 +613,12 @@ async fn test_network_rejections() {
             dirs.data.clone(),
             dirs.snap.clone(),
         );
-        let error = match start(config).await {
-            Ok(_) => panic!("{field} violation must be rejected"),
-            Err(error) => error,
-        };
-        match error {
-            BootstrapError::Network {
-                field: violated,
-                reason: explanation,
-            } => {
-                assert_eq!(violated, field);
-                assert!(!explanation.is_empty());
-            }
-            other => {
-                panic!("{field} violation must fail with BootstrapError::Network, got {other:?}")
-            }
-        }
+        let error = Server::bind(config).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&format!("invalid network config {field}")),
+            "{field} violation must be reported by bind, got: {message}"
+        );
         assert!(!dirs.data.exists(), "{field}");
         assert!(!dirs.snap.exists(), "{field}");
     }

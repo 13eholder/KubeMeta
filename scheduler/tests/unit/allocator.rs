@@ -69,10 +69,7 @@ async fn open(dir: &Path) -> (Arc<Metadata>, Arc<Allocator>) {
     (metadata, allocator.unwrap())
 }
 
-async fn open_with_record(
-    dir: &Path,
-    record: AllocatorRecord,
-) -> (Arc<Metadata>, Arc<Allocator>) {
+async fn open_with_record(dir: &Path, record: AllocatorRecord) -> (Arc<Metadata>, Arc<Allocator>) {
     let (metadata, _initial) = open_metadata(dir, FatalState::new()).await;
     metadata.persist_allocator(record).await.unwrap();
     let allocator = Allocator::new(Arc::clone(&metadata), record);
@@ -147,10 +144,7 @@ async fn test_new_rejects_invalid_records() {
         Err(error) => error,
         Ok(_) => panic!("expected corrupt state for {record:?}"),
     };
-    assert!(
-        error.to_string().contains("issued_end >= 1"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("issued_end >= 1"), "{error}");
 
     let boundary = AllocatorRecord { issued_end: 1 };
     let allocator = Allocator::new(Arc::clone(&metadata), boundary);
@@ -214,7 +208,12 @@ async fn test_allocation_exhaustion_returns_id_exhausted() {
     close(metadata, allocator).await;
 
     let (_metadata, allocator, persisted) = reopen(dir.path()).await;
-    assert_eq!(persisted, AllocatorRecord { issued_end: u64::MAX });
+    assert_eq!(
+        persisted,
+        AllocatorRecord {
+            issued_end: u64::MAX
+        }
+    );
     let error = allocator.allocate(count(1)).await.unwrap_err();
     assert!(matches!(
         error,
@@ -291,12 +290,7 @@ async fn test_cancelled_allocation_keeps_ids_unique() {
     close(metadata, allocator).await;
 
     let (metadata, allocator, persisted) = reopen(dir.path()).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: 12
-        }
-    );
+    assert_eq!(persisted, AllocatorRecord { issued_end: 12 });
     let after = allocator.allocate(count(1)).await.unwrap();
     assert_eq!(after.first().get(), 12);
     assert!(metadata.ensure_serving().is_ok());
@@ -305,9 +299,7 @@ async fn test_cancelled_allocation_keeps_ids_unique() {
 #[tokio::test]
 async fn test_require_issued_uses_published_frontier() {
     let dir = TempDir::new("require-issued");
-    let record = AllocatorRecord {
-        issued_end: 2
-    };
+    let record = AllocatorRecord { issued_end: 2 };
     let (metadata, allocator) = open_with_record(dir.path(), record).await;
 
     let proof = allocator.require_issued(meta(1)).unwrap();

@@ -16,7 +16,6 @@ fn test_config_defaults() {
     assert_eq!(config.advertise_address().to_string(), "127.0.0.1:2380");
 }
 
-
 #[test]
 fn test_config_unknown_fields() {
     let contents = format!("{VALID}\nid_window = 1000\n");
@@ -51,7 +50,6 @@ fn test_config_zero_cluster_id() {
         ConfigLoadError::Invalid(ConfigError::InvalidClusterId)
     ));
 }
-
 
 #[test]
 fn test_config_invalid_advertise_address() {

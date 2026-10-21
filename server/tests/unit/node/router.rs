@@ -13,11 +13,12 @@ use crate::command::{
     CommandMeta, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand, TxnFailure,
     TxnOption, TxnResult, TxnSuccess,
 };
+use crate::context::{NodeContext, RegionMeta, StoreMeta};
 use crate::node::test_support::{configs, raft_group};
-use crate::node::{GlobalCtx, RegionMeta, StoreMeta};
-use crate::peer::{Peer, PeerError};
+use crate::peer::{Peer, PeerError, PeerStartMode};
+use crate::tasks::TaskSet;
 
-fn ctx() -> Arc<GlobalCtx> {
+fn ctx() -> Arc<NodeContext> {
     let config = configs();
     let mut store_meta = StoreMeta::new(1, 1);
     store_meta.add_region(
@@ -28,7 +29,7 @@ fn ctx() -> Arc<GlobalCtx> {
             1,
         ),
     );
-    Arc::new(GlobalCtx { config, store_meta })
+    Arc::new(NodeContext { config, store_meta })
 }
 
 fn route(region_id: u64) -> CommandMeta {
@@ -59,24 +60,69 @@ fn point_range(key: &[u8]) -> RangeCommand {
     .unwrap()
 }
 
-/// 登记唯一性：同 Region 以同一实例克隆重复登记 fail-fast 且不覆盖
-/// 原组，原组保持真实读写；未登记 Region 仍是可捕获的请求错误。
-#[tokio::test]
-async fn test_duplicate_region_preserves_peer() {
-    let ctx = ctx();
+async fn staged_peer(ctx: &Arc<NodeContext>) -> (Peer, crate::node::test_support::TsoFixture) {
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let raft_group = raft_group().await;
-    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group, fixture.client());
-    peer.start(far_deadline()).await.unwrap();
+    let peer = Peer::new(
+        1,
+        1,
+        Arc::clone(ctx),
+        raft_group().await,
+        fixture.client(),
+        Arc::new(TaskSet::new()),
+    );
+    (peer, fixture)
+}
+
+/// stage 只发布复制视图：复制查找命中，业务查找在 register 前确定拒绝。
+#[tokio::test]
+async fn test_stage_publishes_replication_view_only() {
+    let ctx = ctx();
+    let (peer, fixture) = staged_peer(&ctx).await;
     let router = Router::new(Arc::clone(&ctx));
+    router.stage(peer);
+
+    assert!(router.peer(1).is_some());
+    let write = router
+        .txn(route(1), put_txn(b"/registry/pods/default/p", b"v"))
+        .await
+        .unwrap_err();
+    assert_eq!(write, PeerError::Unavailable { diagnostic: None });
+    let read = router
+        .range(route(1), point_range(b"/registry/pods/default/p"))
+        .await
+        .unwrap_err();
+    assert_eq!(read, PeerError::Unavailable { diagnostic: None });
+    // 未登记 Region 不因 fail-fast 变成不可捕获的失败，且是精确 miss。
+    let missing = router
+        .txn(route(9), put_txn(b"/registry/pods/default/p", b"v"))
+        .await
+        .unwrap_err();
+    assert_eq!(missing, PeerError::RegionNotFound { region_id: 9 });
+    fixture.close().await;
+}
+
+/// register 后业务可用；同 Region 重复 stage、重复 register 与未 stage 的
+/// register 均 fail-fast 且不覆盖已登记实例，原实例保持真实读写。
+#[tokio::test]
+async fn test_register_releases_business_view_and_rejections_fail_fast() {
+    let ctx = ctx();
+    let (peer, fixture) = staged_peer(&ctx).await;
+    let router = Router::new(Arc::clone(&ctx));
+
+    let unstaged = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
+    assert!(std::panic::catch_unwind(unstaged).is_err());
+
+    router.stage(peer.clone());
+    let duplicated = std::panic::AssertUnwindSafe(|| router.stage(peer.clone()));
+    assert!(std::panic::catch_unwind(duplicated).is_err());
+
+    peer.start(PeerStartMode::Initialize, far_deadline())
+        .await
+        .unwrap();
     router.register(peer.clone());
+    let ready_twice = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
+    assert!(std::panic::catch_unwind(ready_twice).is_err());
 
-    // 同一实例的克隆重复登记：fail-fast 且不覆盖。
-    let attempt = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
-    let outcome = std::panic::catch_unwind(attempt);
-    assert!(outcome.is_err());
-
-    // 原实例仍可真实写读。
     let write = router
         .txn(route(1), put_txn(b"/registry/pods/default/p", b"v"))
         .await
@@ -88,13 +134,6 @@ async fn test_duplicate_region_preserves_peer() {
         .unwrap();
     assert_eq!(read.result.kvs.len(), 1);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
-
-    // 未登记 Region 不因 fail-fast 变成不可捕获的失败，且是精确 miss。
-    let missing = router
-        .txn(route(9), put_txn(b"/registry/pods/default/p", b"v"))
-        .await
-        .unwrap_err();
-    assert_eq!(missing, PeerError::RegionNotFound { region_id: 9 });
     fixture.close().await;
 }
 
@@ -103,11 +142,12 @@ async fn test_duplicate_region_preserves_peer() {
 #[tokio::test]
 async fn test_router_epoch_mismatch_rejected() {
     let ctx = ctx();
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let raft_group = raft_group().await;
-    let peer = Peer::new(1, 1, Arc::clone(&ctx), raft_group, fixture.client());
-    peer.start(far_deadline()).await.unwrap();
+    let (peer, fixture) = staged_peer(&ctx).await;
     let router = Router::new(Arc::clone(&ctx));
+    router.stage(peer.clone());
+    peer.start(PeerStartMode::Initialize, far_deadline())
+        .await
+        .unwrap();
     router.register(peer.clone());
 
     for (version, conf_ver) in [(2, 1), (1, 2), (0, 0)] {

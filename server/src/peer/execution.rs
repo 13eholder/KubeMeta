@@ -13,11 +13,67 @@ use crate::command::{
 };
 use crate::raft::RaftGroup;
 use crate::scheduler::{TsoClient, TsoRange};
+use crate::tasks::{TaskParent, TaskSet, TaskSetError};
 
 const MAX_REVISION_REPLACEMENTS: u8 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WriteStage {
+pub(super) struct AdmissionGate {
+    closed: StdMutex<bool>,
+}
+
+impl AdmissionGate {
+    pub(super) fn new() -> Self {
+        Self {
+            closed: StdMutex::new(false),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        *self.closed.lock().expect("admission gate lock poisoned") = true;
+    }
+
+    fn check(&self) -> Result<(), PeerError> {
+        if self.is_closed() {
+            Err(unavailable("peer execution is closed to new admissions"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.closed.lock().expect("admission gate lock poisoned")
+    }
+
+    pub(super) fn begin_admission(
+        &self,
+        stage: &watch::Sender<WriteStage>,
+    ) -> Result<bool, PeerError> {
+        let closed = self.closed.lock().expect("admission gate lock poisoned");
+        if *closed {
+            return Err(unavailable("peer closed before Raft admission"));
+        }
+        Ok(stage.send_if_modified(|stage| {
+            if *stage == WriteStage::Waiting {
+                *stage = WriteStage::Admitting;
+                true
+            } else {
+                false
+            }
+        }))
+    }
+
+    pub(super) fn reenter_waiting(&self, stage: &watch::Sender<WriteStage>) -> bool {
+        let closed = self.closed.lock().expect("admission gate lock poisoned");
+        if *closed {
+            return false;
+        }
+        stage.send_replace(WriteStage::Waiting);
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WriteStage {
     Waiting,
     Admitting,
     InFlight,
@@ -68,18 +124,26 @@ impl Drop for ReadCallerLifetime {
 pub(super) struct PeerExecution {
     permits: Arc<Semaphore>,
     tso: TsoClient,
+    tasks: Arc<TaskSet>,
     writes: Arc<WriteCoordinator>,
     reads: Arc<ReadCoordinator>,
+    admission: Arc<AdmissionGate>,
 }
 
 impl PeerExecution {
-    pub(super) fn new(permit_capacity: usize, tso: TsoClient) -> Self {
+    pub(super) fn new(permit_capacity: usize, tso: TsoClient, tasks: Arc<TaskSet>) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(permit_capacity)),
             tso,
+            tasks,
             writes: Arc::new(WriteCoordinator::new()),
             reads: Arc::new(ReadCoordinator::new()),
+            admission: Arc::new(AdmissionGate::new()),
         }
+    }
+
+    pub(super) fn close(&self) {
+        self.admission.close();
     }
 
     pub(super) async fn txn(
@@ -88,6 +152,7 @@ impl PeerExecution {
         deadline: Instant,
         command: TxnCommand,
     ) -> Result<TxnOutcome, PeerError> {
+        self.admission.check()?;
         let permit = self.acquire_permit(deadline).await?;
         let (reply, mut reply_rx) = oneshot::channel();
         let (stage_tx, mut stage_rx) = watch::channel(WriteStage::Waiting);
@@ -107,7 +172,13 @@ impl PeerExecution {
             stage: stage_tx.clone(),
             stage_rx: stage_rx.clone(),
         };
-        self.writes.enqueue(job, raft.clone(), self.tso.clone());
+        self.writes.enqueue(
+            job,
+            raft.clone(),
+            self.tso.clone(),
+            Arc::clone(&self.tasks),
+            Arc::clone(&self.admission),
+        );
 
         tokio::select! {
             biased;
@@ -124,6 +195,7 @@ impl PeerExecution {
         deadline: Instant,
         command: RangeCommand,
     ) -> Result<RangeOutcome, PeerError> {
+        self.admission.check()?;
         let permit = self.acquire_permit(deadline).await?;
         let (reply, mut reply_rx) = oneshot::channel();
         let alive = Arc::new(AtomicBool::new(true));
@@ -142,9 +214,16 @@ impl PeerExecution {
             alive,
             cancellation,
         };
+        let enqueued = self.reads.enqueue(
+            job,
+            raft.clone(),
+            self.tso.clone(),
+            Arc::clone(&self.tasks),
+            Arc::clone(&self.admission),
+        );
         tokio::select! {
             biased;
-            _ = self.reads.enqueue(job, raft.clone(), self.tso.clone()) => {}
+            _ = enqueued => {}
             _ = sleep_until(deadline) => {
                 return Err(unavailable("deadline expired awaiting read queue"));
             }
@@ -208,7 +287,14 @@ impl WriteCoordinator {
         }
     }
 
-    fn enqueue(self: &Arc<Self>, job: WriteJob, raft: RaftGroup, tso: TsoClient) {
+    fn enqueue(
+        self: &Arc<Self>,
+        job: WriteJob,
+        raft: RaftGroup,
+        tso: TsoClient,
+        tasks: Arc<TaskSet>,
+        admission: Arc<AdmissionGate>,
+    ) {
         let mut state = self.state.lock().expect("write queue lock poisoned");
         if Instant::now() >= job.deadline {
             drop(state);
@@ -218,14 +304,39 @@ impl WriteCoordinator {
             );
             return;
         }
-        state.pending.push_back(job);
-        if !state.running {
-            state.running = true;
-            let coordinator = Arc::clone(self);
-            let cancellation_rx = self.cancellation_rx.clone();
-            tokio::spawn(async move {
-                run_write_queue(coordinator, raft, tso, cancellation_rx).await;
-            });
+        if state.running {
+            state.pending.push_back(job);
+            return;
+        }
+        let coordinator = Arc::clone(self);
+        let cancellation_rx = self.cancellation_rx.clone();
+        let task_set = Arc::clone(&tasks);
+        let spawned = task_set.spawn(None, move |parent| {
+            run_write_queue(
+                coordinator,
+                raft,
+                tso,
+                cancellation_rx,
+                parent,
+                tasks,
+                admission,
+            )
+        });
+        match spawned {
+            Ok(()) => {
+                state.pending.push_back(job);
+                state.running = true;
+            }
+            Err(TaskSetError::Closed) => {
+                drop(state);
+                finish_write(
+                    job,
+                    Err(unavailable("task set closed to new write queue tasks")),
+                );
+            }
+            Err(TaskSetError::Cancelled { .. }) => {
+                unreachable!("top-level registration rejects only closed task sets")
+            }
         }
     }
 }
@@ -235,6 +346,9 @@ async fn run_write_queue(
     raft: RaftGroup,
     tso: TsoClient,
     mut cancellation_rx: watch::Receiver<u64>,
+    parent: TaskParent,
+    tasks: Arc<TaskSet>,
+    admission: Arc<AdmissionGate>,
 ) {
     loop {
         let mut pending = {
@@ -254,18 +368,25 @@ async fn run_write_queue(
                 raft.clone(),
                 tso.clone(),
                 &mut cancellation_rx,
+                &parent,
+                &tasks,
+                Arc::clone(&admission),
             )
             .await;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_write_batch(
     jobs: Vec<WriteJob>,
     coordinator: Arc<WriteCoordinator>,
     raft: RaftGroup,
     tso: TsoClient,
     cancellation_rx: &mut watch::Receiver<u64>,
+    parent: &TaskParent,
+    tasks: &Arc<TaskSet>,
+    admission: Arc<AdmissionGate>,
 ) {
     let Some((jobs, allocation)) = allocate_write_batch(jobs, &raft, &tso, cancellation_rx).await
     else {
@@ -279,18 +400,17 @@ async fn run_write_batch(
 
     for (slot, job) in jobs.into_iter().enumerate() {
         if !write_job_live(&job) {
-            finish_or_drop_write(job, "deadline expired before Raft admission");
+            finish_or_drop_write(job, unavailable("deadline expired before Raft admission"));
             continue;
         }
-        let started = job.stage.send_if_modified(|stage| {
-            if *stage == WriteStage::Waiting {
-                *stage = WriteStage::Admitting;
-                true
-            } else {
-                false
+        let admitted = match admission.begin_admission(&job.stage) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                finish_or_drop_write(job, error);
+                continue;
             }
-        });
-        if !started {
+        };
+        if !admitted {
             drop(job);
             continue;
         }
@@ -300,73 +420,88 @@ async fn run_write_batch(
             .checked_add(offset)
             .expect("validated TSO allocation must fit in i64");
         let command = job.command.clone();
-        let admission = tokio::select! {
+        let received = tokio::select! {
             biased;
-            result = raft.raft().client_write_ff(RaftCommand::Txn { revision, command }) => Some(result),
+            result = raft.client_write_ff(RaftCommand::Txn { revision, command }) => Some(result),
             _ = sleep_until(job.deadline) => None,
         };
-        let Some(admission) = admission else {
+        let Some(received) = received else {
             finish_write(
                 job,
                 Err(unavailable("deadline expired awaiting raft admission")),
             );
             continue;
         };
-        match admission {
+        match received {
             Err(error) => finish_write(job, Err(unavailable(error.to_string()))),
             Ok(receiver) => {
                 job.stage.send_replace(WriteStage::InFlight);
                 let completion_coordinator = Arc::clone(&coordinator);
                 let completion_raft = raft.clone();
                 let completion_tso = tso.clone();
-                tokio::spawn(async move {
-                    match receiver.await {
-                        Err(_) => finish_write(
-                            job,
-                            Err(PeerError::OutcomeUnknown {
-                                cause: OutcomeUnknownCause::ReplyLost,
-                            }),
-                        ),
-                        Ok(Err(error)) => finish_write(job, Err(client_write_error(error))),
-                        Ok(Ok(response)) => match response.data {
-                            RaftOutcome::Txn(outcome) => finish_write(job, Ok(outcome)),
-                            RaftOutcome::RevisionReject { watermark } => {
-                                job.stage.send_replace(WriteStage::Waiting);
-                                if job.replacements >= MAX_REVISION_REPLACEMENTS {
-                                    finish_write(
-                                        job,
-                                        Err(unavailable(format!(
-                                            "revision rejected at watermark {watermark} after {MAX_REVISION_REPLACEMENTS} replacements"
-                                        ))),
-                                    );
-                                } else if !job.alive.load(Ordering::Acquire)
-                                    || job.reply.is_closed()
-                                {
-                                    drop(job);
-                                } else if Instant::now() >= job.deadline {
-                                    finish_write(
-                                        job,
-                                        Err(unavailable(
-                                            "deadline expired after revision rejection",
-                                        )),
-                                    );
-                                } else {
-                                    let mut job = job;
-                                    job.replacements += 1;
-                                    job.observed_watermark = completion_raft.view().watermark();
-                                    completion_coordinator.enqueue(
-                                        job,
-                                        completion_raft,
-                                        completion_tso,
-                                    );
+                let completion_tasks = Arc::clone(tasks);
+                let completion_admission = Arc::clone(&admission);
+                tasks
+                    .spawn(Some(parent), move |_| async move {
+                        match receiver.await {
+                            Err(_) => finish_write(
+                                job,
+                                Err(PeerError::OutcomeUnknown {
+                                    cause: OutcomeUnknownCause::ReplyLost,
+                                }),
+                            ),
+                            Ok(Err(error)) => finish_write(job, Err(client_write_error(error))),
+                            Ok(Ok(response)) => match response.data {
+                                RaftOutcome::Txn(outcome) => finish_write(job, Ok(outcome)),
+                                RaftOutcome::RevisionReject { watermark } => {
+                                    if completion_admission.reenter_waiting(&job.stage) {
+                                        if job.replacements >= MAX_REVISION_REPLACEMENTS {
+                                            finish_write(
+                                                job,
+                                                Err(unavailable(format!(
+                                                    "revision rejected at watermark {watermark} after {MAX_REVISION_REPLACEMENTS} replacements"
+                                                ))),
+                                            );
+                                        } else if !job.alive.load(Ordering::Acquire)
+                                            || job.reply.is_closed()
+                                        {
+                                            drop(job);
+                                        } else if Instant::now() >= job.deadline {
+                                            finish_write(
+                                                job,
+                                                Err(unavailable(
+                                                    "deadline expired after revision rejection",
+                                                )),
+                                            );
+                                        } else {
+                                            let mut job = job;
+                                            job.replacements += 1;
+                                            job.observed_watermark =
+                                                completion_raft.view().watermark();
+                                            completion_coordinator.enqueue(
+                                                job,
+                                                completion_raft,
+                                                completion_tso,
+                                                completion_tasks,
+                                                completion_admission,
+                                            );
+                                        }
+                                    } else {
+                                        finish_write(
+                                            job,
+                                            Err(unavailable(format!(
+                                                "revision rejected at watermark {watermark} after peer close"
+                                            ))),
+                                        );
+                                    }
                                 }
-                            }
-                            RaftOutcome::Advance { .. } | RaftOutcome::None => {
-                                panic!("txn entry must produce a txn outcome")
-                            }
-                        },
-                    }
-                });
+                                RaftOutcome::Advance { .. } | RaftOutcome::None => {
+                                    panic!("txn entry must produce a txn outcome")
+                                }
+                            },
+                        }
+                    })
+                    .expect("write completion task registers under its live queue parent");
             }
         }
     }
@@ -428,7 +563,7 @@ fn prune_write_jobs(jobs: &mut Vec<WriteJob>) {
     let mut active = Vec::with_capacity(jobs.len());
     for job in jobs.drain(..) {
         if now >= job.deadline {
-            finish_or_drop_write(job, "deadline expired awaiting TSO allocation");
+            finish_or_drop_write(job, unavailable("deadline expired awaiting TSO allocation"));
         } else if write_job_live(&job) {
             active.push(job);
         } else {
@@ -445,9 +580,9 @@ fn write_job_live(job: &WriteJob) -> bool {
         && Instant::now() < job.deadline
 }
 
-fn finish_or_drop_write(job: WriteJob, diagnostic: &'static str) {
+fn finish_or_drop_write(job: WriteJob, error: PeerError) {
     if job.alive.load(Ordering::Acquire) && !job.reply.is_closed() {
-        finish_write(job, Err(unavailable(diagnostic)));
+        finish_write(job, Err(error));
     }
 }
 
@@ -581,20 +716,48 @@ impl ReadCoordinator {
         }
     }
 
-    async fn enqueue(self: &Arc<Self>, job: ReadJob, raft: RaftGroup, tso: TsoClient) {
+    async fn enqueue(
+        self: &Arc<Self>,
+        job: ReadJob,
+        raft: RaftGroup,
+        tso: TsoClient,
+        tasks: Arc<TaskSet>,
+        admission: Arc<AdmissionGate>,
+    ) {
         let mut state = self.state.lock().await;
-        state.pending.push_back(job);
-        if !state.running {
-            state.running = true;
-            let coordinator = Arc::clone(self);
-            tokio::spawn(async move {
-                run_read_queue(coordinator, raft, tso).await;
-            });
+        if state.running {
+            state.pending.push_back(job);
+            return;
+        }
+        let coordinator = Arc::clone(self);
+        let task_set = Arc::clone(&tasks);
+        let spawned = task_set.spawn(None, move |parent| {
+            run_read_queue(tasks, coordinator, raft, tso, parent, admission)
+        });
+        match spawned {
+            Ok(()) => {
+                state.pending.push_back(job);
+                state.running = true;
+            }
+            Err(TaskSetError::Closed) => {
+                drop(state);
+                finish_or_drop_read(job, "task set closed to new read queue tasks");
+            }
+            Err(TaskSetError::Cancelled { .. }) => {
+                unreachable!("top-level registration rejects only closed task sets")
+            }
         }
     }
 }
 
-async fn run_read_queue(coordinator: Arc<ReadCoordinator>, raft: RaftGroup, tso: TsoClient) {
+async fn run_read_queue(
+    tasks: Arc<TaskSet>,
+    coordinator: Arc<ReadCoordinator>,
+    raft: RaftGroup,
+    tso: TsoClient,
+    parent: TaskParent,
+    admission: Arc<AdmissionGate>,
+) {
     loop {
         let batch = {
             let mut state = coordinator.state.lock().await;
@@ -606,7 +769,7 @@ async fn run_read_queue(coordinator: Arc<ReadCoordinator>, raft: RaftGroup, tso:
                 .into_iter()
                 .collect::<Vec<_>>()
         };
-        let (batch_cancellations, mut cancellation_rx) = watch::channel(0);
+        let (batch_cancellations, cancellation_rx) = watch::channel(0);
         for job in &batch {
             *job.cancellation
                 .lock()
@@ -614,9 +777,18 @@ async fn run_read_queue(coordinator: Arc<ReadCoordinator>, raft: RaftGroup, tso:
         }
         let batch_raft = raft.clone();
         let batch_tso = tso.clone();
-        tokio::spawn(async move {
-            process_read_batch(batch, batch_raft, batch_tso, &mut cancellation_rx).await;
-        });
+        let batch_admission = Arc::clone(&admission);
+        tasks
+            .spawn(Some(&parent), move |_| {
+                process_read_batch(
+                    batch,
+                    batch_raft,
+                    batch_tso,
+                    cancellation_rx,
+                    batch_admission,
+                )
+            })
+            .expect("read batch task registers under its live queue parent");
     }
 }
 
@@ -624,10 +796,15 @@ async fn process_read_batch(
     mut jobs: Vec<ReadJob>,
     raft: RaftGroup,
     tso: TsoClient,
-    cancellation_rx: &mut watch::Receiver<u64>,
+    mut cancellation_rx: watch::Receiver<u64>,
+    admission: Arc<AdmissionGate>,
 ) {
     prune_read_jobs(&mut jobs);
     if jobs.is_empty() {
+        return;
+    }
+    if let Err(error) = admission.check() {
+        finish_barrier_failed_reads(jobs, error);
         return;
     }
     let observed_watermark = jobs
@@ -718,8 +895,11 @@ async fn process_read_batch(
     if let Some(required_revision) = required_revision
         && view.watermark() < required_revision
     {
+        if let Err(error) = admission.check() {
+            finish_barrier_failed_reads(eligible, error);
+            return;
+        }
         let receiver = match raft
-            .raft()
             .client_write_ff(RaftCommand::Advance {
                 revision: required_revision,
             })
@@ -834,7 +1014,7 @@ fn finish_read(job: ReadJob, result: Result<RangeOutcome, PeerError>) {
     let _ = job.reply.send(result);
 }
 
-fn client_write_error(error: ClientWriteError<u64, crate::raft::PeerNode>) -> PeerError {
+fn client_write_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> PeerError {
     match error {
         ClientWriteError::ForwardToLeader(forward) => PeerError::NotLeader {
             leader_peer_id: forward.leader_id,

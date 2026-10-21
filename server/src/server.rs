@@ -2,25 +2,30 @@ mod raft;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use kubemeta_proto::kubemeta::kv_server::KvServer;
 pub(crate) use raft::PeerServer;
+use scheduler::CanonicalAddress;
 use tokio::net::TcpSocket;
 use tokio::sync::oneshot;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
-use crate::node::{HeartbeatSnapshot, NodeStorage};
+use crate::bootstrap::{self, AssembledNode, BootstrapError};
+use crate::config::{Config, NetworkConfig};
+use crate::node::{NodeRuntimeError, NodeStartError, NodeStopError, NodeStorage};
+use crate::peer::HeartbeatSnapshot;
 use crate::scheduler::{
-    self, Epoch, PeerInput, PeerProgressInput, RegionHeartbeatInput, RegionHeartbeatStream,
+    Epoch, PeerInput, PeerProgressInput, RegionHeartbeatInput, RegionHeartbeatStream,
     StoreHeartbeatInput,
 };
 use crate::service::KvStore;
+use crate::tasks::TaskSetError;
 
 const HEARTBEAT_ACK_DEADLINE: Duration = Duration::from_secs(5);
 const HEARTBEAT_CHANGE_TICK: Duration = Duration::from_secs(1);
@@ -49,58 +54,207 @@ impl HeartbeatConfig {
     }
 }
 
+#[derive(Debug)]
+pub struct BindError {
+    source: BindErrorSource,
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.source)
+    }
+}
+
+impl std::error::Error for BindError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum BindErrorSource {
+    #[error("invalid network config {field}: {reason}")]
+    Network { field: &'static str, reason: String },
+    #[error("bind client endpoint {address}")]
+    Client {
+        address: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("bind peer endpoint {address}")]
+    Peer {
+        address: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug)]
+pub struct RunError {
+    source: RunFailure,
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.source)?;
+        if let RunFailure::Cleanup { cleanup, .. } = &self.source {
+            let mut source = std::error::Error::source(&**cleanup);
+            while let Some(error) = source {
+                write!(formatter, ": {error}")?;
+                source = std::error::Error::source(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RunFailure {
+    #[error("assemble node: {0}")]
+    Assemble(#[source] BootstrapError),
+    #[error("listen peer endpoint")]
+    ListenPeer(#[source] std::io::Error),
+    #[error("listen client endpoint")]
+    ListenClient(#[source] std::io::Error),
+    #[error(transparent)]
+    Start(NodeStartError),
+    #[error(transparent)]
+    Stop(NodeStopError),
+    #[error("serve client endpoint")]
+    Client(#[source] tonic::transport::Error),
+    #[error("peer server exited with a transport error")]
+    PeerTransport(#[source] tonic::transport::Error),
+    #[error("peer server task ended unexpectedly")]
+    PeerCancelled(#[source] JoinError),
+    #[error(transparent)]
+    GroupFatal(NodeRuntimeError),
+    #[error(transparent)]
+    TaskCancelled(TaskSetError),
+    #[error("region heartbeat task ended before the first acknowledgement")]
+    RegionReady,
+    #[error("run failed: {primary}; stop cleanup failed: {cleanup}")]
+    Cleanup {
+        #[source]
+        primary: Box<RunFailure>,
+        cleanup: Box<RunFailure>,
+    },
+}
+
+enum ExitEvent {
+    GateOpen,
+    Shutdown,
+    ClientServed(Result<(), tonic::transport::Error>),
+    Failure(Box<RunFailure>),
+}
+
+#[derive(Debug)]
 pub struct Server {
-    socket: TcpSocket,
-    local_addr: SocketAddr,
-    node: Arc<NodeStorage>,
-    scheduler: scheduler::Client,
-    heartbeats: HeartbeatConfig,
-    peer_server: PeerServer,
+    config: Config,
+    client_socket: TcpSocket,
+    client_local_addr: SocketAddr,
+    peer_socket: TcpSocket,
+    peer_local_addr: SocketAddr,
 }
 
 impl Server {
-    /// 只接收 bootstrap 已 bind 未 listen 的 client socket 与动态装配结果；
-    /// 构造仅赋字段。
-    pub(crate) fn new(
-        socket: TcpSocket,
-        local_addr: SocketAddr,
-        node: Arc<NodeStorage>,
-        scheduler: scheduler::Client,
-        heartbeats: HeartbeatConfig,
-        peer_server: PeerServer,
-    ) -> Self {
-        Self {
-            socket,
-            local_addr,
-            node,
-            scheduler,
-            heartbeats,
-            peer_server,
+    pub fn bind(config: Config) -> Result<Server, BindError> {
+        if let Some((field, reason)) =
+            network_violation(&config.network, &config.scheduler.endpoint)
+        {
+            return Err(BindError {
+                source: BindErrorSource::Network { field, reason },
+            });
         }
+        let client_address = CanonicalAddress::parse(&config.network.client_address)
+            .expect("client address was validated before binding");
+        let client_socket = bind_client_socket(client_address).map_err(|source| BindError {
+            source: BindErrorSource::Client {
+                address: SocketAddr::from(client_address.socket_addr()),
+                source,
+            },
+        })?;
+        let client_local_addr = client_socket.local_addr().map_err(|source| BindError {
+            source: BindErrorSource::Client {
+                address: SocketAddr::from(client_address.socket_addr()),
+                source,
+            },
+        })?;
+        let peer_address = CanonicalAddress::parse(&config.network.peer_address)
+            .expect("peer address was validated before binding");
+        let peer_socket = bind_peer_socket(peer_address).map_err(|source| BindError {
+            source: BindErrorSource::Peer {
+                address: SocketAddr::from(peer_address.socket_addr()),
+                source,
+            },
+        })?;
+        let peer_local_addr = peer_socket.local_addr().map_err(|source| BindError {
+            source: BindErrorSource::Peer {
+                address: SocketAddr::from(peer_address.socket_addr()),
+                source,
+            },
+        })?;
+        Ok(Server {
+            config,
+            client_socket,
+            client_local_addr,
+            peer_socket,
+            peer_local_addr,
+        })
     }
 
-    /// 返回 bind 时记录的 client 监听地址。
     pub fn client_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.client_local_addr
     }
 
-    pub async fn serve<F>(self, shutdown: F) -> anyhow::Result<()>
+    pub async fn run<F>(self, shutdown: F) -> Result<(), RunError>
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: Future<Output = ()> + Send,
     {
         let Self {
-            socket,
-            local_addr,
+            config,
+            client_socket,
+            client_local_addr,
+            peer_socket,
+            peer_local_addr,
+        } = self;
+        let AssembledNode {
             node,
+            plan,
             scheduler,
             heartbeats,
-            peer_server,
-        } = self;
+        } = bootstrap::assemble(config, client_local_addr, peer_local_addr)
+            .await
+            .map_err(|source| RunError {
+                source: RunFailure::Assemble(source),
+            })?;
+
+        let listener = peer_socket
+            .listen(LISTEN_BACKLOG)
+            .map_err(|source| RunError {
+                source: RunFailure::ListenPeer(source),
+            })?;
+        let peer_server = PeerServer::serve(listener, Arc::clone(&node));
         let (peer_shutdown, mut peer_task) = peer_server.into_parts();
+        let mut peer_consumed = false;
+
+        if let Err(start) = node.start(plan).await {
+            let peer_task = (!peer_consumed).then_some(peer_task);
+            let cleanup = finalize_stop(&node, peer_shutdown, peer_task).await;
+            return Err(RunError {
+                source: run_failure_with_cleanup(RunFailure::Start(start), cleanup),
+            });
+        }
+
         let (ready_sender, mut ready) = oneshot::channel();
         let store_id = node.store_meta().store_id;
         let region_ids: Vec<u64> = node.store_meta().regions().keys().copied().collect();
-        let mut tasks = JoinSet::new();
+        let mut tasks: JoinSet<Result<(), NodeRuntimeError>> = JoinSet::new();
         tasks.spawn(store_heartbeat_loop(
             scheduler.clone(),
             Arc::clone(&node),
@@ -114,103 +268,164 @@ impl Server {
             heartbeats,
             ready_sender,
         ));
+        let node_tasks = node.tasks();
 
-        let mut shutdown = tokio::spawn(shutdown);
-        let shutdown_abort = shutdown.abort_handle();
-        tokio::select! {
-            biased;
-            Some(result) = tasks.join_next() => {
-                tasks.abort_all();
-                shutdown_abort.abort();
-                resume_heartbeat_exit(result);
-            }
-            result = &mut peer_task => {
-                tasks.abort_all();
-                shutdown_abort.abort();
-                resume_peer_exit(result);
-            }
-            _ = &mut shutdown => {
-                shutdown_abort.abort();
+        let mut shutdown = pin!(shutdown);
+        let mut exit = None;
+        while exit.is_none() {
+            exit = Some(tokio::select! {
+                biased;
+                Some(result) = tasks.join_next() => {
+                    ExitEvent::Failure(Box::new(heartbeat_exit(result)))
+                }
+                result = &mut peer_task => {
+                    peer_consumed = true;
+                    ExitEvent::Failure(Box::new(peer_exit(result)))
+                }
+                completed = node_tasks.next_completed() => {
+                    match completed {
+                        Some(Ok(())) => continue,
+                        Some(Err(source)) => ExitEvent::Failure(Box::new(RunFailure::TaskCancelled(source))),
+                        None => panic!("managed data tasks drained before shutdown"),
+                    }
+                }
+                _ = &mut shutdown => ExitEvent::Shutdown,
+                ready_result = &mut ready => match ready_result {
+                    Ok(()) => ExitEvent::GateOpen,
+                    Err(_) => {
+                        if let Some(result) = tasks.join_next().await {
+                            ExitEvent::Failure(Box::new(heartbeat_exit(result)))
+                        } else {
+                            ExitEvent::Failure(Box::new(RunFailure::RegionReady))
+                        }
+                    }
+                },
+            });
+        }
+        match exit.unwrap() {
+            ExitEvent::GateOpen => {}
+            ExitEvent::Shutdown => {
                 stop_heartbeats(&mut tasks).await;
-                if let Some(peer_shutdown) = peer_shutdown {
-                    let _ = peer_shutdown.send(());
-                }
-                match peer_task.await {
-                    Ok(Ok(())) => return Ok(()),
-                    Ok(Err(source)) => anyhow::bail!("shutdown peer server: {source}"),
-                    Err(error) if error.is_panic() => {
-                        std::panic::resume_unwind(error.into_panic())
-                    }
-                    Err(error) => anyhow::bail!("peer server task ended unexpectedly: {error}"),
-                }
+                let peer_task = (!peer_consumed).then_some(peer_task);
+                let finalize = finalize_stop(&node, peer_shutdown, peer_task).await;
+                return finalize.map_err(|source| RunError { source });
             }
-            ready = &mut ready => {
-                if ready.is_err() {
-                    shutdown_abort.abort();
-                    if let Some(result) = tasks.join_next().await {
-                        tasks.abort_all();
-                        resume_heartbeat_exit(result);
-                    }
-                    anyhow::bail!("region heartbeat task ended before the first acknowledgement");
-                }
+            ExitEvent::Failure(failure) => {
+                stop_heartbeats(&mut tasks).await;
+                let peer_task = (!peer_consumed).then_some(peer_task);
+                let cleanup = finalize_stop(&node, peer_shutdown, peer_task).await;
+                return Err(RunError {
+                    source: run_failure_with_cleanup(*failure, cleanup),
+                });
+            }
+            ExitEvent::ClientServed(_) => {
+                unreachable!("client serving starts only after the gate opens")
             }
         }
 
-        let listener = socket.listen(LISTEN_BACKLOG).map_err(|source| {
-            shutdown_abort.abort();
-            anyhow::Error::new(source).context("listen client endpoint")
-        })?;
-        eprintln!("listening on {local_addr}");
-        let incoming = TcpIncoming::from(listener);
+        let client_listener = match client_socket.listen(LISTEN_BACKLOG) {
+            Ok(listener) => listener,
+            Err(source) => {
+                stop_heartbeats(&mut tasks).await;
+                let peer_task = (!peer_consumed).then_some(peer_task);
+                let cleanup = finalize_stop(&node, peer_shutdown, peer_task).await;
+                return Err(RunError {
+                    source: run_failure_with_cleanup(RunFailure::ListenClient(source), cleanup),
+                });
+            }
+        };
+        eprintln!("listening on {client_local_addr}");
+        let incoming = TcpIncoming::from(client_listener);
+        let signal = async move {
+            let _ = shutdown.await;
+        };
         let mut serving = Box::pin(
             TonicServer::builder()
                 .add_service(KvServer::new(KvStore::new(Arc::clone(&node))))
-                .serve_with_incoming_shutdown(incoming, async move {
-                    let _ = shutdown.await;
-                }),
+                .serve_with_incoming_shutdown(incoming, signal),
         );
-        let served = tokio::select! {
-            biased;
-            Some(result) = tasks.join_next() => {
-                tasks.abort_all();
-                shutdown_abort.abort();
-                resume_heartbeat_exit(result);
-            }
-            result = &mut peer_task => {
-                tasks.abort_all();
-                shutdown_abort.abort();
-                resume_peer_exit(result);
-            }
-            served = &mut serving => served,
-        };
-        if let Some(peer_shutdown) = peer_shutdown {
-            let _ = peer_shutdown.send(());
+        let mut exit = None;
+        while exit.is_none() {
+            exit = Some(tokio::select! {
+                biased;
+                Some(result) = tasks.join_next() => {
+                    ExitEvent::Failure(Box::new(heartbeat_exit(result)))
+                }
+                result = &mut peer_task => {
+                    peer_consumed = true;
+                    ExitEvent::Failure(Box::new(peer_exit(result)))
+                }
+                completed = node_tasks.next_completed() => {
+                    match completed {
+                        Some(Ok(())) => continue,
+                        Some(Err(source)) => ExitEvent::Failure(Box::new(RunFailure::TaskCancelled(source))),
+                        None => panic!("managed data tasks drained before shutdown"),
+                    }
+                }
+                served = &mut serving => ExitEvent::ClientServed(served),
+            });
         }
-        let peer_exit = peer_task.await;
+        drop(serving);
         stop_heartbeats(&mut tasks).await;
-        shutdown_abort.abort();
-        let served = served.context("serve gRPC endpoint");
-        match peer_exit {
-            Ok(Ok(())) => served,
-            Ok(Err(source)) => {
-                served?;
-                anyhow::bail!("peer server exited with a transport error: {source}")
-            }
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => {
-                served?;
-                anyhow::bail!("peer server task ended unexpectedly: {error}")
+        let peer_task = (!peer_consumed).then_some(peer_task);
+        let finalize = finalize_stop(&node, peer_shutdown, peer_task).await;
+        match exit.unwrap() {
+            ExitEvent::ClientServed(Ok(())) => finalize.map_err(|source| RunError { source }),
+            ExitEvent::ClientServed(Err(source)) => Err(RunError {
+                source: run_failure_with_cleanup(RunFailure::Client(source), finalize),
+            }),
+            ExitEvent::Failure(failure) => Err(RunError {
+                source: run_failure_with_cleanup(*failure, finalize),
+            }),
+            ExitEvent::Shutdown | ExitEvent::GateOpen => {
+                unreachable!("shutdown and gate arms are absent after the gate opens")
             }
         }
     }
 }
 
+async fn finalize_stop(
+    node: &NodeStorage,
+    peer_shutdown: Option<oneshot::Sender<()>>,
+    peer_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
+) -> Result<(), RunFailure> {
+    let stop = node.stop().await;
+    if let Some(peer_shutdown) = peer_shutdown {
+        let _ = peer_shutdown.send(());
+    }
+    let peer_exit = match peer_task {
+        Some(peer_task) => peer_task.await,
+        None => Ok(Ok(())),
+    };
+    node.finish_stop();
+    let peer = match peer_exit {
+        Ok(Ok(())) => None,
+        Ok(Err(source)) => Some(RunFailure::PeerTransport(source)),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Some(RunFailure::PeerCancelled(error)),
+    };
+    match stop {
+        Err(source) => Err(RunFailure::Stop(source)),
+        Ok(()) => peer.map_or(Ok(()), Err),
+    }
+}
+
+fn run_failure_with_cleanup(primary: RunFailure, cleanup: Result<(), RunFailure>) -> RunFailure {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup) => RunFailure::Cleanup {
+            primary: Box::new(primary),
+            cleanup: Box::new(cleanup),
+        },
+    }
+}
+
 async fn store_heartbeat_loop(
-    mut client: scheduler::Client,
+    mut client: crate::scheduler::Client,
     node: Arc<NodeStorage>,
     store_id: u64,
     heartbeats: HeartbeatConfig,
-) {
+) -> Result<(), NodeRuntimeError> {
     let input = StoreHeartbeatInput {
         store_id,
         capacity_bytes: 0,
@@ -219,6 +434,7 @@ async fn store_heartbeat_loop(
     };
     let mut failures = 0;
     loop {
+        node.check_raft_groups().await?;
         let outcome = match timeout(heartbeats.ack_deadline, client.store_heartbeat(&input)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(error.to_string()),
@@ -282,12 +498,12 @@ async fn guarded_by_leadership<T>(
 }
 
 async fn region_heartbeat_loop(
-    mut client: scheduler::Client,
+    mut client: crate::scheduler::Client,
     node: Arc<NodeStorage>,
     region_ids: Vec<u64>,
     heartbeats: HeartbeatConfig,
     ready: oneshot::Sender<()>,
-) {
+) -> Result<(), NodeRuntimeError> {
     let mut streams: Vec<Option<RegionHeartbeatStream>> = region_ids.iter().map(|_| None).collect();
     let mut reported: Vec<Option<(Option<u64>, u64)>> = region_ids.iter().map(|_| None).collect();
     let mut acknowledged: Vec<bool> = region_ids.iter().map(|_| false).collect();
@@ -453,24 +669,74 @@ fn region_heartbeat_input(node: &NodeStorage, snapshot: HeartbeatSnapshot) -> Re
     }
 }
 
-async fn stop_heartbeats(tasks: &mut JoinSet<()>) {
+async fn stop_heartbeats(tasks: &mut JoinSet<Result<(), NodeRuntimeError>>) {
     tasks.shutdown().await;
 }
 
-fn resume_heartbeat_exit(result: Result<(), JoinError>) -> ! {
+/// 只执行 `TcpSocket::bind`，不调用 listen，先于任何 Scheduler 副作用。
+fn bind_client_socket(address: CanonicalAddress) -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from(address.socket_addr()))?;
+    Ok(socket)
+}
+
+fn bind_peer_socket(address: CanonicalAddress) -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from(address.socket_addr()))?;
+    Ok(socket)
+}
+
+fn network_violation(
+    network: &NetworkConfig,
+    scheduler_endpoint: &str,
+) -> Option<(&'static str, String)> {
+    if let Err(error) = CanonicalAddress::parse(scheduler_endpoint) {
+        return Some(("scheduler_endpoint", error.to_string()));
+    }
+    if let Err(error) = CanonicalAddress::parse(&network.client_address) {
+        return Some(("client_address", error.to_string()));
+    }
+    if let Err(error) = CanonicalAddress::parse(&network.peer_address) {
+        return Some(("peer_address", error.to_string()));
+    }
+    None
+}
+
+pub(crate) fn advertised_client_address(
+    address: CanonicalAddress,
+    local_addr: SocketAddr,
+) -> CanonicalAddress {
+    if address.port() != 0 {
+        return address;
+    }
+    address.with_port(local_addr.port())
+}
+
+pub(crate) fn advertised_peer_address(
+    address: CanonicalAddress,
+    local_addr: SocketAddr,
+) -> CanonicalAddress {
+    if address.port() != 0 {
+        return address;
+    }
+    address.with_port(local_addr.port())
+}
+
+fn heartbeat_exit(result: Result<Result<(), NodeRuntimeError>, JoinError>) -> RunFailure {
     match result {
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(error) => panic!("heartbeat task ended unexpectedly: {error}"),
-        Ok(()) => panic!("heartbeat task returned instead of running until cancelled"),
+        Ok(Ok(())) => panic!("heartbeat task returned instead of running until cancelled"),
+        Ok(Err(source)) => RunFailure::GroupFatal(source),
     }
 }
 
-fn resume_peer_exit(result: Result<Result<(), tonic::transport::Error>, JoinError>) -> ! {
+fn peer_exit(result: Result<Result<(), tonic::transport::Error>, JoinError>) -> RunFailure {
     match result {
-        Ok(Ok(())) => panic!("peer server exited before shutdown"),
-        Ok(Err(source)) => panic!("peer server exited with a transport error: {source}"),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => panic!("peer server task ended unexpectedly: {error}"),
+        Err(error) => RunFailure::PeerCancelled(error),
+        Ok(Ok(())) => panic!("peer server exited before shutdown"),
+        Ok(Err(source)) => RunFailure::PeerTransport(source),
     }
 }
 

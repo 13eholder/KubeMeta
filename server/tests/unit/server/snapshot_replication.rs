@@ -60,7 +60,9 @@ impl Raft for ObservedRaft {
 
 struct Replica {
     node: Arc<NodeStorage>,
-    server: PeerServer,
+    peer_shutdown: Option<oneshot::Sender<()>>,
+    peer_task: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    peer_addr: SocketAddr,
     tso: crate::node::test_support::TsoFixture,
     data_dir: PathBuf,
     snap_dir: PathBuf,
@@ -81,6 +83,7 @@ impl Replica {
         config.raft.snapshot_logs = 100_000;
         config.raft.snapshot_chunk_bytes = CHUNK_BYTES;
         config.raft.install_snapshot_timeout_ms = INSTALL_TIMEOUT_MS;
+        config.raft.region_start_timeout_ms = 200;
         let data_dir = config.storage.data_dir.clone();
         let snap_dir = config.storage.snap_dir.clone();
         let mut store_meta = StoreMeta::new(CLUSTER, id);
@@ -93,47 +96,37 @@ impl Replica {
                 peers.clone(),
             ),
         );
-        let ctx = Arc::new(GlobalCtx { config, store_meta });
+        let ctx = Arc::new(NodeContext { config, store_meta });
         let storage = SharedStorage::open(&data_dir).unwrap();
         let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
         let node = Arc::new(NodeStorage::new(ctx, storage, tso.client()));
+        let peer_addr = socket.local_addr().unwrap();
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
-        let server = if let Some(chunks) = chunks {
+        let (peer_shutdown, peer_task) = if let Some(chunks) = chunks {
             let service = RaftServer::new(ObservedRaft {
                 service: RaftService::new(node.clone()),
                 chunks,
             });
             let (shutdown, signal) = oneshot::channel();
-            let connections = Arc::new(Mutex::new(PeerConnections::default()));
-            let incoming_connections = connections.clone();
-            let incoming = TcpIncoming::from(listener).map(move |result| {
-                result.map(|stream| PeerIo::new(stream, incoming_connections.clone()))
-            });
-            let close = CloseConnections(connections.clone());
-            let task = tokio::spawn(async move {
-                let close_on_shutdown = CloseConnections(close.0.clone());
-                let result = TonicServer::builder()
+            let task = tokio::spawn(
+                TonicServer::builder()
                     .add_service(service)
-                    .serve_with_incoming_shutdown(incoming, async move {
+                    .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
                         let _ = signal.await;
-                        drop(close_on_shutdown);
-                    })
-                    .await;
-                drop(close);
-                result
-            });
-            PeerServer {
-                shutdown: Some(shutdown),
-                task,
-                connections,
-            }
+                    }),
+            );
+            (Some(shutdown), task)
         } else {
-            PeerServer::serve(listener, node.clone())
+            PeerServer::serve(listener, node.clone()).into_parts()
         };
-        node.create_peer(1).await.unwrap();
+        let _ = node
+            .start(BTreeMap::from([(1, crate::peer::PeerStartMode::Join)]))
+            .await;
         Self {
             node,
-            server,
+            peer_shutdown,
+            peer_task,
+            peer_addr,
             tso,
             data_dir,
             snap_dir,
@@ -141,26 +134,68 @@ impl Replica {
     }
 
     fn group(&self) -> RaftGroup {
-        self.node.raft_group(1).unwrap()
+        self.node.registered_raft_group_for_test(1).unwrap()
     }
 
     async fn close(self) {
-        self.group().raft().shutdown().await.unwrap();
-        let address = self.node.store_meta().regions()[&1].peers
-            [&self.group().raft().metrics().borrow().id]
-            .peer_address
-            .clone();
-        let (shutdown, task) = self.server.into_parts();
-        drop(shutdown);
-        tokio::time::timeout(WAIT, task)
+        let Replica {
+            node,
+            peer_shutdown,
+            peer_task,
+            peer_addr,
+            tso,
+            data_dir,
+            snap_dir,
+        } = self;
+        node.stop().await.unwrap();
+        drop(peer_shutdown);
+        tokio::time::timeout(WAIT, peer_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(TcpStream::connect(address).await.is_err());
-        drop(self.node);
-        self.tso.close().await;
-        for path in [self.data_dir, self.snap_dir] {
+        node.finish_stop();
+        assert!(TcpStream::connect(peer_addr).await.is_err());
+        drop(node);
+        tso.close().await;
+        for path in [data_dir, snap_dir] {
+            std::fs::remove_dir_all(&path).unwrap();
+            assert!(!path.exists());
+        }
+    }
+
+    async fn close_after_core_fatal(self) {
+        let Replica {
+            node,
+            peer_shutdown,
+            peer_task,
+            peer_addr,
+            tso,
+            data_dir,
+            snap_dir,
+        } = self;
+        let stopped = node.stop().await;
+        drop(peer_shutdown);
+        tokio::time::timeout(WAIT, peer_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        node.finish_stop();
+        match stopped {
+            Err(crate::node::NodeStopError::Region {
+                source:
+                    crate::peer::RaftStopError::Fatal {
+                        source: openraft::error::Fatal::StorageError(_),
+                    },
+                ..
+            }) => {}
+            other => panic!("the killed core must stop with its snapshot fatal: {other:?}"),
+        }
+        assert!(TcpStream::connect(peer_addr).await.is_err());
+        drop(node);
+        tso.close().await;
+        for path in [data_dir, snap_dir] {
             std::fs::remove_dir_all(&path).unwrap();
             assert!(!path.exists());
         }
@@ -205,7 +240,7 @@ async fn bootstrap(replica: &Replica, peers: &BTreeMap<u64, PeerNode>) {
 
 async fn write(group: &RaftGroup, revision: i64, key: &[u8], previous: i64, value: Option<Bytes>) {
     let response = group
-        .raft()
+        .raft_for_test()
         .client_write(RaftCommand::Txn {
             revision,
             command: TxnCommand {
@@ -250,7 +285,7 @@ async fn history(group: &RaftGroup) {
     .await;
     write(group, 18, b"/registry/services/default/deleted", 15, None).await;
     group
-        .raft()
+        .raft_for_test()
         .client_write(RaftCommand::Advance { revision: 25 })
         .await
         .unwrap();
@@ -299,9 +334,9 @@ fn assert_history(group: &RaftGroup) {
 
 async fn snapshot(group: &RaftGroup) -> openraft::Snapshot<TypeConfig> {
     let target = group.view().last_applied();
-    group.raft().trigger().snapshot().await.unwrap();
+    group.raft_for_test().trigger().snapshot().await.unwrap();
     group
-        .raft()
+        .raft_for_test()
         .wait(Some(WAIT))
         .metrics(
             |metrics| metrics.snapshot == target,
@@ -309,14 +344,14 @@ async fn snapshot(group: &RaftGroup) -> openraft::Snapshot<TypeConfig> {
         )
         .await
         .unwrap();
-    let snapshot = group.raft().get_snapshot().await.unwrap().unwrap();
+    let snapshot = group.raft_for_test().get_snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.meta.last_log_id, target);
     assert_eq!(&snapshot.meta.last_membership, &membership(group));
     snapshot
 }
 
 fn membership(group: &RaftGroup) -> StoredMembership<u64, PeerNode> {
-    (*group.raft().metrics().borrow().membership_config).clone()
+    (*group.raft_for_test().metrics().borrow().membership_config).clone()
 }
 
 async fn payload(group: &RaftGroup) -> (SnapshotMeta<u64, PeerNode>, Vec<u8>) {
@@ -341,7 +376,7 @@ fn incoming(root: &Path) -> BTreeSet<PathBuf> {
 
 async fn installed(group: &RaftGroup, meta: &SnapshotMeta<u64, PeerNode>) {
     group
-        .raft()
+        .raft_for_test()
         .wait(Some(WAIT))
         .metrics(
             |metrics| metrics.snapshot == meta.last_log_id,
@@ -365,7 +400,7 @@ async fn send(
     InstallSnapshotResponse<u64>,
     RPCError<u64, PeerNode, RaftError<u64, InstallSnapshotError>>,
 > {
-    let vote = source.raft().metrics().borrow().vote;
+    let vote = source.raft_for_test().metrics().borrow().vote;
     network
         .install_snapshot(
             InstallSnapshotRequest {
@@ -408,13 +443,13 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
     drop(built);
     let purged = meta.last_log_id.unwrap();
     source
-        .raft()
+        .raft_for_test()
         .trigger()
         .purge_log(purged.index)
         .await
         .unwrap();
     source
-        .raft()
+        .raft_for_test()
         .wait(Some(WAIT))
         .metrics(
             |metrics| metrics.purged == Some(purged),
@@ -425,15 +460,27 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
     let chunks = Arc::new(Mutex::new(Vec::new()));
     let learner = Replica::open(2, &peers, learner_socket, Some(chunks.clone())).await;
     let target = learner.group();
-    assert!(target.raft().metrics().borrow().last_log_index.is_none());
+    assert!(
+        target
+            .raft_for_test()
+            .metrics()
+            .borrow()
+            .last_log_index
+            .is_none()
+    );
     assert!(target.view().last_applied().is_none());
-    tokio::time::timeout(WAIT, source.raft().add_learner(2, peers[&2].clone(), true))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(
+        WAIT,
+        source
+            .raft_for_test()
+            .add_learner(2, peers[&2].clone(), true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let expected = source.view();
     target
-        .raft()
+        .raft_for_test()
         .wait(Some(WAIT))
         .metrics(
             |metrics| metrics.last_applied == expected.last_applied(),
@@ -441,7 +488,10 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
         )
         .await
         .unwrap();
-    assert_eq!(target.raft().metrics().borrow().snapshot, Some(purged));
+    assert_eq!(
+        target.raft_for_test().metrics().borrow().snapshot,
+        Some(purged)
+    );
     assert_eq!(target.view().watermark(), 35);
     assert_eq!(target.view().last_applied(), expected.last_applied());
     assert_eq!(membership(&target), membership(&source));
@@ -488,7 +538,7 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
     .await;
     let after = source.view();
     target
-        .raft()
+        .raft_for_test()
         .wait(Some(WAIT))
         .metrics(
             |metrics| metrics.last_applied == after.last_applied(),
@@ -597,7 +647,14 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
     assert_eq!(target.view().watermark(), 0);
     assert!(values(&target, KEY, 25).is_empty());
     assert_eq!(membership(&target), StoredMembership::default());
-    assert!(target.raft().get_snapshot().await.unwrap().is_none());
+    assert!(
+        target
+            .raft_for_test()
+            .get_snapshot()
+            .await
+            .unwrap()
+            .is_none()
+    );
     send(
         &mut network,
         &source,
@@ -634,7 +691,12 @@ async fn test_snapshot_premature_done_preserves_published_state() {
         .await
         .unwrap();
     installed(&target, &first).await;
-    let current = target.raft().get_snapshot().await.unwrap().unwrap();
+    let current = target
+        .raft_for_test()
+        .get_snapshot()
+        .await
+        .unwrap()
+        .unwrap();
     let current_path = current.snapshot.path().to_path_buf();
     let before = target.view();
     let before_membership = membership(&target);
@@ -671,7 +733,7 @@ async fn test_snapshot_premature_done_preserves_published_state() {
     drop(source);
     drop(target);
     leader.close().await;
-    learner.close().await;
+    learner.close_after_core_fatal().await;
 }
 
 #[tokio::test]
@@ -685,7 +747,7 @@ async fn test_snapshot_envelope_rejections_leave_receiver_empty() {
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;
     let (meta, bytes) = payload(&source).await;
     let payload = wire::encode_install_snapshot_request(&InstallSnapshotRequest::<TypeConfig> {
-        vote: source.raft().metrics().borrow().vote,
+        vote: source.raft_for_test().metrics().borrow().vote,
         meta,
         offset: 0,
         data: bytes,
@@ -747,7 +809,14 @@ async fn test_snapshot_envelope_rejections_leave_receiver_empty() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(target.raft().get_snapshot().await.unwrap().is_none());
+    assert!(
+        target
+            .raft_for_test()
+            .get_snapshot()
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(incoming(&learner.snap_dir).is_empty());
     drop(client);
     drop(source);

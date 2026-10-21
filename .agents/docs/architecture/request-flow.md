@@ -1,56 +1,54 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
-**最后核实**：2026-10-18
+**最后核实**：2026-10-22
 
 ## 启动装配顺序
 
-端点保留、控制面发现、复制入站与业务就绪分开编排。配置在入口解析一次；bootstrap拥有总体顺序，node拥有共享上下文、存储和两类注册表，server监督peer、心跳与client服务。
+端点绑定、控制面发现、复制入站与业务就绪由`Server::run`统一编排。配置在入口解析一次；`Server::bind`只校验网络并保留client/peer双socket，`bootstrap::assemble`发现拓扑并构造资源与启动计划，`NodeStorage::start`是Peer集合唯一启动入口。
 
 ```mermaid
 flowchart TD
-    Config["解析共享配置"] --> Bind["client / peer socket 均先 bind"]
-    Bind --> Discover["GetMembers / 分配Store身份 / PutStore真实地址"]
+    Config["解析共享配置"] --> Bind["Server::bind：client / peer socket 先 bind，无控制面副作用"]
+    Bind --> Run["Server::run 取得装配所有权"]
+    Run --> Discover["GetMembers / 分配Store身份 / PutStore真实地址"]
     Discover --> Role{"节点角色"}
     Role -->|bootstrap| Stores["有界等待完整Store集合 / 分配Region与全部peer"]
     Stores --> Bootstrap["Bootstrap或采纳匹配的已有记录"]
     Role -->|join| Lookup["查询Region / 找到本地peer / 解析完整地址映射"]
-    Bootstrap --> Context["冻结StoreMeta与Config / 准备共享存储和NodeStorage"]
-    Lookup --> Context
-    Context --> PeerListen["peer listen并启动受监督入站服务"]
-    PeerListen --> Create["构造快照store、RaftGroup与Peer / 登记复制入站"]
-    Create --> Start{"组启动角色"}
-    Start -->|bootstrap| Form["真实自身成员初始化 / learner追赶 / 一次提升全部voter"]
-    Start -->|join| Join["不initialize / 等leader、最终成员完整LogId应用并发布"]
-    Form --> Barrier["最终成员应用 / leader线性就绪屏障"]
-    Barrier --> Router["期限内登记业务Router"]
-    Join --> Router
-    Router --> Heartbeats["启动心跳 / 分层client门禁"]
+    Bootstrap --> Resources["冻结StoreMeta与Config / 准备目录与共享存储 / 构造NodeStorage"]
+    Lookup --> Resources
+    Resources --> Plan["读取region_has_state / 构造BTreeMap启动计划"]
+    Plan --> PeerListen["peer listen并启动受监督入站服务"]
+    PeerListen --> Stage["构造全部RaftGroup与Peer / Router.stage发布ready=false复制视图"]
+    Stage --> Start["按Region顺序Peer.start(mode, deadline) / 每组独立绝对期限"]
+    Start --> Register["实际完整membership核对 / Router.register发布业务ready"]
+    Register --> Heartbeats["启动心跳 / 分层client门禁"]
     Heartbeats --> Client["client listen / 原生Kv服务"]
 ```
 
-复制入站注册表持有组句柄，使等待成形的learner可以接收真实消息；业务Router仍在成形后登记，复制可达不开放未就绪的业务流量。未知入站Region不会创建新组。目录、DB与NodeStorage先于peer listen准备，peer listen和组登记先于组启动。
+Router是唯一Peer注册表：stage后的Peer可经NodeStorage复制入口处理vote/append/install_snapshot，业务txn/range要求ready且请求epoch与不可变描述严格相等；未知入站Region不会创建新组。目录、DB、NodeStorage与启动计划先于peer listen准备，peer listener先于组启动。
 
-控制面发现使用有界预算。超时发号可以留下空洞；PutStore/Bootstrap重试复用同一完整请求，不重新发号覆盖已提交记录。AlreadyBootstrapped经既有Region与Store图校验后采纳；不匹配返回具名失败。描述在共享前完整建立，包含真实peer到Store/peer地址的映射。
+控制面发现使用有界预算。超时发号可以留下空洞；PutStore/Bootstrap重试复用同一完整请求，不重新发号覆盖已提交记录。AlreadyBootstrapped经既有Region与Store图校验后采纳；不匹配返回具名失败。描述在共享前完整建立，包含真实peer到Store/peer地址的映射。启动计划在共享存储移入NodeStorage前构造：`config.cluster.bootstrap && !region_has_state(region_id)`选择Initialize，否则选择Join；查询失败保留来源进入启动错误。
 
-每组创建、初始化、成员追赶、就绪和业务登记共用提交任务时确定的deadline，不按阶段重置；节点级网络保留、控制面发现与目录/DB准备在此前执行。创建/启动返回真实来源，本地预算到期使用本地期限出口，不伪造OpenRaft source。并行组启动失败时请求取消其它未完成任务，已发生的元数据提交与初始化不回滚；请求取消也不等于已排空所有OpenRaft内部worker。
+NodeStorage.start先校验计划恰好覆盖全部描述Region，再全部stage，随后按Region顺序逐组start/register；每组使用独立的`region_start_timeout_ms`绝对期限。任一失败立即返回类型化错误，已创建组留在Router复制视图中，由`Server::run`统一执行`NodeStorage.stop`收尾；已发生的元数据提交与初始化不回滚，请求取消也不等于已排空所有OpenRaft内部worker。
 
-失败路径关闭并等待peer服务，已接受连接的IO随关闭/取消实际释放，半握手不会使组启动期限再次无界等待。内部装配不变量与运行错误的裁定见[系统不变量](invariants.md)及[错误合同](../conventions/error-handling.md)。Store按冷启动部署合同运行，业务快照用于运行中追赶而非旧目录恢复。
+失败路径先停止client与心跳，再执行`NodeStorage.stop`（close→关闭TaskSet外部生产者→逐组stop→稳定归零），随后关闭并等待peer listener，最后`finish_stop`清空登记；已接受连接的IO随关闭/取消实际释放，半握手不会使组启动期限再次无界等待。内部装配不变量与运行错误的裁定见[系统不变量](invariants.md)及[错误合同](../conventions/error-handling.md)。
 
 ## 心跳与监督
 
-Peer从同源Raft metrics采集完整成员、leader/Store、复制目标进度，从AppliedView读取业务水位F；node根导出协议无关快照，server再转换为控制面DTO。进度排除leader自身，业务水位不使用Raft日志index替代。StoreHeartbeat继续由Server提供节点容量类输入。
+Peer从RaftGroup metrics窄能力采集完整成员、leader/Store、复制目标进度，从AppliedView读取业务水位F；node汇集协议无关快照，server再转换为控制面DTO。进度排除leader自身，业务水位不使用Raft日志index替代。StoreHeartbeat继续由Server提供节点容量类输入。
 
 RegionHeartbeat仅由当前leader发送。建流后与发送前重新采集角色；建流和等待ACK都受角色guard保护，固定角色tick独立于报告周期。正常角色/term变化触发首报；失势取消旧等待、丢弃旧流并进入follower门禁，不计为网络失败。
 
-两条心跳流都消费并校验响应：公共信封检查cluster与错误，Region ACK检查对应Region，Store ACK检查节点状态与时间表示性。建立/交换均有ACK期限；运行断流按既定退避和连续失败边界终止节点。重试行动由[错误合同](../conventions/error-handling.md)维护。
+StoreHeartbeat每轮在网络等待前调用`NodeStorage::check_raft_groups`：健康运行组返回None，可观察fatal保真进入运行失败；该检查不依赖leader、ACK或业务请求。两条心跳流都消费并校验响应：公共信封检查cluster与错误，Region ACK检查对应Region，Store ACK检查节点状态与时间表示性。建立/交换均有ACK期限；运行断流按既定退避和连续失败边界终止节点。重试行动由[错误合同](../conventions/error-handling.md)维护。
 
 leader在首个有效Region ACK后开放client监听；成员已收敛的follower直接开放，初始leader在ACK前失势也走该路径。角色guard与门禁不会等待旧ACK永久阻塞。
 
-Server同时监督KV服务、心跳任务与peer服务：意外任务完成或panic传播为节点失败。正常退出取消并等待心跳任务，并关闭peer连接/服务；组内worker与DB的生命周期边界见[固定库结论](../domain/openraft.md#k10shutdown-不等于全任务排空或状态机-worker-join)。
+Server::run同时监督KV服务、心跳任务、peer服务与TaskSet完成流：数据任务panic在观察处恢复unwind，非预期取消进入RunError，意外peer/心跳退出进入统一收尾。正常退出先停止client与心跳，再执行NodeStorage.stop，随后关闭并等待peer listener，最后finish_stop；组内worker与DB的生命周期边界见[固定库结论](../domain/openraft.md#k10shutdown-不等于全任务排空或状态机-worker-join)。
 
 ## Scheduler 独立启动与请求流
 
-Scheduler先bind、打开元数据，再listen；Store先保留client/peer双socket，发现后提前开放复制入站，业务client按角色门禁最后开放。两类Store端点不能共用同一个“先ACK再listen”顺序。
+Scheduler先bind、打开元数据，再listen；Store经`Server::bind`先保留client/peer双socket，run内完成发现、装配、peer listener与全部组stage，复制入站在成形前可用，业务client按角色门禁最后开放。两类Store端点不能共用同一个“先ACK再listen”顺序。
 
 ```text
 scheduler main：Config::load → start(config)
@@ -99,7 +97,7 @@ gRPC task
             │   下界 = max(各成员已观察 F, 当前视图 F)；按 TSO 返回区间固定槽位、次序 admission
             │   TSO 失败/超时（admission 前）→ NotAdmitted；诊断入 Unavailable
             ├─ client_write_ff(RaftCommand::Txn{revision, command})   失败/超时 → NotAdmitted（未入队）
-            └─ admission 成功 → permit+receiver 立即移入 tokio::spawn 的完成任务（中间不得有任何 await）
+            └─ admission 成功 → permit+receiver 立即移入 TaskSet 子任务（中间不得有任何 await）
                └─ 请求任务等待转交结果：
                    超时 / 结果丢失          → OutcomeUnknown{Timeout|ReplyLost}（不可区分已提交与否）
                    ForwardToLeader           → NotLeader（该提案确定未提交，保留可得leader身份）
@@ -110,7 +108,7 @@ gRPC task
                    Ok(Ok(Advance/None))      → 控制日志结果，不作为 Txn 回执
 ```
 
-- admission 成功后到 spawn 之间不得插入任何 await（取消窗口内 receiver 已存在而 permit 仍归请求任务，任何 await 点的取消都会破坏有界性）。
+- admission 成功后到`TaskSet::spawn`之间不得插入任何await（取消窗口内receiver已存在而permit仍归请求任务，任何await点的取消都会破坏有界性）。
 - 完成任务持有 permit 直至回执终结并交付结果；openraft 异常不 resolve 则 permit 不释放（fail-stop）。替换提案不重新申请自己仍持有的 permit。
 - deadline 只约束等待段（permit/取号/admission/回执共享同一次绝对期限），不约束同步执行段。各等待段使用 `select! { biased; ... }`，结果分支在定时器分支之前；同次轮询结果已就绪时优先处理结果，deadline 不是同步执行的硬截止时间。前次尝试已确定拒绝、正在等待下一轮号码时，结果分类仍是确定未生效（NotAdmitted 语义），不误报未知。
 
@@ -151,7 +149,7 @@ current元数据与打开的读取句柄必须属于同一版本，旧路径清�
 
 日志策略由OpenRaft触发构建与既有LogStore purge。落后learner不能从已purge日志补齐时，默认SnapshotTransport从current句柄分块发送；复制入站通过已登记组接收，offset/done/snapshot_id边界由库处理。收到完整数据后执行解码/既定校验、内存重建、文件持久化，再一次替换并发布完整业务视图；SnapshotMeta独占应用点与成员，payload保存逻辑版本。
 
-安装成功后以同一应用/成员基线继续append。错误路径保留原发布视图与current，临时状态不作为业务结果暴露；运行中追赶与Store冷启动使用不同生命周期，已有业务目录不用于恢复。
+安装成功后以同一应用/成员基线继续append。错误路径保留原发布视图与current，临时状态不作为业务结果暴露；运行中追赶与同一Store保留目录后的进程重启恢复共用快照/日志事实，但由不同生命周期入口触发。
 
 
 ## 响应头组装
@@ -160,10 +158,10 @@ current元数据与打开的读取句柄必须属于同一版本，旧路径清�
 
 ## 失败与退出语义
 
-启动运行失败保留实际来源，不变量破坏按系统边界fail-fast。AlreadyBootstrapped走匹配采纳或具名拒绝，不作无条件panic。节点启动失败请求取消其余组任务，并单独关闭/等待peer服务；已提交的元数据、目录和初始化不回滚，也不把取消当作所有库worker已结束。
+启动与运行失败保留实际来源并进入`RunError`，不变量破坏按系统边界fail-fast。AlreadyBootstrapped走匹配采纳或具名拒绝，不作无条件panic。任一Region启动失败后，run对已接管NodeStorage执行统一stop并等待peer listener退出；已提交的元数据、目录和初始化不回滚，也不把取消当作所有库worker已结束。
 
-serve监督业务、心跳和peer任务，意外完成/panic终止节点；正常关闭收束本层服务与连接。库内worker与DB句柄遵循固定版本生命周期，Store不删除用户业务目录或执行旧数据恢复；冷启动器只清理自身创建的临时部署。
+run监督client、心跳、peer listener与TaskSet完成流，意外失败与panic进入同一收尾路径；正常关闭先停止client与心跳，再NodeStorage.stop，随后关闭/等待peer listener并finish_stop。库内worker与DB句柄遵循固定版本生命周期；Store保留用户业务目录，同一目录的重启恢复依赖持久Raft状态与快照，节点重入和滚动升级不在能力范围。
 
 ## 关键配置
 
-Config在进程入口解析一次后由共享上下文消费；组件不重新解析或缓存项目子配置。Raft将只读RaftConfig映射到框架配置，运行deadline与Semaphore属于组件运行状态。网络配置区分client/peer监听与独立通告地址，peer端点参与真实复制服务；schema保持严格未知字段，URL/端口组合由bootstrap校验。字段与默认值见源码，部署前提由[系统不变量](invariants.md)维护。
+Config在进程入口解析一次后由共享上下文消费；组件不重新解析或缓存项目子配置。Raft将只读RaftConfig映射到框架配置，运行deadline与Semaphore属于组件运行状态。网络配置区分client/peer监听与独立通告地址，`Server::bind`校验并保留端点，通告地址在装配时按实际端口换算；schema保持严格未知字段。字段与默认值见源码，部署前提由[系统不变量](invariants.md)维护。

@@ -15,9 +15,11 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::config::ClusterConfig;
+use crate::context::{NodeContext, PeerNode, RegionMeta, StoreMeta};
+use crate::node::NodeStorage;
 use crate::node::test_support::{configs, unique_dir};
-use crate::node::{GlobalCtx, NodeStorage, RegionMeta, StoreMeta};
-use crate::raft::{NetworkFactory, PeerNode, SharedStorage, TypeConfig};
+use crate::peer::PeerStartMode;
+use crate::raft::{NetworkFactory, SharedStorage, TypeConfig};
 
 const CLUSTER: u64 = 5;
 const RPC_TTL: Duration = Duration::from_secs(5);
@@ -34,16 +36,11 @@ struct Inbound {
 
 impl Inbound {
     async fn close(self) {
-        self.node
-            .raft_group(1)
-            .unwrap()
-            .raft()
-            .shutdown()
-            .await
-            .unwrap();
         let (shutdown, task) = self.peer_server.into_parts();
+        self.node.stop().await.unwrap();
         drop(shutdown);
         task.await.unwrap().unwrap();
+        self.node.finish_stop();
         self.tso.close().await;
     }
 }
@@ -60,7 +57,8 @@ async fn inbound_node(initialize: bool) -> Inbound {
     let address = socket.local_addr().unwrap();
     let peer_address = format!("{address}");
 
-    let config = configs();
+    let mut config = configs();
+    config.raft.region_start_timeout_ms = 50;
     let mut store_meta = StoreMeta::new(CLUSTER, 1);
     store_meta.add_region(
         1,
@@ -86,23 +84,18 @@ async fn inbound_node(initialize: bool) -> Inbound {
             ]),
         ),
     );
-    let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let ctx = Arc::new(NodeContext { config, store_meta });
     let storage = SharedStorage::open(&unique_dir("inbound-raft")).unwrap();
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
     let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, tso.client()));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = PeerServer::serve(listener, Arc::clone(&node));
-    let _peer = node.create_peer(1).await.unwrap();
-    if initialize {
-        crate::raft::start_bootstrap(
-            &node.raft_group(1).unwrap(),
-            1,
-            &BTreeMap::from([(1, node.store_meta().regions()[&1].peers[&1].clone())]),
-            Instant::now() + RPC_TTL,
-        )
-        .await
-        .unwrap();
-    }
+    let mode = if initialize {
+        PeerStartMode::Initialize
+    } else {
+        PeerStartMode::Join
+    };
+    let _ = node.start(BTreeMap::from([(1, mode)])).await;
     Inbound {
         peer_server,
         address,
@@ -145,9 +138,9 @@ async fn test_inbound_append_entries_dispatch() {
     assert!(matches!(response, AppendEntriesResponse::Success));
     inbound
         .node
-        .raft_group(1)
+        .registered_raft_group_for_test(1)
         .unwrap()
-        .raft()
+        .raft_for_test()
         .wait(Some(RPC_TTL))
         .metrics(
             |metrics| metrics.vote == Vote::new_committed(9, 2),
@@ -162,8 +155,15 @@ async fn test_inbound_append_entries_dispatch() {
 async fn test_inbound_vote_dispatch() {
     let inbound = inbound_node(false).await;
     let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
-    let group = inbound.node.raft_group(1).unwrap();
-    assert!(group.raft().metrics().borrow().last_log_index.is_none());
+    let group = inbound.node.registered_raft_group_for_test(1).unwrap();
+    assert!(
+        group
+            .raft_for_test()
+            .metrics()
+            .borrow()
+            .last_log_index
+            .is_none()
+    );
     let candidate_vote = Vote::new(9, 2);
     let candidate_last_log = group.view().last_applied();
     let response = network
@@ -185,9 +185,9 @@ async fn test_inbound_install_snapshot_dispatch() {
     let mut network = outbound(CLUSTER, 2, 1, &inbound.address.to_string()).await;
     let expected_vote = inbound
         .node
-        .raft_group(1)
+        .registered_raft_group_for_test(1)
         .unwrap()
-        .raft()
+        .raft_for_test()
         .metrics()
         .borrow()
         .vote;
@@ -245,7 +245,7 @@ async fn test_inbound_unknown_region_unavailable() {
         .await
         .unwrap_err();
     assert!(matches!(error, RPCError::Unreachable(_)));
-    assert!(inbound.node.raft_group(42).is_none());
+    assert!(inbound.node.registered_raft_group_for_test(42).is_none());
     inbound.close().await;
 }
 
@@ -317,17 +317,8 @@ async fn test_peer_server_shutdown() {
     let inbound = inbound().await;
     let address = inbound.address;
     let half_open = TcpStream::connect(address).await.unwrap();
-    wait_for_peer_connection(&inbound.peer_server).await;
-    let connections = inbound.peer_server.connections.clone();
-    inbound
-        .node
-        .raft_group(1)
-        .unwrap()
-        .raft()
-        .shutdown()
-        .await
-        .unwrap();
     let (shutdown, task) = inbound.peer_server.into_parts();
+    inbound.node.stop().await.unwrap();
     shutdown.unwrap().send(()).unwrap();
     tokio::time::timeout(RPC_TTL, task)
         .await
@@ -335,8 +326,8 @@ async fn test_peer_server_shutdown() {
         .unwrap()
         .unwrap();
     assert_peer_closed(half_open).await;
-    assert!(connections.lock().unwrap().senders.is_empty());
     assert!(TcpStream::connect(address).await.is_err());
+    inbound.node.finish_stop();
     inbound.tso.close().await;
 }
 
@@ -344,6 +335,7 @@ async fn formation_node(
     peer_id: u64,
     peers: &BTreeMap<u64, PeerNode>,
     socket: TcpSocket,
+    region_start_timeout_ms: u64,
 ) -> (
     Arc<NodeStorage>,
     TcpSocket,
@@ -351,6 +343,7 @@ async fn formation_node(
 ) {
     let mut config = configs();
     config.raft.max_payload_entries = 2;
+    config.raft.region_start_timeout_ms = region_start_timeout_ms;
     config.cluster = ClusterConfig {
         replicas: peers.len().try_into().unwrap(),
         bootstrap: peer_id == 1,
@@ -365,7 +358,7 @@ async fn formation_node(
             peers.clone(),
         ),
     );
-    let ctx = Arc::new(GlobalCtx { config, store_meta });
+    let ctx = Arc::new(NodeContext { config, store_meta });
     let storage = SharedStorage::open(&unique_dir("formation")).unwrap();
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
     let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, tso.client()));
@@ -398,29 +391,32 @@ async fn test_formation_bootstrap_and_join() {
 
     let mut formed = Vec::new();
     for (index, socket) in sockets.into_iter().enumerate() {
-        let (node, socket, tso) = formation_node(index as u64 + 1, &peers, socket).await;
+        let (node, socket, tso) = formation_node(index as u64 + 1, &peers, socket, 60_000).await;
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let server = PeerServer::serve(listener, Arc::clone(&node));
-        let peer = node.create_peer(1).await.unwrap();
-        formed.push((peer, node, server, tso));
+        formed.push((node, server, tso));
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
     let join_second = {
-        let peer = formed[1].0.clone();
-        tokio::spawn(async move { peer.start(deadline).await })
+        let node = formed[1].0.clone();
+        tokio::spawn(async move { node.start(BTreeMap::from([(1, PeerStartMode::Join)])).await })
     };
     let join_third = {
-        let peer = formed[2].0.clone();
-        tokio::spawn(async move { peer.start(deadline).await })
+        let node = formed[2].0.clone();
+        tokio::spawn(async move { node.start(BTreeMap::from([(1, PeerStartMode::Join)])).await })
     };
-    formed[0].0.start(deadline).await.unwrap();
+    formed[0]
+        .0
+        .start(BTreeMap::from([(1, PeerStartMode::Initialize)]))
+        .await
+        .unwrap();
     join_second.await.unwrap().unwrap();
     join_third.await.unwrap().unwrap();
 
     let expected_voters = BTreeSet::from([1u64, 2, 3]);
-    for (_, node, _, _) in &formed {
-        let metrics = node.raft_group(1).unwrap().raft().metrics();
+    for (node, _, _) in &formed {
+        let group = node.registered_raft_group_for_test(1).unwrap();
+        let metrics = group.raft_for_test().metrics();
         let metrics = metrics.borrow();
         assert_eq!(metrics.current_leader, Some(1));
         let membership = metrics.membership_config.membership();
@@ -436,17 +432,17 @@ async fn test_formation_bootstrap_and_join() {
         let target = *metrics.membership_config.log_id();
         assert!(target.is_some());
         assert!(metrics.last_applied >= target);
-        let group = node.raft_group(1).unwrap();
         let view = group.view();
         assert!(view.last_applied() >= target);
         assert_eq!(metrics.membership_config.log_id(), &target);
         assert!(metrics.membership_config.nodes().eq(peers.iter()));
     }
-    for (_, node, server, tso) in formed {
-        node.raft_group(1).unwrap().raft().shutdown().await.unwrap();
+    for (node, server, tso) in formed {
         let (shutdown, task) = server.into_parts();
+        node.stop().await.unwrap();
         drop(shutdown);
         task.await.unwrap().unwrap();
+        node.finish_stop();
         tso.close().await;
     }
 }
@@ -456,9 +452,9 @@ async fn test_inbound_stopped_raft_remote_errors() {
     let inbound = inbound().await;
     inbound
         .node
-        .raft_group(1)
+        .registered_raft_group_for_test(1)
         .unwrap()
-        .raft()
+        .raft_for_test()
         .shutdown()
         .await
         .unwrap();
@@ -506,8 +502,10 @@ async fn test_inbound_stopped_raft_remote_errors() {
         RaftError::Fatal(openraft::error::Fatal::Stopped)
     ));
     let (shutdown, task) = inbound.peer_server.into_parts();
+    inbound.node.stop().await.unwrap();
     drop(shutdown);
     task.await.unwrap().unwrap();
+    inbound.node.finish_stop();
     inbound.tso.close().await;
 }
 
@@ -554,7 +552,7 @@ async fn test_inbound_snapshot_offset_remote_error() {
 #[tokio::test]
 async fn test_join_waits_for_final_membership_apply() {
     let inbound = inbound().await;
-    let group = inbound.node.raft_group(1).unwrap();
+    let group = inbound.node.registered_raft_group_for_test(1).unwrap();
     let peers = inbound
         .node
         .store_meta()
@@ -586,7 +584,7 @@ async fn test_join_waits_for_final_membership_apply() {
         .unwrap();
     assert!(matches!(response, AppendEntriesResponse::Success));
     group
-        .raft()
+        .raft_for_test()
         .wait(Some(RPC_TTL))
         .metrics(
             |metrics| *metrics.membership_config.log_id() == Some(final_log),
@@ -620,7 +618,12 @@ async fn test_join_waits_for_final_membership_apply() {
     let view = group.view();
     assert_eq!(view.last_applied(), Some(final_log));
     assert_eq!(
-        *group.raft().metrics().borrow().membership_config.log_id(),
+        *group
+            .raft_for_test()
+            .metrics()
+            .borrow()
+            .membership_config
+            .log_id(),
         Some(final_log)
     );
     inbound.close().await;
@@ -629,7 +632,7 @@ async fn test_join_waits_for_final_membership_apply() {
 #[tokio::test]
 async fn test_join_membership_mismatch_deadline() {
     let inbound = inbound().await;
-    let group = inbound.node.raft_group(1).unwrap();
+    let group = inbound.node.registered_raft_group_for_test(1).unwrap();
     let mut peers =
         BTreeMap::from([(1, inbound.node.store_meta().regions()[&1].peers[&1].clone())]);
     peers.get_mut(&1).unwrap().store_id += 10;
@@ -698,8 +701,9 @@ async fn test_nondefault_payload_entries_real_replication() {
         .collect();
     let second_socket = sockets.pop().unwrap();
     let first_socket = sockets.pop().unwrap();
-    let (leader, first_socket, leader_tso) = formation_node(1, &peers, first_socket).await;
-    let (follower, second_socket, follower_tso) = formation_node(2, &peers, second_socket).await;
+    let (leader, first_socket, leader_tso) = formation_node(1, &peers, first_socket, 200).await;
+    let (follower, second_socket, follower_tso) =
+        formation_node(2, &peers, second_socket, 200).await;
     let leader_server = PeerServer::serve(
         first_socket.listen(crate::server::LISTEN_BACKLOG).unwrap(),
         leader.clone(),
@@ -720,9 +724,13 @@ async fn test_nondefault_payload_entries_real_replication() {
                 },
             ),
     );
-    let _leader_peer = leader.create_peer(1).await.unwrap();
-    let _follower_peer = follower.create_peer(1).await.unwrap();
-    let group = leader.raft_group(1).unwrap();
+    let _ = leader
+        .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+        .await;
+    let _ = follower
+        .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+        .await;
+    let group = leader.registered_raft_group_for_test(1).unwrap();
     crate::raft::start_bootstrap(
         &group,
         1,
@@ -733,7 +741,7 @@ async fn test_nondefault_payload_entries_real_replication() {
     .unwrap();
     for revision in 2..10 {
         group
-            .raft()
+            .raft_for_test()
             .client_write(crate::command::RaftCommand::Advance { revision })
             .await
             .unwrap();
@@ -741,14 +749,16 @@ async fn test_nondefault_payload_entries_real_replication() {
     let target = group.view().last_applied().unwrap();
     tokio::time::timeout(
         RPC_TTL,
-        group.raft().add_learner(2, peers[&2].clone(), true),
+        group
+            .raft_for_test()
+            .add_learner(2, peers[&2].clone(), true),
     )
     .await
     .unwrap()
     .unwrap();
-    let follower_group = follower.raft_group(1).unwrap();
+    let follower_group = follower.registered_raft_group_for_test(1).unwrap();
     follower_group
-        .raft()
+        .raft_for_test()
         .wait(Some(RPC_TTL))
         .metrics(
             |metrics| metrics.last_applied >= Some(target),
@@ -762,63 +772,23 @@ async fn test_nondefault_payload_entries_real_replication() {
         assert!(batches.contains(&2));
         assert!(batches.iter().all(|&count| count <= 2));
     }
-    group.raft().shutdown().await.unwrap();
-    follower_group.raft().shutdown().await.unwrap();
     drop(shutdown);
     follower_task.await.unwrap().unwrap();
-    let (shutdown, task) = leader_server.into_parts();
-    drop(shutdown);
-    task.await.unwrap().unwrap();
+    let (leader_shutdown, leader_task) = leader_server.into_parts();
+    leader.stop().await.unwrap();
+    drop(leader_shutdown);
+    leader_task.await.unwrap().unwrap();
+    leader.finish_stop();
+    follower.stop().await.unwrap();
+    follower.finish_stop();
     leader_tso.close().await;
     follower_tso.close().await;
 }
 
-async fn empty_server() -> (
-    crate::server::Server,
-    SocketAddr,
-    crate::node::test_support::TsoFixture,
-) {
-    let config = configs();
-    let storage = SharedStorage::open(&unique_dir("peer-supervision")).unwrap();
-    let scheduler = crate::scheduler::Client::connect("127.0.0.1:1").unwrap();
-    let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
-    let node = Arc::new(NodeStorage::new(
-        Arc::new(GlobalCtx {
-            config,
-            store_meta: StoreMeta::new(CLUSTER, 1),
-        }),
-        storage,
-        tso.client(),
-    ));
-    let peer_socket = TcpSocket::new_v4().unwrap();
-    peer_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let peer_address = peer_socket.local_addr().unwrap();
-    let peer_server = PeerServer::serve(
-        peer_socket.listen(crate::server::LISTEN_BACKLOG).unwrap(),
-        node.clone(),
-    );
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = socket.local_addr().unwrap();
-    let server = crate::server::Server::new(
-        socket,
-        address,
-        node,
-        scheduler,
-        crate::server::HeartbeatConfig::new(Duration::from_secs(60), Duration::from_secs(60)),
-        peer_server,
-    );
-    (server, peer_address, tso)
-}
-
-async fn wait_for_peer_connection(server: &PeerServer) {
-    tokio::time::timeout(RPC_TTL, async {
-        while server.connections.lock().unwrap().senders.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+async fn supervision_fixture() -> (Inbound, TcpStream) {
+    let inbound = inbound().await;
+    let half_open = TcpStream::connect(inbound.address).await.unwrap();
+    (inbound, half_open)
 }
 
 async fn assert_peer_closed(mut stream: TcpStream) {
@@ -844,46 +814,64 @@ async fn assert_peer_closed(mut stream: TcpStream) {
     .unwrap();
 }
 
-#[tokio::test]
-async fn test_peer_exit_terminates_server_before_client_listen() {
-    let (mut server, _, tso) = empty_server().await;
-    server
-        .peer_server
-        .shutdown
-        .take()
-        .unwrap()
-        .send(())
-        .unwrap();
-    tokio::time::timeout(RPC_TTL, async {
-        while !server.peer_server.task.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let address = server.client_addr();
-    let task = tokio::spawn(server.serve(std::future::pending()));
-    let error = tokio::time::timeout(RPC_TTL, task)
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(error.is_panic());
-    assert!(TcpStream::connect(address).await.is_err());
+async fn close_fixture(node: Arc<NodeStorage>, tso: crate::node::test_support::TsoFixture) {
+    node.stop().await.unwrap();
+    node.finish_stop();
     tso.close().await;
 }
 
 #[tokio::test]
+async fn test_peer_clean_exit_before_shutdown_is_supervised_as_panic() {
+    let (inbound, half_open) = supervision_fixture().await;
+    let Inbound {
+        peer_server,
+        node,
+        tso,
+        ..
+    } = inbound;
+    let (shutdown, task) = peer_server.into_parts();
+    drop(shutdown);
+    let finished = tokio::time::timeout(RPC_TTL, task).await.unwrap();
+    assert!(matches!(finished, Ok(Ok(()))));
+    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::server::peer_exit(finished)
+    }));
+    assert!(exit.is_err());
+    assert_peer_closed(half_open).await;
+    close_fixture(node, tso).await;
+}
+
+#[tokio::test]
+async fn test_peer_cancelled_exit_is_supervised_as_run_failure() {
+    let task = tokio::spawn(std::future::pending::<Result<(), tonic::transport::Error>>());
+    task.abort();
+    let cancelled = task.await.unwrap_err();
+    assert!(cancelled.is_cancelled());
+    assert!(matches!(
+        crate::server::peer_exit(Err(cancelled)),
+        crate::server::RunFailure::PeerCancelled(_)
+    ));
+}
+
+#[tokio::test]
 async fn test_server_shutdown_closes_half_open_peer() {
-    let (server, address, tso) = empty_server().await;
-    let half_open = TcpStream::connect(address).await.unwrap();
-    wait_for_peer_connection(&server.peer_server).await;
-    let connections = server.peer_server.connections.clone();
-    tokio::time::timeout(RPC_TTL, server.serve(async {}))
+    let (inbound, half_open) = supervision_fixture().await;
+    let Inbound {
+        peer_server,
+        node,
+        tso,
+        ..
+    } = inbound;
+    let (shutdown, task) = peer_server.into_parts();
+    node.stop().await.unwrap();
+    let _ = shutdown.unwrap().send(());
+    tokio::time::timeout(RPC_TTL, task)
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_peer_closed(half_open).await;
-    assert!(connections.lock().unwrap().senders.is_empty());
+    node.finish_stop();
     tso.close().await;
 }
 
@@ -891,29 +879,12 @@ async fn test_server_shutdown_closes_half_open_peer() {
 async fn test_peer_task_cancellation_closes_half_open_io() {
     let inbound = inbound().await;
     let half_open = TcpStream::connect(inbound.address).await.unwrap();
-    wait_for_peer_connection(&inbound.peer_server).await;
-    let connections = inbound.peer_server.connections.clone();
     let (shutdown, task) = inbound.peer_server.into_parts();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     drop(shutdown);
     assert_peer_closed(half_open).await;
-    tokio::time::timeout(RPC_TTL, async {
-        while !connections.lock().unwrap().senders.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    inbound
-        .node
-        .raft_group(1)
-        .unwrap()
-        .raft()
-        .shutdown()
-        .await
-        .unwrap();
-    inbound.tso.close().await;
+    close_fixture(inbound.node, inbound.tso).await;
 }
 
 #[tokio::test]
@@ -941,35 +912,43 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
         ),
     );
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
-    let client = tso.client();
-    let task = tokio::spawn(crate::bootstrap::node::bootstrap_node(
-        config, store_meta, client, socket,
+    let storage = SharedStorage::open(&unique_dir("peer-supervision")).unwrap();
+    let node = Arc::new(NodeStorage::new(
+        Arc::new(NodeContext { config, store_meta }),
+        storage,
+        tso.client(),
     ));
+    let peer_server = PeerServer::serve(
+        socket.listen(crate::server::LISTEN_BACKLOG).unwrap(),
+        Arc::clone(&node),
+    );
     let half_open = tokio::time::timeout(RPC_TTL, async {
         loop {
             if let Ok(stream) = TcpStream::connect(address).await {
                 return stream;
             }
-            assert!(!task.is_finished());
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    let result = tokio::time::timeout(RPC_TTL, task).await.unwrap().unwrap();
-    let error = match result {
-        Err(error) => error,
-        Ok(_) => panic!("join without a leader must reach its startup deadline"),
-    };
+    let error = node
+        .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+        .await
+        .unwrap_err();
     assert!(matches!(
         error,
-        crate::BootstrapError::RegionTimeout { region_id: 1 }
-            | crate::BootstrapError::Region {
-                region_id: 1,
-                source: crate::RaftStartError::Deadline { peer_id: 1 }
-                    | crate::RaftStartError::LeaderWait(_),
-            }
+        crate::node::NodeStartError::Region {
+            region_id: 1,
+            source: crate::raft::RaftStartError::Deadline { peer_id: 1 }
+                | crate::raft::RaftStartError::LeaderWait(_),
+        }
     ));
+    let (shutdown, task) = peer_server.into_parts();
+    drop(shutdown);
+    let _ = node.stop().await;
+    let _ = task.await;
+    node.finish_stop();
     assert_peer_closed(half_open).await;
     tso.close().await;
 }

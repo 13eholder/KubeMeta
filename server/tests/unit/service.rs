@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use super::*;
-use crate::node::RegionMeta;
+use crate::context::RegionMeta;
 
 fn store_meta() -> StoreMeta {
     let mut store_meta = StoreMeta::new(1, 1);
@@ -362,8 +362,12 @@ async fn test_follower_rpc_not_leader_and_leader_retry() {
 
     let mut scheduler = SchedulerHarness::reserve(73).await;
     scheduler.serve().await;
-    let (stores, _directories, servings) =
-        serve_three_stores(scheduler.address(), Duration::from_millis(20)).await;
+    let (stores, _directories, servings) = serve_three_stores(
+        scheduler.address(),
+        scheduler.address(),
+        Duration::from_millis(20),
+    )
+    .await;
     let (leader_peer, _) = wait_for_route_leader(scheduler.address(), None).await;
     let leader = stores
         .iter()
@@ -476,8 +480,12 @@ async fn test_follower_rpc_validation_precedes_not_leader() {
 
     let mut scheduler = SchedulerHarness::reserve(73).await;
     scheduler.serve().await;
-    let (stores, _directories, servings) =
-        serve_three_stores(scheduler.address(), Duration::from_millis(20)).await;
+    let (stores, _directories, servings) = serve_three_stores(
+        scheduler.address(),
+        scheduler.address(),
+        Duration::from_millis(20),
+    )
+    .await;
     let (leader, _) = wait_for_route_leader(scheduler.address(), None).await;
     let follower = stores
         .iter()
