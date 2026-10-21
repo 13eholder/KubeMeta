@@ -31,7 +31,7 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
 
 peer端点按信封的cluster、Region与目标peer识别请求；错投/解码错误由gRPC拒绝，未知Region可重试且不隐式创建副本。已路由请求的Raft结果放在payload：vote/append保留实际可发生的Fatal，install_snapshot保留包含SnapshotMismatch的完整错误。该端点服务于Raft复制，Kubernetes客户端通过业务Kv端点访问数据。
 
-消息限制计算完整bincode请求与protobuf信封开销；可拆分append超限返回PayloadTooLarge及entries hint。单条负载的受信前提见[系统不变量](invariants.md)。默认SnapshotTransport处理offset/done/snapshot_id分块与重传，安装失败不把半份业务状态暴露给客户端。
+消息大小采用 tonic 默认 gRPC 上限，不额外配置或预检；单条负载的受信前提见[系统不变量](invariants.md)。默认SnapshotTransport处理offset/done/snapshot_id分块与重传，安装失败不把半份业务状态暴露给客户端。
 
 ## KV 约束要点
 

@@ -54,18 +54,18 @@ Scheduler先bind、打开元数据，再listen；Store先保留client/peer双soc
 
 ```text
 scheduler main：Config::load → start(config)
-→ reserve(listen_address)：按地址族 TcpSocket::new_v4/new_v6 + bind，读取实际地址
+→ reserve(listen_address)：按地址族 TcpSocket::new_v4/new_v6 + SO_REUSEADDR + bind，读取实际地址
   （bind 失败不创建 data_dir/DB；端口 0 取实际端口）
 → Metadata::open(&config, Arc<FatalState>)（返回 Metadata、Allocator 持久状态与 TSO 记录三元组；
    首次打开原子写 cluster+allocator+初始 TSO 上界 1；重开全量校验）
-→ Allocator::new(metadata, persisted, id_window) → TsoAllocator::new(metadata, tso_record) → Scheduler::new
+→ Allocator::new(metadata, persisted) → TsoAllocator::new(metadata, tso_record) → Scheduler::new
 → 返回 Server{socket, local_addr, scheduler, fatal}    未 listen，connect 被拒
 → serve：socket.listen(1024)（失败 → ServeError::Listen）→ 注册 kubemeta.scheduler.SchedulerServer
-   shutdown = 外部信号（main 为 ctrl_c）或 fatal watch 任一触发
+   shutdown = 外部信号（main 为 ctrl_c）或 fatal watch 任一触发；触发后经终止信号通知全部长流
    收束后：FatalState 有首错 → Fatal；tonic 返回错误 → Serve；两者皆无 → Ok(())
 ```
 
-请求路径：unary 入口先 `ensure_serving`（poisoned → `tonic::Status::unavailable`）；GetMembers 只豁免 header/cluster 校验，不豁免 fatal 门禁。decode（含 cluster_id 比对与字段校验）后经 Metadata/Allocator 执行；业务错误一律编码进 `ResponseHeader.error` 信封、gRPC OK。RegionHeartbeat 每条流一个任务、mpsc 容量 1、逐输入同序响应；fatal、输入关闭/错误、输出关闭均终止流且无永久任务。Tso 双向流同样逐请求同序响应：peek 要求 count=0、分配要求非零 count、min_revision 非负，模式非法走 InvalidRequest 信封不改状态、流继续；发号计算溢出 panic 经流任务监督上报 fatal；流任务的 panic 由独立监督任务经 `Metadata::report_tso_task_failure` 上报，不依赖等待方存活。硬状态写入（含 TSO 上界扩窗）先同步落盘（共享 Db `meta` CF）再在 published 写锁内一次发布；软状态（统计/runtime）重启清空。Bootstrap 提交后 GetRegion/ScanRegions 即可返回该 Region 的路由，但 leader 要等 Store 首次 RegionHeartbeat 上报并校验通过后才出现；此前返回的路由无 leader，Go Client 在预算内等待。
+请求路径：unary 入口先 `ensure_serving`（poisoned → `tonic::Status::unavailable`）；GetMembers 只豁免 header/cluster 校验，不豁免 fatal 门禁。decode（含 cluster_id 比对与字段校验，bootstrap 拓扑规则由 topology 层统一裁定）后经 Metadata/Allocator 执行；业务错误一律编码进 `ResponseHeader.error` 信封、gRPC OK。RegionHeartbeat 每条流一个任务、mpsc 容量 1、逐输入同序响应；终止信号（正常关闭或 fatal）、输入关闭/错误、输出关闭均终止流且无永久任务。Tso 双向流同样逐请求同序响应：peek 要求 count=0、分配要求非零 count、min_revision 非负，模式非法走 InvalidRequest 信封不改状态、流继续；发号计算溢出 panic 经流任务监督上报 fatal；流任务的 panic 由独立监督任务经 `Metadata::report_tso_task_failure` 上报，不依赖等待方存活。硬状态写入（含 TSO 上界扩窗）先同步落盘（共享 Db `meta` CF）再在 published 写锁内一次发布；软状态重启清空。Bootstrap 提交后 GetRegion/ScanRegions 即可返回该 Region 的路由，但 leader 要等 Store 首次 RegionHeartbeat 上报并校验通过后才出现；此前返回的路由无 leader，Go Client 在预算内等待。
 
 ## Go Client 发现与请求路径
 

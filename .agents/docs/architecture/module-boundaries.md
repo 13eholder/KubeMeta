@@ -1,6 +1,6 @@
 # 模块边界：封装单元与依赖禁令
 
-**最后核实**：2026-10-18
+**最后核实**：2026-10-20
 
 ## 核心规则
 
@@ -36,7 +36,7 @@ node 保留 `node.rs` 作为模块根与 `NodeStorage` 定义；`node/global_ctx
 
 Router 及其供 node 调用的方法使用 `pub(super)`，不从 node 根导出；内部只依赖 peer、command 和节点共享上下文，按请求只读 `command_timeout_ms`，不调用节点装配。Router 另提供 `pub(super)` 的只读 Peer 出口（仅返回已登记 Peer 的克隆，供 `NodeStorage::heartbeat_snapshot` 汇集快照），不改变注册语义，出口可见性与 Router 其余方法同级。
 
-Raft 状态机独立拥有快照存储与发布，读能力经根出口 ViewReader 消费。RaftGroup 的 Raft/reader 同源且私有，不开放跨模块重新配对；Peer 只持有完整 RaftGroup。MVCC 仅导出 opaque 快照视图与逻辑记录恢复，不暴露 State/KeyIndex。
+Raft 模块拥有 SnapshotManager 与 per-Region SnapStore；NodeStorage 在单 Store 生命周期持有一个 SnapshotManager，并向各 RaftGroup 注入对应 Region 的 SnapStore。StateMachine 使用 SnapStore 恢复/持久化 current，并拥有 MVCC、Raft applied state 与完整 AppliedView 发布。RaftGroup 的 Raft/reader 同源且私有，不开放跨模块重新配对；Peer 只持有完整 RaftGroup。MVCC 仅导出 opaque 快照视图与逻辑记录恢复，不暴露 State/KeyIndex。
 
 Peer 构造与 start 返回时复核三方身份。NodeStorage::create_peer 创建组、登记独立入站注册表并构造 Peer，不调用 start、不登记 Router；调用方独立完成 bootstrap/join 成形后再 add_peer。入站登记使 learner 等待期可接收复制，数据 Router 仍在 start 后开放。
 

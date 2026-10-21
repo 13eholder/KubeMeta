@@ -41,6 +41,19 @@ cargo build -p kubemeta-proto   # 触发生成
 cargo build --workspace         # server 等下游同步使用
 ```
 
+### 编译模式
+
+日常开发构建默认使用 `opt-level=0`，减少 Rust 代码生成时间；需要保留原开发构建的优化级别时使用 `dev-perf`：
+
+```bash
+cargo check --workspace
+cargo build --workspace
+cargo build --workspace --profile dev-perf
+```
+
+默认 `cargo test` 保持 `opt-level=3`；只需快速编译单测时，可指定 `cargo test --profile dev`，复用开发 profile 的 `opt-level=0`。性能敏感的测试仍使用默认 `cargo test`。
+
+
 ## Go 生成线
 
 `client/go/generate.sh` 是 Go 侧唯一生成入口：

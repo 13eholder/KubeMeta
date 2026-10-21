@@ -2,7 +2,7 @@
 
 ## 适用范围与证据身份
 
-- **最后核实**：2026-10-18
+- **最后核实**：2026-10-21
 - **依赖基线**：本仓库 `Cargo.toml` 固定 `openraft = "=0.9.25"`，启用 `storage-v2`、`serde`；当前 `TypeConfig` 使用 `TokioRuntime` 与宏默认的 `OneshotResponder`。更换 runtime/responder 时不能直接沿用取消与回执结论。
 - **发布包 SHA-256**：`a97014fb78acb77be3a40ac2da305f6dd3a6b243f3a908ace87d29b3972eaafd`，与 `Cargo.lock` 一致。
 - **上游源码 commit**：`8815cdba2826f74e848acef361ad03f93bb1c3f8`，来自发布包 `.cargo_vcs_info.json`，仓库内路径为 `openraft/`。
@@ -22,6 +22,7 @@
 | D/R、序列化、快照载体 | K9 |
 | 单 voter 就绪、关闭与状态机退出 | K10、K11 |
 | metrics 借用与异步等待的死锁边界 | K13 |
+| 多节点快照传输与文件资源退出 | K10、K14 |
 
 只读本次任务对应章节及其证据；不要求每次全量阅读本文或重新通读依赖源码。
 
@@ -85,13 +86,13 @@
 
 **证据**：S5 `RaftLogStorage`（45–143）、`RaftStateMachine`（153–256）；S6 `Worker` 命令循环（75–126）与快照构建任务（177–191）；S13 `LogFlushed::log_io_completed`（32–46）及 S3 `RaftCore::append_to_log`（709–730）。
 
-## K6：Raft::new 会读取持久状态；fresh-start 是项目限制
+## K6：Raft::new 读取持久状态，状态机适配器先恢复快照状态
 
-**已核实事实**：`Raft::new` 取得 log store/state machine 所有权，先调用 `StorageHelper::get_initial_state` 再启动状态机 worker。初始状态加载涉及 vote、committed、日志边界、applied/membership；applied 落后于已知 committed 时重放已提交日志。此流程还会调用 `get_current_snapshot`；没有现成快照但日志已被 purge 时可能构建快照。
+**已核实事实**：`Raft::new` 取得 log store/state machine 所有权，先调用 `StorageHelper::get_initial_state` 再启动状态机 worker。`get_initial_state` 先读取 `applied_state`，再按 committed 重放其后的日志，之后调用 `get_current_snapshot`；若没有快照但已 purge 日志，则尝试从当前状态机构建快照。
 
-**条件与不保证**：启动调用快照接口不以“本轮是否主动触发 snapshot”为唯一条件。OpenRaft 支持恢复流程，不等于本项目的适配器已经完整支持它；当前 KubeMeta 的空目录前提、无恢复承诺来自项目设计，不能写成库只支持空目录。
+**条件与不保证**：OpenRaft 的启动 helper 不会先调用 `get_current_snapshot` 并替应用恢复 MVCC。适配器必须在 `applied_state` 返回前恢复持久快照中的业务状态、last-applied 与 membership，否则日志重放位置不正确。当前 KubeMeta 从同一 Store 保留的快照文件恢复状态，再由 OpenRaft 重放快照之后的已提交日志；快照格式和文件损坏按启动/存储错误传播。
 
-**证据**：S1 `Raft::new`（230–270）；S7 `StorageHelper::get_initial_state`（65–170，含重放和快照分支）。
+**证据**：S1 `Raft::new`（230–270）；S7 `StorageHelper::get_initial_state`（65–170，含 `applied_state`、重放与 `get_current_snapshot` 顺序）。
 
 ## K7：默认快照阈值为日志数量；Never 不是禁用全部快照路径
 
@@ -169,6 +170,20 @@ RPCOption 的 hard_ttl 通过方法读取，超时会使进行中的 RPC future 
 **条件与不保证**：默认 current-thread Tokio 测试中，同一线程上的发布方若同步等待写锁，网络任务和 timeout 均可能停止推进；增加超时不能解除锁循环。该机制说明可成立的死锁路径，具体挂起的实际栈仍需现场证据。
 
 **证据**：[Tokio 1.53.1 `watch::Ref`](https://docs.rs/tokio/1.53.1/tokio/sync/watch/struct.Ref.html) 明确说明读锁、生产方阻塞与跨 await 死锁风险；方法为官方版本文档核对及表达式生命周期审阅。
+
+## K14：快照文件可能独立于状态机与日志 reader 存活
+
+**核实基线**：2026-10-21，OpenRaft 0.9.25、storage-v2/serde、TokioRuntime、默认分块快照传输。方法：只读核对 S1、S2、S24、S26 的持有关系及关闭路径。
+
+**已核实事实**：
+
+- 入站 `Raft::install_snapshot` 通过 `RaftInner::snapshot` 保存 `Streaming<C>`。`Streaming` 独占 `Box<C::SnapshotData>`；收到 `done=false` 的分块并返回响应后，文件仍保留在该状态中。`Raft::shutdown` 不清空这一字段。
+- 出站 `ReplicationCore::stream_snapshot` 启动独立的 `send_snapshot` 任务，捕获 snapshot、网络句柄和取消 receiver。该任务不持 log reader；复制主任务退出和日志 reader 释放，不能替代 snapshot 文件的释放证据。
+- 出站取消是通知；它不能被描述为发送任务已经结束。状态机退出、SnapshotBuilder 结束和日志对象释放也不能单独证明所有快照文件已经释放。
+
+**条件与不保证**：需要等待文件释放时，应跟踪实际 `SnapshotData` 载体；项目使用的载体是 `SnapshotFile`。停止入站并等待 handler 退出后，仍需释放保存入站 streaming 的 Raft 强引用，再等待文件完成通知。若等待方自己保留该强引用，可能构成自等待。资源释放通知不提供私有 sender 任务的 Join 结果。
+
+**证据**：S1 `install_snapshot`（485–523）、`shutdown`（890–908）；S2 `RaftInner::snapshot`；S24 `receive_snapshot`、`Streaming`（297–390）；S26 `stream_snapshot`、`send_snapshot`（725–812）。[Tokio 任务结束边界](tokio-task-lifecycle.md)另行记录取消与阻塞工作事实。
 
 ## 固定版本源码证据
 
