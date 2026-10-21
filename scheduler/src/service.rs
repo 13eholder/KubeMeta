@@ -1,9 +1,7 @@
-#![allow(dead_code)]
-use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kubemeta_proto::kubemeta::scheduler_server::Scheduler as SchedulerService;
 use kubemeta_proto::kubemeta::{self as native};
@@ -17,10 +15,11 @@ use crate::config::CanonicalAddress;
 use crate::error::{FatalError, OperationError, RequestError};
 use crate::metadata::Metadata;
 use crate::model::{
-    BootstrapInput, BootstrapRecord, ClusterId, IdRange, MetaId, PeerId, PeerProgressRecord,
-    PeerRecord, RegionEpoch, RegionHeartbeat, RegionId, RegionRecord, RegionRoute, ScanQuery,
-    ScanResult, StoreId, StoreRecord, StoreStats,
+    BootstrapInput, BootstrapRecord, ClusterId, IdRange, IssuedPeer, MetaId, PeerId, PeerRecord,
+    RegionEpoch, RegionHeartbeat, RegionId, RegionRecord, RegionRoute, ScanQuery, ScanResult,
+    StoreId, StoreRecord,
 };
+use crate::topology::{BootstrapTopology, canonicalize_peers, validate};
 use crate::tso::TsoAllocator;
 
 pub(crate) const MAX_ALLOC_COUNT: u32 = 10_000;
@@ -234,11 +233,11 @@ impl SchedulerService for Scheduler {
         if let Err(error) = request_cluster(header, cluster_id) {
             return Ok(Response::new(store_heartbeat_error(cluster_id, error)));
         }
-        let (store_id, stats) = match decode_store_heartbeat(request) {
-            Ok(heartbeat) => heartbeat,
+        let store_id = match decode_store_heartbeat(request) {
+            Ok(store_id) => store_id,
             Err(error) => return Ok(Response::new(store_heartbeat_error(cluster_id, error))),
         };
-        match self.metadata.store_heartbeat(store_id, stats) {
+        match self.metadata.store_heartbeat(store_id) {
             Ok(()) => Ok(Response::new(native::StoreHeartbeatResponse {
                 header: Some(response_header(cluster_id, None)),
                 scheduler_time_unix_ms: scheduler_time_unix_ms()?,
@@ -254,11 +253,11 @@ impl SchedulerService for Scheduler {
     ) -> Result<Response<Self::RegionHeartbeatStream>, Status> {
         let metadata = Arc::clone(&self.metadata);
         ensure_serving(&metadata)?;
-        let fatal = metadata.subscribe_fatal();
+        let terminated = metadata.subscribe_fatal();
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(run_region_heartbeat(
             metadata,
-            fatal,
+            terminated,
             request.into_inner(),
             tx,
         ));
@@ -271,12 +270,12 @@ impl SchedulerService for Scheduler {
     ) -> Result<Response<Self::TsoStream>, Status> {
         let metadata = Arc::clone(&self.metadata);
         ensure_serving(&metadata)?;
-        let fatal = metadata.subscribe_fatal();
+        let terminated = metadata.subscribe_fatal();
         let tso = Arc::clone(&self.tso);
         let (tx, rx) = mpsc::channel(1);
         let task = tokio::spawn(run_tso_stream(
             Arc::clone(&metadata),
-            fatal,
+            terminated,
             tso,
             request.into_inner(),
             tx,
@@ -357,7 +356,7 @@ impl SchedulerService for Scheduler {
 
 async fn run_region_heartbeat<I>(
     metadata: Arc<Metadata>,
-    mut fatal: watch::Receiver<bool>,
+    mut terminated: watch::Receiver<bool>,
     mut input: I,
     tx: mpsc::Sender<Result<native::RegionHeartbeatResponse, Status>>,
 ) where
@@ -365,7 +364,7 @@ async fn run_region_heartbeat<I>(
 {
     loop {
         let request = tokio::select! {
-            _ = fatal.wait_for(|poisoned| *poisoned) => break,
+            _ = terminated.wait_for(|stopped| *stopped) => break,
             message = input.next() => match message {
                 Some(Ok(request)) => request,
                 Some(Err(_)) | None => break,
@@ -375,7 +374,11 @@ async fn run_region_heartbeat<I>(
             break;
         }
         let response = region_heartbeat_response(&metadata, request);
-        if tx.send(Ok(response)).await.is_err() {
+        let sent = tokio::select! {
+            _ = terminated.wait_for(|stopped| *stopped) => false,
+            result = tx.send(Ok(response)) => result.is_ok(),
+        };
+        if !sent {
             break;
         }
     }
@@ -383,7 +386,7 @@ async fn run_region_heartbeat<I>(
 
 async fn run_tso_stream<I>(
     metadata: Arc<Metadata>,
-    mut fatal: watch::Receiver<bool>,
+    mut terminated: watch::Receiver<bool>,
     tso: Arc<TsoAllocator>,
     mut input: I,
     tx: mpsc::Sender<Result<native::TsoResponse, Status>>,
@@ -392,13 +395,13 @@ async fn run_tso_stream<I>(
 {
     loop {
         let message = tokio::select! {
-            _ = fatal.wait_for(|poisoned| *poisoned) => break,
+            _ = terminated.wait_for(|stopped| *stopped) => break,
             message = input.next() => message,
         };
         let request = match message {
             Some(Ok(request)) => request,
             Some(Err(status)) => {
-                send_tso_status(&mut fatal, &tx, status).await;
+                send_tso_status(&mut terminated, &tx, status).await;
                 break;
             }
             None => break,
@@ -406,12 +409,12 @@ async fn run_tso_stream<I>(
         let response = tso_response(&metadata, &tso, request).await;
         match response {
             Err(status) => {
-                send_tso_status(&mut fatal, &tx, status).await;
+                send_tso_status(&mut terminated, &tx, status).await;
                 break;
             }
             Ok(response) => {
                 let sent = tokio::select! {
-                    _ = fatal.wait_for(|poisoned| *poisoned) => false,
+                    _ = terminated.wait_for(|stopped| *stopped) => false,
                     result = tx.send(Ok(response)) => result.is_ok(),
                 };
                 if !sent {
@@ -423,14 +426,14 @@ async fn run_tso_stream<I>(
 }
 
 async fn send_tso_status(
-    fatal: &mut watch::Receiver<bool>,
+    terminated: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<native::TsoResponse, Status>>,
     status: Status,
 ) {
     tokio::select! {
         biased;
         _ = tx.send(Err(status)) => {}
-        _ = fatal.wait_for(|poisoned| *poisoned) => {}
+        _ = terminated.wait_for(|stopped| *stopped) => {}
     }
 }
 
@@ -854,26 +857,10 @@ fn decode_bootstrap(
         });
     }
     let mut peers = Vec::with_capacity(region.peers.len());
-    let mut peer_ids = HashSet::with_capacity(region.peers.len());
-    let mut peer_stores = HashSet::with_capacity(region.peers.len());
     for peer in region.peers {
-        let peer_id = decode_peer_id(peer.peer_id, "region.peers")?;
-        let peer_store_id = decode_store_id(peer.store_id, "region.peers")?;
-        if !peer_ids.insert(peer_id.get()) || !peer_stores.insert(peer_store_id.get()) {
-            return Err(RequestError::InvalidArgument {
-                field: "region.peers",
-                reason: "bootstrap peers must have unique peer and store ids".to_owned(),
-            });
-        }
         peers.push(PeerRecord {
-            id: peer_id,
-            store_id: peer_store_id,
-        });
-    }
-    if !peer_stores.contains(&store_id.get()) {
-        return Err(RequestError::InvalidArgument {
-            field: "region.peers",
-            reason: "peer stores must include the bootstrapped store".to_owned(),
+            id: decode_peer_id(peer.peer_id, "region.peers")?,
+            store_id: decode_store_id(peer.store_id, "region.peers")?,
         });
     }
     let Some(range) = region.range else {
@@ -888,41 +875,41 @@ fn decode_bootstrap(
             reason: "bootstrap region epoch is required".to_owned(),
         });
     };
-    peers.sort_by_key(|peer| peer.id);
+    let epoch = RegionEpoch {
+        version: epoch.version,
+        conf_ver: epoch.conf_ver,
+    };
+    canonicalize_peers(&mut peers);
+    let topology = BootstrapTopology {
+        store_id,
+        region_id,
+        start_key: range.start_key.clone(),
+        end_key: range.end_key.clone(),
+        epoch,
+        peers: peers.clone(),
+    };
+    validate(&topology)?;
     allocator.require_issued(store_id.meta_id())?;
     let region_proof = allocator.require_issued(region_id.meta_id())?;
-    let peer_proofs = peers
-        .iter()
-        .map(|peer| allocator.require_issued(peer.id.meta_id()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut issued = Vec::with_capacity(peers.len());
+    for peer in &peers {
+        issued.push(IssuedPeer {
+            id: allocator.require_issued(peer.id.meta_id())?,
+            store_id: peer.store_id,
+        });
+    }
     Ok(BootstrapInput {
         store_id,
-        region: RegionRecord {
-            id: region_id,
-            start_key: range.start_key,
-            end_key: range.end_key,
-            epoch: RegionEpoch {
-                version: epoch.version,
-                conf_ver: epoch.conf_ver,
-            },
-            peers,
-        },
         region_id: region_proof,
-        peer_ids: peer_proofs,
+        start_key: range.start_key,
+        end_key: range.end_key,
+        epoch,
+        peers: issued,
     })
 }
 
-fn decode_store_heartbeat(
-    request: native::StoreHeartbeatRequest,
-) -> Result<(StoreId, StoreStats), RequestError> {
-    let store_id = decode_store_id(request.store_id, "store_id")?;
-    let stats = StoreStats {
-        capacity_bytes: request.capacity_bytes,
-        available_bytes: request.available_bytes,
-        replica_count: request.replica_count,
-        observed_at: Instant::now(),
-    };
-    Ok((store_id, stats))
+fn decode_store_heartbeat(request: native::StoreHeartbeatRequest) -> Result<StoreId, RequestError> {
+    decode_store_id(request.store_id, "store_id")
 }
 
 fn decode_region_heartbeat(
@@ -964,15 +951,7 @@ fn decode_region_heartbeat(
         id: decode_peer_id(leader.peer_id, "region.leader")?,
         store_id: decode_store_id(leader.store_id, "region.leader")?,
     };
-    let mut progress = Vec::with_capacity(request.progress.len());
-    for entry in request.progress {
-        progress.push(PeerProgressRecord {
-            peer_id: decode_peer_id(entry.peer_id, "progress")?,
-            matched_index: entry.matched_index,
-        });
-    }
     peers.sort_by_key(|peer| peer.id);
-    progress.sort_by_key(|entry| entry.peer_id);
     Ok(RegionHeartbeat {
         region: RegionRecord {
             id: region_id,
@@ -986,10 +965,6 @@ fn decode_region_heartbeat(
         },
         leader,
         leader_term: request.leader_term,
-        watermark: request.watermark,
-        compact_revision: request.compact_revision,
-        leader_last_log_index: request.leader_last_log_index,
-        progress,
     })
 }
 

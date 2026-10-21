@@ -1,6 +1,5 @@
 use std::fs;
 use std::net::{SocketAddr, SocketAddrV4};
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -17,12 +16,6 @@ struct RawConfig {
     listen_address: SocketAddr,
     advertise_address: String,
     data_dir: PathBuf,
-    #[serde(default = "default_id_window")]
-    id_window: u64,
-}
-
-fn default_id_window() -> u64 {
-    1_000
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,7 +24,6 @@ pub struct Config {
     listen_address: SocketAddr,
     advertise_address: CanonicalAddress,
     data_dir: PathBuf,
-    id_window: NonZeroU64,
 }
 
 impl Config {
@@ -45,7 +37,6 @@ impl Config {
         listen_address: SocketAddr,
         advertise_address: &str,
         data_dir: PathBuf,
-        id_window: u64,
     ) -> Result<Self, ConfigError> {
         Ok(Self {
             cluster_id: checked_cluster_id(cluster_id)?,
@@ -53,7 +44,6 @@ impl Config {
             advertise_address: CanonicalAddress::parse(advertise_address)
                 .map_err(ConfigError::InvalidAdvertiseAddress)?,
             data_dir,
-            id_window: NonZeroU64::new(id_window).ok_or(ConfigError::InvalidIdWindow)?,
         })
     }
 
@@ -73,10 +63,6 @@ impl Config {
         &self.data_dir
     }
 
-    pub(crate) fn id_window(&self) -> NonZeroU64 {
-        self.id_window
-    }
-
     fn from_toml(contents: &str) -> Result<Self, ConfigLoadError> {
         let raw: RawConfig = toml::from_str(contents)?;
         Ok(Self::new(
@@ -84,7 +70,6 @@ impl Config {
             raw.listen_address,
             &raw.advertise_address,
             raw.data_dir,
-            raw.id_window,
         )?)
     }
 }

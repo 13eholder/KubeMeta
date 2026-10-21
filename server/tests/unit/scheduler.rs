@@ -671,15 +671,6 @@ async fn test_get_stores_return_registered_addresses() {
     let mut records = client.get_all_stores().await.unwrap();
     records.sort_by_key(|record| record.store_id);
     assert_eq!(records, expected);
-    assert_eq!(
-        client.get_store(expected[1].store_id).await.unwrap(),
-        expected[1]
-    );
-    let unknown = client.alloc_id(1).await.unwrap().first_id;
-    assert!(matches!(
-        client.get_store(unknown).await,
-        Err(Error::Business(_))
-    ));
     scheduler.stop().await;
 }
 

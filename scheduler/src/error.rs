@@ -18,8 +18,6 @@ pub enum ConfigError {
     InvalidClusterId,
     #[error("invalid advertise_address")]
     InvalidAdvertiseAddress(#[source] AddressError),
-    #[error("id_window must be non-zero")]
-    InvalidIdWindow,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -155,6 +153,10 @@ impl FatalState {
 
     pub(crate) fn error(&self) -> Option<Arc<FatalError>> {
         self.error.get().cloned()
+    }
+
+    pub(crate) fn close(&self) {
+        self.signal.send_replace(true);
     }
 
     pub(crate) fn poison(

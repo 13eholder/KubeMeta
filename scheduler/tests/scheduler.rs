@@ -61,7 +61,6 @@ fn config_with_cluster(cluster: u64, dir: &Path) -> Config {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         ADVERTISE,
         dir.to_path_buf(),
-        1_000,
     )
     .unwrap()
 }
@@ -208,6 +207,22 @@ impl Client {
         let responses = self
             .inner
             .region_heartbeat(ReceiverStream::new(requests))
+            .await
+            .unwrap()
+            .into_inner();
+        (input, responses)
+    }
+
+    async fn tso_stream(
+        &mut self,
+    ) -> (
+        mpsc::Sender<native::TsoRequest>,
+        tonic::Streaming<native::TsoResponse>,
+    ) {
+        let (input, requests) = mpsc::channel(4);
+        let responses = self
+            .inner
+            .tso(ReceiverStream::new(requests))
             .await
             .unwrap()
             .into_inner();
@@ -370,6 +385,25 @@ fn heartbeat_request(leader_term: u64) -> native::RegionHeartbeatRequest {
             matched_index: Some(leader_term),
         }],
     }
+}
+
+fn tso_peek() -> native::TsoRequest {
+    native::TsoRequest {
+        header: header(),
+        count: 0,
+        peek: true,
+        min_revision: 0,
+    }
+}
+
+async fn next_tso(
+    responses: &mut tonic::Streaming<native::TsoResponse>,
+) -> native::TsoResponse {
+    tokio::time::timeout(Duration::from_secs(3), responses.message())
+        .await
+        .expect("tso response arrives within 3s")
+        .expect("tso stream io must not fail")
+        .expect("tso stream stays open")
 }
 
 fn success(header: Option<native::ResponseHeader>) -> native::ResponseHeader {
@@ -758,9 +792,9 @@ async fn test_store_heartbeat() {
     let response = client
         .store_heartbeat(store_heartbeat_request(3, 100, 200, 2))
         .await;
-    assert_eq!(argument_field(&failure(response.header)), "available_bytes");
-    assert_eq!(response.store_state, native::StoreState::Unspecified as i32);
-    assert_eq!(response.scheduler_time_unix_ms, 0);
+    success(response.header);
+    assert_eq!(response.store_state, native::StoreState::Up as i32);
+    assert!(response.scheduler_time_unix_ms > 0);
 
     let response = client
         .store_heartbeat(store_heartbeat_request(0, 100, 40, 2))
@@ -1111,6 +1145,39 @@ async fn test_two_phase_lifecycle() {
 
     let rebound = tokio::net::TcpListener::bind(address).await.unwrap();
     assert_eq!(rebound.local_addr().unwrap(), address);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_shutdown_completes_with_open_streams() {
+    let dir = TempDir::new("shutdown-streams");
+    let running = launch(config(dir.path())).await;
+    let mut client = Client::connect(running.address).await;
+
+    let (tso_input, mut tso_responses) = client.tso_stream().await;
+    tso_input.send(tso_peek()).await.unwrap();
+    success(next_tso(&mut tso_responses).await.header);
+    let (_heartbeat_input, mut heartbeat_responses) = client.heartbeat_stream().await;
+
+    let Running {
+        address: _,
+        shutdown,
+        task,
+    } = running;
+    let _ = shutdown.send(());
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("serve completes while long streams are open")
+        .expect("scheduler serve task must not panic")
+        .expect("serve must succeed");
+
+    assert!(
+        matches!(tso_responses.message().await, Ok(None)),
+        "tso stream ends after shutdown"
+    );
+    assert!(
+        matches!(heartbeat_responses.message().await, Ok(None)),
+        "region heartbeat stream ends after shutdown"
+    );
 }
 
 #[tokio::test]

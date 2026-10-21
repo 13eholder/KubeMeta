@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
 
 use super::*;
+use crate::model::IssuedPeer;
 
 const CLUSTER: u64 = 7;
 const ADVERTISE: &str = "127.0.0.1:2379";
@@ -110,11 +110,19 @@ fn bootstrap_input(store: u64, region: u64, peer_value: u64) -> BootstrapInput {
 fn bootstrap_input_peers(store: u64, region: u64, peers: &[(u64, u64)]) -> BootstrapInput {
     BootstrapInput {
         store_id: store_id(store),
-        region: region_record_peers(region, peers),
         region_id: issued(region),
-        peer_ids: peers
+        start_key: Bytes::from_static(b"/registry/"),
+        end_key: Bytes::from_static(b"/registry0"),
+        epoch: RegionEpoch {
+            version: 1,
+            conf_ver: 1,
+        },
+        peers: peers
             .iter()
-            .map(|&(peer_value, _)| issued(peer_value))
+            .map(|&(peer_value, peer_store)| IssuedPeer {
+                id: issued(peer_value),
+                store_id: store_id(peer_store),
+            })
             .collect(),
     }
 }
@@ -125,7 +133,6 @@ fn config(dir: &Path, cluster_id: u64, advertise: &str) -> Config {
         "127.0.0.1:0".parse().unwrap(),
         advertise,
         dir.to_path_buf(),
-        1_000,
     )
     .unwrap()
 }
@@ -144,14 +151,12 @@ async fn open_issued(dir: &Path) -> (Arc<Metadata>, Arc<FatalState>, AllocatorRe
     let (metadata, fatal, _initial) = open(dir).await;
     metadata
         .persist_allocator(AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END,
+            issued_end: ISSUED_END
         })
         .await
         .unwrap();
     let allocator = AllocatorRecord {
-        issued_end: ISSUED_END,
-        reserved_end: ISSUED_END,
+        issued_end: ISSUED_END
     };
     (metadata, fatal, allocator)
 }
@@ -216,8 +221,7 @@ async fn test_open_initializes_empty_hard_state() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: 1,
-            reserved_end: 1
+            issued_end: 1
         }
     );
     assert_eq!(metadata.cluster_id(), ClusterId::try_from(CLUSTER).unwrap());
@@ -243,8 +247,7 @@ async fn test_open_initializes_empty_hard_state() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: 1,
-            reserved_end: 1
+            issued_end: 1
         }
     );
     assert!(!metadata.is_bootstrapped());
@@ -268,8 +271,7 @@ async fn test_open_restores_hard_state_and_current_member() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert_eq!(metadata.member().address.to_string(), "127.0.0.1:2380");
@@ -369,8 +371,7 @@ async fn test_put_store_registers_and_is_idempotent() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), expected);
@@ -564,8 +565,7 @@ async fn test_put_store_concurrent_url_claim_has_single_winner() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert_eq!(metadata.all_stores(), vec![winner]);
@@ -638,8 +638,7 @@ async fn test_bootstrap_publishes_region_and_claims() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert!(metadata.is_bootstrapped());
@@ -709,39 +708,7 @@ async fn test_bootstrap_n3_publishes_and_restores() {
 }
 
 #[tokio::test]
-async fn test_bootstrap_normalizes_peer_order() {
-    let dir = TempDir::new("bootstrap-order");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
-    for store in [2u64, 3, 4] {
-        metadata
-            .put_store(issued(store), client(store), peer(store))
-            .await
-            .unwrap();
-    }
-    let mut input = bootstrap_input_peers(2, 5, &[(8, 4), (6, 2), (7, 3)]);
-    input.peer_ids = vec![issued(8), issued(7), issued(6)];
-    let record = metadata.bootstrap(input).await.unwrap();
-    assert_eq!(
-        record.region.peers,
-        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
-    );
-    drop(metadata);
-
-    let (metadata, _allocator) = reopen(dir.path()).await;
-    assert_eq!(
-        metadata
-            .get_region_by_id(region_id(5))
-            .unwrap()
-            .region
-            .peers,
-        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
-    );
-    let retry = bootstrap_input_peers(2, 5, &[(6, 2), (7, 3), (8, 4)]);
-    assert_eq!(metadata.bootstrap(retry).await.unwrap(), record);
-}
-
-#[tokio::test]
-async fn test_bootstrap_rejects_invalid_input() {
+async fn test_bootstrap_rejects_unregistered_stores() {
     let dir = TempDir::new("bootstrap-invalid");
     let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
     metadata
@@ -758,64 +725,6 @@ async fn test_bootstrap_rejects_invalid_input() {
         OperationError::Request(RequestError::StoreNotFound(_))
     ));
 
-    let mut cases = Vec::new();
-    let mut input = bootstrap_input(2, 3, 4);
-    input.region_id = issued(6);
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.peer_ids = vec![issued(7)];
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.region.peers[0].store_id = store_id(5);
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.region.peers.push(PeerRecord {
-        id: peer_id(8),
-        store_id: store_id(2),
-    });
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.region.peers.clear();
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.peer_ids.clear();
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.region.start_key = Bytes::from_static(b"/registry0");
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.region.end_key = Bytes::from_static(b"/registry1");
-    cases.push(input);
-    let mut input = bootstrap_input(2, 3, 4);
-    input.region.epoch.conf_ver = 2;
-    cases.push(input);
-    cases.push(bootstrap_input(2, 3, 3));
-    cases.push(bootstrap_input(2, 2, 4));
-    cases.push(bootstrap_input(2, 5, 7));
-    cases.push(bootstrap_input_peers(2, 3, &[(4, 2), (4, 5)]));
-    cases.push(bootstrap_input_peers(2, 3, &[(4, 2), (7, 2)]));
-    cases.push(bootstrap_input_peers(2, 3, &[(4, 2), (7, 2), (8, 5)]));
-    {
-        let mut input = bootstrap_input_peers(2, 3, &[(4, 2), (7, 5)]);
-        input.peer_ids = vec![issued(4), issued(8)];
-        cases.push(input);
-    }
-    {
-        let mut input = bootstrap_input_peers(2, 3, &[(4, 2), (7, 5)]);
-        input.peer_ids = vec![issued(4)];
-        cases.push(input);
-    }
-
-    for case in cases {
-        let error = bootstrap_error(&metadata, case.clone()).await;
-        assert!(
-            matches!(
-                error,
-                OperationError::Request(RequestError::InvalidArgument { .. })
-            ),
-            "{case:?}: {error:?}"
-        );
-    }
     match bootstrap_error(&metadata, bootstrap_input_peers(2, 3, &[(4, 2), (7, 9)])).await {
         OperationError::Request(RequestError::StoreNotFound(id)) => assert_eq!(id, store_id(9)),
         other => panic!("expected store not found, got {other:?}"),
@@ -836,42 +745,6 @@ async fn test_bootstrap_rejects_invalid_input() {
         vec![store_record(2), store_record(5)]
     );
     assert_eq!(metadata.published.read().unwrap().claims.len(), 2);
-}
-
-#[tokio::test]
-async fn test_bootstrap_rejects_non_adjacent_duplicate_peer_store() {
-    let dir = TempDir::new("bootstrap-store-not-adjacent");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
-    for store in [2u64, 5] {
-        metadata
-            .put_store(issued(store), client(store), peer(store))
-            .await
-            .unwrap();
-    }
-    let error = bootstrap_error(
-        &metadata,
-        bootstrap_input_peers(2, 3, &[(6, 2), (7, 5), (8, 2)]),
-    )
-    .await;
-    assert!(
-        matches!(
-            error,
-            OperationError::Request(RequestError::InvalidArgument { .. })
-        ),
-        "{error:?}"
-    );
-    assert!(!metadata.is_bootstrapped());
-    {
-        let published = metadata.published.read().unwrap();
-        assert!(published.bootstrap.is_none());
-        assert!(published.regions.by_id.is_empty());
-        assert_eq!(published.claims.len(), 2);
-    }
-    drop(metadata);
-
-    let (metadata, _allocator) = reopen(dir.path()).await;
-    assert!(!metadata.is_bootstrapped());
-    assert_eq!(metadata.all_stores().len(), 2);
 }
 
 #[tokio::test]
@@ -988,20 +861,24 @@ async fn test_bootstrap_concurrent_unique_winner() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert!(metadata.is_bootstrapped());
     let retry = BootstrapInput {
         store_id: winner.store_id,
-        region: winner.region.clone(),
         region_id: issued(winner.region.id.get()),
-        peer_ids: winner
+        start_key: winner.region.start_key.clone(),
+        end_key: winner.region.end_key.clone(),
+        epoch: winner.region.epoch,
+        peers: winner
             .region
             .peers
             .iter()
-            .map(|peer| issued(peer.id.get()))
+            .map(|peer| IssuedPeer {
+                id: issued(peer.id.get()),
+                store_id: peer.store_id,
+            })
             .collect(),
     };
     assert_eq!(metadata.bootstrap(retry).await.unwrap(), winner);
@@ -1028,8 +905,7 @@ async fn test_put_store_survives_outer_cancellation() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert_eq!(metadata.all_stores(), vec![store_record(2)]);
@@ -1093,8 +969,7 @@ async fn test_poison_stops_hard_writes_without_publishing() {
 
     let error = metadata
         .persist_allocator(AllocatorRecord {
-            issued_end: ISSUED_END * 2,
-            reserved_end: ISSUED_END * 2,
+            issued_end: ISSUED_END * 2
         })
         .await
         .unwrap_err();
@@ -1127,8 +1002,7 @@ async fn test_poison_stops_hard_writes_without_publishing() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert_eq!(tso, TsoRecord { reserved_end: 1 });
@@ -1145,8 +1019,7 @@ async fn test_persist_allocator_serializes_with_put_store() {
         async move {
             metadata
                 .persist_allocator(AllocatorRecord {
-                    issued_end: 9,
-                    reserved_end: 12,
+                    issued_end: 9
                 })
                 .await
         }
@@ -1164,20 +1037,10 @@ async fn test_persist_allocator_serializes_with_put_store() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: 9,
-            reserved_end: 12
+            issued_end: 9
         }
     );
     assert_eq!(metadata.all_stores(), vec![record]);
-}
-
-fn store_stats(capacity: u64, available: u64) -> StoreStats {
-    StoreStats {
-        capacity_bytes: capacity,
-        available_bytes: available,
-        replica_count: 1,
-        observed_at: Instant::now(),
-    }
 }
 
 fn epoch(version: u64, conf_ver: u64) -> RegionEpoch {
@@ -1192,13 +1055,6 @@ fn heartbeat_input(region: u64, peer_value: u64, store: u64) -> RegionHeartbeat 
             store_id: store_id(store),
         },
         leader_term: 1,
-        watermark: 1,
-        compact_revision: 0,
-        leader_last_log_index: Some(1),
-        progress: vec![PeerProgressRecord {
-            peer_id: peer_id(peer_value),
-            matched_index: Some(1),
-        }],
     }
 }
 
@@ -1262,43 +1118,21 @@ async fn test_store_heartbeat_updates_statistics_only() {
         .await
         .unwrap();
 
-    let stats = store_stats(10, 5);
-    let error = request_error(metadata.store_heartbeat(store_id(9), stats));
+    let error = request_error(metadata.store_heartbeat(store_id(9)));
     match error {
         RequestError::StoreNotFound(id) => assert_eq!(id, store_id(9)),
         other => panic!("expected store not found, got {other:?}"),
     }
     assert_eq!(metadata.all_stores(), vec![store_record(2)]);
 
-    let stats = store_stats(100, 101);
-    let error = request_error(metadata.store_heartbeat(store_id(2), stats));
-    assert_invalid_argument(error, "available_bytes");
-    {
-        let published = metadata.published.read().unwrap();
-        let entry = published.stores.by_id.get(&store_id(2)).unwrap();
-        assert!(entry.heartbeat.is_none());
-    }
-
-    let stats = store_stats(1_000, 400);
-    let result = metadata.store_heartbeat(store_id(2), stats);
-    assert!(result.is_ok());
-    {
-        let published = metadata.published.read().unwrap();
-        let entry = published.stores.by_id.get(&store_id(2)).unwrap();
-        assert_eq!(entry.heartbeat, Some(stats));
-        assert_eq!(published.claims.len(), 1);
-        assert!(published.regions.by_id.is_empty());
-    }
-
-    let updated = store_stats(2_000, 1_500);
-    let result = metadata.store_heartbeat(store_id(2), updated);
-    assert!(result.is_ok());
+    assert!(metadata.store_heartbeat(store_id(2)).is_ok());
+    assert!(metadata.store_heartbeat(store_id(2)).is_ok());
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
     assert_eq!(metadata.all_stores(), vec![store_record(2)]);
     {
         let published = metadata.published.read().unwrap();
-        let entry = published.stores.by_id.get(&store_id(2)).unwrap();
-        assert_eq!(entry.heartbeat, Some(updated));
+        assert_eq!(published.claims.len(), 1);
+        assert!(published.regions.by_id.is_empty());
     }
     drop(metadata);
 
@@ -1306,15 +1140,14 @@ async fn test_store_heartbeat_updates_statistics_only() {
     assert_eq!(
         allocator,
         AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END
+            issued_end: ISSUED_END
         }
     );
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
     {
         let published = metadata.published.read().unwrap();
         let entry = published.stores.by_id.get(&store_id(2)).unwrap();
-        assert!(entry.heartbeat.is_none());
+        assert_eq!(entry.record, store_record(2));
         assert_eq!(published.claims.len(), 1);
         assert!(published.regions.by_id.is_empty());
     }
@@ -1337,30 +1170,23 @@ async fn test_region_heartbeat_updates_runtime() {
     }
 
     let heartbeat = heartbeat_input(3, 4, 2);
-    let outcome = metadata.region_heartbeat(heartbeat).unwrap();
+    let leader = heartbeat.leader.clone();
+    let outcome = metadata.region_heartbeat(heartbeat.clone()).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
 
     let route = metadata.get_region_by_id(region_id(3)).unwrap();
-    let leader = route.leader.unwrap();
-    assert_eq!(leader.id, peer_id(4));
-    assert_eq!(leader.store_id, store_id(2));
+    assert_eq!(route.leader.unwrap(), leader);
     assert_eq!(route.leader_term, Some(1));
     {
         let published = metadata.published.read().unwrap();
         let entry = published.regions.by_id.get(&region_id(3)).unwrap();
         let runtime = entry.runtime.as_ref().unwrap();
-        assert_eq!(runtime.watermark, 1);
-        assert_eq!(runtime.compact_revision, 0);
-        assert_eq!(runtime.leader_last_log_index, Some(1));
-        assert_eq!(runtime.progress.len(), 1);
+        assert_eq!(runtime.leader_term, 1);
+        assert_eq!(runtime.leader, leader);
     }
 
     let mut refreshed = heartbeat_input(3, 4, 2);
     refreshed.leader_term = 2;
-    refreshed.watermark = 9;
-    refreshed.compact_revision = 3;
-    refreshed.leader_last_log_index = None;
-    refreshed.progress = Vec::new();
     let outcome = metadata.region_heartbeat(refreshed).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
     {
@@ -1369,10 +1195,6 @@ async fn test_region_heartbeat_updates_runtime() {
         assert_eq!(entry.record, region_record(3, 4, 2));
         let runtime = entry.runtime.as_ref().unwrap();
         assert_eq!(runtime.leader_term, 2);
-        assert_eq!(runtime.watermark, 9);
-        assert_eq!(runtime.compact_revision, 3);
-        assert!(runtime.leader_last_log_index.is_none());
-        assert!(runtime.progress.is_empty());
     }
     let route = metadata.get_region(b"/registry/a").unwrap();
     assert_eq!(route.leader_term, Some(2));
@@ -1402,24 +1224,6 @@ async fn test_region_heartbeat_rejects_mismatched_region() {
     let mut case = heartbeat_input(3, 4, 2);
     case.leader_term = 0;
     cases.push((case, "leader_term"));
-    let mut case = heartbeat_input(3, 4, 2);
-    case.watermark = -1;
-    cases.push((case, "watermark"));
-    let mut case = heartbeat_input(3, 4, 2);
-    case.compact_revision = -1;
-    cases.push((case, "compact_revision"));
-    let mut case = heartbeat_input(3, 4, 2);
-    case.progress = vec![PeerProgressRecord {
-        peer_id: peer_id(9),
-        matched_index: None,
-    }];
-    cases.push((case, "progress"));
-    let mut case = heartbeat_input(3, 4, 2);
-    case.progress.push(PeerProgressRecord {
-        peer_id: peer_id(4),
-        matched_index: Some(2),
-    });
-    cases.push((case, "progress"));
 
     for (case, field) in cases {
         let error = request_error(metadata.region_heartbeat(case));
@@ -1456,25 +1260,12 @@ async fn test_region_heartbeat_n3_peers() {
         .unwrap();
 
     let mut reordered = RegionHeartbeat {
-        region: region_record_peers(5, &[(8, 4), (6, 2), (7, 3)]),
+        region: region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]),
         leader: PeerRecord {
             id: peer_id(6),
             store_id: store_id(2),
         },
         leader_term: 2,
-        watermark: 9,
-        compact_revision: 0,
-        leader_last_log_index: Some(4),
-        progress: vec![
-            PeerProgressRecord {
-                peer_id: peer_id(8),
-                matched_index: Some(3),
-            },
-            PeerProgressRecord {
-                peer_id: peer_id(7),
-                matched_index: Some(2),
-            },
-        ],
     };
     let outcome = metadata.region_heartbeat(reordered.clone()).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
@@ -1505,14 +1296,6 @@ async fn test_region_heartbeat_n3_peers() {
     assert_invalid_argument(error, "region");
 
     reordered.region.peers = region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers;
-    reordered.progress = vec![PeerProgressRecord {
-        peer_id: peer_id(9),
-        matched_index: Some(1),
-    }];
-    let error = request_error(metadata.region_heartbeat(reordered.clone()));
-    assert_invalid_argument(error, "progress");
-
-    reordered.progress = Vec::new();
     let outcome = metadata.region_heartbeat(reordered).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
     {
@@ -1530,7 +1313,6 @@ async fn test_region_heartbeat_epoch_and_term_monotonicity() {
 
     let mut applied = heartbeat_input(3, 4, 2);
     applied.leader_term = 5;
-    applied.watermark = 40;
     let outcome = metadata.region_heartbeat(applied).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
 
@@ -1556,7 +1338,6 @@ async fn test_region_heartbeat_epoch_and_term_monotonicity() {
 
     let mut regressed = heartbeat_input(3, 4, 2);
     regressed.leader_term = 4;
-    regressed.watermark = 99;
     let outcome = metadata.region_heartbeat(regressed).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::StaleDropped);
     {
@@ -1564,12 +1345,10 @@ async fn test_region_heartbeat_epoch_and_term_monotonicity() {
         let entry = published.regions.by_id.get(&region_id(3)).unwrap();
         let runtime = entry.runtime.as_ref().unwrap();
         assert_eq!(runtime.leader_term, 5);
-        assert_eq!(runtime.watermark, 40);
     }
 
     let mut equal = heartbeat_input(3, 4, 2);
     equal.leader_term = 5;
-    equal.watermark = 41;
     let outcome = metadata.region_heartbeat(equal).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
 
@@ -1582,7 +1361,6 @@ async fn test_region_heartbeat_epoch_and_term_monotonicity() {
         let entry = published.regions.by_id.get(&region_id(3)).unwrap();
         let runtime = entry.runtime.as_ref().unwrap();
         assert_eq!(runtime.leader_term, 6);
-        assert_eq!(runtime.watermark, 1);
     }
     drop(metadata);
 
@@ -1785,18 +1563,13 @@ async fn test_soft_state_clears_on_reopen() {
     let dir = TempDir::new("soft-state-reopen");
     let metadata = open_bootstrapped(dir.path()).await;
 
-    let stats = store_stats(1_000, 200);
-    let result = metadata.store_heartbeat(store_id(2), stats);
-    assert!(result.is_ok());
+    assert!(metadata.store_heartbeat(store_id(2)).is_ok());
     let mut heartbeat = heartbeat_input(3, 4, 2);
     heartbeat.leader_term = 3;
-    heartbeat.watermark = 12;
     let outcome = metadata.region_heartbeat(heartbeat).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
     {
         let published = metadata.published.read().unwrap();
-        let store = published.stores.by_id.get(&store_id(2)).unwrap();
-        assert_eq!(store.heartbeat, Some(stats));
         let entry = published.regions.by_id.get(&region_id(3)).unwrap();
         assert!(entry.runtime.is_some());
     }
@@ -1807,8 +1580,7 @@ async fn test_soft_state_clears_on_reopen() {
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
     {
         let published = metadata.published.read().unwrap();
-        let store = published.stores.by_id.get(&store_id(2)).unwrap();
-        assert!(store.heartbeat.is_none());
+        assert!(published.stores.by_id.contains_key(&store_id(2)));
         let entry = published.regions.by_id.get(&region_id(3)).unwrap();
         assert_eq!(entry.record, region_record(3, 4, 2));
         assert!(entry.runtime.is_none());

@@ -56,13 +56,7 @@ struct Fixture {
 }
 
 async fn open(dir: &Path) -> Fixture {
-    open_with(
-        dir,
-        AllocatorRecord {
-            issued_end: ISSUED_END,
-            reserved_end: ISSUED_END,
-        },
-    )
+    open_with(dir, AllocatorRecord { issued_end: ISSUED_END })
     .await
 }
 
@@ -72,14 +66,13 @@ async fn open_with(dir: &Path, record: AllocatorRecord) -> Fixture {
         "127.0.0.1:0".parse().unwrap(),
         ADVERTISE,
         dir.to_path_buf(),
-        1_000,
     )
     .unwrap();
     let fatal = FatalState::new();
     let (metadata, _initial, tso_record) =
         Metadata::open(&config, Arc::clone(&fatal)).await.unwrap();
     metadata.persist_allocator(record).await.unwrap();
-    let allocator = Allocator::new(Arc::clone(&metadata), record, config.id_window()).unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), record).unwrap();
     let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record).unwrap();
     let scheduler = Scheduler::new(
         Arc::clone(&metadata),
@@ -105,9 +98,14 @@ async fn bootstrapped(fixture: &Fixture) {
         .metadata
         .bootstrap(BootstrapInput {
             store_id: store_id(2),
-            region: region_record(3, 4, 2),
             region_id: issued(&fixture.allocator, 3),
-            peer_ids: vec![issued(&fixture.allocator, 4)],
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+            epoch: RegionEpoch { version: 1, conf_ver: 1 },
+            peers: vec![IssuedPeer {
+                id: issued(&fixture.allocator, 4),
+                store_id: store_id(2),
+            }],
         })
         .await
         .unwrap();
@@ -449,15 +447,17 @@ async fn test_decode_bootstrap() {
 
     let input = decode_bootstrap(bootstrap_request(2, 3, 4), allocator).unwrap();
     assert_eq!(input.store_id, store_id(2));
-    assert_eq!(input.region, region_record(3, 4, 2));
     assert_eq!(input.region_id.meta_id(), meta(3));
+    assert_eq!(input.start_key, Bytes::from_static(b"/registry/"));
+    assert_eq!(input.end_key, Bytes::from_static(b"/registry0"));
+    assert_eq!(input.epoch, RegionEpoch { version: 1, conf_ver: 1 });
     assert_eq!(
         input
-            .peer_ids
+            .peers
             .iter()
-            .map(|proof| proof.meta_id())
+            .map(|peer| (peer.id.meta_id(), peer.store_id))
             .collect::<Vec<_>>(),
-        vec![meta(4)]
+        vec![(meta(4), store_id(2))]
     );
 
     let mut n3 = bootstrap_request(2, 5, 8);
@@ -479,29 +479,12 @@ async fn test_decode_bootstrap() {
     let input = decode_bootstrap(n3, allocator).unwrap();
     assert_eq!(input.store_id, store_id(2));
     assert_eq!(
-        input.region.peers,
-        vec![
-            PeerRecord {
-                id: peer_id(6),
-                store_id: store_id(2),
-            },
-            PeerRecord {
-                id: peer_id(7),
-                store_id: store_id(3),
-            },
-            PeerRecord {
-                id: peer_id(8),
-                store_id: store_id(4),
-            },
-        ]
-    );
-    assert_eq!(
         input
-            .peer_ids
+            .peers
             .iter()
-            .map(|proof| proof.meta_id())
+            .map(|peer| (peer.id.meta_id(), peer.store_id))
             .collect::<Vec<_>>(),
-        vec![meta(6), meta(7), meta(8)]
+        vec![(meta(6), store_id(2)), (meta(7), store_id(3)), (meta(8), store_id(4))]
     );
 
     let mut request = bootstrap_request(2, 3, 4);
@@ -621,7 +604,7 @@ async fn test_decode_bootstrap() {
 
 #[test]
 fn test_decode_store_heartbeat() {
-    let (store, stats) = decode_store_heartbeat(native::StoreHeartbeatRequest {
+    let store = decode_store_heartbeat(native::StoreHeartbeatRequest {
         header: request_header(CLUSTER),
         store_id: 2,
         capacity_bytes: 100,
@@ -630,9 +613,6 @@ fn test_decode_store_heartbeat() {
     })
     .unwrap();
     assert_eq!(store, store_id(2));
-    assert_eq!(stats.capacity_bytes, 100);
-    assert_eq!(stats.available_bytes, 40);
-    assert_eq!(stats.replica_count, 3);
 
     let error = decode_store_heartbeat(native::StoreHeartbeatRequest {
         header: request_header(CLUSTER),
@@ -657,16 +637,6 @@ fn test_decode_region_heartbeat() {
         }
     );
     assert_eq!(heartbeat.leader_term, 1);
-    assert_eq!(heartbeat.watermark, 0);
-    assert_eq!(heartbeat.compact_revision, 0);
-    assert_eq!(heartbeat.leader_last_log_index, Some(1));
-    assert_eq!(
-        heartbeat.progress,
-        vec![PeerProgressRecord {
-            peer_id: peer_id(4),
-            matched_index: Some(1),
-        }]
-    );
 
     let mut request = heartbeat_request(3, 4, 2, 1);
     request.region = None;
@@ -732,11 +702,13 @@ fn test_decode_region_heartbeat() {
     );
 
     let mut request = heartbeat_request(3, 4, 2, 1);
-    request.progress[0].peer_id = 0;
-    assert_eq!(
-        decode_field(decode_region_heartbeat(request).unwrap_err()),
-        "progress"
-    );
+    request.region.as_mut().unwrap().peers.push(native::Peer {
+        peer_id: 5,
+        store_id: 2,
+    });
+    request.region.as_mut().unwrap().peers.sort_by_key(|peer| peer.peer_id);
+    let heartbeat = decode_region_heartbeat(request).unwrap();
+    assert_eq!(heartbeat.region.peers.len(), 2);
 }
 
 #[test]
@@ -1411,8 +1383,7 @@ async fn test_alloc_id_exhausted_rpc() {
     let fixture = open_with(
         dir.path(),
         AllocatorRecord {
-            issued_end: u64::MAX,
-            reserved_end: u64::MAX,
+            issued_end: u64::MAX
         },
     )
     .await;
@@ -1891,9 +1862,9 @@ async fn test_region_heartbeat_n3_rpc() {
         matched_index: Some(1),
     }];
     let response = region_heartbeat_response(&fixture.metadata, request);
-    assert_eq!(argument_field(&response_error(response.header)), "progress");
+    success_header(response.header);
     let route = fixture.metadata.get_region_by_id(region_id(5)).unwrap();
-    assert_eq!(route.leader_term, Some(2));
+    assert_eq!(route.leader_term, Some(3));
 }
 
 #[tokio::test]
@@ -1926,24 +1897,6 @@ async fn test_store_heartbeat_rpc() {
     success_header(response.header);
     assert_eq!(response.store_state, native::StoreState::Up as i32);
     assert!(response.scheduler_time_unix_ms > 0);
-
-    let response = scheduler
-        .store_heartbeat(Request::new(native::StoreHeartbeatRequest {
-            header: request_header(CLUSTER),
-            store_id: 2,
-            capacity_bytes: 100,
-            available_bytes: 200,
-            replica_count: 3,
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        argument_field(&response_error(response.header)),
-        "available_bytes"
-    );
-    assert_eq!(response.scheduler_time_unix_ms, 0);
-    assert_eq!(response.store_state, native::StoreState::Unspecified as i32);
 
     let response = scheduler
         .store_heartbeat(Request::new(native::StoreHeartbeatRequest {

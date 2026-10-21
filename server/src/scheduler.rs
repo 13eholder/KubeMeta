@@ -459,34 +459,6 @@ impl Client {
         }
     }
 
-    pub(crate) async fn get_store(&mut self, store_id: u64) -> Result<StoreRecord, Error> {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let deadline = self.attempt_deadline();
-            let header = self.request_header();
-            let call = self.inner.get_store(native::GetStoreRequest {
-                header: Some(header),
-                store_id,
-            });
-            let result = timed(call, deadline).await;
-            match result {
-                Ok(response) => {
-                    envelope(response.header.as_ref(), self.cluster_id)?;
-                    let Some(store) = response.store else {
-                        return Err(Error::Protocol("get store response is missing the store"));
-                    };
-                    let record = decode_store(store)?;
-                    if record.store_id != store_id {
-                        return Err(Error::Protocol("get store response echoes another store"));
-                    }
-                    return Ok(record);
-                }
-                Err(error) => self.backoff(error, attempt, u32::MAX).await?,
-            }
-        }
-    }
-
     #[allow(dead_code)]
     pub(crate) async fn is_bootstrapped(&mut self) -> Result<bool, Error> {
         let mut attempt = 0;

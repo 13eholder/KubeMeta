@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
@@ -16,15 +16,11 @@ use crate::meta_store::{
 };
 use crate::model::{
     BootstrapInput, BootstrapRecord, ClusterId, HeartbeatOutcome, IdKind, IssuedId, MetaId, PeerId,
-    PeerProgressRecord, PeerRecord, RegionEpoch, RegionHeartbeat, RegionId, RegionRecord,
-    RegionRoute, SCHEDULER_MEMBER_ID, ScanQuery, ScanResult, SchedulerMemberRecord, StoreId,
-    StoreRecord, StoreStats,
+    PeerRecord, RegionEpoch, RegionHeartbeat, RegionId, RegionRecord, RegionRoute,
+    SCHEDULER_MEMBER_ID, ScanQuery, ScanResult, SchedulerMemberRecord, StoreId, StoreRecord,
 };
+use crate::topology::BootstrapTopology;
 
-const BOOTSTRAP_START_KEY: &[u8] = b"/registry/";
-const BOOTSTRAP_END_KEY: &[u8] = b"/registry0";
-const BOOTSTRAP_EPOCH_VERSION: u64 = 1;
-const BOOTSTRAP_EPOCH_CONF_VER: u64 = 1;
 const MAX_SCAN_LIMIT: u32 = 10_000;
 
 pub(crate) struct Metadata {
@@ -51,7 +47,6 @@ struct StoreRegistry {
 
 struct StoreEntry {
     record: StoreRecord,
-    heartbeat: Option<StoreStats>,
 }
 
 impl StoreRegistry {
@@ -70,13 +65,7 @@ impl StoreRegistry {
                 )));
             }
         }
-        self.by_id.insert(
-            record.id,
-            StoreEntry {
-                record,
-                heartbeat: None,
-            },
-        );
+        self.by_id.insert(record.id, StoreEntry { record });
         Ok(())
     }
 }
@@ -95,10 +84,6 @@ struct RegionEntry {
 struct RegionRuntime {
     leader: PeerRecord,
     leader_term: u64,
-    watermark: i64,
-    compact_revision: i64,
-    leader_last_log_index: Option<u64>,
-    progress: Vec<PeerProgressRecord>,
 }
 
 impl RegionView {
@@ -270,22 +255,11 @@ impl Metadata {
             .collect()
     }
 
-    pub(crate) fn store_heartbeat(
-        &self,
-        id: StoreId,
-        stats: StoreStats,
-    ) -> Result<(), RequestError> {
-        let mut published = self.published.write().unwrap();
-        let Some(entry) = published.stores.by_id.get_mut(&id) else {
+    pub(crate) fn store_heartbeat(&self, id: StoreId) -> Result<(), RequestError> {
+        let published = self.published.read().unwrap();
+        if !published.stores.by_id.contains_key(&id) {
             return Err(RequestError::StoreNotFound(id));
-        };
-        if stats.available_bytes > stats.capacity_bytes {
-            return Err(RequestError::InvalidArgument {
-                field: "available_bytes",
-                reason: "available bytes must not exceed capacity bytes".to_string(),
-            });
         }
-        entry.heartbeat = Some(stats);
         Ok(())
     }
 
@@ -303,7 +277,7 @@ impl Metadata {
         let requested = heartbeat.region.epoch;
         if heartbeat.region.start_key != record.start_key
             || heartbeat.region.end_key != record.end_key
-            || !same_peers(&heartbeat.region.peers, &record.peers)
+            || heartbeat.region.peers != record.peers
         {
             return Err(RequestError::InvalidArgument {
                 field: "region",
@@ -328,34 +302,6 @@ impl Metadata {
                 reason: "leader term must be positive".to_string(),
             });
         }
-        if heartbeat.watermark < 0 {
-            return Err(RequestError::InvalidArgument {
-                field: "watermark",
-                reason: "watermark must not be negative".to_string(),
-            });
-        }
-        if heartbeat.compact_revision < 0 {
-            return Err(RequestError::InvalidArgument {
-                field: "compact_revision",
-                reason: "compact revision must not be negative".to_string(),
-            });
-        }
-        let peers: HashSet<PeerId> = record.peers.iter().map(|peer| peer.id).collect();
-        let mut progressed = HashSet::with_capacity(heartbeat.progress.len());
-        for progress in &heartbeat.progress {
-            if !peers.contains(&progress.peer_id) {
-                return Err(RequestError::InvalidArgument {
-                    field: "progress",
-                    reason: "progress references an unknown peer".to_string(),
-                });
-            }
-            if !progressed.insert(progress.peer_id) {
-                return Err(RequestError::InvalidArgument {
-                    field: "progress",
-                    reason: "progress peers must be unique".to_string(),
-                });
-            }
-        }
         let current = record.epoch;
         if requested.version > current.version || requested.conf_ver > current.conf_ver {
             return Err(RequestError::EpochMismatch { requested, current });
@@ -371,10 +317,6 @@ impl Metadata {
         entry.runtime = Some(RegionRuntime {
             leader: heartbeat.leader,
             leader_term: heartbeat.leader_term,
-            watermark: heartbeat.watermark,
-            compact_revision: heartbeat.compact_revision,
-            leader_last_log_index: heartbeat.leader_last_log_index,
-            progress: heartbeat.progress,
         });
         Ok(HeartbeatOutcome::Applied)
     }
@@ -539,106 +481,21 @@ impl Metadata {
     }
 
     fn plan_bootstrap(&self, input: &BootstrapInput) -> Result<BootstrapPlan, RequestError> {
-        let BootstrapInput {
-            store_id,
-            region,
-            region_id,
-            peer_ids,
-        } = input;
+        let topology = BootstrapTopology::from_input(input);
         let published = self.published.read().unwrap();
-        if !published.stores.by_id.contains_key(store_id) {
-            return Err(RequestError::StoreNotFound(*store_id));
+        if !published.stores.by_id.contains_key(&topology.store_id) {
+            return Err(RequestError::StoreNotFound(topology.store_id));
         }
-        if region.peers.is_empty() || peer_ids.is_empty() {
-            return Err(RequestError::InvalidArgument {
-                field: "region.peers",
-                reason: "bootstrap region requires at least one peer".to_string(),
-            });
-        }
-        let mut peers = region.peers.clone();
-        peers.sort_by_key(|peer| peer.id);
-        for pair in peers.windows(2) {
-            if pair[0].id == pair[1].id {
-                return Err(RequestError::InvalidArgument {
-                    field: "region.peers",
-                    reason: "bootstrap peer ids must be unique".to_string(),
-                });
-            }
-        }
-        let mut peer_stores = HashSet::with_capacity(peers.len());
-        for peer in &peers {
-            if !peer_stores.insert(peer.store_id) {
-                return Err(RequestError::InvalidArgument {
-                    field: "region.peers",
-                    reason: "bootstrap peer stores must be unique".to_string(),
-                });
-            }
-        }
-        if region.id.meta_id() != region_id.meta_id() {
-            return Err(RequestError::InvalidArgument {
-                field: "region",
-                reason: "region id does not match the allocated region id".to_string(),
-            });
-        }
-        let mut proofs = peer_ids.clone();
-        proofs.sort_by_key(|proof| proof.meta_id());
-        if proofs.len() != peers.len()
-            || peers
-                .iter()
-                .zip(&proofs)
-                .any(|(peer, proof)| peer.id.meta_id() != proof.meta_id())
-        {
-            return Err(RequestError::InvalidArgument {
-                field: "region.peers",
-                reason: "peer ids do not match the allocated peer ids".to_string(),
-            });
-        }
-        if !peers.iter().any(|peer| peer.store_id == *store_id) {
-            return Err(RequestError::InvalidArgument {
-                field: "region.peers",
-                reason: "peer stores must include the bootstrapped store".to_string(),
-            });
-        }
-        for peer in &peers {
+        for peer in &topology.peers {
             if !published.stores.by_id.contains_key(&peer.store_id) {
                 return Err(RequestError::StoreNotFound(peer.store_id));
             }
         }
-        if region.start_key.as_ref() != BOOTSTRAP_START_KEY
-            || region.end_key.as_ref() != BOOTSTRAP_END_KEY
-        {
-            return Err(RequestError::InvalidArgument {
-                field: "region",
-                reason: "bootstrap region must cover the fixed range".to_string(),
-            });
-        }
-        if region.epoch.version != BOOTSTRAP_EPOCH_VERSION
-            || region.epoch.conf_ver != BOOTSTRAP_EPOCH_CONF_VER
-        {
-            return Err(RequestError::InvalidArgument {
-                field: "region.epoch",
-                reason: "bootstrap region epoch must be (1, 1)".to_string(),
-            });
-        }
-        if store_id.meta_id() == region_id.meta_id()
-            || peers.iter().any(|peer| {
-                peer.id.meta_id() == store_id.meta_id() || peer.id.meta_id() == region_id.meta_id()
-            })
-        {
-            return Err(RequestError::InvalidArgument {
-                field: "region_id",
-                reason: "store, region and peer ids must differ".to_string(),
-            });
-        }
+        let store_id = topology.store_id;
+        let region_id = topology.region_id;
         let record = BootstrapRecord {
-            store_id: *store_id,
-            region: RegionRecord {
-                id: region.id,
-                start_key: region.start_key.clone(),
-                end_key: region.end_key.clone(),
-                epoch: region.epoch,
-                peers: peers.clone(),
-            },
+            store_id,
+            region: topology.into_region_record(),
         };
         if let Some(winner) = &published.bootstrap {
             if *winner == record {
@@ -646,8 +503,8 @@ impl Metadata {
             }
             return Err(RequestError::AlreadyBootstrapped(winner.clone()));
         }
-        for id in
-            std::iter::once(region_id.meta_id()).chain(peers.iter().map(|peer| peer.id.meta_id()))
+        for id in std::iter::once(region_id.meta_id())
+            .chain(record.region.peers.iter().map(|peer| peer.id.meta_id()))
         {
             if published.claims.contains_key(&id) {
                 return Err(RequestError::InvalidArgument {
@@ -658,12 +515,14 @@ impl Metadata {
         }
         let persisted = PersistedBootstrapV2 {
             store_id: store_id.get(),
-            region_id: region.id.get(),
-            start_key: region.start_key.to_vec(),
-            end_key: region.end_key.to_vec(),
-            version: region.epoch.version,
-            conf_ver: region.epoch.conf_ver,
-            peers: peers
+            region_id: region_id.get(),
+            start_key: record.region.start_key.to_vec(),
+            end_key: record.region.end_key.to_vec(),
+            version: record.region.epoch.version,
+            conf_ver: record.region.epoch.conf_ver,
+            peers: record
+                .region
+                .peers
                 .iter()
                 .map(|peer| PersistedPeerV1 {
                     peer_id: peer.id.get(),
@@ -671,10 +530,11 @@ impl Metadata {
                 })
                 .collect(),
         };
+        let peer_ids = record.region.peers.iter().map(|peer| peer.id).collect();
         Ok(BootstrapPlan::Commit {
             record,
             persisted,
-            peer_ids: peers.iter().map(|peer| peer.id).collect(),
+            peer_ids,
         })
     }
 
@@ -692,13 +552,9 @@ impl Metadata {
             }
             None => {
                 claims.insert(record.id.meta_id(), IdKind::Store);
-                stores.by_id.insert(
-                    record.id,
-                    StoreEntry {
-                        record: record.clone(),
-                        heartbeat: None,
-                    },
-                );
+                stores
+                    .by_id
+                    .insert(record.id, StoreEntry { record: record.clone() });
             }
         }
         stores
@@ -767,14 +623,6 @@ fn route(entry: &RegionEntry) -> RegionRoute {
         leader,
         leader_term,
     }
-}
-
-fn same_peers(requested: &[PeerRecord], recorded: &[PeerRecord]) -> bool {
-    let mut requested: Vec<&PeerRecord> = requested.iter().collect();
-    requested.sort_by_key(|peer| peer.id);
-    let mut recorded: Vec<&PeerRecord> = recorded.iter().collect();
-    recorded.sort_by_key(|peer| peer.id);
-    requested == recorded
 }
 
 fn intersects(record: &RegionRecord, query: &ScanQuery) -> bool {

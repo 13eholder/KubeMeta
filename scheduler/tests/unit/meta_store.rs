@@ -59,17 +59,6 @@ fn bootstrap_fixture(store_id: u64, region_id: u64, peers: &[(u64, u64)]) -> Per
     }
 }
 
-fn bootstrap_v1_fixture(store_id: u64, region_id: u64, peer_id: u64) -> PersistedBootstrapV1 {
-    PersistedBootstrapV1 {
-        store_id,
-        region_id,
-        start_key: b"/registry/".to_vec(),
-        end_key: b"/registry0".to_vec(),
-        version: 1,
-        conf_ver: 1,
-        peer_id,
-    }
-}
 
 fn versioned(version: u8, record: &impl Serialize) -> Vec<u8> {
     let mut value = vec![version];
@@ -83,17 +72,12 @@ fn cluster_entry(value: u64) -> (Vec<u8>, Vec<u8>) {
     (vec![CLUSTER_KEY], value.to_be_bytes().to_vec())
 }
 
-fn allocator_value(issued_end: u64, reserved_end: u64) -> Vec<u8> {
-    let mut value = issued_end.to_be_bytes().to_vec();
-    value.extend_from_slice(&reserved_end.to_be_bytes());
-    value
+fn allocator_value(issued_end: u64) -> Vec<u8> {
+    issued_end.to_be_bytes().to_vec()
 }
 
-fn allocator_entry(issued_end: u64, reserved_end: u64) -> (Vec<u8>, Vec<u8>) {
-    (
-        vec![ALLOCATOR_KEY],
-        allocator_value(issued_end, reserved_end),
-    )
+fn allocator_entry(issued_end: u64) -> (Vec<u8>, Vec<u8>) {
+    (vec![ALLOCATOR_KEY], allocator_value(issued_end))
 }
 
 fn tso_entry(reserved_end: i64) -> (Vec<u8>, Vec<u8>) {
@@ -120,10 +104,10 @@ fn bootstrap_entry(record: &PersistedBootstrapV2) -> (Vec<u8>, Vec<u8>) {
     (vec![BOOTSTRAP_V2_KEY], versioned(RECORD_VERSION, record))
 }
 
-fn bootstrap_legacy_entry(record: &PersistedBootstrapV1) -> (Vec<u8>, Vec<u8>) {
+fn bootstrap_legacy_entry() -> (Vec<u8>, Vec<u8>) {
     (
         vec![BOOTSTRAP_LEGACY_KEY],
-        versioned(RECORD_VERSION, record),
+        versioned(RECORD_VERSION, &bootstrap_fixture(1, 2, &[(3, 1)])),
     )
 }
 
@@ -199,8 +183,7 @@ async fn test_first_open_initializes_cluster_allocator_and_tso() {
     assert_eq!(
         loaded.allocator,
         AllocatorRecord {
-            issued_end: 1,
-            reserved_end: 1
+            issued_end: 1
         }
     );
     assert_eq!(loaded.tso, TsoRecord { reserved_end: 1 });
@@ -214,7 +197,7 @@ async fn test_first_open_initializes_cluster_allocator_and_tso() {
     );
     assert_eq!(
         raw_get(dir.path(), &[ALLOCATOR_KEY]),
-        Some(allocator_value(1, 1))
+        Some(allocator_value(1))
     );
     assert_eq!(
         raw_get(dir.path(), &[TSO_KEY]),
@@ -235,8 +218,7 @@ async fn test_reopen_same_cluster_restores_allocator() {
         .unwrap();
     store
         .commit_allocator(AllocatorRecord {
-            issued_end: 5,
-            reserved_end: 9,
+            issued_end: 5
         })
         .await
         .unwrap();
@@ -253,8 +235,7 @@ async fn test_reopen_same_cluster_restores_allocator() {
     assert_eq!(
         loaded.allocator,
         AllocatorRecord {
-            issued_end: 5,
-            reserved_end: 9
+            issued_end: 5
         }
     );
     assert_eq!(loaded.tso, TsoRecord { reserved_end: 9 });
@@ -275,7 +256,7 @@ async fn test_reopen_cluster_mismatch() {
 #[tokio::test]
 async fn test_first_open_rejects_records_without_cluster() {
     let allocator_only = TempDir::new("allocator-without-cluster");
-    raw_write(allocator_only.path(), &[allocator_entry(1, 1)]);
+    raw_write(allocator_only.path(), &[allocator_entry(1)]);
     let detail = corrupt_detail(open_error(allocator_only.path(), cluster_id(7)).await);
     assert!(detail.contains("cluster"));
 
@@ -319,7 +300,7 @@ async fn test_load_missing_tso_record() {
 #[tokio::test]
 async fn test_load_cluster_record_invalid() {
     let zero = TempDir::new("cluster-zero");
-    raw_write(zero.path(), &[cluster_entry(0), allocator_entry(1, 1)]);
+    raw_write(zero.path(), &[cluster_entry(0), allocator_entry(1)]);
     let detail = corrupt_detail(open_error(zero.path(), cluster_id(7)).await);
     assert!(detail.contains("cluster record is zero"));
 
@@ -351,17 +332,11 @@ async fn test_load_allocator_record_invalid() {
     let zero_issued = TempDir::new("allocator-zero-issued");
     raw_write(
         zero_issued.path(),
-        &[cluster_entry(7), allocator_entry(0, 0)],
+        &[cluster_entry(7), allocator_entry(0)],
     );
     let detail = corrupt_detail(open_error(zero_issued.path(), cluster_id(7)).await);
     assert!(detail.contains("issued_end"));
 
-    let reserved_before_issued = TempDir::new("allocator-reserved-before-issued");
-    raw_write(
-        reserved_before_issued.path(),
-        &[cluster_entry(7), allocator_entry(4, 3)],
-    );
-    let detail = corrupt_detail(open_error(reserved_before_issued.path(), cluster_id(7)).await);
     assert!(detail.contains("issued_end"));
 }
 
@@ -373,7 +348,7 @@ async fn test_load_record_version() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(3, 3),
+            allocator_entry(3),
             (store_raw_key(2), versioned(2, &record)),
         ],
     );
@@ -390,7 +365,7 @@ async fn test_load_record_trailing_bytes() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(3, 3),
+            allocator_entry(3),
             (store_raw_key(2), value),
         ],
     );
@@ -408,7 +383,7 @@ async fn test_load_tso_record_invalid() {
         invalid_version.path(),
         &[
             cluster_entry(7),
-            allocator_entry(1, 1),
+            allocator_entry(1),
             (vec![TSO_KEY], versioned(2, &TsoRecord { reserved_end: 1 })),
         ],
     );
@@ -418,14 +393,14 @@ async fn test_load_tso_record_invalid() {
     let negative = TempDir::new("tso-negative");
     raw_write(
         negative.path(),
-        &[cluster_entry(7), allocator_entry(1, 1), tso_entry(-1)],
+        &[cluster_entry(7), allocator_entry(1), tso_entry(-1)],
     );
     let detail = corrupt_detail(open_error(negative.path(), cluster_id(7)).await);
     assert!(detail.contains("reserved_end"));
     let zero = TempDir::new("tso-zero");
     raw_write(
         zero.path(),
-        &[cluster_entry(7), allocator_entry(1, 1), tso_entry(0)],
+        &[cluster_entry(7), allocator_entry(1), tso_entry(0)],
     );
     let detail = corrupt_detail(open_error(zero.path(), cluster_id(7)).await);
     assert!(detail.contains("reserved_end"));
@@ -437,7 +412,7 @@ async fn test_load_tso_record_invalid() {
         trailing.path(),
         &[
             cluster_entry(7),
-            allocator_entry(1, 1),
+            allocator_entry(1),
             (vec![TSO_KEY], value),
         ],
     );
@@ -455,7 +430,7 @@ async fn test_load_record_undecodable() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(3, 3),
+            allocator_entry(3),
             (store_raw_key(2), vec![RECORD_VERSION, 0x02]),
         ],
     );
@@ -473,7 +448,7 @@ async fn test_load_store_record_key_mismatch() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             (
                 store_raw_key(2),
                 versioned(RECORD_VERSION, &store_fixture(3)),
@@ -496,7 +471,7 @@ async fn test_load_store_id_zero() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(1, 1),
+            allocator_entry(1),
             (store_raw_key(0), versioned(RECORD_VERSION, &record)),
         ],
     );
@@ -511,7 +486,7 @@ async fn test_load_store_above_issued_end() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(3, 3),
+            allocator_entry(3),
             store_entry(&store_fixture(3)),
         ],
     );
@@ -531,7 +506,7 @@ async fn test_load_store_address_without_explicit_port() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(3, 3),
+            allocator_entry(3),
             store_entry(&record),
         ],
     );
@@ -551,7 +526,7 @@ async fn test_load_store_address_not_canonical() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(3, 3),
+            allocator_entry(3),
             store_entry(&record),
         ],
     );
@@ -571,7 +546,7 @@ async fn test_load_store_address_shared_between_roles() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(3, 3),
+            allocator_entry(3),
             store_entry(&record),
         ],
     );
@@ -589,7 +564,7 @@ async fn test_load_store_address_claimed_by_other_store() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(4, 4),
+            allocator_entry(4),
             store_entry(&first),
             store_entry(&second),
         ],
@@ -605,9 +580,9 @@ async fn test_load_bootstrap_store_unregistered() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(6, 6),
+            allocator_entry(6),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(3, 4, &[(5, 2)])),
+            bootstrap_entry(&bootstrap_fixture(3, 4, &[(5, 3)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -621,13 +596,13 @@ async fn test_load_bootstrap_region_claimed_by_peer() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             store_entry(&store_fixture(2)),
             bootstrap_entry(&bootstrap_fixture(2, 4, &[(4, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
-    assert!(detail.contains("already claimed"));
+    assert!(detail.contains("must differ"));
 }
 
 #[tokio::test]
@@ -637,13 +612,13 @@ async fn test_load_bootstrap_region_claimed_by_store() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             store_entry(&store_fixture(2)),
             bootstrap_entry(&bootstrap_fixture(2, 2, &[(3, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
-    assert!(detail.contains("already claimed"));
+    assert!(detail.contains("must differ"));
 }
 
 #[tokio::test]
@@ -653,7 +628,7 @@ async fn test_load_bootstrap_above_issued_end() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             store_entry(&store_fixture(2)),
             bootstrap_entry(&bootstrap_fixture(2, 5, &[(4, 2)])),
         ],
@@ -671,7 +646,7 @@ async fn test_load_bootstrap_range() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             store_entry(&store_fixture(2)),
             bootstrap_entry(&record),
         ],
@@ -689,7 +664,7 @@ async fn test_load_bootstrap_epoch() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             store_entry(&store_fixture(2)),
             bootstrap_entry(&record),
         ],
@@ -705,9 +680,9 @@ async fn test_load_rejects_bootstrap_v1() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             store_entry(&store_fixture(2)),
-            bootstrap_legacy_entry(&bootstrap_v1_fixture(2, 3, 4)),
+            bootstrap_legacy_entry(),
         ],
     );
     let error = open_error(dir.path(), cluster_id(7)).await;
@@ -719,9 +694,9 @@ async fn test_load_rejects_bootstrap_v1() {
         both.path(),
         &[
             cluster_entry(7),
-            allocator_entry(5, 5),
+            allocator_entry(5),
             store_entry(&store_fixture(2)),
-            bootstrap_legacy_entry(&bootstrap_v1_fixture(2, 3, 4)),
+            bootstrap_legacy_entry(),
             bootstrap_entry(&bootstrap_fixture(2, 3, &[(4, 2)])),
         ],
     );
@@ -738,8 +713,7 @@ async fn test_commit_bootstrap_n3_reload() {
         .unwrap();
     store
         .commit_allocator(AllocatorRecord {
-            issued_end: 9,
-            reserved_end: 9,
+            issued_end: 9
         })
         .await
         .unwrap();
@@ -806,7 +780,7 @@ async fn test_load_bootstrap_v2_invalid() {
             dir.path(),
             &[
                 cluster_entry(7),
-                allocator_entry(9, 9),
+                allocator_entry(9),
                 store_entry(&store_fixture(2)),
                 store_entry(&store_fixture(3)),
                 bootstrap_entry(&record),
@@ -828,7 +802,7 @@ async fn test_load_bootstrap_peer_at_issued_end() {
         dir.path(),
         &[
             cluster_entry(7),
-            allocator_entry(6, 6),
+            allocator_entry(6),
             store_entry(&store_fixture(2)),
             bootstrap_entry(&bootstrap_fixture(2, 3, &[(6, 2)])),
         ],
@@ -846,8 +820,7 @@ async fn test_commit_store_reload() {
         .unwrap();
     store
         .commit_allocator(AllocatorRecord {
-            issued_end: 3,
-            reserved_end: 3,
+            issued_end: 3
         })
         .await
         .unwrap();
@@ -860,8 +833,7 @@ async fn test_commit_store_reload() {
     assert_eq!(
         loaded.allocator,
         AllocatorRecord {
-            issued_end: 3,
-            reserved_end: 3
+            issued_end: 3
         }
     );
     assert_eq!(loaded.stores.len(), 1);
@@ -880,8 +852,7 @@ async fn test_commit_bootstrap_reload() {
         .unwrap();
     store
         .commit_allocator(AllocatorRecord {
-            issued_end: 5,
-            reserved_end: 5,
+            issued_end: 5
         })
         .await
         .unwrap();
@@ -926,8 +897,7 @@ async fn test_load_ignores_unrecognized_keys() {
         .unwrap();
     store
         .commit_allocator(AllocatorRecord {
-            issued_end: 2,
-            reserved_end: 2,
+            issued_end: 2
         })
         .await
         .unwrap();
@@ -946,8 +916,7 @@ async fn test_load_ignores_unrecognized_keys() {
     assert_eq!(
         loaded.allocator,
         AllocatorRecord {
-            issued_end: 2,
-            reserved_end: 2
+            issued_end: 2
         }
     );
 }

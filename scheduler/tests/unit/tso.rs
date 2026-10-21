@@ -47,7 +47,6 @@ fn config(dir: &Path) -> Config {
         "127.0.0.1:0".parse().unwrap(),
         ADVERTISE,
         dir.to_path_buf(),
-        1_000,
     )
     .unwrap()
 }
@@ -132,7 +131,7 @@ async fn test_u32_maximum_batch_uses_endpoint_arithmetic() {
     assert_eq!(
         persisted,
         TsoRecord {
-            reserved_end: expected_reserved_end,
+            reserved_end: expected_reserved_end
         }
     );
 }

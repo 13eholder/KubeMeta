@@ -1,5 +1,4 @@
 use std::num::{NonZeroU32, NonZeroU64};
-use std::time::Instant;
 
 use bytes::Bytes;
 
@@ -117,7 +116,7 @@ pub(crate) enum IdKind {
     Peer,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct IssuedId(MetaId);
 
 impl IssuedId {
@@ -164,11 +163,19 @@ pub(crate) struct StoreRecord {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct StoreStats {
-    pub(crate) capacity_bytes: u64,
-    pub(crate) available_bytes: u64,
-    pub(crate) replica_count: u32,
-    pub(crate) observed_at: Instant,
+pub(crate) struct IssuedPeer {
+    pub(crate) id: IssuedId,
+    pub(crate) store_id: StoreId,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BootstrapInput {
+    pub(crate) store_id: StoreId,
+    pub(crate) region_id: IssuedId,
+    pub(crate) start_key: Bytes,
+    pub(crate) end_key: Bytes,
+    pub(crate) epoch: RegionEpoch,
+    pub(crate) peers: Vec<IssuedPeer>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -198,21 +205,11 @@ pub(crate) struct RegionRecord {
     pub(crate) peers: Vec<PeerRecord>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PeerProgressRecord {
-    pub(crate) peer_id: PeerId,
-    pub(crate) matched_index: Option<u64>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RegionHeartbeat {
     pub(crate) region: RegionRecord,
     pub(crate) leader: PeerRecord,
     pub(crate) leader_term: u64,
-    pub(crate) watermark: i64,
-    pub(crate) compact_revision: i64,
-    pub(crate) leader_last_log_index: Option<u64>,
-    pub(crate) progress: Vec<PeerProgressRecord>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -220,14 +217,6 @@ pub(crate) struct RegionRoute {
     pub(crate) region: RegionRecord,
     pub(crate) leader: Option<PeerRecord>,
     pub(crate) leader_term: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BootstrapInput {
-    pub(crate) store_id: StoreId,
-    pub(crate) region: RegionRecord,
-    pub(crate) region_id: IssuedId,
-    pub(crate) peer_ids: Vec<IssuedId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

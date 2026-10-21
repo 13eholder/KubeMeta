@@ -1,4 +1,4 @@
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,34 +11,26 @@ use crate::model::{IdRange, IssuedId, MetaId};
 
 pub(crate) struct Allocator {
     metadata: Arc<Metadata>,
-    window: NonZeroU64,
     state: Mutex<AllocatorState>,
     issued_end: AtomicU64,
 }
 
 struct AllocatorState {
     next: u64,
-    reserved_end: u64,
 }
 
 impl Allocator {
     pub(crate) fn new(
         metadata: Arc<Metadata>,
         persisted: AllocatorRecord,
-        window: NonZeroU64,
     ) -> Result<Arc<Self>, CorruptState> {
-        if persisted.issued_end == 0 || persisted.issued_end > persisted.reserved_end {
-            return Err(CorruptState::new(format!(
-                "allocator record requires 1 <= issued_end <= reserved_end: {} / {}",
-                persisted.issued_end, persisted.reserved_end
-            )));
+        if persisted.issued_end == 0 {
+            return Err(CorruptState::new("allocator record requires issued_end >= 1"));
         }
         let allocator = Self {
             metadata,
-            window,
             state: Mutex::new(AllocatorState {
                 next: persisted.issued_end,
-                reserved_end: persisted.reserved_end,
             }),
             issued_end: AtomicU64::new(persisted.issued_end),
         };
@@ -74,19 +66,15 @@ impl Allocator {
         let Some(end) = state.next.checked_add(count64) else {
             return Err(OperationError::Request(RequestError::IdExhausted));
         };
-        let reserve = self.window.get().max(count64);
-        let frontier = state.next.saturating_add(reserve);
-        let reserved_end = state.reserved_end.max(frontier);
         let first = MetaId::try_from(state.next).expect("allocated ids are valid metadata ids");
-        let record = AllocatorRecord {
-            issued_end: end,
-            reserved_end,
-        };
-        if let Err(source) = self.metadata.persist_allocator(record).await {
+        if let Err(source) = self
+            .metadata
+            .persist_allocator(AllocatorRecord { issued_end: end })
+            .await
+        {
             return Err(OperationError::Fatal(source));
         }
         state.next = end;
-        state.reserved_end = reserved_end;
         self.issued_end.store(end, Ordering::Release);
         Ok(IdRange::new(first, count))
     }

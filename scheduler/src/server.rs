@@ -38,6 +38,7 @@ impl Server {
         } = self;
         let listener = socket.listen(1024).map_err(ServeError::Listen)?;
         let mut fatal_signal = fatal.subscribe();
+        let closer = Arc::clone(&fatal);
         let served = TonicServer::builder()
             .add_service(SchedulerServer::new(scheduler))
             .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
@@ -45,6 +46,7 @@ impl Server {
                     () = shutdown => {}
                     _ = fatal_signal.wait_for(|poisoned| *poisoned) => {}
                 }
+                closer.close();
             })
             .await;
         if let Some(error) = fatal.error() {
@@ -59,7 +61,7 @@ pub async fn start(config: Config) -> Result<Server, StartupError> {
     let local_addr = socket.local_addr()?;
     let fatal = FatalState::new();
     let (metadata, persisted, tso_record) = Metadata::open(&config, Arc::clone(&fatal)).await?;
-    let allocator = Allocator::new(Arc::clone(&metadata), persisted, config.id_window())?;
+    let allocator = Allocator::new(Arc::clone(&metadata), persisted)?;
     let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record)?;
     Ok(Server {
         socket,
@@ -74,6 +76,7 @@ fn reserve(address: SocketAddr) -> Result<TcpSocket, StartupError> {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
+    socket.set_reuseaddr(true)?;
     socket.bind(address)?;
     Ok(socket)
 }

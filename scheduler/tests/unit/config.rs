@@ -12,21 +12,14 @@ fn test_config_defaults() {
     let config = Config::from_toml(VALID).unwrap();
     assert_eq!(config.cluster_id().get(), 1);
     assert_eq!(config.data_dir(), Path::new("/tmp/kube-meta/scheduler"));
-    assert_eq!(config.id_window(), NonZeroU64::new(1_000).unwrap());
     assert_eq!(config.listen_address(), "127.0.0.1:2380".parse().unwrap());
     assert_eq!(config.advertise_address().to_string(), "127.0.0.1:2380");
 }
 
-#[test]
-fn test_config_id_window_override() {
-    let contents = format!("{VALID}\nid_window = 4096\n");
-    let config = Config::from_toml(&contents).unwrap();
-    assert_eq!(config.id_window().get(), 4_096);
-}
 
 #[test]
 fn test_config_unknown_fields() {
-    let contents = format!("{VALID}\nmember_id = 1\n");
+    let contents = format!("{VALID}\nid_window = 1000\n");
     let error = Config::from_toml(&contents).unwrap_err();
     assert!(matches!(error, ConfigLoadError::Toml(_)));
 }
@@ -59,15 +52,6 @@ fn test_config_zero_cluster_id() {
     ));
 }
 
-#[test]
-fn test_config_zero_id_window() {
-    let contents = format!("{VALID}\nid_window = 0\n");
-    let error = Config::from_toml(&contents).unwrap_err();
-    assert!(matches!(
-        error,
-        ConfigLoadError::Invalid(ConfigError::InvalidIdWindow)
-    ));
-}
 
 #[test]
 fn test_config_invalid_advertise_address() {

@@ -1,6 +1,6 @@
 use std::fs;
 use std::future::Future;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -46,7 +46,6 @@ fn config(dir: &Path) -> Config {
         "127.0.0.1:0".parse().unwrap(),
         ADVERTISE,
         dir.to_path_buf(),
-        1_000,
     )
     .unwrap()
 }
@@ -59,38 +58,30 @@ fn count(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).unwrap()
 }
 
-fn id_window(value: u64) -> NonZeroU64 {
-    NonZeroU64::new(value).unwrap()
-}
-
 async fn open_metadata(dir: &Path, fatal: Arc<FatalState>) -> (Arc<Metadata>, AllocatorRecord) {
     let (metadata, persisted, _tso) = Metadata::open(&config(dir), fatal).await.unwrap();
     (metadata, persisted)
 }
 
-async fn open(dir: &Path, window: NonZeroU64) -> (Arc<Metadata>, Arc<Allocator>) {
+async fn open(dir: &Path) -> (Arc<Metadata>, Arc<Allocator>) {
     let (metadata, persisted) = open_metadata(dir, FatalState::new()).await;
-    let allocator = Allocator::new(Arc::clone(&metadata), persisted, window);
+    let allocator = Allocator::new(Arc::clone(&metadata), persisted);
     (metadata, allocator.unwrap())
 }
 
 async fn open_with_record(
     dir: &Path,
     record: AllocatorRecord,
-    window: NonZeroU64,
 ) -> (Arc<Metadata>, Arc<Allocator>) {
     let (metadata, _initial) = open_metadata(dir, FatalState::new()).await;
     metadata.persist_allocator(record).await.unwrap();
-    let allocator = Allocator::new(Arc::clone(&metadata), record, window);
+    let allocator = Allocator::new(Arc::clone(&metadata), record);
     (metadata, allocator.unwrap())
 }
 
-async fn reopen(
-    dir: &Path,
-    window: NonZeroU64,
-) -> (Arc<Metadata>, Arc<Allocator>, AllocatorRecord) {
+async fn reopen(dir: &Path) -> (Arc<Metadata>, Arc<Allocator>, AllocatorRecord) {
     let (metadata, persisted) = open_metadata(dir, FatalState::new()).await;
-    let allocator = Allocator::new(Arc::clone(&metadata), persisted, window);
+    let allocator = Allocator::new(Arc::clone(&metadata), persisted);
     (metadata, allocator.unwrap(), persisted)
 }
 
@@ -126,13 +117,10 @@ fn poll_once<F: Future>(future: &mut Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[tokio::test]
-async fn test_new_recovers_frontier_and_window() {
+async fn test_new_recovers_issued_frontier() {
     let dir = TempDir::new("new-recovers");
-    let record = AllocatorRecord {
-        issued_end: 5,
-        reserved_end: 12,
-    };
-    let (metadata, allocator) = open_with_record(dir.path(), record, id_window(4)).await;
+    let record = AllocatorRecord { issued_end: 5 };
+    let (metadata, allocator) = open_with_record(dir.path(), record).await;
 
     let range = allocator.allocate(count(3)).await.unwrap();
     assert_eq!((range.first().get(), range.count().get()), (5, 3));
@@ -142,14 +130,8 @@ async fn test_new_recovers_frontier_and_window() {
     assert_eq!((range.first().get(), range.count().get()), (11, 3));
     close(metadata, allocator).await;
 
-    let (metadata, allocator, persisted) = reopen(dir.path(), id_window(4)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: 14,
-            reserved_end: 15
-        }
-    );
+    let (metadata, allocator, persisted) = reopen(dir.path()).await;
+    assert_eq!(persisted, AllocatorRecord { issued_end: 14 });
     let range = allocator.allocate(count(1)).await.unwrap();
     assert_eq!((range.first().get(), range.count().get()), (14, 1));
     assert!(metadata.ensure_serving().is_ok());
@@ -160,36 +142,25 @@ async fn test_new_rejects_invalid_records() {
     let dir = TempDir::new("new-invalid");
     let (metadata, _initial) = open_metadata(dir.path(), FatalState::new()).await;
 
-    for (issued_end, reserved_end) in [(0, 0), (0, 5), (5, 4)] {
-        let record = AllocatorRecord {
-            issued_end,
-            reserved_end,
-        };
-        let error = match Allocator::new(Arc::clone(&metadata), record, id_window(4)) {
-            Err(error) => error,
-            Ok(_) => panic!("expected corrupt state for {record:?}"),
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("1 <= issued_end <= reserved_end"),
-            "{error}"
-        );
-    }
-
-    let boundary = AllocatorRecord {
-        issued_end: 1,
-        reserved_end: u64::MAX,
+    let record = AllocatorRecord { issued_end: 0 };
+    let error = match Allocator::new(Arc::clone(&metadata), record) {
+        Err(error) => error,
+        Ok(_) => panic!("expected corrupt state for {record:?}"),
     };
-    let allocator = Allocator::new(Arc::clone(&metadata), boundary, id_window(4));
+    assert!(
+        error.to_string().contains("issued_end >= 1"),
+        "{error}"
+    );
+
+    let boundary = AllocatorRecord { issued_end: 1 };
+    let allocator = Allocator::new(Arc::clone(&metadata), boundary);
     let range = allocator.unwrap().allocate(count(2)).await.unwrap();
     assert_eq!(range.first().get(), 1);
 
     let exhausted = AllocatorRecord {
         issued_end: u64::MAX,
-        reserved_end: u64::MAX,
     };
-    let allocator = Allocator::new(Arc::clone(&metadata), exhausted, id_window(4));
+    let allocator = Allocator::new(Arc::clone(&metadata), exhausted);
     let error = allocator.unwrap().allocate(count(1)).await.unwrap_err();
     assert!(matches!(
         error,
@@ -200,87 +171,21 @@ async fn test_new_rejects_invalid_records() {
 #[tokio::test]
 async fn test_allocation_persists_every_batch() {
     let dir = TempDir::new("batch-persist");
-    let (metadata, allocator) = open(dir.path(), id_window(10)).await;
+    let (metadata, allocator) = open(dir.path()).await;
 
     let first = allocator.allocate(count(2)).await.unwrap();
     assert_eq!((first.first().get(), first.count().get()), (1, 2));
     close(metadata, allocator).await;
 
-    let (metadata, allocator, persisted) = reopen(dir.path(), id_window(10)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: 3,
-            reserved_end: 11
-        }
-    );
+    let (metadata, allocator, persisted) = reopen(dir.path()).await;
+    assert_eq!(persisted, AllocatorRecord { issued_end: 3 });
 
     let second = allocator.allocate(count(3)).await.unwrap();
     assert_eq!((second.first().get(), second.count().get()), (3, 3));
     close(metadata, allocator).await;
 
-    let (_metadata, _allocator, persisted) = reopen(dir.path(), id_window(10)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: 6,
-            reserved_end: 13
-        }
-    );
-}
-
-#[tokio::test]
-async fn test_allocation_expands_and_saturates_reserved_end() {
-    let dir = TempDir::new("reserve-window");
-    let (metadata, allocator) = open(dir.path(), id_window(4)).await;
-
-    let range = allocator.allocate(count(10)).await.unwrap();
-    assert_eq!((range.first().get(), range.count().get()), (1, 10));
-    close(metadata, allocator).await;
-
-    let (metadata, allocator, persisted) = reopen(dir.path(), id_window(4)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: 11,
-            reserved_end: 11
-        }
-    );
-    let range = allocator.allocate(count(1)).await.unwrap();
-    assert_eq!((range.first().get(), range.count().get()), (11, 1));
-    close(metadata, allocator).await;
-
-    let (metadata, _allocator, persisted) = reopen(dir.path(), id_window(4)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: 12,
-            reserved_end: 15
-        }
-    );
-    assert!(metadata.ensure_serving().is_ok());
-
-    let sat = TempDir::new("reserve-saturate");
-    let record = AllocatorRecord {
-        issued_end: u64::MAX - 2,
-        reserved_end: u64::MAX,
-    };
-    let (metadata, allocator) = open_with_record(sat.path(), record, id_window(4)).await;
-    let range = allocator.allocate(count(2)).await.unwrap();
-    assert_eq!(
-        (range.first().get(), range.count().get()),
-        (u64::MAX - 2, 2)
-    );
-    close(metadata, allocator).await;
-
-    let (_metadata, _allocator, persisted) = reopen(sat.path(), id_window(4)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: u64::MAX,
-            reserved_end: u64::MAX
-        }
-    );
+    let (_metadata, _allocator, persisted) = reopen(dir.path()).await;
+    assert_eq!(persisted, AllocatorRecord { issued_end: 6 });
 }
 
 #[tokio::test]
@@ -288,9 +193,8 @@ async fn test_allocation_exhaustion_returns_id_exhausted() {
     let dir = TempDir::new("exhausted");
     let record = AllocatorRecord {
         issued_end: u64::MAX - 1,
-        reserved_end: u64::MAX,
     };
-    let (metadata, allocator) = open_with_record(dir.path(), record, id_window(100)).await;
+    let (metadata, allocator) = open_with_record(dir.path(), record).await;
 
     let last = allocator.allocate(count(1)).await.unwrap();
     assert_eq!((last.first().get(), last.count().get()), (u64::MAX - 1, 1));
@@ -309,14 +213,8 @@ async fn test_allocation_exhaustion_returns_id_exhausted() {
     assert!(metadata.ensure_serving().is_ok());
     close(metadata, allocator).await;
 
-    let (_metadata, allocator, persisted) = reopen(dir.path(), id_window(100)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: u64::MAX,
-            reserved_end: u64::MAX
-        }
-    );
+    let (_metadata, allocator, persisted) = reopen(dir.path()).await;
+    assert_eq!(persisted, AllocatorRecord { issued_end: u64::MAX });
     let error = allocator.allocate(count(1)).await.unwrap_err();
     assert!(matches!(
         error,
@@ -329,7 +227,7 @@ async fn test_poisoned_allocation_does_not_publish() {
     let dir = TempDir::new("poisoned");
     let fatal = FatalState::new();
     let (metadata, persisted) = open_metadata(dir.path(), Arc::clone(&fatal)).await;
-    let allocator = Allocator::new(Arc::clone(&metadata), persisted, id_window(10));
+    let allocator = Allocator::new(Arc::clone(&metadata), persisted);
     let allocator = allocator.unwrap();
 
     let poisoned = fatal.poison(HardStateOperation::Allocate, MetaStoreError::TrailingBytes);
@@ -341,20 +239,14 @@ async fn test_poisoned_allocation_does_not_publish() {
     assert!(allocator.require_issued(meta(1)).is_err());
     close(metadata, allocator).await;
 
-    let (_metadata, _allocator, persisted) = reopen(dir.path(), id_window(10)).await;
-    assert_eq!(
-        persisted,
-        AllocatorRecord {
-            issued_end: 1,
-            reserved_end: 1
-        }
-    );
+    let (_metadata, _allocator, persisted) = reopen(dir.path()).await;
+    assert_eq!(persisted, AllocatorRecord { issued_end: 1 });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_allocations_are_disjoint() {
     let dir = TempDir::new("concurrent");
-    let (metadata, allocator) = open(dir.path(), id_window(1_000)).await;
+    let (metadata, allocator) = open(dir.path()).await;
 
     let mut tasks = Vec::new();
     for index in 0..32u32 {
@@ -375,15 +267,14 @@ async fn test_concurrent_allocations_are_disjoint() {
     assert_eq!(expected, 81);
     close(metadata, allocator).await;
 
-    let (_metadata, _allocator, persisted) = reopen(dir.path(), id_window(1_000)).await;
+    let (_metadata, _allocator, persisted) = reopen(dir.path()).await;
     assert_eq!(persisted.issued_end, 81);
-    assert!(persisted.reserved_end >= persisted.issued_end);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_cancelled_allocation_keeps_ids_unique() {
     let dir = TempDir::new("cancelled");
-    let (metadata, allocator) = open(dir.path(), id_window(100)).await;
+    let (metadata, allocator) = open(dir.path()).await;
 
     let guard = allocator.state.lock().await;
     {
@@ -399,12 +290,11 @@ async fn test_cancelled_allocation_keeps_ids_unique() {
     assert_eq!(next.first().get(), 11);
     close(metadata, allocator).await;
 
-    let (metadata, allocator, persisted) = reopen(dir.path(), id_window(100)).await;
+    let (metadata, allocator, persisted) = reopen(dir.path()).await;
     assert_eq!(
         persisted,
         AllocatorRecord {
-            issued_end: 12,
-            reserved_end: 111
+            issued_end: 12
         }
     );
     let after = allocator.allocate(count(1)).await.unwrap();
@@ -416,10 +306,9 @@ async fn test_cancelled_allocation_keeps_ids_unique() {
 async fn test_require_issued_uses_published_frontier() {
     let dir = TempDir::new("require-issued");
     let record = AllocatorRecord {
-        issued_end: 2,
-        reserved_end: 100,
+        issued_end: 2
     };
-    let (metadata, allocator) = open_with_record(dir.path(), record, id_window(1_000)).await;
+    let (metadata, allocator) = open_with_record(dir.path(), record).await;
 
     let proof = allocator.require_issued(meta(1)).unwrap();
     assert_eq!(proof.meta_id(), meta(1));

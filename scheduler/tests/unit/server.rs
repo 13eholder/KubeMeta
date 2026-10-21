@@ -3,6 +3,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
@@ -52,7 +53,7 @@ fn ephemeral_v6() -> SocketAddr {
 }
 
 fn config(address: SocketAddr, dir: &Path) -> Config {
-    Config::new(CLUSTER, address, ADVERTISE, dir.to_path_buf(), 1_000).unwrap()
+    Config::new(CLUSTER, address, ADVERTISE, dir.to_path_buf()).unwrap()
 }
 
 async fn connect(address: SocketAddr) -> tokio::net::TcpStream {
@@ -149,6 +150,40 @@ async fn test_bind_conflict() {
 }
 
 #[tokio::test]
+async fn test_reserve_rebinds_over_time_wait_sockets() {
+    let listener = std::net::TcpListener::bind(ephemeral_v4()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = std::net::TcpStream::connect(address).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    drop(listener);
+    drop(accepted);
+    drop(client);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let plain = tokio::net::TcpSocket::new_v4().unwrap();
+        match plain.bind(address) {
+            Ok(()) => {
+                if std::time::Instant::now() >= deadline {
+                    panic!("no TIME-WAIT socket appeared on {address} to exercise rebind");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::AddrInUse);
+                break;
+            }
+        }
+    }
+
+    let socket = reserve(address);
+    assert!(
+        socket.is_ok(),
+        "reserve must rebind while a TIME-WAIT socket holds the port: {socket:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_local_addr_ipv4() {
     let dir = TempDir::new("local-addr-v4");
     let server = start(config(ephemeral_v4(), dir.path())).await.unwrap();
@@ -172,7 +207,8 @@ async fn test_start_reserves_before_serve() {
     let server = start(config(ephemeral_v4(), dir.path())).await.unwrap();
     let address = server.local_addr();
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
-    assert!(tokio::net::TcpListener::bind(address).await.is_err());
+    let competitor = tokio::net::TcpSocket::new_v4().unwrap();
+    assert!(competitor.bind(address).is_err());
     server.serve(async {}).await.unwrap();
 }
 
@@ -189,6 +225,10 @@ async fn test_serve_listen() {
     }));
 
     let connected = connect(address).await;
+    assert!(
+        tokio::net::TcpListener::bind(address).await.is_err(),
+        "an active listener must keep rejecting competing binds"
+    );
     drop(connected);
     let _ = shutdown.send(());
     handle.await.unwrap().unwrap();

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
+use bytes::Bytes;
 use bincode::config;
 use kubemeta_rocksdb::{Db, IteratorMode, ReadOptions, WriteBatch};
 use serde::de::DeserializeOwned;
@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CanonicalAddress;
 use crate::error::{CorruptState, MetaStoreError, StartupError};
-use crate::model::{ClusterId, MetaId};
+use crate::model::{
+    ClusterId, MetaId, PeerId, PeerRecord, RegionEpoch, RegionId, StoreId,
+};
+use crate::topology::{BootstrapTopology, validate};
 
 const META_CF: &str = "meta";
 
@@ -24,12 +27,7 @@ const RECORD_VERSION: u8 = 1;
 
 const INITIAL_ISSUED_END: u64 = 1;
 const INITIAL_TSO_RESERVED_END: i64 = 1;
-const INITIAL_RESERVED_END: u64 = 1;
 
-const BOOTSTRAP_START_KEY: &[u8] = b"/registry/";
-const BOOTSTRAP_END_KEY: &[u8] = b"/registry0";
-const BOOTSTRAP_EPOCH_VERSION: u64 = 1;
-const BOOTSTRAP_EPOCH_CONF_VER: u64 = 1;
 
 pub(crate) struct MetaStore {
     db: Arc<Db>,
@@ -38,7 +36,6 @@ pub(crate) struct MetaStore {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AllocatorRecord {
     pub(crate) issued_end: u64,
-    pub(crate) reserved_end: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,17 +54,6 @@ pub(crate) struct PersistedStoreV1 {
 pub(crate) struct PersistedPeerV1 {
     pub(crate) peer_id: u64,
     pub(crate) store_id: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct PersistedBootstrapV1 {
-    pub(crate) store_id: u64,
-    pub(crate) region_id: u64,
-    pub(crate) start_key: Vec<u8>,
-    pub(crate) end_key: Vec<u8>,
-    pub(crate) version: u64,
-    pub(crate) conf_ver: u64,
-    pub(crate) peer_id: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,11 +163,8 @@ fn store_key(store_id: u64) -> [u8; 9] {
     key
 }
 
-fn encode_allocator(record: AllocatorRecord) -> [u8; 16] {
-    let mut value = [0u8; 16];
-    value[..8].copy_from_slice(&record.issued_end.to_be_bytes());
-    value[8..].copy_from_slice(&record.reserved_end.to_be_bytes());
-    value
+fn encode_allocator(record: AllocatorRecord) -> [u8; 8] {
+    record.issued_end.to_be_bytes()
 }
 
 fn encode_record<T: Serialize>(record: &T) -> Result<Vec<u8>, MetaStoreError> {
@@ -214,13 +197,10 @@ fn decode_cluster_id(value: &[u8]) -> Result<ClusterId, StartupError> {
 }
 
 fn decode_allocator(value: &[u8]) -> Result<AllocatorRecord, StartupError> {
-    let Some([issued_end, reserved_end]) = decode_be_u64s::<2>(value) else {
-        return Err(CorruptState::new("allocator record is not two big-endian u64 values").into());
+    let Some([issued_end]) = decode_be_u64s::<1>(value) else {
+        return Err(CorruptState::new("allocator record is not one big-endian u64").into());
     };
-    Ok(AllocatorRecord {
-        issued_end,
-        reserved_end,
-    })
+    Ok(AllocatorRecord { issued_end })
 }
 
 fn decode_tso(value: &[u8]) -> Result<TsoRecord, StartupError> {
@@ -372,7 +352,6 @@ fn initialize(
     }
     let allocator = AllocatorRecord {
         issued_end: INITIAL_ISSUED_END,
-        reserved_end: INITIAL_RESERVED_END,
     };
     let tso = TsoRecord {
         reserved_end: INITIAL_TSO_RESERVED_END,
@@ -404,9 +383,9 @@ fn verify_hard_state(
     stores: &[PersistedStoreV1],
     bootstrap: Option<&PersistedBootstrapV2>,
 ) -> Result<(), CorruptState> {
-    if allocator.issued_end < INITIAL_ISSUED_END || allocator.issued_end > allocator.reserved_end {
+    if allocator.issued_end < INITIAL_ISSUED_END {
         return Err(CorruptState::new(
-            "allocator record requires 1 <= issued_end <= reserved_end",
+            "allocator record requires issued_end >= 1",
         ));
     }
     let mut store_ids = HashSet::with_capacity(stores.len());
@@ -432,57 +411,48 @@ fn verify_hard_state(
         store_ids.insert(store.store_id);
     }
     if let Some(bootstrap) = bootstrap {
+        let topology = bootstrap_topology(bootstrap)?;
+        validate(&topology).map_err(|error| CorruptState::new(format!("{error:?}")))?;
         check_id("region", bootstrap.region_id, allocator.issued_end)?;
-        if bootstrap.peers.is_empty() {
-            return Err(CorruptState::new(
-                "bootstrap record requires at least one peer",
-            ));
-        }
-        if bootstrap
-            .peers
-            .windows(2)
-            .any(|pair| pair[0].peer_id >= pair[1].peer_id)
-        {
-            return Err(CorruptState::new(
-                "bootstrap peers must be unique and sorted by peer id",
-            ));
-        }
-        let mut peer_stores = HashSet::with_capacity(bootstrap.peers.len());
-        for peer in &bootstrap.peers {
-            check_id("peer", peer.peer_id, allocator.issued_end)?;
-            if !peer_stores.insert(peer.store_id) {
-                return Err(CorruptState::new("bootstrap peer store is duplicated"));
-            }
-            if !store_ids.contains(&peer.store_id) {
-                return Err(CorruptState::new("bootstrap peer store is not registered"));
-            }
-            if peer.peer_id == bootstrap.region_id || store_ids.contains(&peer.peer_id) {
-                return Err(CorruptState::new("bootstrap id is already claimed"));
-            }
-        }
-        if store_ids.contains(&bootstrap.region_id) {
-            return Err(CorruptState::new("bootstrap id is already claimed"));
-        }
         if !store_ids.contains(&bootstrap.store_id) {
             return Err(CorruptState::new("bootstrap store is not registered"));
         }
-        if !peer_stores.contains(&bootstrap.store_id) {
-            return Err(CorruptState::new(
-                "bootstrap store does not carry a region peer",
-            ));
-        }
-        if bootstrap.start_key != BOOTSTRAP_START_KEY || bootstrap.end_key != BOOTSTRAP_END_KEY {
-            return Err(CorruptState::new(
-                "bootstrap region range is not the fixed range",
-            ));
-        }
-        if bootstrap.version != BOOTSTRAP_EPOCH_VERSION
-            || bootstrap.conf_ver != BOOTSTRAP_EPOCH_CONF_VER
-        {
-            return Err(CorruptState::new("bootstrap region epoch is not (1, 1)"));
+        for peer in &bootstrap.peers {
+            check_id("peer", peer.peer_id, allocator.issued_end)?;
+            if !store_ids.contains(&peer.store_id) {
+                return Err(CorruptState::new("bootstrap peer store is not registered"));
+            }
         }
     }
     Ok(())
+}
+
+fn bootstrap_topology(record: &PersistedBootstrapV2) -> Result<BootstrapTopology, CorruptState> {
+    let store_id = StoreId::from(checked_id(record.store_id, "store")?);
+    let region_id = RegionId::from(checked_id(record.region_id, "region")?);
+    let mut peers = Vec::with_capacity(record.peers.len());
+    for peer in &record.peers {
+        peers.push(PeerRecord {
+            id: PeerId::from(checked_id(peer.peer_id, "peer")?),
+            store_id: StoreId::from(checked_id(peer.store_id, "store")?),
+        });
+    }
+    Ok(BootstrapTopology {
+        store_id,
+        region_id,
+        start_key: Bytes::from(record.start_key.clone()),
+        end_key: Bytes::from(record.end_key.clone()),
+        epoch: RegionEpoch {
+            version: record.version,
+            conf_ver: record.conf_ver,
+        },
+        peers,
+    })
+}
+
+fn checked_id(value: u64, kind: &str) -> Result<MetaId, CorruptState> {
+    MetaId::try_from(value)
+        .map_err(|_| CorruptState::new(format!("{kind} id {value} is not a valid metadata id")))
 }
 
 fn check_id(kind: &str, id: u64, issued_end: u64) -> Result<(), CorruptState> {

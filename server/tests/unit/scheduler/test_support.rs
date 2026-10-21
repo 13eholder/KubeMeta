@@ -59,7 +59,6 @@ impl SchedulerHarness {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             "127.0.0.1:2380",
             dir.path().to_path_buf(),
-            1_000,
         )
         .expect("scheduler config must be valid");
         let server = scheduler::start(config)

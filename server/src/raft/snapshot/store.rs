@@ -242,7 +242,7 @@ impl SnapshotStore {
         let std_file = file.lend_std().await?;
         let store = self.clone();
         let std_file = tokio::task::spawn_blocking(move || {
-            store.persist(std_file, temp_path, final_path, |file| Ok(file))
+            store.persist(std_file, temp_path, final_path, Ok)
         })
         .await
         .map_err(io::Error::other)??;
@@ -328,7 +328,7 @@ fn is_snapshot_file(path: &Path) -> bool {
 fn is_incoming_snapshot_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .map_or(false, |name| name.starts_with("incoming-"))
+        .is_some_and(|name| name.starts_with("incoming-"))
 }
 
 fn snapshot_file_id(path: &Path) -> Result<(String, u64, u64, u64), SnapshotStoreError> {
