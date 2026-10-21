@@ -2,7 +2,7 @@
 
 ## S1：状态、目标与范围
 
-2026-10-04 现行代码补录，文本待审阅；不作为事先批准或未来实施任务的证明。依据 [ADR-038](../docs/adr/ADR-038-node-storage-and-peer-lifecycle.md) 和用户关于 RaftGroup、独立 Peer::start、create_peer 不隐式启动的裁定。本次不新增代码、Plan、Task 或 Task Contract，不沿用已删除生命周期产物的冻结摘要和旧 AC 编号。
+2026-10-04 现行代码补录，2026-10-21 用户裁定随 Stage 007 封版接受；不作为事先批准或未来实施任务的证明。依据 [ADR-038](../docs/adr/ADR-038-node-storage-and-peer-lifecycle.md) 和用户关于 RaftGroup、独立 Peer::start、create_peer 不隐式启动的裁定。本次不新增代码、Plan、Task 或 Task Contract，不沿用已删除生命周期产物的冻结摘要和旧 AC 编号。
 
 目标：由所属模块构造内部组件，以单个 RaftGroup 保证 Raft/reader 配对，让调用方明确控制 Peer 的创建、启动、登记；节点协调各组启动，网络预留与实际监听分离；不变量和真实失败按性质处理。
 

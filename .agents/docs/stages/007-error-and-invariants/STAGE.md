@@ -1,10 +1,10 @@
 # Stage 007：统一错误处理、系统不变量与独立 Peer 生命周期
 
 **类型**：refactor
-**日期**：2026-09-23 — 待完成
-**状态**：in-progress
+**日期**：2026-09-23 — 2026-10-21
+**状态**：done
 **决策者**：项目用户
-**文档修订**：2026-10-04，按现行代码重建生命周期增量；不是新一轮代码实施，未封版。
+**文档修订**：2026-10-04 按现行代码重建生命周期增量；2026-10-21 用户裁定不再等待补录文本独立审阅，直接封版。
 
 2026-09-23 的 ADR-036/错误处理 Spec r4/Plan/Task/TASK-001—004 为原始历史基线，保留原文件、终态和验收记录。生命周期现行实现由新 ADR-038 与 Spec 补录；不能把旧文档里的“尚未实施”“合同 DRAFT”“下一步转 READY”继续当成当前状态，也不将事后补录伪装为实施前审批。
 
@@ -22,7 +22,7 @@
 | 文档 | 来源技能 | 说明 |
 |---|---|---|
 | [错误处理 Spec r4](spec/error-handling.md) | spec-driven-development | 2026-09-23 已批准并实施的原始基线；其旧 Server::bind/BindError/装配对象是历史接口 |
-| [节点存储与独立 Peer 生命周期 Spec](spec/node-storage-lifecycle.md) | spec-driven-development | 2026-10-04 根据当前代码补录，文本待审；现行生命周期、接口、错误归属和验证边界 |
+| [节点存储与独立 Peer 生命周期 Spec](spec/node-storage-lifecycle.md) | spec-driven-development | 2026-10-04 根据当前代码补录，2026-10-21 随封版按现状接受；反映该日基线快照，接口细节以现行代码为准 |
 
 原始错误性质、描述/登记不变量、请求结果与日志回调约束继续有效；已变化的启动入口、组件所有权与创建/启动职责以当前生命周期 Spec 为准，不以历史 Spec 恢复旧 API。
 
@@ -31,7 +31,7 @@
 | ADR | 状态 | 决策内容 | 适用范围 |
 |---|---|---|---|
 | [ADR-036 r4](docs/adr/ADR-036-error-boundaries-and-invariants.md) | 已接受（2026-09-23），保留历史 | 不变量、请求失败、运行失败与最小类型化错误边界 | 原 TASK-001—004；生命周期旧接口见差异表 |
-| [ADR-038](docs/adr/ADR-038-node-storage-and-peer-lifecycle.md) | 现行实现补录，文本待审 | RaftGroup 同源封装、独立 Peer::start、调用方分步编排、共享存储与网络/启动错误归属 | 2026-10-04 当前实现与本次文档重建；不宣称实现前已冻结 |
+| [ADR-038](docs/adr/ADR-038-node-storage-and-peer-lifecycle.md) | 已接受（2026-10-21 封版裁定；补录性质保留，不宣称实现前已冻结） | RaftGroup 同源封装、独立 Peer::start、调用方分步编排、共享存储与网络/启动错误归属 | 2026-10-04 当前实现与本次文档重建 |
 
 ## 实现计划（原始基线保留）
 
@@ -77,7 +77,7 @@
 | 规范变更 | 独立传递 Raft/ViewReader、状态机构造同时返回 reader | StateMachine::reader，RaftGroup 同源封装，Peer 只持组 | 本轮用户明确裁定；ADR-038 D1 | 跨模块不开放重新配对 |
 | 规范变更 | create_peer 创建并隐式启动/等待就绪 | 调用方显式 create_peer → Peer::start → add_peer | 用户本轮纠正创建与启动必须分离；ADR-038 D2 | 同一组 deadline 不重置 |
 | 实然澄清 | 原错误 Spec 将 ConfigLoadError 写作 transparent | 当前 Io/Toml 使用显式 Display，from/source 保留原对象；StartupError/RaftStartError 才透明聚合 | server/src/config.rs、lib.rs、raft.rs 的实际定义 | 不承诺透明层各自成为 source 节点 |
-| 文档治理替换 | 旧生命周期 ADR/Spec/Plan/Task/六合同的待审、已完成叙事并存 | 按当前代码重建 ADR-038 与 Spec，删除旧增量文件，保留原四合同 | 用户本次明确要求；只改文档，不撤代码 | 新文本待审，Stage 未封版 |
+| 文档治理替换 | 旧生命周期 ADR/Spec/Plan/Task/六合同的待审、已完成叙事并存 | 按当前代码重建 ADR-038 与 Spec，删除旧增量文件，保留原四合同 | 用户本次明确要求；只改文档，不撤代码 | 2026-10-21 已封版，补录文本按现状接受 |
 | 证据限制 | 并发/超时/取消的结构描述 | 无确定性注入交错或硬实时返回证明；DB/Raft I/O 故障、release panic=abort 未运行触发 | 当前阶段不做注入/冒烟测试，禁止生产埋点 | 不把结构核对写成测试通过 |
 
 ## 验证结果
@@ -120,6 +120,13 @@ server/tests/server.rs
 - 新增实现任务／合同：无；本次是现行代码补录，不复用旧编号、不伪造 READY/COMPLETED 链。
 - 封版：未进行；保持 in-progress，与 Stage INDEX 一致。
 
+## 封版记录（2026-10-21）
+
+- 用户裁定：ADR-038 与生命周期 Spec 的补录文本不再等待独立审阅，按现状接受并封版；补录性质（非实现前冻结）保留。
+- 封版门禁核对：TASK-001—004 四份 Contract 正文均为 COMPLETED，无 DRAFT/READY/BLOCKED/CANCELLED，镜像一致；旧 TASK-011—016 文件已删除，无残留索引；Stage 内相对链接检查 0 失效。差异表 3 项规范变更与 1 项实然澄清的结论已沉淀于 architecture/invariants、request-flow、module-boundaries 与 conventions/error-handling；活文档已由后续 Stage 演进为现行版本，本 Stage 实然摘要保留 2026-10-04 时点表述。无标"否"差异，无需新增 tech-debt 登记；证据限制属项目级"不做注入测试"约束，关闭/生命周期相关债已由 2026-09-22 台账条目覆盖。
+- 源码基线：2026-10-04 记录的 SHA-256 基线所列文件（含 server/src/raft/rocksdb.rs、server/src/router.rs 等）已被 Stage 011—014 合法演进或移除，摘要不再可比对；本 Stage 文档为该日快照，生命周期核心语义（create_peer → 独立 start → add_peer、RaftGroup 同源封装）与当前代码一致。
+- 本次未重跑代码验证、未执行独立对抗审阅，按用户裁定接受；不以封版将历史验证记录冒充新证据。
+
 ## 学习摘要
 
 - 生命周期分离必须体现在调用方的独立语句中，不能仅提取 start 方法又从 create 内隐式调用。
@@ -129,4 +136,4 @@ server/tests/server.rs
 
 - 上一轮：[Stage 006](../006-multiple-raft-skeleton/STAGE.md)，封版历史不回写。
 - 技术依据：[OpenRaft 0.9.25](../../domain/openraft.md)；外部事实不替代系统不变量裁定。
-- 下一步：审阅补录 ADR-038/生命周期 Spec；本次不启动新实现、不自动封版。
+- 下一步：无既定计划；运行时生命周期收口属未来另行裁定的工作。
