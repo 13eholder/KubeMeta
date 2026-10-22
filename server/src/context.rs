@@ -71,16 +71,6 @@ impl RegionMeta {
             peers,
         }
     }
-
-    pub(crate) fn interval_bounds(&self) -> (&Bytes, &Bytes) {
-        let (start, end) = bounded_interval(&self.key_range)
-            .expect("region description must be a bounded interval");
-        assert!(
-            start < end,
-            "region description [{start:?}, {end:?}) must be non-empty"
-        );
-        (start, end)
-    }
 }
 
 impl StoreMeta {

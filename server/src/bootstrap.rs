@@ -1,31 +1,40 @@
+mod identity;
 pub(crate) mod node;
 
+pub(crate) use identity::{
+    AllocatedIdentity, BoundIdentity, IdentityError, IdentityPeer, StoreIdentity, decode_identity,
+    encode_identity, load_identity, persist_identity,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::ffi::OsStr;
+use std::fs;
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use scheduler::CanonicalAddress;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep};
 
+use crate::command::{
+    BootstrapInput, HeartbeatState, PeerIdentity, RegionEpoch, RegionRoute, RevisionRequest,
+    StoreRecord,
+};
 use crate::config::Config;
 use crate::context::{PeerNode, RegionMeta, StoreMeta};
 use crate::node::NodeStorage;
 use crate::peer::PeerStartMode;
-use crate::scheduler::{
-    BootstrapInput, Client, ControlPlaneOperation, Epoch, Error as SchedulerError, PeerInput,
-    RegionRoute, StoreRecord,
-};
-use crate::server::{HeartbeatConfig, advertised_client_address, advertised_peer_address};
+use crate::scheduler::{Client, ControlPlaneOperation, Error as SchedulerError, HeartbeatConfig};
 
 const REGION_START: &[u8] = b"/registry/";
 const REGION_END: &[u8] = b"/registry0";
 const STORE_ID_COUNT: u32 = 1;
 const TOPOLOGY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const INITIAL_EPOCH: Epoch = Epoch {
+const CONTROL_PLANE_DEADLINE: Duration = Duration::from_secs(10);
+const INITIAL_EPOCH: RegionEpoch = RegionEpoch {
     version: 1,
     conf_ver: 1,
 };
@@ -33,63 +42,290 @@ const INITIAL_EPOCH: Epoch = Epoch {
 pub(crate) struct AssembledNode {
     pub(crate) node: Arc<NodeStorage>,
     pub(crate) plan: BTreeMap<u64, PeerStartMode>,
-    pub(crate) scheduler: Client,
+    pub(crate) client: Client,
+    pub(crate) heartbeat_rx: watch::Receiver<Arc<HeartbeatState>>,
+    pub(crate) revision_tx: mpsc::Sender<RevisionRequest>,
+    pub(crate) revision_rx: mpsc::Receiver<RevisionRequest>,
     pub(crate) heartbeats: HeartbeatConfig,
+    pub(crate) observation_interval: Duration,
+}
+
+pub(crate) struct PreparedBind {
+    pub(crate) client_address: SocketAddrV4,
+    pub(crate) peer_address: SocketAddrV4,
+    pub(crate) identity: Option<StoreIdentity>,
+}
+
+pub(crate) fn prepare_bind(config: &Config) -> Result<PreparedBind, IdentityError> {
+    let identity = load_identity(&config.storage.data_dir)?;
+    let client_address = config
+        .network
+        .client_address
+        .parse::<SocketAddrV4>()
+        .expect("client address was validated before bind");
+    let peer_address = config
+        .network
+        .peer_address
+        .parse::<SocketAddrV4>()
+        .expect("peer address was validated before bind");
+    let (client_address, peer_address) = match &identity {
+        Some(StoreIdentity::Allocated(allocated)) => (
+            restore_address(client_address, allocated.client_address)?,
+            restore_address(peer_address, allocated.peer_address)?,
+        ),
+        Some(StoreIdentity::Bound(bound)) => (
+            restore_address(client_address, bound.allocated.client_address)?,
+            restore_address(peer_address, bound.allocated.peer_address)?,
+        ),
+        None => (client_address, peer_address),
+    };
+    Ok(PreparedBind {
+        client_address,
+        peer_address,
+        identity,
+    })
+}
+
+fn restore_address(
+    configured: SocketAddrV4,
+    stored: SocketAddrV4,
+) -> Result<SocketAddrV4, IdentityError> {
+    if stored.port() == 0
+        || configured.ip() != stored.ip()
+        || (configured.port() != 0 && configured.port() != stored.port())
+    {
+        return Err(IdentityError::AddressConflict);
+    }
+    Ok(stored)
+}
+
+fn reject_existing_business_data(config: &Config) -> Result<(), IdentityError> {
+    for (path, allow_identity_temp) in [
+        (config.storage.data_dir.as_path(), true),
+        (config.storage.snap_dir.as_path(), false),
+    ] {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(IdentityError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|source| IdentityError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if allow_identity_temp
+                && entry.file_name() == OsStr::new("store-identity.bin.tmp")
+            {
+                continue;
+            }
+            return Err(IdentityError::IdentityConflict);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn assemble(
     config: Config,
-    client_local_addr: SocketAddr,
-    peer_local_addr: SocketAddr,
+    client_local_addr: SocketAddrV4,
+    peer_local_addr: SocketAddrV4,
+    identity: Option<StoreIdentity>,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<AssembledNode, BootstrapError> {
-    let client_address = advertised_client_address(
-        CanonicalAddress::parse(&config.network.client_address)
-            .expect("client address was validated before binding"),
-        client_local_addr,
-    );
-    let peer_address = advertised_peer_address(
-        CanonicalAddress::parse(&config.network.peer_address)
-            .expect("peer address was validated before binding"),
-        peer_local_addr,
-    );
+    check_cancelled(&mut stop)?;
+    if identity.is_none() {
+        reject_existing_business_data(&config)?;
+    }
+    let client_address = client_local_addr;
+    let peer_address = peer_local_addr;
 
-    let mut scheduler = Client::connect(&config.scheduler.endpoint).map_err(|source| {
-        BootstrapError::Scheduler {
-            operation: ControlPlaneOperation::Discover,
-            source,
-        }
-    })?;
-    scheduler
-        .get_members()
+    let deadline = Instant::now() + CONTROL_PLANE_DEADLINE;
+    let mut client = Client::connect(&config.scheduler.endpoint, deadline)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::Discover,
             source,
         })?;
-    let tso = scheduler.tso_client();
-    let store_ids =
-        scheduler
-            .alloc_id(STORE_ID_COUNT)
-            .await
-            .map_err(|source| BootstrapError::Scheduler {
-                operation: ControlPlaneOperation::AllocId,
-                source,
+    check_cancelled(&mut stop)?;
+
+    let mut bound_discovered = None;
+    let identity = match identity {
+        Some(StoreIdentity::Allocated(allocated)) => {
+            if allocated.cluster_id != client.cluster_id()
+                || allocated.client_address != client_address
+                || allocated.peer_address != peer_address
+            {
+                return Err(BootstrapError::Identity(IdentityError::IdentityConflict));
+            }
+            StoreIdentity::Allocated(allocated)
+        }
+        Some(StoreIdentity::Bound(bound)) => {
+            if bound.allocated.cluster_id != client.cluster_id()
+                || bound.allocated.client_address != client_address
+                || bound.allocated.peer_address != peer_address
+            {
+                return Err(BootstrapError::Identity(IdentityError::IdentityConflict));
+            }
+            let stores = client.get_all_stores(deadline).await.map_err(|source| {
+                BootstrapError::Scheduler {
+                    operation: ControlPlaneOperation::GetAllStores,
+                    source,
+                }
             })?;
-    let store_id = store_ids.first_id;
-    scheduler
-        .put_store(store_id, &client_address, &peer_address)
+            check_cancelled(&mut stop)?;
+            let route = match client
+                .get_region_by_id(bound.region_id, deadline)
+                .await
+            {
+                Ok(route) => route,
+                Err(source) if source.is_region_not_found() => {
+                    return Err(BootstrapError::Identity(IdentityError::IdentityConflict));
+                }
+                Err(source) => {
+                    return Err(BootstrapError::Scheduler {
+                        operation: ControlPlaneOperation::GetRegion,
+                        source,
+                    });
+                }
+            };
+            check_cancelled(&mut stop)?;
+            bound_discovered = Some(verify_bound(&bound, &stores, &route)?);
+            StoreIdentity::Bound(bound)
+        }
+        None => {
+            let store_ids = client
+                .alloc_id(STORE_ID_COUNT, deadline)
+                .await
+                .map_err(|source| BootstrapError::Scheduler {
+                    operation: ControlPlaneOperation::AllocId,
+                    source,
+                })?;
+            check_cancelled(&mut stop)?;
+            let allocated = AllocatedIdentity {
+                cluster_id: client.cluster_id(),
+                store_id: store_ids.first_id,
+                client_address,
+                peer_address,
+            };
+            persist_identity(
+                &config.storage.data_dir,
+                &StoreIdentity::Allocated(allocated.clone()),
+            )?;
+            check_cancelled(&mut stop)?;
+            StoreIdentity::Allocated(allocated)
+        }
+    };
+    let allocated = match &identity {
+        StoreIdentity::Allocated(allocated) => allocated,
+        StoreIdentity::Bound(bound) => &bound.allocated,
+    };
+    let store = StoreRecord {
+        store_id: allocated.store_id,
+        client_address: allocated.client_address.to_string(),
+        peer_address: allocated.peer_address.to_string(),
+    };
+    if matches!(&identity, StoreIdentity::Allocated(_)) {
+        let stores =
+            client
+                .get_all_stores(deadline)
+                .await
+                .map_err(|source| BootstrapError::Scheduler {
+                    operation: ControlPlaneOperation::GetAllStores,
+                    source,
+                })?;
+        check_cancelled(&mut stop)?;
+        verify_allocated_store(&store, &stores)?;
+    }
+    client
+        .put_store(&store, deadline)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::PutStore,
             source,
         })?;
-    let discovered = if config.cluster.bootstrap {
-        bootstrap_topology(&mut scheduler, store_id, config.cluster.replicas).await?
-    } else {
-        join_topology(&mut scheduler, store_id).await?
-    };
+    check_cancelled(&mut stop)?;
 
-    let mut store_meta = StoreMeta::new(scheduler.cluster_id(), store_id);
+    let discovered = match (&identity, bound_discovered) {
+        (StoreIdentity::Bound(_), Some(discovered)) => discovered,
+        (StoreIdentity::Bound(_), None) => unreachable!("bound identity was not verified"),
+        (StoreIdentity::Allocated(_), None) if config.cluster.bootstrap => {
+            match client
+                .get_region(Bytes::from_static(REGION_START), deadline)
+                .await
+            {
+                Ok(route) => {
+                    let stores =
+                        client
+                            .get_all_stores(deadline)
+                            .await
+                            .map_err(|source| BootstrapError::Scheduler {
+                                operation: ControlPlaneOperation::GetAllStores,
+                                source,
+                            })?;
+                    discover_route(allocated.store_id, route, &stores)?
+                }
+                Err(error) if error.is_region_not_found() => {
+                    bootstrap_topology(
+                        &mut client,
+                        allocated.store_id,
+                        config.cluster.replicas,
+                        deadline,
+                        &mut stop,
+                    )
+                    .await?
+                }
+                Err(source) => {
+                    return Err(BootstrapError::Scheduler {
+                        operation: ControlPlaneOperation::GetRegion,
+                        source,
+                    });
+                }
+            }
+        }
+        (StoreIdentity::Allocated(_), None) => {
+            join_topology(&mut client, allocated.store_id, deadline, &mut stop).await?
+        }
+        (StoreIdentity::Allocated(_), Some(_)) => {
+            unreachable!("allocated identity cannot have a bound topology")
+        }
+    };
+    check_cancelled(&mut stop)?;
+
+    if let StoreIdentity::Allocated(allocated) = &identity {
+        let bound = BoundIdentity {
+            allocated: allocated.clone(),
+            region_id: discovered.region_id,
+            local_peer_id: discovered.local_peer_id,
+            start_key: Bytes::from_static(REGION_START),
+            end_key: Bytes::from_static(REGION_END),
+            epoch: INITIAL_EPOCH,
+            peers: discovered
+                .peers
+                .iter()
+                .map(|(peer_id, node)| {
+                    (
+                        *peer_id,
+                        IdentityPeer {
+                            store_id: node.store_id,
+                            peer_address: node.peer_address.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        persist_identity(
+            &config.storage.data_dir,
+            &StoreIdentity::Bound(bound),
+        )?;
+        check_cancelled(&mut stop)?;
+    }
+
+    let mut store_meta = StoreMeta::new(client.cluster_id(), allocated.store_id);
     store_meta.add_region(
         discovered.region_id,
         RegionMeta::with_peers(
@@ -99,16 +335,32 @@ pub(crate) async fn assemble(
             discovered.peers,
         ),
     );
-    let heartbeats = HeartbeatConfig::new(
-        Duration::from_millis(config.scheduler.store_heartbeat_interval_ms),
-        Duration::from_millis(config.scheduler.region_heartbeat_interval_ms),
-    );
-    let (node, plan) = node::bootstrap_node(config, store_meta, tso).await?;
+    let store_interval = Duration::from_millis(config.scheduler.store_heartbeat_interval_ms);
+    let region_interval = Duration::from_millis(config.scheduler.region_heartbeat_interval_ms);
+    let heartbeats = HeartbeatConfig::new(store_interval, region_interval);
+    let observation_interval = Duration::from_secs(1)
+        .min(store_interval)
+        .min(region_interval);
+    let revision_capacity = store_meta
+        .regions()
+        .keys()
+        .try_fold(0usize, |total, _| {
+            total.checked_add(config.node.admission_permits)
+        })
+        .expect("revision request channel capacity overflowed");
+    let (revision_tx, revision_rx) = mpsc::channel(revision_capacity);
+    let (heartbeat_tx, heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
+    let (node, plan) = node::bootstrap_node(config, store_meta, heartbeat_tx).await?;
+    check_cancelled(&mut stop)?;
     Ok(AssembledNode {
         node,
         plan,
-        scheduler,
+        client,
+        heartbeat_rx,
+        revision_tx,
+        revision_rx,
         heartbeats,
+        observation_interval,
     })
 }
 
@@ -122,20 +374,25 @@ async fn bootstrap_topology(
     scheduler: &mut Client,
     store_id: u64,
     replicas: u32,
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<DiscoveredRegion, BootstrapError> {
-    let mut stores = wait_for_stores(scheduler, replicas).await?;
+    let mut stores = wait_for_stores(scheduler, replicas, deadline, stop).await?;
+    check_cancelled(stop)?;
     let Some(id_count) = replicas.checked_add(1) else {
         return Err(BootstrapError::Topology {
             reason: format!("replica count {replicas} leaves no id for the region"),
         });
     };
+    check_cancelled(stop)?;
     let ids = scheduler
-        .alloc_id(id_count)
+        .alloc_id(id_count, deadline)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::AllocId,
             source,
         })?;
+    check_cancelled(stop)?;
     stores.sort_by_key(|store| store.store_id);
     let mut peers = BTreeMap::new();
     let mut local_peer_id = None;
@@ -162,7 +419,7 @@ async fn bootstrap_topology(
         region_id: ids.first_id,
         peers: peers
             .iter()
-            .map(|(peer_id, node)| PeerInput {
+            .map(|(peer_id, node)| PeerIdentity {
                 peer_id: *peer_id,
                 store_id: node.store_id,
             })
@@ -171,7 +428,10 @@ async fn bootstrap_topology(
         end_key: Bytes::from_static(REGION_END),
         epoch: INITIAL_EPOCH,
     };
-    match scheduler.bootstrap(&input).await {
+    check_cancelled(stop)?;
+    let bootstrap = scheduler.bootstrap(&input, deadline).await;
+    check_cancelled(stop)?;
+    match bootstrap {
         Ok(()) => Ok(DiscoveredRegion {
             region_id: ids.first_id,
             local_peer_id,
@@ -185,7 +445,15 @@ async fn bootstrap_topology(
                     ),
                 });
             };
-            adopt_existing(scheduler, store_id, existing_region_id, &stores).await
+            adopt_existing(
+                scheduler,
+                store_id,
+                existing_region_id,
+                &stores,
+                deadline,
+                stop,
+            )
+            .await
         }
         Err(source) => Err(BootstrapError::Scheduler {
             operation: ControlPlaneOperation::Bootstrap,
@@ -199,60 +467,26 @@ async fn adopt_existing(
     store_id: u64,
     region_id: u64,
     stores: &[StoreRecord],
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<DiscoveredRegion, BootstrapError> {
+    check_cancelled(stop)?;
     let route = scheduler
-        .get_region_by_id(region_id)
+        .get_region_by_id(region_id, deadline)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::GetRegion,
             source,
         })?;
-    let existing_stores: BTreeSet<u64> = route.peers.iter().map(|peer| peer.store_id).collect();
-    let observed_stores: BTreeSet<u64> = stores.iter().map(|store| store.store_id).collect();
-    if existing_stores != observed_stores
-        || route.start_key != Bytes::from_static(REGION_START)
-        || route.end_key != Bytes::from_static(REGION_END)
-        || route.epoch != INITIAL_EPOCH
-    {
-        return Err(BootstrapError::Topology {
-            reason: format!(
-                "existing bootstrap record for region {region_id} does not match the cluster topology"
-            ),
-        });
-    }
-    let urls: BTreeMap<u64, &StoreRecord> =
-        stores.iter().map(|store| (store.store_id, store)).collect();
-    let mut peers = BTreeMap::new();
-    let mut local_peer_id = None;
-    for peer in &route.peers {
-        if peer.store_id == store_id {
-            local_peer_id = Some(peer.peer_id);
-        }
-        peers.insert(
-            peer.peer_id,
-            PeerNode {
-                store_id: peer.store_id,
-                peer_address: urls[&peer.store_id].peer_address.clone(),
-            },
-        );
-    }
-    let Some(local_peer_id) = local_peer_id else {
-        return Err(BootstrapError::Topology {
-            reason: format!("existing bootstrap record carries no peer for store {store_id}"),
-        });
-    };
-    Ok(DiscoveredRegion {
-        region_id: route.region_id,
-        local_peer_id,
-        peers,
-    })
+    check_cancelled(stop)?;
+    discover_route(store_id, route, stores)
 }
 
-async fn join_topology(
-    scheduler: &mut Client,
+fn discover_route(
     store_id: u64,
+    route: RegionRoute,
+    stores: &[StoreRecord],
 ) -> Result<DiscoveredRegion, BootstrapError> {
-    let route = wait_for_region(scheduler).await?;
     if route.start_key != Bytes::from_static(REGION_START)
         || route.end_key != Bytes::from_static(REGION_END)
         || route.epoch != INITIAL_EPOCH
@@ -264,7 +498,54 @@ async fn join_topology(
             ),
         });
     }
-    let Some(local) = route.peers.iter().find(|peer| peer.store_id == store_id) else {
+    let mut stores_by_id = BTreeMap::new();
+    for store in stores {
+        if stores_by_id.insert(store.store_id, store).is_some() {
+            return Err(BootstrapError::Topology {
+                reason: String::from("scheduler returned duplicate stores"),
+            });
+        }
+    }
+    if route.peers.len() != stores_by_id.len() {
+        return Err(BootstrapError::Topology {
+            reason: String::from("bootstrap record does not cover the complete store set"),
+        });
+    }
+    let mut peers = BTreeMap::new();
+    let mut member_stores = BTreeSet::new();
+    let mut local_peer_id = None;
+    for peer in &route.peers {
+        let Some(store) = stores_by_id.get(&peer.store_id) else {
+            return Err(BootstrapError::Topology {
+                reason: String::from("bootstrap record refers to an unknown store"),
+            });
+        };
+        if peers.contains_key(&peer.peer_id) || !member_stores.insert(peer.store_id) {
+            return Err(BootstrapError::Topology {
+                reason: String::from("bootstrap record contains duplicate peer identities"),
+            });
+        }
+        if peer.store_id == store_id {
+            if local_peer_id.replace(peer.peer_id).is_some() {
+                return Err(BootstrapError::Topology {
+                    reason: format!("bootstrap record carries multiple peers for store {store_id}"),
+                });
+            }
+        }
+        peers.insert(
+            peer.peer_id,
+            PeerNode {
+                store_id: peer.store_id,
+                peer_address: store.peer_address.clone(),
+            },
+        );
+    }
+    if member_stores.len() != stores_by_id.len() {
+        return Err(BootstrapError::Topology {
+            reason: String::from("bootstrap record does not map every store to one peer"),
+        });
+    }
+    let Some(local_peer_id) = local_peer_id else {
         return Err(BootstrapError::Topology {
             reason: format!(
                 "bootstrap record for region {} carries no peer on store {store_id}",
@@ -272,55 +553,178 @@ async fn join_topology(
             ),
         });
     };
-    let stores = scheduler
-        .get_all_stores()
-        .await
-        .map_err(|source| BootstrapError::Scheduler {
-            operation: ControlPlaneOperation::GetAllStores,
-            source,
-        })?;
-    let urls: BTreeMap<u64, &StoreRecord> =
-        stores.iter().map(|store| (store.store_id, store)).collect();
-    let observed_stores: BTreeSet<u64> = urls.keys().copied().collect();
-    let member_stores: BTreeSet<u64> = route.peers.iter().map(|peer| peer.store_id).collect();
-    if member_stores != observed_stores {
-        return Err(BootstrapError::Topology {
-            reason: format!(
-                "bootstrap record stores {member_stores:?} do not match the cluster stores {observed_stores:?}"
-            ),
-        });
-    }
-    let mut peers = BTreeMap::new();
-    for peer in &route.peers {
-        peers.insert(
-            peer.peer_id,
-            PeerNode {
-                store_id: peer.store_id,
-                peer_address: urls[&peer.store_id].peer_address.clone(),
-            },
-        );
-    }
     Ok(DiscoveredRegion {
         region_id: route.region_id,
-        local_peer_id: local.peer_id,
+        local_peer_id,
         peers,
     })
+}
+
+fn verify_allocated_store(
+    store: &StoreRecord,
+    stores: &[StoreRecord],
+) -> Result<(), BootstrapError> {
+    let mut existing = None;
+    for current in stores {
+        if current.store_id == store.store_id {
+            if existing.replace(current).is_some() {
+                return Err(BootstrapError::Identity(IdentityError::IdentityConflict));
+            }
+        } else if current.client_address == store.client_address
+            || current.client_address == store.peer_address
+            || current.peer_address == store.client_address
+            || current.peer_address == store.peer_address
+        {
+            return Err(BootstrapError::Identity(IdentityError::AddressConflict));
+        }
+    }
+    if existing.is_some_and(|current: &StoreRecord| {
+        current.client_address != store.client_address
+            || current.peer_address != store.peer_address
+    }) {
+        return Err(BootstrapError::Identity(IdentityError::IdentityConflict));
+    }
+    Ok(())
+}
+
+fn verify_bound(
+    bound: &BoundIdentity,
+    stores: &[StoreRecord],
+    route: &RegionRoute,
+) -> Result<DiscoveredRegion, BootstrapError> {
+    let conflict = || BootstrapError::Identity(IdentityError::IdentityConflict);
+    if bound.region_id == 0
+        || bound.region_id == u64::MAX
+        || bound.allocated.store_id == 0
+        || bound.allocated.store_id == u64::MAX
+        || bound.local_peer_id == 0
+        || bound.local_peer_id == u64::MAX
+        || bound.peers.is_empty()
+        || bound.start_key != Bytes::from_static(REGION_START)
+        || bound.end_key != Bytes::from_static(REGION_END)
+        || bound.epoch != INITIAL_EPOCH
+        || route.region_id != bound.region_id
+        || route.start_key != bound.start_key
+        || route.end_key != bound.end_key
+        || route.epoch != bound.epoch
+    {
+        return Err(conflict());
+    }
+    let local = bound.peers.get(&bound.local_peer_id).ok_or_else(conflict)?;
+    if local.store_id != bound.allocated.store_id
+        || local.peer_address != bound.allocated.peer_address.to_string()
+    {
+        return Err(conflict());
+    }
+
+    let mut stores_by_id = BTreeMap::new();
+    for store in stores {
+        if stores_by_id.insert(store.store_id, store).is_some() {
+            return Err(conflict());
+        }
+    }
+    let expected_store_ids: BTreeSet<u64> =
+        bound.peers.values().map(|peer| peer.store_id).collect();
+    if expected_store_ids.len() != bound.peers.len()
+        || expected_store_ids.len() != stores_by_id.len()
+        || !expected_store_ids.iter().all(|store_id| stores_by_id.contains_key(store_id))
+        || !route.peers.iter().all(|peer| {
+            bound
+                .peers
+                .get(&peer.peer_id)
+                .is_some_and(|expected| expected.store_id == peer.store_id)
+        })
+        || route.peers.len() != bound.peers.len()
+    {
+        return Err(conflict());
+    }
+    let mut route_peers = BTreeMap::new();
+    let mut member_stores = BTreeSet::new();
+    for peer in &route.peers {
+        if route_peers.insert(peer.peer_id, peer.store_id).is_some()
+            || !member_stores.insert(peer.store_id)
+        {
+            return Err(conflict());
+        }
+    }
+    let expected_peers: BTreeMap<u64, u64> = bound
+        .peers
+        .iter()
+        .map(|(peer_id, peer)| (*peer_id, peer.store_id))
+        .collect();
+    if route_peers != expected_peers || member_stores != expected_store_ids {
+        return Err(conflict());
+    }
+    for peer in bound.peers.values() {
+        if stores_by_id
+            .get(&peer.store_id)
+            .is_none_or(|store| store.peer_address != peer.peer_address)
+        {
+            return Err(conflict());
+        }
+    }
+    let local_store = stores_by_id
+        .get(&bound.allocated.store_id)
+        .ok_or_else(conflict)?;
+    if local_store.client_address != bound.allocated.client_address.to_string() {
+        return Err(conflict());
+    }
+    let peers = bound
+        .peers
+        .iter()
+        .map(|(peer_id, peer)| {
+            (
+                *peer_id,
+                PeerNode {
+                    store_id: peer.store_id,
+                    peer_address: peer.peer_address.clone(),
+                },
+            )
+        })
+        .collect();
+    Ok(DiscoveredRegion {
+        region_id: bound.region_id,
+        local_peer_id: bound.local_peer_id,
+        peers,
+    })
+}
+
+async fn join_topology(
+    scheduler: &mut Client,
+    store_id: u64,
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<DiscoveredRegion, BootstrapError> {
+    let route = wait_for_region(scheduler, deadline, stop).await?;
+    check_cancelled(stop)?;
+    let stores =
+        scheduler
+            .get_all_stores(deadline)
+            .await
+            .map_err(|source| BootstrapError::Scheduler {
+                operation: ControlPlaneOperation::GetAllStores,
+                source,
+            })?;
+    check_cancelled(stop)?;
+    discover_route(store_id, route, &stores)
 }
 
 async fn wait_for_stores(
     scheduler: &mut Client,
     replicas: u32,
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<Vec<StoreRecord>, BootstrapError> {
-    let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
+    let deadline = deadline.min(Instant::now() + TOPOLOGY_WAIT_TIMEOUT);
     loop {
-        let stores =
-            scheduler
-                .get_all_stores()
-                .await
-                .map_err(|source| BootstrapError::Scheduler {
-                    operation: ControlPlaneOperation::GetAllStores,
-                    source,
-                })?;
+        check_cancelled(stop)?;
+        let stores = scheduler.get_all_stores(deadline).await.map_err(|source| {
+            BootstrapError::Scheduler {
+                operation: ControlPlaneOperation::GetAllStores,
+                source,
+            }
+        })?;
+        check_cancelled(stop)?;
         if stores.len() > replicas as usize {
             return Err(BootstrapError::Topology {
                 reason: format!(
@@ -340,14 +744,30 @@ async fn wait_for_stores(
                 ),
             });
         }
-        sleep(TOPOLOGY_POLL_INTERVAL).await;
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow_and_update() {
+                    return Err(BootstrapError::Canceled);
+                }
+            }
+            _ = sleep(TOPOLOGY_POLL_INTERVAL) => {}
+        }
     }
 }
 
-async fn wait_for_region(scheduler: &mut Client) -> Result<RegionRoute, BootstrapError> {
-    let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
+async fn wait_for_region(
+    scheduler: &mut Client,
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<RegionRoute, BootstrapError> {
+    let deadline = deadline.min(Instant::now() + TOPOLOGY_WAIT_TIMEOUT);
     loop {
-        let result = scheduler.get_region(Bytes::from_static(REGION_START)).await;
+        check_cancelled(stop)?;
+        let result = scheduler
+            .get_region(Bytes::from_static(REGION_START), deadline)
+            .await;
+        check_cancelled(stop)?;
         match result {
             Ok(route) => return Ok(route),
             Err(error) if error.is_region_not_found() => {
@@ -356,7 +776,15 @@ async fn wait_for_region(scheduler: &mut Client) -> Result<RegionRoute, Bootstra
                         reason: String::from("timed out waiting for the bootstrap record"),
                     });
                 }
-                sleep(TOPOLOGY_POLL_INTERVAL).await;
+                tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow_and_update() {
+                            return Err(BootstrapError::Canceled);
+                        }
+                    }
+                    _ = sleep(TOPOLOGY_POLL_INTERVAL) => {}
+                }
             }
             Err(source) => {
                 return Err(BootstrapError::Scheduler {
@@ -394,8 +822,21 @@ pub enum BootstrapError {
         source: SchedulerError,
     },
 
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+
+    #[error("node bootstrap was canceled")]
+    Canceled,
     #[error("cluster topology: {reason}")]
     Topology { reason: String },
+}
+
+fn check_cancelled(stop: &mut watch::Receiver<bool>) -> Result<(), BootstrapError> {
+    if *stop.borrow_and_update() {
+        Err(BootstrapError::Canceled)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

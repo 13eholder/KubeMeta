@@ -137,13 +137,19 @@ impl Raft for RaftService {
 }
 
 #[derive(Default)]
-struct PeerConnections {
+pub(super) struct PeerConnections {
     next_id: u64,
     closing: bool,
     senders: BTreeMap<u64, oneshot::Sender<()>>,
 }
 
-struct CloseConnections(Arc<Mutex<PeerConnections>>);
+pub(super) struct CloseConnections(Arc<Mutex<PeerConnections>>);
+
+impl CloseConnections {
+    pub(super) fn new(connections: Arc<Mutex<PeerConnections>>) -> Self {
+        Self(connections)
+    }
+}
 
 impl Drop for CloseConnections {
     fn drop(&mut self) {
@@ -153,7 +159,7 @@ impl Drop for CloseConnections {
     }
 }
 
-struct PeerIo {
+pub(super) struct PeerIo {
     stream: Option<TcpStream>,
     info: TcpConnectInfo,
     cancelled: oneshot::Receiver<()>,
@@ -162,7 +168,7 @@ struct PeerIo {
 }
 
 impl PeerIo {
-    fn new(stream: TcpStream, connections: Arc<Mutex<PeerConnections>>) -> Self {
+    pub(super) fn new(stream: TcpStream, connections: Arc<Mutex<PeerConnections>>) -> Self {
         let info = stream.connect_info();
         let (cancel, cancelled) = oneshot::channel();
         let id = {

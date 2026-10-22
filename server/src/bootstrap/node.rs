@@ -11,10 +11,14 @@ use crate::node::NodeStorage;
 use crate::peer::PeerStartMode;
 use crate::raft::SharedStorage;
 
+use tokio::sync::watch;
+
+use crate::command::HeartbeatState;
+
 pub(crate) async fn bootstrap_node(
     config: Config,
     store_meta: StoreMeta,
-    tso: crate::scheduler::TsoClient,
+    heartbeats: watch::Sender<Arc<HeartbeatState>>,
 ) -> Result<(Arc<NodeStorage>, BTreeMap<u64, PeerStartMode>), BootstrapError> {
     prepare_directory(&config.storage.data_dir)?;
     prepare_directory(&config.storage.snap_dir)?;
@@ -33,7 +37,7 @@ pub(crate) async fn bootstrap_node(
         plan.insert(region_id, mode);
     }
     let ctx = Arc::new(NodeContext { config, store_meta });
-    let node = Arc::new(NodeStorage::new(ctx, storage, tso));
+    let node = Arc::new(NodeStorage::new(ctx, storage, heartbeats));
     Ok((node, plan))
 }
 

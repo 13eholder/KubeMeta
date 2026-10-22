@@ -17,7 +17,6 @@ use crate::tasks::TaskSet;
 
 /// 屏障按完整 LogId 比较：旧 leader 的高 index 视图仍须 fail-fast。
 #[tokio::test]
-#[should_panic(expected = "read execution ended without a result")]
 async fn test_read_barrier_rejects_stale_leader_view() {
     let config = configs();
     let mut store_meta = StoreMeta::new(1, 1);
@@ -32,13 +31,14 @@ async fn test_read_barrier_rejects_stale_leader_view() {
     let ctx = Arc::new(NodeContext { config, store_meta });
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut group = raft_group().await;
+    let live_tasks = Arc::new(TaskSet::new());
     let live = Peer::new(
         1,
         1,
         Arc::clone(&ctx),
         group.clone(),
         fixture.client(),
-        Arc::new(TaskSet::new()),
+        Arc::clone(&live_tasks),
     );
     live.start(
         PeerStartMode::Initialize,
@@ -79,14 +79,37 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         .await
         .unwrap();
 
-    let peer = Peer::new(1, 1, ctx, group, fixture.client(), Arc::new(TaskSet::new()));
-    peer.range(
-        route,
-        Instant::now() + Duration::from_secs(60),
-        RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap(),
-    )
-    .await
-    .unwrap();
+    let stale_tasks = Arc::new(TaskSet::new());
+    let peer = Peer::new(1, 1, ctx, group, fixture.client(), Arc::clone(&stale_tasks));
+    let cleanup_peer = peer.clone();
+    let result = tokio::spawn(async move {
+        peer.range(
+            route,
+            Instant::now() + Duration::from_secs(60),
+            RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap(),
+        )
+        .await
+    })
+    .await;
+    assert!(result.expect_err("stale read must fail fast").is_panic());
+
+    live.close();
+    cleanup_peer.close();
+    fixture.close().await;
+    live_tasks.close_external_producers();
+    stale_tasks.close_external_producers();
+    cleanup_peer.stop().await.unwrap();
+    live_tasks.wait().await.unwrap();
+    let stale_task_result = tokio::spawn({
+        let stale_tasks = Arc::clone(&stale_tasks);
+        async move { stale_tasks.wait().await }
+    })
+    .await;
+    assert!(
+        stale_task_result
+            .expect_err("the TaskSet owner must observe the stale read panic")
+            .is_panic()
+    );
 }
 
 #[tokio::test]

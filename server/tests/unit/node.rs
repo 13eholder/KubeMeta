@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::time::Instant;
+use tokio::sync::watch;
 
 use super::*;
 use crate::command::{
-    PutCommand, RangeOption, RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+    ExecutionError, HeartbeatState, PeerIdentity, PeerProgress, PutCommand, RangeOption,
+    RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
-use crate::peer::{HeartbeatPeer, PeerError};
 
 fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -39,9 +39,12 @@ fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<NodeContext> {
     Arc::new(NodeContext { config, store_meta })
 }
 
-fn node_with_context(ctx: Arc<NodeContext>, tso: crate::scheduler::TsoClient) -> Arc<NodeStorage> {
+fn node_with_context(
+    ctx: Arc<NodeContext>,
+    heartbeats: tokio::sync::watch::Sender<Arc<HeartbeatState>>,
+) -> Arc<NodeStorage> {
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    Arc::new(NodeStorage::new(ctx, storage, tso))
+    Arc::new(NodeStorage::new(ctx, storage, heartbeats))
 }
 
 fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
@@ -69,9 +72,12 @@ fn initialize_all(ctx: &Arc<NodeContext>) -> BTreeMap<u64, PeerStartMode> {
 async fn test_start_plan_mismatch() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.client());
+    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
 
-    let error = node.start(BTreeMap::new()).await.unwrap_err();
+    let error = node
+        .start(BTreeMap::new(), fixture.client(), fixture.stop_receiver())
+        .await
+        .unwrap_err();
     assert!(matches!(
         error,
         NodeStartError::PlanMismatch {
@@ -80,10 +86,11 @@ async fn test_start_plan_mismatch() {
         } if missing == &vec![1] && extra.is_empty()
     ));
     let error = node
-        .start(BTreeMap::from([
-            (1, PeerStartMode::Initialize),
-            (2, PeerStartMode::Join),
-        ]))
+        .start(
+            BTreeMap::from([(1, PeerStartMode::Initialize), (2, PeerStartMode::Join)]),
+            fixture.client(),
+            fixture.stop_receiver(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -100,7 +107,7 @@ async fn test_start_plan_mismatch() {
 /// 部分启动失败（真实不可达成员）返回 Region 错误且组留驻 stage；stop
 /// 收尾后业务查找不可用、finish_stop 后按未登记处理，外部生产者保持关闭。
 #[tokio::test]
-async fn test_start_failure_keeps_staged_until_stop_cleanup() {
+async fn test_begin_stop_then_stop_after_start_failure() {
     let mut config = test_support::configs();
     config.raft.region_start_timeout_ms = 300;
     let mut store_meta = StoreMeta::new(1, 1);
@@ -130,10 +137,14 @@ async fn test_start_failure_keeps_staged_until_stop_cleanup() {
     );
     let ctx = Arc::new(NodeContext { config, store_meta });
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.client());
+    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
 
     let error = node
-        .start(BTreeMap::from([(1, PeerStartMode::Initialize)]))
+        .start(
+            BTreeMap::from([(1, PeerStartMode::Initialize)]),
+            fixture.client(),
+            fixture.stop_receiver(),
+        )
         .await
         .unwrap_err();
     let NodeStartError::Region { region_id, source } = error else {
@@ -153,9 +164,11 @@ async fn test_start_failure_keeps_staged_until_stop_cleanup() {
         )
         .await
         .unwrap_err();
-    assert_eq!(write, PeerError::Unavailable { diagnostic: None });
+    assert_eq!(write, ExecutionError::Unavailable { diagnostic: None });
 
     assert!(node.check_raft_groups().await.is_ok());
+    node.begin_stop();
+    fixture.close().await;
     node.stop().await.unwrap();
     assert!(node.check_raft_groups().await.is_ok());
     assert!(matches!(
@@ -169,7 +182,7 @@ async fn test_start_failure_keeps_staged_until_stop_cleanup() {
         )
         .await
         .unwrap_err();
-    assert_eq!(write, PeerError::Unavailable { diagnostic: None });
+    assert_eq!(write, ExecutionError::Unavailable { diagnostic: None });
 
     node.finish_stop();
     let write = node
@@ -179,9 +192,43 @@ async fn test_start_failure_keeps_staged_until_stop_cleanup() {
         )
         .await
         .unwrap_err();
-    assert_eq!(write, PeerError::RegionNotFound { region_id: 1 });
+    assert_eq!(write, ExecutionError::RegionNotFound { region_id: 1 });
     assert!(node.registered_raft_group_for_test(1).is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_start_cancel_keeps_created_groups_for_stop() {
+    let ctx = context_with_regions(&[(1, b"a", b"m"), (2, b"m", b"z"), (3, b"z", b"{")]);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
+    let (stop, stop_rx) = watch::channel(false);
+    let start = node.start(initialize_all(&ctx), fixture.client(), stop_rx);
+    tokio::pin!(start);
+    tokio::select! {
+        biased;
+        result = &mut start => panic!("startup completed before cancellation: {result:?}"),
+        _ = async {
+            loop {
+                if node
+                    .router
+                    .peers()
+                    .iter()
+                    .any(|peer| peer.region_id() == 1)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+
+    stop.send_replace(true);
+    assert!(matches!(start.await, Err(NodeStartError::Canceled)));
+    assert!(!node.router.peers().is_empty());
+    node.begin_stop();
     fixture.close().await;
+    node.stop().await.unwrap();
+    node.finish_stop();
 }
 
 /// stage 后复制视图可用而业务查找不可用；完整 start 后业务真实写读。
@@ -207,12 +254,16 @@ async fn test_peer_registration_visibility() {
         },
     });
     let storage = SharedStorage::open(&staged_ctx.config.storage.data_dir).unwrap();
-    let staged_node = NodeStorage::new(Arc::clone(&staged_ctx), storage, fixture.client());
+    let staged_node = NodeStorage::new(Arc::clone(&staged_ctx), storage, fixture.heartbeats());
 
     // Join 无 leader 达到启动期限：失败不收尾，组留驻 stage。
     assert!(matches!(
         staged_node
-            .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+            .start(
+                BTreeMap::from([(1, PeerStartMode::Join)]),
+                fixture.client(),
+                fixture.stop_receiver(),
+            )
             .await,
         Err(NodeStartError::Region { region_id: 1, .. })
     ));
@@ -223,12 +274,20 @@ async fn test_peer_registration_visibility() {
             .txn(route(1), command.clone())
             .await
             .unwrap_err(),
-        PeerError::Unavailable { diagnostic: None }
+        ExecutionError::Unavailable { diagnostic: None }
     );
+    staged_node.stop().await.unwrap();
+    staged_node.finish_stop();
 
     // 完整 start：逐组启动并发布 ready，业务路径真实写读。
-    let node = node_with_context(Arc::clone(&ctx), fixture.client());
-    node.start(initialize_all(&ctx)).await.unwrap();
+    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
+    node.start(
+        initialize_all(&ctx),
+        fixture.client(),
+        fixture.stop_receiver(),
+    )
+    .await
+    .unwrap();
     let write = node.txn(route(1), command).await.unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
     let read = node
@@ -245,7 +304,10 @@ async fn test_peer_registration_visibility() {
         .unwrap();
     assert_eq!(read.result.kvs.len(), 1);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
+    node.begin_stop();
     fixture.close().await;
+    node.stop().await.unwrap();
+    node.finish_stop();
 }
 
 #[tokio::test]
@@ -255,8 +317,14 @@ async fn test_multiple_regions_isolated() {
         (2, b"/registry/services/", b"/registry/services0"),
     ]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.client());
-    node.start(initialize_all(&ctx)).await.unwrap();
+    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
+    node.start(
+        initialize_all(&ctx),
+        fixture.client(),
+        fixture.stop_receiver(),
+    )
+    .await
+    .unwrap();
 
     let a1 = node
         .txn(
@@ -309,7 +377,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap_err(),
-        PeerError::KeyOutOfRegion
+        ExecutionError::KeyOutOfRegion
     );
     assert_eq!(
         node.txn(
@@ -318,7 +386,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap_err(),
-        PeerError::KeyOutOfRegion
+        ExecutionError::KeyOutOfRegion
     );
     // 未描述 Region：精确匹配 miss。
     assert_eq!(
@@ -328,7 +396,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap_err(),
-        PeerError::RegionNotFound { region_id: 9 }
+        ExecutionError::RegionNotFound { region_id: 9 }
     );
 
     let pods = node
@@ -385,7 +453,10 @@ async fn test_multiple_regions_isolated() {
         services.result.kvs[1].value.as_deref(),
         Some(b"vs2".as_slice())
     );
+    node.begin_stop();
     fixture.close().await;
+    node.stop().await.unwrap();
+    node.finish_stop();
 }
 
 /// stage 后未成形的组心跳为空视图；start 并 register 后心跳反映真实
@@ -394,7 +465,7 @@ async fn test_multiple_regions_isolated() {
 async fn test_heartbeat_snapshot_reflects_registered_peer() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.client());
+    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
     let peer = Peer::new(
         1,
         1,
@@ -407,6 +478,8 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
 
     let before = node.heartbeat_snapshot(1);
     assert_eq!(before.region_id, 1);
+    assert_eq!(before.start_key.as_ref(), b"a");
+    assert_eq!(before.end_key.as_ref(), b"m");
     assert_eq!(before.peer_id, 1);
     assert_eq!(before.epoch, RegionEpoch::default());
     assert_eq!(before.leader_id, None);
@@ -438,7 +511,7 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     );
     assert_eq!(
         after.peers,
-        vec![HeartbeatPeer {
+        vec![PeerIdentity {
             peer_id: 1,
             store_id: after.peers[0].store_id,
         }]
@@ -455,22 +528,23 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert_eq!(progressed.watermark, second.revision);
     assert!(progressed.watermark > after.watermark);
     assert!(progressed.leader_last_log_index > after.leader_last_log_index);
+    node.begin_stop();
     fixture.close().await;
+    node.stop().await.unwrap();
+    node.finish_stop();
 }
 
 #[tokio::test]
 #[should_panic(expected = "region 1 is not registered")]
 async fn test_heartbeat_snapshot_unregistered_region() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(ctx, fixture.client());
+    let (heartbeats, _receiver) = watch::channel(Arc::new(HeartbeatState::Pending));
+    let node = node_with_context(ctx, heartbeats);
     let _ = node.heartbeat_snapshot(1);
 }
 
 #[tokio::test]
-#[should_panic(expected = "peer identity mismatch")]
-async fn test_stage_rejects_identity_mismatch() {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
+async fn test_peer_construction_rejects_identity_mismatch() {
     let mut described = StoreMeta::new(1, 1);
     described.add_region(
         1,
@@ -480,33 +554,150 @@ async fn test_stage_rejects_identity_mismatch() {
             1,
         ),
     );
-    let peer_ctx = Arc::new(NodeContext {
+    let ctx = Arc::new(NodeContext {
         config: test_support::configs(),
         store_meta: described,
     });
-    let peer = Peer::new(
-        1,
-        1,
-        peer_ctx,
-        test_support::raft_group().await,
-        fixture.client(),
-        Arc::new(TaskSet::new()),
-    );
+    let group = test_support::raft_group().await;
+    let cleanup_group = group.clone();
+    let (revision_tx, _revision_rx) = tokio::sync::mpsc::channel(1);
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Peer::new(7, 1, ctx, group, revision_tx, Arc::new(TaskSet::new()))
+    }));
+    assert!(attempt.is_err());
+    cleanup_group.shutdown().await.unwrap();
+}
+#[test]
+fn test_observation_generation_tracks_only_identity() {
+    let mut generations = BTreeMap::new();
+    let peers = vec![
+        PeerIdentity {
+            peer_id: 1,
+            store_id: 10,
+        },
+        PeerIdentity {
+            peer_id: 2,
+            store_id: 20,
+        },
+    ];
+    let heartbeat = |leader_id, leader_store_id, leader_term, peers, watermark| {
+        crate::command::RegionHeartbeat {
+            region_id: 1,
+            store_id: 10,
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+            peer_id: 1,
+            epoch: RegionEpoch::default(),
+            peers,
+            leader_id,
+            leader_store_id,
+            leader_term,
+            watermark,
+            leader_last_log_index: Some(watermark as u64),
+            progress: vec![PeerProgress {
+                peer_id: 2,
+                matched_index: Some(watermark as u64),
+            }],
+        }
+    };
 
-    let mut mismatched = StoreMeta::new(1, 1);
-    mismatched.add_region(
-        1,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/"),
-            Bytes::from_static(b"/registry0"),
-            9,
-        ),
+    let first = heartbeat(Some(1), Some(10), 4, peers.clone(), 1);
+    assert_eq!(observe_generation(&mut generations, 1, &first), 1);
+    let progressed = heartbeat(Some(1), Some(10), 4, peers.clone(), 2);
+    assert_eq!(observe_generation(&mut generations, 1, &progressed), 1);
+    let new_term = heartbeat(Some(1), Some(10), 5, peers.clone(), 2);
+    assert_eq!(observe_generation(&mut generations, 1, &new_term), 2);
+    let follower = heartbeat(Some(2), Some(20), 5, peers.clone(), 2);
+    assert_eq!(observe_generation(&mut generations, 1, &follower), 3);
+    let members = vec![
+        peers[0],
+        peers[1],
+        PeerIdentity {
+            peer_id: 3,
+            store_id: 30,
+        },
+    ];
+    let changed_membership = heartbeat(Some(2), Some(20), 5, members, 2);
+    assert_eq!(
+        observe_generation(&mut generations, 1, &changed_membership),
+        4
     );
-    let ctx = Arc::new(NodeContext {
-        config: test_support::configs(),
-        store_meta: mismatched,
-    });
+}
+
+#[tokio::test]
+async fn test_observe_publishes_pending_and_full_active_state() {
+    let ctx = context_with_regions(&[(1, b"a", b"m"), (2, b"m", b"z")]);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    let node = NodeStorage::new(ctx, storage, fixture.client());
-    node.router.stage(peer);
+    let (heartbeat_tx, mut heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
+    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, heartbeat_tx));
+    assert!(matches!(
+        heartbeat_rx.borrow_and_update().as_ref(),
+        HeartbeatState::Pending
+    ));
+
+    let (observe_stop, observe_stop_rx) = watch::channel(false);
+    let observer =
+        tokio::spawn(Arc::clone(&node).observe(Duration::from_millis(10), observe_stop_rx));
+    node.start(
+        initialize_all(&ctx),
+        fixture.client(),
+        fixture.stop_receiver(),
+    )
+    .await
+    .unwrap();
+    let initial = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = heartbeat_rx.borrow_and_update().clone();
+            if matches!(state.as_ref(), HeartbeatState::Active { .. }) {
+                break state;
+            }
+            heartbeat_rx
+                .changed()
+                .await
+                .expect("Node observer must keep the state channel open");
+        }
+    })
+    .await
+    .expect("registered regions must publish Active");
+    let HeartbeatState::Active { store, regions } = initial.as_ref() else {
+        panic!("Node observer must publish Active after registration");
+    };
+    assert_eq!(store.store_id, 1);
+    assert_eq!(store.replica_count, 2);
+    assert_eq!(regions.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+    let generation = regions[&1].generation;
+
+    let write = node
+        .txn(route(1), put_txn(Bytes::from_static(b"b"), b"value"))
+        .await
+        .unwrap();
+    let progressed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = heartbeat_rx.borrow_and_update().clone();
+            if let HeartbeatState::Active { regions, .. } = state.as_ref()
+                && regions[&1].heartbeat.watermark >= write.revision
+            {
+                break state;
+            }
+            heartbeat_rx
+                .changed()
+                .await
+                .expect("Node observer must keep the state channel open");
+        }
+    })
+    .await
+    .expect("the applied watermark must be observed");
+    let HeartbeatState::Active { regions, .. } = progressed.as_ref() else {
+        panic!("Node observer must retain Active");
+    };
+    assert_eq!(regions[&1].generation, generation);
+    assert_eq!(regions[&1].heartbeat.watermark, write.revision);
+
+    node.begin_stop();
+    observe_stop.send_replace(true);
+    observer.await.unwrap().unwrap();
+    fixture.close().await;
+    node.stop().await.unwrap();
+    node.finish_stop();
 }

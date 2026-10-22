@@ -53,7 +53,7 @@ async fn start_store(config: Config) -> (StoreHandle, Serving) {
 }
 
 pub(crate) async fn serve_three_stores(
-    proxy_address: SocketAddr,
+    scheduler_endpoint: SocketAddr,
     scheduler_address: SocketAddr,
     region_interval: Duration,
 ) -> (Vec<StoreHandle>, Vec<TempDir>, Vec<Serving>) {
@@ -65,7 +65,7 @@ pub(crate) async fn serve_three_stores(
                 client_address: "127.0.0.1:0".to_owned(),
                 peer_address: "127.0.0.1:0".to_owned(),
             },
-            proxy_address.to_string(),
+            scheduler_endpoint.to_string(),
             ClusterConfig {
                 replicas: 3,
                 bootstrap: index == 0,
@@ -219,7 +219,7 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
         );
         let ctx = Arc::new(NodeContext { config, store_meta });
         let storage = crate::raft::SharedStorage::open(&unique_dir("node-cluster")).unwrap();
-        let node = Arc::new(NodeStorage::new(ctx, storage, tso.client()));
+        let node = Arc::new(NodeStorage::new(ctx, storage, tso.heartbeats()));
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
         nodes.push(NodeFixture { node, peer_server });
@@ -227,11 +227,24 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
     let mut joins = tokio::task::JoinSet::new();
     for fixture in nodes.iter().skip(1) {
         let node = Arc::clone(&fixture.node);
-        joins.spawn(async move { node.start(BTreeMap::from([(1, PeerStartMode::Join)])).await });
+        let revision_tx = tso.client();
+        let stop = tso.stop_receiver();
+        joins.spawn(async move {
+            node.start(
+                BTreeMap::from([(1, PeerStartMode::Join)]),
+                revision_tx,
+                stop,
+            )
+            .await
+        });
     }
     nodes[0]
         .node
-        .start(BTreeMap::from([(1, PeerStartMode::Initialize)]))
+        .start(
+            BTreeMap::from([(1, PeerStartMode::Initialize)]),
+            tso.client(),
+            tso.stop_receiver(),
+        )
         .await
         .unwrap();
     while let Some(joined) = joins.join_next().await {
@@ -243,6 +256,10 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
 impl NodeCluster {
     pub(crate) async fn stop(self) {
         let NodeCluster { nodes, tso } = self;
+        for fixture in &nodes {
+            fixture.node.begin_stop();
+        }
+        tso.close().await;
         for fixture in nodes {
             let NodeFixture { node, peer_server } = fixture;
             let (shutdown, task) = peer_server.into_parts();
@@ -251,6 +268,5 @@ impl NodeCluster {
             task.await.unwrap().unwrap();
             node.finish_stop();
         }
-        tso.close().await;
     }
 }

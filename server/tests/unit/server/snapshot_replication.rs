@@ -99,7 +99,7 @@ impl Replica {
         let ctx = Arc::new(NodeContext { config, store_meta });
         let storage = SharedStorage::open(&data_dir).unwrap();
         let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
-        let node = Arc::new(NodeStorage::new(ctx, storage, tso.client()));
+        let node = Arc::new(NodeStorage::new(ctx, storage, tso.heartbeats()));
         let peer_addr = socket.local_addr().unwrap();
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let (peer_shutdown, peer_task) = if let Some(chunks) = chunks {
@@ -120,7 +120,11 @@ impl Replica {
             PeerServer::serve(listener, node.clone()).into_parts()
         };
         let _ = node
-            .start(BTreeMap::from([(1, crate::peer::PeerStartMode::Join)]))
+            .start(
+                BTreeMap::from([(1, crate::peer::PeerStartMode::Join)]),
+                tso.client(),
+                tso.stop_receiver(),
+            )
             .await;
         Self {
             node,
@@ -147,6 +151,8 @@ impl Replica {
             data_dir,
             snap_dir,
         } = self;
+        node.begin_stop();
+        tso.close().await;
         node.stop().await.unwrap();
         drop(peer_shutdown);
         tokio::time::timeout(WAIT, peer_task)
@@ -157,7 +163,6 @@ impl Replica {
         node.finish_stop();
         assert!(TcpStream::connect(peer_addr).await.is_err());
         drop(node);
-        tso.close().await;
         for path in [data_dir, snap_dir] {
             std::fs::remove_dir_all(&path).unwrap();
             assert!(!path.exists());
@@ -174,6 +179,8 @@ impl Replica {
             data_dir,
             snap_dir,
         } = self;
+        node.begin_stop();
+        tso.close().await;
         let stopped = node.stop().await;
         drop(peer_shutdown);
         tokio::time::timeout(WAIT, peer_task)
@@ -194,7 +201,6 @@ impl Replica {
         }
         assert!(TcpStream::connect(peer_addr).await.is_err());
         drop(node);
-        tso.close().await;
         for path in [data_dir, snap_dir] {
             std::fs::remove_dir_all(&path).unwrap();
             assert!(!path.exists());

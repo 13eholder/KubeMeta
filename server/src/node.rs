@@ -12,11 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use router::Router;
-use tokio::time::Instant;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, sleep_until};
 
-use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use crate::command::{
+    CommandMeta, ExecutionError, HeartbeatState, PeerIdentity, RangeCommand, RangeOutcome,
+    RegionHeartbeat, RegionObservation, RevisionRequest, StoreHeartbeat, TxnCommand, TxnOutcome,
+};
 use crate::context::{NodeContext, StoreMeta};
-use crate::peer::{HeartbeatSnapshot, Peer, PeerError, PeerStartMode, RaftStopError};
+use crate::peer::{Peer, PeerStartMode, RaftStopError};
 use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
 use crate::tasks::{TaskSet, TaskSetError};
 
@@ -24,6 +28,8 @@ use crate::tasks::{TaskSet, TaskSetError};
 pub(crate) enum NodeStartError {
     #[error("start plan does not match described regions (missing: {missing:?}, extra: {extra:?})")]
     PlanMismatch { missing: Vec<u64>, extra: Vec<u64> },
+    #[error("node start was canceled")]
+    Canceled,
     #[error("start region {region_id}")]
     Region {
         region_id: u64,
@@ -46,6 +52,12 @@ pub(crate) enum NodeStopError {
         #[from]
         source: TaskSetError,
     },
+    #[error("node cleanup failed after {primary}; cleanup: {cleanup}")]
+    Cleanup {
+        #[source]
+        primary: Box<NodeStopError>,
+        cleanup: Box<NodeStopError>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +68,8 @@ pub(crate) enum NodeRuntimeError {
         #[source]
         source: openraft::error::Fatal<u64>,
     },
+    #[error("node stop signal closed")]
+    StopClosed,
 }
 
 pub(crate) struct NodeStorage {
@@ -63,33 +77,40 @@ pub(crate) struct NodeStorage {
     ctx: Arc<NodeContext>,
     router: Arc<Router>,
     snapshot_manager: SnapshotManager,
-    tso: crate::scheduler::TsoClient,
+    heartbeats: watch::Sender<Arc<HeartbeatState>>,
     tasks: Arc<TaskSet>,
     stopping: AtomicBool,
+    started: AtomicBool,
+    stop_complete: AtomicBool,
 }
 
 impl NodeStorage {
     pub(crate) fn new(
         ctx: Arc<NodeContext>,
         storage: SharedStorage,
-        tso: crate::scheduler::TsoClient,
+        heartbeats: watch::Sender<Arc<HeartbeatState>>,
     ) -> Self {
         let snapshot_manager = SnapshotManager::new(ctx.config.storage.snap_dir.clone());
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
+        heartbeats.send_replace(Arc::new(HeartbeatState::Pending));
         Self {
             storage,
             ctx,
             router,
             snapshot_manager,
-            tso,
+            heartbeats,
             tasks: Arc::new(TaskSet::new()),
             stopping: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            stop_complete: AtomicBool::new(false),
         }
     }
 
     pub(crate) async fn start(
         &self,
         plan: BTreeMap<u64, PeerStartMode>,
+        revision_tx: mpsc::Sender<RevisionRequest>,
+        mut stop: watch::Receiver<bool>,
     ) -> Result<(), NodeStartError> {
         let regions = self.ctx.store_meta.regions();
         let missing = regions
@@ -105,59 +126,94 @@ impl NodeStorage {
         if !missing.is_empty() || !extra.is_empty() {
             return Err(NodeStartError::PlanMismatch { missing, extra });
         }
+        if *stop.borrow_and_update() {
+            return Err(NodeStartError::Canceled);
+        }
         let mut staged = Vec::with_capacity(plan.len());
         for (&region_id, mode) in &plan {
+            if *stop.borrow_and_update() {
+                return Err(NodeStartError::Canceled);
+            }
             let peer = self
-                .assemble_peer(region_id)
+                .assemble_peer(region_id, revision_tx.clone())
                 .await
                 .map_err(|source| NodeStartError::Region { region_id, source })?;
             self.router.stage(peer.clone());
             staged.push((region_id, peer, *mode));
+            if *stop.borrow_and_update() {
+                return Err(NodeStartError::Canceled);
+            }
         }
         for (region_id, peer, mode) in staged {
+            if *stop.borrow_and_update() {
+                return Err(NodeStartError::Canceled);
+            }
             let deadline = Instant::now()
                 + Duration::from_millis(self.ctx.config.raft.region_start_timeout_ms);
             peer.start(mode, deadline)
                 .await
                 .map_err(|source| NodeStartError::Region { region_id, source })?;
             self.router.register(peer);
+            if *stop.borrow_and_update() {
+                return Err(NodeStartError::Canceled);
+            }
         }
+        self.started.store(true, Ordering::Release);
         Ok(())
     }
 
-    pub(crate) async fn stop(&self) -> Result<(), NodeStopError> {
+    pub(crate) fn begin_stop(&self) {
         if self.stopping.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return;
         }
-        let peers = self.router.peers();
-        for peer in &peers {
+        for peer in self.router.peers() {
             peer.close();
         }
         self.tasks.close_external_producers();
-        let mut first: Option<NodeStopError> = None;
+    }
+
+    pub(crate) async fn stop(&self) -> Result<(), NodeStopError> {
+        if self.stop_complete.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.begin_stop();
+        let peers = self.router.peers();
+        let mut failure: Option<NodeStopError> = None;
         for peer in &peers {
             if let Err(source) = peer.stop().await {
                 let error = NodeStopError::Region {
                     region_id: peer.region_id(),
                     source,
                 };
-                if first.is_none() {
-                    first = Some(error);
-                }
+                failure = Some(match failure {
+                    None => error,
+                    Some(primary) => NodeStopError::Cleanup {
+                        primary: Box::new(primary),
+                        cleanup: Box::new(error),
+                    },
+                });
             }
         }
-        let tasks = self
-            .tasks
-            .wait()
-            .await
-            .err()
-            .map(|source| NodeStopError::Tasks { source });
-        first.or(tasks).map_or(Ok(()), Err)
+        if let Err(source) = self.tasks.wait().await {
+            let cleanup = NodeStopError::Tasks { source };
+            failure = Some(match failure {
+                None => cleanup,
+                Some(primary) => NodeStopError::Cleanup {
+                    primary: Box::new(primary),
+                    cleanup: Box::new(cleanup),
+                },
+            });
+        }
+        self.stop_complete.store(true, Ordering::Release);
+        failure.map_or(Ok(()), Err)
     }
 
     pub(crate) fn finish_stop(&self) {
         self.stopping.store(false, Ordering::Release);
+        self.started.store(false, Ordering::Release);
         self.router.clear();
+        self.heartbeats
+            .send_replace(Arc::new(HeartbeatState::Pending));
     }
 
     pub(crate) async fn check_raft_groups(&self) -> Result<(), NodeRuntimeError> {
@@ -174,6 +230,91 @@ impl NodeStorage {
             }
         }
         Ok(())
+    }
+    pub(crate) async fn observe(
+        self: Arc<Self>,
+        interval: Duration,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<(), NodeRuntimeError> {
+        let mut generations: BTreeMap<u64, (u64, RegionHeartbeatIdentity)> = BTreeMap::new();
+        loop {
+            if *stop.borrow_and_update() {
+                return Ok(());
+            }
+            let health = tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() {
+                        return Err(NodeRuntimeError::StopClosed);
+                    }
+                    if *stop.borrow_and_update() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                result = self.check_raft_groups() => result,
+            };
+            health?;
+
+            let state = if !self.started.load(Ordering::Acquire)
+                || self.stopping.load(Ordering::Acquire)
+            {
+                HeartbeatState::Pending
+            } else {
+                let mut regions = BTreeMap::new();
+                let mut complete = true;
+                for &region_id in self.ctx.store_meta.regions().keys() {
+                    let Some(peer) = self.router.peer(region_id) else {
+                        complete = false;
+                        break;
+                    };
+                    let heartbeat = peer.heartbeat_snapshot();
+                    let generation = observe_generation(&mut generations, region_id, &heartbeat);
+                    regions.insert(
+                        region_id,
+                        RegionObservation {
+                            generation,
+                            heartbeat,
+                        },
+                    );
+                }
+                if complete {
+                    generations.retain(|region_id, _| regions.contains_key(region_id));
+                    HeartbeatState::Active {
+                        store: StoreHeartbeat {
+                            store_id: self.ctx.store_meta.store_id,
+                            capacity_bytes: 0,
+                            available_bytes: 0,
+                            replica_count: regions.len() as u32,
+                        },
+                        regions,
+                    }
+                } else {
+                    generations.clear();
+                    HeartbeatState::Pending
+                }
+            };
+            let changed = {
+                let current = self.heartbeats.borrow();
+                &**current != &state
+            };
+            if changed {
+                self.heartbeats.send_replace(Arc::new(state));
+            }
+
+            tokio::select! {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() {
+                        return Err(NodeRuntimeError::StopClosed);
+                    }
+                    if *stop.borrow_and_update() {
+                        return Ok(());
+                    }
+                }
+                _ = sleep_until(Instant::now() + interval) => {}
+            }
+        }
     }
 
     pub(crate) fn tasks(&self) -> Arc<TaskSet> {
@@ -220,7 +361,11 @@ impl NodeStorage {
             .await
     }
 
-    async fn assemble_peer(&self, region_id: u64) -> Result<Peer, RaftStartError> {
+    async fn assemble_peer(
+        &self,
+        region_id: u64,
+        revision_tx: mpsc::Sender<RevisionRequest>,
+    ) -> Result<Peer, RaftStartError> {
         let Some(region) = self.ctx.store_meta.regions().get(&region_id) else {
             panic!("region {region_id} is not described in shared store meta");
         };
@@ -239,12 +384,12 @@ impl NodeStorage {
             region_id,
             Arc::clone(&self.ctx),
             raft_group,
-            self.tso.clone(),
+            revision_tx,
             Arc::clone(&self.tasks),
         ))
     }
 
-    pub(crate) fn heartbeat_snapshot(&self, region_id: u64) -> HeartbeatSnapshot {
+    pub(crate) fn heartbeat_snapshot(&self, region_id: u64) -> RegionHeartbeat {
         let Some(peer) = self.router.peer(region_id) else {
             panic!("region {region_id} is not registered");
         };
@@ -259,9 +404,9 @@ impl NodeStorage {
         &self,
         meta: CommandMeta,
         command: TxnCommand,
-    ) -> Result<TxnOutcome, PeerError> {
+    ) -> Result<TxnOutcome, ExecutionError> {
         if self.stopping.load(Ordering::Acquire) {
-            return Err(PeerError::Unavailable { diagnostic: None });
+            return Err(ExecutionError::Unavailable { diagnostic: None });
         }
         self.router.txn(meta, command).await
     }
@@ -270,9 +415,9 @@ impl NodeStorage {
         &self,
         meta: CommandMeta,
         command: RangeCommand,
-    ) -> Result<RangeOutcome, PeerError> {
+    ) -> Result<RangeOutcome, ExecutionError> {
         if self.stopping.load(Ordering::Acquire) {
-            return Err(PeerError::Unavailable { diagnostic: None });
+            return Err(ExecutionError::Unavailable { diagnostic: None });
         }
         self.router.range(meta, command).await
     }
@@ -288,16 +433,49 @@ impl NodeStorage {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct RegionHeartbeatIdentity {
+    peer_id: u64,
+    leader_id: Option<u64>,
+    leader_term: u64,
+    peers: Vec<PeerIdentity>,
+}
+
+fn observe_generation(
+    generations: &mut BTreeMap<u64, (u64, RegionHeartbeatIdentity)>,
+    region_id: u64,
+    heartbeat: &RegionHeartbeat,
+) -> u64 {
+    let identity = RegionHeartbeatIdentity {
+        peer_id: heartbeat.peer_id,
+        leader_id: heartbeat.leader_id,
+        leader_term: heartbeat.leader_term,
+        peers: heartbeat.peers.clone(),
+    };
+    let generation = match generations.get(&region_id) {
+        None => 1,
+        Some((generation, previous)) if previous == &identity => *generation,
+        Some((generation, _)) => generation
+            .checked_add(1)
+            .expect("heartbeat observation generation exhausted"),
+    };
+    generations.insert(region_id, (generation, identity));
+    generation
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use crate::config::Config;
-    use crate::scheduler::TsoClient;
+    use tokio::sync::{mpsc, oneshot, watch};
 
+    use crate::command::{HeartbeatState, RevisionRequest};
+    use crate::config::Config;
+    use crate::scheduler::{ClientRunError, ControlPlaneReadiness, HeartbeatConfig};
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
     /// 每次调用返回唯一的临时目录路径；目录由打开该路径的存储创建。
@@ -334,42 +512,57 @@ pub(crate) mod test_support {
     }
 
     pub(crate) struct TsoFixture {
-        client: TsoClient,
-        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        revision_tx: mpsc::Sender<RevisionRequest>,
+        heartbeats: watch::Sender<Arc<HeartbeatState>>,
+        stop: watch::Sender<bool>,
+        _ready: watch::Receiver<ControlPlaneReadiness>,
+        client_task: Option<tokio::task::JoinHandle<Result<(), ClientRunError>>>,
+        shutdown: Option<oneshot::Sender<()>>,
         task: Option<tokio::task::JoinHandle<Result<(), ::scheduler::ServeError>>>,
-        directory: PathBuf,
     }
 
     impl TsoFixture {
-        pub(crate) fn client(&self) -> TsoClient {
-            self.client.clone()
+        pub(crate) fn client(&self) -> mpsc::Sender<RevisionRequest> {
+            self.revision_tx.clone()
         }
 
-        pub(crate) async fn close(mut self) {
+        pub(crate) fn heartbeats(&self) -> watch::Sender<Arc<HeartbeatState>> {
+            self.heartbeats.clone()
+        }
+
+        pub(crate) fn stop_receiver(&self) -> watch::Receiver<bool> {
+            self.stop.subscribe()
+        }
+
+        pub(crate) async fn stop_scheduler(&mut self) {
             if let Some(shutdown) = self.shutdown.take() {
                 let _ = shutdown.send(());
             }
-            if let Some(mut task) = self.task.take()
-                && tokio::time::timeout(Duration::from_secs(10), &mut task)
-                    .await
-                    .is_err()
-            {
-                task.abort();
-                let _ = task.await;
+            if let Some(task) = self.task.take() {
+                task.await
+                    .expect("scheduler serve task must join")
+                    .expect("scheduler must stop cleanly");
             }
-            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+
+        pub(crate) async fn close(mut self) {
+            self.stop.send_replace(true);
+            if let Some(client_task) = self.client_task.take() {
+                client_task
+                    .await
+                    .expect("client driver must join")
+                    .expect("client driver must stop cleanly");
+            }
+            self.stop_scheduler().await;
         }
     }
 
     impl Drop for TsoFixture {
         fn drop(&mut self) {
+            self.stop.send_replace(true);
             if let Some(shutdown) = self.shutdown.take() {
                 let _ = shutdown.send(());
             }
-            if let Some(task) = self.task.take() {
-                task.abort();
-            }
-            let _ = std::fs::remove_dir_all(&self.directory);
         }
     }
 
@@ -386,7 +579,7 @@ pub(crate) mod test_support {
             .await
             .expect("scheduler must reserve its endpoint");
         let address = server.local_addr();
-        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let (shutdown, receiver) = oneshot::channel();
         let cleanup_dir = directory.clone();
         let task = tokio::spawn(async move {
             let result = server
@@ -398,19 +591,35 @@ pub(crate) mod test_support {
             result
         });
 
-        let endpoint = format!("{address}");
-        let mut client =
-            crate::scheduler::Client::connect(&endpoint).expect("scheduler endpoint must be valid");
-        client
-            .get_members()
-            .await
-            .expect("scheduler discovery must succeed");
+        let client = crate::scheduler::Client::connect_with(
+            &format!("{address}"),
+            crate::scheduler::ClientPolicy::default(),
+        )
+        .await
+        .expect("scheduler discovery must succeed");
+        let permit_capacity = configs().node.admission_permits * 3;
+        let (revision_tx, revision_rx) = mpsc::channel(permit_capacity);
+        let (heartbeats, heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
+        let (stop, stop_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = watch::channel(ControlPlaneReadiness::Pending);
+        let heartbeat_config =
+            HeartbeatConfig::new(Duration::from_secs(60), Duration::from_secs(60));
+        let client_task = tokio::spawn(client.run(
+            heartbeat_rx,
+            revision_rx,
+            ready_tx,
+            heartbeat_config,
+            stop_rx,
+        ));
 
         TsoFixture {
-            client: client.tso_client(),
+            revision_tx,
+            heartbeats,
+            stop,
+            _ready: ready_rx,
+            client_task: Some(client_task),
             shutdown: Some(shutdown),
             task: Some(task),
-            directory,
         }
     }
 }

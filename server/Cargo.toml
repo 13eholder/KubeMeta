@@ -22,4 +22,6 @@ bincode.workspace = true
 crc32fast.workspace = true
 fs-err.workspace = true
 kubemeta-rocksdb.workspace = true
+
+[dev-dependencies]
 scheduler = { path = "../scheduler" }

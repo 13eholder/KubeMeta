@@ -4,15 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use openraft::error::ClientWriteError;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
-use super::{OutcomeUnknownCause, PeerError};
 use crate::command::{
-    RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome,
+    ExecutionError, OutcomeUnknownCause, RaftCommand, RaftOutcome, RangeCommand, RangeOutcome,
+    RevisionFailure, RevisionRequest, TsoRange, TxnCommand, TxnOutcome, allocate_revision,
+    peek_revision,
 };
 use crate::raft::RaftGroup;
-use crate::scheduler::{TsoClient, TsoRange};
 use crate::tasks::{TaskParent, TaskSet, TaskSetError};
 
 const MAX_REVISION_REPLACEMENTS: u8 = 3;
@@ -32,7 +32,7 @@ impl AdmissionGate {
         *self.closed.lock().expect("admission gate lock poisoned") = true;
     }
 
-    fn check(&self) -> Result<(), PeerError> {
+    fn check(&self) -> Result<(), ExecutionError> {
         if self.is_closed() {
             Err(unavailable("peer execution is closed to new admissions"))
         } else {
@@ -47,7 +47,7 @@ impl AdmissionGate {
     pub(super) fn begin_admission(
         &self,
         stage: &watch::Sender<WriteStage>,
-    ) -> Result<bool, PeerError> {
+    ) -> Result<bool, ExecutionError> {
         let closed = self.closed.lock().expect("admission gate lock poisoned");
         if *closed {
             return Err(unavailable("peer closed before Raft admission"));
@@ -83,14 +83,28 @@ pub(super) enum WriteStage {
 
 struct CallerLifetime {
     alive: Arc<AtomicBool>,
-    cancellations: watch::Sender<u64>,
+    cancellation: Arc<StdMutex<Option<watch::Sender<u64>>>>,
+    completed: bool,
+}
+
+impl CallerLifetime {
+    fn complete(&mut self) {
+        self.completed = true;
+    }
 }
 
 impl Drop for CallerLifetime {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        self.cancellations
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        if !self.completed
+            && let Some(cancellations) = self
+                .cancellation
+                .lock()
+                .expect("write cancellation lock poisoned")
+                .as_ref()
+        {
+            cancellations.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
     }
 }
 
@@ -123,7 +137,7 @@ impl Drop for ReadCallerLifetime {
 
 pub(super) struct PeerExecution {
     permits: Arc<Semaphore>,
-    tso: TsoClient,
+    tso: mpsc::Sender<RevisionRequest>,
     tasks: Arc<TaskSet>,
     writes: Arc<WriteCoordinator>,
     reads: Arc<ReadCoordinator>,
@@ -131,7 +145,11 @@ pub(super) struct PeerExecution {
 }
 
 impl PeerExecution {
-    pub(super) fn new(permit_capacity: usize, tso: TsoClient, tasks: Arc<TaskSet>) -> Self {
+    pub(super) fn new(
+        permit_capacity: usize,
+        tso: mpsc::Sender<RevisionRequest>,
+        tasks: Arc<TaskSet>,
+    ) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(permit_capacity)),
             tso,
@@ -151,15 +169,17 @@ impl PeerExecution {
         raft: RaftGroup,
         deadline: Instant,
         command: TxnCommand,
-    ) -> Result<TxnOutcome, PeerError> {
+    ) -> Result<TxnOutcome, ExecutionError> {
         self.admission.check()?;
         let permit = self.acquire_permit(deadline).await?;
         let (reply, mut reply_rx) = oneshot::channel();
         let (stage_tx, mut stage_rx) = watch::channel(WriteStage::Waiting);
         let alive = Arc::new(AtomicBool::new(true));
-        let _lifetime = CallerLifetime {
+        let cancellation = Arc::new(StdMutex::new(None));
+        let mut lifetime = CallerLifetime {
             alive: Arc::clone(&alive),
-            cancellations: self.writes.cancellations.clone(),
+            cancellation: Arc::clone(&cancellation),
+            completed: false,
         };
         let job = WriteJob {
             command,
@@ -169,6 +189,7 @@ impl PeerExecution {
             _permit: permit,
             reply,
             alive,
+            cancellation,
             stage: stage_tx.clone(),
             stage_rx: stage_rx.clone(),
         };
@@ -182,9 +203,17 @@ impl PeerExecution {
 
         tokio::select! {
             biased;
-            result = &mut reply_rx => reply_result(result, *stage_rx.borrow()),
+            result = &mut reply_rx => {
+                if result.is_ok() {
+                    lifetime.complete();
+                }
+                reply_result(result, *stage_rx.borrow())
+            }
             _ = sleep_until(deadline) => {
-                wait_after_write_deadline(&mut reply_rx, &mut stage_rx, &stage_tx).await
+                let result =
+                    wait_after_write_deadline(&mut reply_rx, &mut stage_rx, &stage_tx).await;
+                lifetime.complete();
+                result
             }
         }
     }
@@ -194,7 +223,7 @@ impl PeerExecution {
         raft: RaftGroup,
         deadline: Instant,
         command: RangeCommand,
-    ) -> Result<RangeOutcome, PeerError> {
+    ) -> Result<RangeOutcome, ExecutionError> {
         self.admission.check()?;
         let permit = self.acquire_permit(deadline).await?;
         let (reply, mut reply_rx) = oneshot::channel();
@@ -240,7 +269,10 @@ impl PeerExecution {
         }
     }
 
-    async fn acquire_permit(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, PeerError> {
+    async fn acquire_permit(
+        &self,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, ExecutionError> {
         tokio::select! {
             biased;
             result = Arc::clone(&self.permits).acquire_owned() => {
@@ -257,8 +289,9 @@ struct WriteJob {
     replacements: u8,
     observed_watermark: i64,
     _permit: OwnedSemaphorePermit,
-    reply: oneshot::Sender<Result<TxnOutcome, PeerError>>,
+    reply: oneshot::Sender<Result<TxnOutcome, ExecutionError>>,
     alive: Arc<AtomicBool>,
+    cancellation: Arc<StdMutex<Option<watch::Sender<u64>>>>,
     stage: watch::Sender<WriteStage>,
     stage_rx: watch::Receiver<WriteStage>,
 }
@@ -270,20 +303,15 @@ struct WriteQueueState {
 
 struct WriteCoordinator {
     state: StdMutex<WriteQueueState>,
-    cancellations: watch::Sender<u64>,
-    cancellation_rx: watch::Receiver<u64>,
 }
 
 impl WriteCoordinator {
     fn new() -> Self {
-        let (cancellations, cancellation_rx) = watch::channel(0);
         Self {
             state: StdMutex::new(WriteQueueState {
                 pending: VecDeque::new(),
                 running: false,
             }),
-            cancellations,
-            cancellation_rx,
         }
     }
 
@@ -291,7 +319,7 @@ impl WriteCoordinator {
         self: &Arc<Self>,
         job: WriteJob,
         raft: RaftGroup,
-        tso: TsoClient,
+        tso: mpsc::Sender<RevisionRequest>,
         tasks: Arc<TaskSet>,
         admission: Arc<AdmissionGate>,
     ) {
@@ -309,18 +337,9 @@ impl WriteCoordinator {
             return;
         }
         let coordinator = Arc::clone(self);
-        let cancellation_rx = self.cancellation_rx.clone();
         let task_set = Arc::clone(&tasks);
         let spawned = task_set.spawn(None, move |parent| {
-            run_write_queue(
-                coordinator,
-                raft,
-                tso,
-                cancellation_rx,
-                parent,
-                tasks,
-                admission,
-            )
+            run_write_queue(coordinator, raft, tso, parent, tasks, admission)
         });
         match spawned {
             Ok(()) => {
@@ -341,11 +360,28 @@ impl WriteCoordinator {
     }
 }
 
+fn bind_write_batch_cancellations(jobs: &[WriteJob]) -> (watch::Sender<u64>, watch::Receiver<u64>) {
+    let (cancellations, cancellation_rx) = watch::channel(0);
+    for job in jobs {
+        *job.cancellation
+            .lock()
+            .expect("write cancellation lock poisoned") = Some(cancellations.clone());
+    }
+    (cancellations, cancellation_rx)
+}
+
+fn clear_write_batch_cancellations(jobs: &[WriteJob]) {
+    for job in jobs {
+        *job.cancellation
+            .lock()
+            .expect("write cancellation lock poisoned") = None;
+    }
+}
+
 async fn run_write_queue(
     coordinator: Arc<WriteCoordinator>,
     raft: RaftGroup,
-    tso: TsoClient,
-    mut cancellation_rx: watch::Receiver<u64>,
+    tso: mpsc::Sender<RevisionRequest>,
     parent: TaskParent,
     tasks: Arc<TaskSet>,
     admission: Arc<AdmissionGate>,
@@ -362,6 +398,7 @@ async fn run_write_queue(
         while !pending.is_empty() {
             let batch_len = pending.len().min(u32::MAX as usize);
             let batch: Vec<_> = pending.drain(..batch_len).collect();
+            let (batch_cancellations, mut cancellation_rx) = bind_write_batch_cancellations(&batch);
             run_write_batch(
                 batch,
                 Arc::clone(&coordinator),
@@ -373,6 +410,7 @@ async fn run_write_queue(
                 Arc::clone(&admission),
             )
             .await;
+            drop(batch_cancellations);
         }
     }
 }
@@ -382,7 +420,7 @@ async fn run_write_batch(
     jobs: Vec<WriteJob>,
     coordinator: Arc<WriteCoordinator>,
     raft: RaftGroup,
-    tso: TsoClient,
+    tso: mpsc::Sender<RevisionRequest>,
     cancellation_rx: &mut watch::Receiver<u64>,
     parent: &TaskParent,
     tasks: &Arc<TaskSet>,
@@ -446,7 +484,7 @@ async fn run_write_batch(
                         match receiver.await {
                             Err(_) => finish_write(
                                 job,
-                                Err(PeerError::OutcomeUnknown {
+                                Err(ExecutionError::OutcomeUnknown {
                                     cause: OutcomeUnknownCause::ReplyLost,
                                 }),
                             ),
@@ -510,12 +548,13 @@ async fn run_write_batch(
 async fn allocate_write_batch(
     mut jobs: Vec<WriteJob>,
     raft: &RaftGroup,
-    tso: &TsoClient,
+    tso: &mpsc::Sender<RevisionRequest>,
     cancellation_rx: &mut watch::Receiver<u64>,
 ) -> Option<(Vec<WriteJob>, TsoRange)> {
     loop {
         prune_write_jobs(&mut jobs);
         if jobs.is_empty() {
+            clear_write_batch_cancellations(&jobs);
             return None;
         }
         let observed_watermark = jobs
@@ -538,7 +577,7 @@ async fn allocate_write_batch(
             .map(|job| job.deadline)
             .max()
             .expect("nonempty write batch has a deadline");
-        let allocation = tso.allocate(count, min_revision, max_deadline);
+        let allocation = allocate_revision(tso, count, min_revision, max_deadline);
         tokio::pin!(allocation);
         let result = tokio::select! {
             biased;
@@ -547,10 +586,11 @@ async fn allocate_write_batch(
             _ = sleep_until(min_deadline) => None,
         };
         if let Some(result) = result {
+            clear_write_batch_cancellations(&jobs);
             match result {
                 Ok(range) => return Some((jobs, range)),
                 Err(error) => {
-                    finish_tso_failed_writes(jobs, error.to_string());
+                    finish_tso_failed_writes(jobs, revision_diagnostic(error));
                     return None;
                 }
             }
@@ -580,40 +620,40 @@ fn write_job_live(job: &WriteJob) -> bool {
         && Instant::now() < job.deadline
 }
 
-fn finish_or_drop_write(job: WriteJob, error: PeerError) {
+fn finish_or_drop_write(job: WriteJob, error: ExecutionError) {
     if job.alive.load(Ordering::Acquire) && !job.reply.is_closed() {
         finish_write(job, Err(error));
     }
 }
 
-fn finish_tso_failed_writes(jobs: Vec<WriteJob>, diagnostic: String) {
+fn finish_tso_failed_writes(jobs: Vec<WriteJob>, diagnostic: Arc<str>) {
     for job in jobs {
         if job.alive.load(Ordering::Acquire) && !job.reply.is_closed() {
-            finish_write(job, Err(unavailable(diagnostic.clone())));
+            finish_write(job, Err(unavailable(Arc::clone(&diagnostic))));
         } else {
             drop(job);
         }
     }
 }
 
-fn finish_write(job: WriteJob, result: Result<TxnOutcome, PeerError>) {
+fn finish_write(job: WriteJob, result: Result<TxnOutcome, ExecutionError>) {
     let _ = job.reply.send(result);
     job.stage.send_replace(WriteStage::Done);
 }
 
 fn reply_result(
-    result: Result<Result<TxnOutcome, PeerError>, oneshot::error::RecvError>,
+    result: Result<Result<TxnOutcome, ExecutionError>, oneshot::error::RecvError>,
     stage: WriteStage,
-) -> Result<TxnOutcome, PeerError> {
+) -> Result<TxnOutcome, ExecutionError> {
     match result {
         Ok(result) => result,
         Err(_) => Err(write_reply_lost(stage)),
     }
 }
 
-fn write_reply_lost(stage: WriteStage) -> PeerError {
+fn write_reply_lost(stage: WriteStage) -> ExecutionError {
     if stage == WriteStage::InFlight {
-        PeerError::OutcomeUnknown {
+        ExecutionError::OutcomeUnknown {
             cause: OutcomeUnknownCause::ReplyLost,
         }
     } else {
@@ -622,10 +662,10 @@ fn write_reply_lost(stage: WriteStage) -> PeerError {
 }
 
 async fn wait_after_write_deadline(
-    reply_rx: &mut oneshot::Receiver<Result<TxnOutcome, PeerError>>,
+    reply_rx: &mut oneshot::Receiver<Result<TxnOutcome, ExecutionError>>,
     stage_rx: &mut watch::Receiver<WriteStage>,
     stage_tx: &watch::Sender<WriteStage>,
-) -> Result<TxnOutcome, PeerError> {
+) -> Result<TxnOutcome, ExecutionError> {
     loop {
         match reply_rx.try_recv() {
             Ok(result) => return result,
@@ -670,7 +710,7 @@ async fn wait_after_write_deadline(
                     return Err(write_reply_lost(WriteStage::InFlight));
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {
-                    return Err(PeerError::OutcomeUnknown {
+                    return Err(ExecutionError::OutcomeUnknown {
                         cause: OutcomeUnknownCause::Timeout,
                     });
                 }
@@ -692,7 +732,7 @@ struct ReadJob {
     deadline: Instant,
     observed_watermark: i64,
     _permit: OwnedSemaphorePermit,
-    reply: oneshot::Sender<Result<RangeOutcome, PeerError>>,
+    reply: oneshot::Sender<Result<RangeOutcome, ExecutionError>>,
     alive: Arc<AtomicBool>,
     cancellation: Arc<StdMutex<Option<watch::Sender<u64>>>>,
 }
@@ -720,7 +760,7 @@ impl ReadCoordinator {
         self: &Arc<Self>,
         job: ReadJob,
         raft: RaftGroup,
-        tso: TsoClient,
+        tso: mpsc::Sender<RevisionRequest>,
         tasks: Arc<TaskSet>,
         admission: Arc<AdmissionGate>,
     ) {
@@ -754,7 +794,7 @@ async fn run_read_queue(
     tasks: Arc<TaskSet>,
     coordinator: Arc<ReadCoordinator>,
     raft: RaftGroup,
-    tso: TsoClient,
+    tso: mpsc::Sender<RevisionRequest>,
     parent: TaskParent,
     admission: Arc<AdmissionGate>,
 ) {
@@ -795,7 +835,7 @@ async fn run_read_queue(
 async fn process_read_batch(
     mut jobs: Vec<ReadJob>,
     raft: RaftGroup,
-    tso: TsoClient,
+    tso: mpsc::Sender<RevisionRequest>,
     mut cancellation_rx: watch::Receiver<u64>,
     admission: Arc<AdmissionGate>,
 ) {
@@ -828,7 +868,7 @@ async fn process_read_batch(
             .map(|job| job.deadline)
             .max()
             .expect("nonempty read batch has a deadline");
-        let peek = tso.peek(min_revision, max_deadline);
+        let peek = peek_revision(&tso, min_revision, max_deadline);
         tokio::pin!(peek);
         let result = tokio::select! {
             biased;
@@ -840,7 +880,7 @@ async fn process_read_batch(
             match result {
                 Ok(current_revision) => break current_revision,
                 Err(error) => {
-                    finish_tso_failed_reads(jobs, error.to_string());
+                    finish_tso_failed_reads(jobs, revision_diagnostic(error));
                     return;
                 }
             }
@@ -857,7 +897,7 @@ async fn process_read_batch(
         if requested_revision > current_revision {
             finish_read(
                 job,
-                Err(PeerError::FutureRevision {
+                Err(ExecutionError::FutureRevision {
                     requested_revision,
                     current_revision,
                 }),
@@ -979,17 +1019,17 @@ fn finish_or_drop_read(job: ReadJob, diagnostic: &'static str) {
     }
 }
 
-fn finish_tso_failed_reads(jobs: Vec<ReadJob>, diagnostic: String) {
+fn finish_tso_failed_reads(jobs: Vec<ReadJob>, diagnostic: Arc<str>) {
     for job in jobs {
         if job.alive.load(Ordering::Acquire) && !job.reply.is_closed() {
-            finish_read(job, Err(unavailable(diagnostic.clone())));
+            finish_read(job, Err(unavailable(Arc::clone(&diagnostic))));
         } else {
             drop(job);
         }
     }
 }
 
-fn finish_barrier_failed_reads(jobs: Vec<ReadJob>, error: PeerError) {
+fn finish_barrier_failed_reads(jobs: Vec<ReadJob>, error: ExecutionError) {
     for job in jobs {
         if Instant::now() >= job.deadline {
             finish_or_drop_read(job, "deadline expired awaiting read barrier");
@@ -1010,13 +1050,13 @@ fn read_target(command: &RangeCommand, current_revision: i64) -> i64 {
     }
 }
 
-fn finish_read(job: ReadJob, result: Result<RangeOutcome, PeerError>) {
+fn finish_read(job: ReadJob, result: Result<RangeOutcome, ExecutionError>) {
     let _ = job.reply.send(result);
 }
 
-fn client_write_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> PeerError {
+fn client_write_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> ExecutionError {
     match error {
-        ClientWriteError::ForwardToLeader(forward) => PeerError::NotLeader {
+        ClientWriteError::ForwardToLeader(forward) => ExecutionError::NotLeader {
             leader_peer_id: forward.leader_id,
             leader_store_id: forward.leader_node.map(|node| node.store_id),
         },
@@ -1024,8 +1064,21 @@ fn client_write_error(error: ClientWriteError<u64, crate::context::PeerNode>) ->
     }
 }
 
-fn unavailable(diagnostic: impl Into<Arc<str>>) -> PeerError {
-    PeerError::Unavailable {
+fn revision_diagnostic(error: RevisionFailure) -> Arc<str> {
+    match error {
+        RevisionFailure::DeadlineExceeded => Arc::from("TSO request deadline exceeded"),
+        RevisionFailure::Closed => Arc::from("TSO request channel closed"),
+        RevisionFailure::Transport(message)
+        | RevisionFailure::Remote(message)
+        | RevisionFailure::Protocol(message) => message,
+    }
+}
+
+fn unavailable(diagnostic: impl Into<Arc<str>>) -> ExecutionError {
+    ExecutionError::Unavailable {
         diagnostic: Some(diagnostic.into()),
     }
 }
+#[cfg(test)]
+#[path = "../../tests/unit/peer/execution.rs"]
+mod tests;

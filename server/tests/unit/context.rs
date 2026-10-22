@@ -7,11 +7,11 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::command::{
-    CommandMeta, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand, TxnFailure,
-    TxnOption, TxnResult, TxnSuccess,
+    CommandMeta, ExecutionError, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand,
+    TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::node::test_support;
-use crate::peer::{Peer, PeerError, PeerStartMode};
+use crate::peer::{Peer, PeerStartMode};
 use crate::raft::{SharedStorage, SnapshotManager, create_raft};
 use crate::tasks::TaskSet;
 
@@ -116,13 +116,14 @@ async fn test_region_descriptors_invalid() {
     let raft_group = create_raft(7, 7, 1, &snapshot_manager, &config.raft, &storage)
         .await
         .unwrap();
+    let tasks = Arc::new(TaskSet::new());
     let peer = Peer::new(
         7,
         7,
         Arc::clone(&ctx),
         raft_group,
         fixture.client(),
-        Arc::new(TaskSet::new()),
+        Arc::clone(&tasks),
     );
     peer.start(PeerStartMode::Initialize, far_deadline())
         .await
@@ -165,12 +166,16 @@ async fn test_region_descriptors_invalid() {
         .unwrap_err();
     assert_eq!(
         mismatch,
-        PeerError::RegionMismatch {
+        ExecutionError::RegionMismatch {
             requested_region_id: 9,
             actual_region_id: 7,
         }
     );
+    peer.close();
     fixture.close().await;
+    tasks.close_external_producers();
+    peer.stop().await.unwrap();
+    tasks.wait().await.unwrap();
 }
 
 #[test]

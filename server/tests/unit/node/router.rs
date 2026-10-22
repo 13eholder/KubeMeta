@@ -10,12 +10,12 @@ use bytes::Bytes;
 
 use super::Router;
 use crate::command::{
-    CommandMeta, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand, TxnFailure,
-    TxnOption, TxnResult, TxnSuccess,
+    CommandMeta, ExecutionError, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand,
+    TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
 use crate::node::test_support::{configs, raft_group};
-use crate::peer::{Peer, PeerError, PeerStartMode};
+use crate::peer::{Peer, PeerStartMode};
 use crate::tasks::TaskSet;
 
 fn ctx() -> Arc<NodeContext> {
@@ -60,45 +60,56 @@ fn point_range(key: &[u8]) -> RangeCommand {
     .unwrap()
 }
 
-async fn staged_peer(ctx: &Arc<NodeContext>) -> (Peer, crate::node::test_support::TsoFixture) {
+async fn staged_peer(
+    ctx: &Arc<NodeContext>,
+) -> (Peer, Arc<TaskSet>, crate::node::test_support::TsoFixture) {
     let fixture = crate::node::test_support::tso_fixture(1).await;
+    let tasks = Arc::new(TaskSet::new());
     let peer = Peer::new(
         1,
         1,
         Arc::clone(ctx),
         raft_group().await,
         fixture.client(),
-        Arc::new(TaskSet::new()),
+        Arc::clone(&tasks),
     );
-    (peer, fixture)
+    (peer, tasks, fixture)
+}
+
+async fn stop_peer(peer: &Peer, tasks: &TaskSet, fixture: crate::node::test_support::TsoFixture) {
+    peer.close();
+    fixture.close().await;
+    tasks.close_external_producers();
+    peer.stop().await.unwrap();
+    tasks.wait().await.unwrap();
 }
 
 /// stage 只发布复制视图：复制查找命中，业务查找在 register 前确定拒绝。
 #[tokio::test]
 async fn test_stage_publishes_replication_view_only() {
     let ctx = ctx();
-    let (peer, fixture) = staged_peer(&ctx).await;
+    let (peer, tasks, fixture) = staged_peer(&ctx).await;
     let router = Router::new(Arc::clone(&ctx));
-    router.stage(peer);
+    router.stage(peer.clone());
 
     assert!(router.peer(1).is_some());
     let write = router
         .txn(route(1), put_txn(b"/registry/pods/default/p", b"v"))
         .await
         .unwrap_err();
-    assert_eq!(write, PeerError::Unavailable { diagnostic: None });
+    assert_eq!(write, ExecutionError::Unavailable { diagnostic: None });
     let read = router
         .range(route(1), point_range(b"/registry/pods/default/p"))
         .await
         .unwrap_err();
-    assert_eq!(read, PeerError::Unavailable { diagnostic: None });
+    assert_eq!(read, ExecutionError::Unavailable { diagnostic: None });
     // 未登记 Region 不因 fail-fast 变成不可捕获的失败，且是精确 miss。
     let missing = router
         .txn(route(9), put_txn(b"/registry/pods/default/p", b"v"))
         .await
         .unwrap_err();
-    assert_eq!(missing, PeerError::RegionNotFound { region_id: 9 });
-    fixture.close().await;
+    assert_eq!(missing, ExecutionError::RegionNotFound { region_id: 9 });
+    stop_peer(&peer, &tasks, fixture).await;
 }
 
 /// register 后业务可用；同 Region 重复 stage、重复 register 与未 stage 的
@@ -106,7 +117,7 @@ async fn test_stage_publishes_replication_view_only() {
 #[tokio::test]
 async fn test_register_releases_business_view_and_rejections_fail_fast() {
     let ctx = ctx();
-    let (peer, fixture) = staged_peer(&ctx).await;
+    let (peer, tasks, fixture) = staged_peer(&ctx).await;
     let router = Router::new(Arc::clone(&ctx));
 
     let unstaged = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
@@ -134,7 +145,7 @@ async fn test_register_releases_business_view_and_rejections_fail_fast() {
         .unwrap();
     assert_eq!(read.result.kvs.len(), 1);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
-    fixture.close().await;
+    stop_peer(&peer, &tasks, fixture).await;
 }
 
 /// epoch 与不可变描述严格相等：更低/更高的请求值都不接受，拒绝不改变
@@ -142,7 +153,7 @@ async fn test_register_releases_business_view_and_rejections_fail_fast() {
 #[tokio::test]
 async fn test_router_epoch_mismatch_rejected() {
     let ctx = ctx();
-    let (peer, fixture) = staged_peer(&ctx).await;
+    let (peer, tasks, fixture) = staged_peer(&ctx).await;
     let router = Router::new(Arc::clone(&ctx));
     router.stage(peer.clone());
     peer.start(PeerStartMode::Initialize, far_deadline())
@@ -162,7 +173,7 @@ async fn test_router_epoch_mismatch_rejected() {
             .unwrap_err();
         assert_eq!(
             write,
-            PeerError::EpochMismatch {
+            ExecutionError::EpochMismatch {
                 region_id: 1,
                 requested_epoch: epoch,
                 current_epoch: RegionEpoch::default(),
@@ -174,7 +185,7 @@ async fn test_router_epoch_mismatch_rejected() {
             .unwrap_err();
         assert_eq!(
             read,
-            PeerError::EpochMismatch {
+            ExecutionError::EpochMismatch {
                 region_id: 1,
                 requested_epoch: epoch,
                 current_epoch: RegionEpoch::default(),
@@ -192,5 +203,5 @@ async fn test_router_epoch_mismatch_rejected() {
         .unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
     assert!(write.revision > 1);
-    fixture.close().await;
+    stop_peer(&peer, &tasks, fixture).await;
 }

@@ -36,12 +36,13 @@ struct Inbound {
 
 impl Inbound {
     async fn close(self) {
+        self.node.begin_stop();
+        self.tso.close().await;
         let (shutdown, task) = self.peer_server.into_parts();
         self.node.stop().await.unwrap();
         drop(shutdown);
         task.await.unwrap().unwrap();
         self.node.finish_stop();
-        self.tso.close().await;
     }
 }
 
@@ -87,7 +88,11 @@ async fn inbound_node(initialize: bool) -> Inbound {
     let ctx = Arc::new(NodeContext { config, store_meta });
     let storage = SharedStorage::open(&unique_dir("inbound-raft")).unwrap();
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
-    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, tso.client()));
+    let node = Arc::new(NodeStorage::new(
+        Arc::clone(&ctx),
+        storage,
+        tso.heartbeats(),
+    ));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = PeerServer::serve(listener, Arc::clone(&node));
     let mode = if initialize {
@@ -95,7 +100,13 @@ async fn inbound_node(initialize: bool) -> Inbound {
     } else {
         PeerStartMode::Join
     };
-    let _ = node.start(BTreeMap::from([(1, mode)])).await;
+    let _ = node
+        .start(
+            BTreeMap::from([(1, mode)]),
+            tso.client(),
+            tso.stop_receiver(),
+        )
+        .await;
     Inbound {
         peer_server,
         address,
@@ -317,6 +328,8 @@ async fn test_peer_server_shutdown() {
     let inbound = inbound().await;
     let address = inbound.address;
     let half_open = TcpStream::connect(address).await.unwrap();
+    inbound.node.begin_stop();
+    inbound.tso.close().await;
     let (shutdown, task) = inbound.peer_server.into_parts();
     inbound.node.stop().await.unwrap();
     shutdown.unwrap().send(()).unwrap();
@@ -328,7 +341,6 @@ async fn test_peer_server_shutdown() {
     assert_peer_closed(half_open).await;
     assert!(TcpStream::connect(address).await.is_err());
     inbound.node.finish_stop();
-    inbound.tso.close().await;
 }
 
 async fn formation_node(
@@ -361,7 +373,11 @@ async fn formation_node(
     let ctx = Arc::new(NodeContext { config, store_meta });
     let storage = SharedStorage::open(&unique_dir("formation")).unwrap();
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
-    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, tso.client()));
+    let node = Arc::new(NodeStorage::new(
+        Arc::clone(&ctx),
+        storage,
+        tso.heartbeats(),
+    ));
     (node, socket, tso)
 }
 
@@ -399,15 +415,37 @@ async fn test_formation_bootstrap_and_join() {
 
     let join_second = {
         let node = formed[1].0.clone();
-        tokio::spawn(async move { node.start(BTreeMap::from([(1, PeerStartMode::Join)])).await })
+        let revision_tx = formed[1].2.client();
+        let stop = formed[1].2.stop_receiver();
+        tokio::spawn(async move {
+            node.start(
+                BTreeMap::from([(1, PeerStartMode::Join)]),
+                revision_tx,
+                stop,
+            )
+            .await
+        })
     };
     let join_third = {
         let node = formed[2].0.clone();
-        tokio::spawn(async move { node.start(BTreeMap::from([(1, PeerStartMode::Join)])).await })
+        let revision_tx = formed[2].2.client();
+        let stop = formed[2].2.stop_receiver();
+        tokio::spawn(async move {
+            node.start(
+                BTreeMap::from([(1, PeerStartMode::Join)]),
+                revision_tx,
+                stop,
+            )
+            .await
+        })
     };
     formed[0]
         .0
-        .start(BTreeMap::from([(1, PeerStartMode::Initialize)]))
+        .start(
+            BTreeMap::from([(1, PeerStartMode::Initialize)]),
+            formed[0].2.client(),
+            formed[0].2.stop_receiver(),
+        )
         .await
         .unwrap();
     join_second.await.unwrap().unwrap();
@@ -437,13 +475,20 @@ async fn test_formation_bootstrap_and_join() {
         assert_eq!(metrics.membership_config.log_id(), &target);
         assert!(metrics.membership_config.nodes().eq(peers.iter()));
     }
+    for (node, _, _) in &formed {
+        node.begin_stop();
+    }
+    let mut stopping = Vec::with_capacity(formed.len());
     for (node, server, tso) in formed {
+        tso.close().await;
+        stopping.push((node, server));
+    }
+    for (node, server) in stopping {
         let (shutdown, task) = server.into_parts();
         node.stop().await.unwrap();
         drop(shutdown);
         task.await.unwrap().unwrap();
         node.finish_stop();
-        tso.close().await;
     }
 }
 
@@ -501,12 +546,7 @@ async fn test_inbound_stopped_raft_remote_errors() {
         remote.source,
         RaftError::Fatal(openraft::error::Fatal::Stopped)
     ));
-    let (shutdown, task) = inbound.peer_server.into_parts();
-    inbound.node.stop().await.unwrap();
-    drop(shutdown);
-    task.await.unwrap().unwrap();
-    inbound.node.finish_stop();
-    inbound.tso.close().await;
+    inbound.close().await;
 }
 
 fn snapshot_request(offset: u64) -> InstallSnapshotRequest<TypeConfig> {
@@ -725,10 +765,18 @@ async fn test_nondefault_payload_entries_real_replication() {
             ),
     );
     let _ = leader
-        .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+        .start(
+            BTreeMap::from([(1, PeerStartMode::Join)]),
+            leader_tso.client(),
+            leader_tso.stop_receiver(),
+        )
         .await;
     let _ = follower
-        .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+        .start(
+            BTreeMap::from([(1, PeerStartMode::Join)]),
+            follower_tso.client(),
+            follower_tso.stop_receiver(),
+        )
         .await;
     let group = leader.registered_raft_group_for_test(1).unwrap();
     crate::raft::start_bootstrap(
@@ -772,17 +820,19 @@ async fn test_nondefault_payload_entries_real_replication() {
         assert!(batches.contains(&2));
         assert!(batches.iter().all(|&count| count <= 2));
     }
+    leader.begin_stop();
+    follower.begin_stop();
+    leader_tso.close().await;
+    follower_tso.close().await;
+    leader.stop().await.unwrap();
+    follower.stop().await.unwrap();
     drop(shutdown);
     follower_task.await.unwrap().unwrap();
     let (leader_shutdown, leader_task) = leader_server.into_parts();
-    leader.stop().await.unwrap();
     drop(leader_shutdown);
     leader_task.await.unwrap().unwrap();
     leader.finish_stop();
-    follower.stop().await.unwrap();
     follower.finish_stop();
-    leader_tso.close().await;
-    follower_tso.close().await;
 }
 
 async fn supervision_fixture() -> (Inbound, TcpStream) {
@@ -815,13 +865,14 @@ async fn assert_peer_closed(mut stream: TcpStream) {
 }
 
 async fn close_fixture(node: Arc<NodeStorage>, tso: crate::node::test_support::TsoFixture) {
+    node.begin_stop();
+    tso.close().await;
     node.stop().await.unwrap();
     node.finish_stop();
-    tso.close().await;
 }
 
 #[tokio::test]
-async fn test_peer_clean_exit_before_shutdown_is_supervised_as_panic() {
+async fn test_peer_clean_exit_before_shutdown_is_supervised_as_failure() {
     let (inbound, half_open) = supervision_fixture().await;
     let Inbound {
         peer_server,
@@ -833,10 +884,10 @@ async fn test_peer_clean_exit_before_shutdown_is_supervised_as_panic() {
     drop(shutdown);
     let finished = tokio::time::timeout(RPC_TTL, task).await.unwrap();
     assert!(matches!(finished, Ok(Ok(()))));
-    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::server::peer_exit(finished)
-    }));
-    assert!(exit.is_err());
+    assert!(matches!(
+        crate::server::peer_exit(finished),
+        crate::server::ExitEvent::Failure(crate::server::RunFailure::PeerEnded)
+    ));
     assert_peer_closed(half_open).await;
     close_fixture(node, tso).await;
 }
@@ -849,7 +900,7 @@ async fn test_peer_cancelled_exit_is_supervised_as_run_failure() {
     assert!(cancelled.is_cancelled());
     assert!(matches!(
         crate::server::peer_exit(Err(cancelled)),
-        crate::server::RunFailure::PeerCancelled(_)
+        crate::server::ExitEvent::Failure(crate::server::RunFailure::PeerCancelled(_))
     ));
 }
 
@@ -862,6 +913,8 @@ async fn test_server_shutdown_closes_half_open_peer() {
         tso,
         ..
     } = inbound;
+    node.begin_stop();
+    tso.close().await;
     let (shutdown, task) = peer_server.into_parts();
     node.stop().await.unwrap();
     let _ = shutdown.unwrap().send(());
@@ -872,7 +925,6 @@ async fn test_server_shutdown_closes_half_open_peer() {
         .unwrap();
     assert_peer_closed(half_open).await;
     node.finish_stop();
-    tso.close().await;
 }
 
 #[tokio::test]
@@ -916,7 +968,7 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
     let node = Arc::new(NodeStorage::new(
         Arc::new(NodeContext { config, store_meta }),
         storage,
-        tso.client(),
+        tso.heartbeats(),
     ));
     let peer_server = PeerServer::serve(
         socket.listen(crate::server::LISTEN_BACKLOG).unwrap(),
@@ -933,7 +985,11 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
     .await
     .unwrap();
     let error = node
-        .start(BTreeMap::from([(1, PeerStartMode::Join)]))
+        .start(
+            BTreeMap::from([(1, PeerStartMode::Join)]),
+            tso.client(),
+            tso.stop_receiver(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -944,11 +1000,12 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
                 | crate::raft::RaftStartError::LeaderWait(_),
         }
     ));
+    node.begin_stop();
+    tso.close().await;
     let (shutdown, task) = peer_server.into_parts();
+    node.stop().await.unwrap();
     drop(shutdown);
-    let _ = node.stop().await;
-    let _ = task.await;
+    task.await.unwrap().unwrap();
     node.finish_stop();
     assert_peer_closed(half_open).await;
-    tso.close().await;
 }

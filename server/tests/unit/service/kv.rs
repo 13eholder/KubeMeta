@@ -7,7 +7,7 @@ use tonic::Request;
 
 use super::*;
 use crate::bootstrap::node::bootstrap_node;
-use crate::context::RegionMeta;
+use crate::context::{RegionMeta, StoreMeta};
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
 const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
@@ -184,9 +184,10 @@ struct StoreFixture {
 
 impl StoreFixture {
     async fn close(self) {
+        self.node.begin_stop();
+        self.tso.close().await;
         self.node.stop().await.unwrap();
         self.node.finish_stop();
-        self.tso.close().await;
     }
 }
 
@@ -202,10 +203,12 @@ async fn store() -> (KvStore, StoreFixture) {
         ),
     );
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let (node, plan) = bootstrap_node(config, store_meta, fixture.client())
+    let (node, plan) = bootstrap_node(config, store_meta, fixture.heartbeats())
         .await
         .unwrap();
-    node.start(plan).await.unwrap();
+    node.start(plan, fixture.client(), fixture.stop_receiver())
+        .await
+        .unwrap();
     (
         KvStore::new(node.clone()),
         StoreFixture { tso: fixture, node },
@@ -420,13 +423,10 @@ async fn test_kv_range_error_kinds() {
         range(interval(b"/registry/pods/", b"/registry/secrets0"), 0),
     )
     .await;
-    assert_eq!(
-        argument(error(cross.header.as_ref().unwrap())),
-        (
-            "range",
-            "range cannot be normalized to a single resource view"
-        )
-    );
+    assert!(matches!(
+        error_kind(error(cross.header.as_ref().unwrap())),
+        native::error::Kind::UnrepresentableRange(_)
+    ));
     assert!(cross.execution.is_none());
     assert!(cross.result.is_none());
     fixture.close().await;
@@ -605,10 +605,12 @@ async fn test_multiple_regions_response_identity() {
         ),
     );
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let (node, plan) = bootstrap_node(config, store_meta, fixture.client())
+    let (node, plan) = bootstrap_node(config, store_meta, fixture.heartbeats())
         .await
         .unwrap();
-    node.start(plan).await.unwrap();
+    node.start(plan, fixture.client(), fixture.stop_receiver())
+        .await
+        .unwrap();
     let fixture = StoreFixture {
         tso: fixture,
         node: node.clone(),

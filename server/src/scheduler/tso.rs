@@ -1,38 +1,20 @@
-use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Duration;
 
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::{Status, Streaming};
 
-use super::{Client, Error, envelope};
+use super::{Client, ClientRunError, Error};
+use crate::command::{
+    ControlDecodeError, RevisionFailure, RevisionRequest, decode_tso_allocation, decode_tso_peek,
+    encode_tso_allocate, encode_tso_peek,
+};
 
 const TSO_STREAM_BUFFER: usize = 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TsoRange {
-    pub(crate) first_revision: i64,
-    pub(crate) count: NonZeroU32,
-    pub(crate) current_revision: i64,
-}
-
-#[derive(Clone)]
-pub(crate) struct TsoClient {
-    shared: Arc<TsoShared>,
-}
-
-struct TsoShared {
-    inner: SchedulerClient<Channel>,
-    cluster_id: u64,
-    rpc_deadline: Duration,
-    retry_backoff: Duration,
-    stream: Mutex<Option<TsoStream>>,
-}
 
 struct TsoStream {
     requests: mpsc::Sender<native::TsoRequest>,
@@ -52,105 +34,249 @@ impl Drop for StreamExchange<'_> {
     }
 }
 
-impl TsoClient {
-    pub(super) fn new(client: &Client) -> Self {
-        assert_ne!(client.cluster_id, 0);
-        Self {
-            shared: Arc::new(TsoShared {
-                inner: client.inner.clone(),
-                cluster_id: client.cluster_id,
-                rpc_deadline: client.policy.rpc_deadline,
-                retry_backoff: client.policy.retry_backoff,
-                stream: Mutex::new(None),
-            }),
+pub(super) async fn run(
+    client: Client,
+    mut receiver: mpsc::Receiver<RevisionRequest>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), ClientRunError> {
+    let mut stream = None;
+    loop {
+        if *stop.borrow_and_update() {
+            receiver.close();
+            settle_requests(&mut receiver);
+            return Ok(());
+        }
+        let request = tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() {
+                    receiver.close();
+                    settle_requests(&mut receiver);
+                    return Err(ClientRunError::StopClosed);
+                }
+                if *stop.borrow_and_update() {
+                    receiver.close();
+                    settle_requests(&mut receiver);
+                    return Ok(());
+                }
+                continue;
+            }
+            request = receiver.recv() => match request {
+                Some(request) => request,
+                None => return Err(ClientRunError::RevisionRequestsClosed),
+            }
+        };
+        match process_request(&client, &mut stream, request, &mut stop).await {
+            RequestOutcome::Complete => {}
+            RequestOutcome::Stopped => {
+                receiver.close();
+                settle_requests(&mut receiver);
+                return Ok(());
+            }
+            RequestOutcome::StopClosed => {
+                receiver.close();
+                settle_requests(&mut receiver);
+                return Err(ClientRunError::StopClosed);
+            }
         }
     }
+}
 
-    pub(crate) async fn allocate(
-        &self,
-        count: NonZeroU32,
-        min_revision: i64,
-        deadline: Instant,
-    ) -> Result<TsoRange, Error> {
-        validate_min_revision(min_revision)?;
-        let response = self
-            .exchange(
-                native::TsoRequest {
-                    header: Some(native::RequestHeader {
-                        cluster_id: self.shared.cluster_id,
-                    }),
-                    count: count.get(),
-                    peek: false,
-                    min_revision,
-                },
-                deadline,
-            )
-            .await?;
-        validate_tso_allocation(&response, self.shared.cluster_id, count, min_revision)
-    }
+enum RequestOutcome {
+    Complete,
+    Stopped,
+    StopClosed,
+}
 
-    pub(crate) async fn peek(&self, min_revision: i64, deadline: Instant) -> Result<i64, Error> {
-        validate_min_revision(min_revision)?;
-        let response = self
-            .exchange(
-                native::TsoRequest {
-                    header: Some(native::RequestHeader {
-                        cluster_id: self.shared.cluster_id,
-                    }),
-                    count: 0,
-                    peek: true,
-                    min_revision,
-                },
-                deadline,
-            )
-            .await?;
-        validate_tso_peek(&response, self.shared.cluster_id, min_revision)
-    }
+enum ExchangeOutcome {
+    Response(native::TsoResponse),
+    Error(Error),
+    Canceled,
+    Stopped,
+    StopClosed,
+}
 
-    async fn exchange(
-        &self,
-        request: native::TsoRequest,
-        deadline: Instant,
-    ) -> Result<native::TsoResponse, Error> {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(Error::DeadlineExceeded);
-            }
-            let mut stream = match timeout_at(deadline, self.shared.stream.lock()).await {
-                Ok(stream) => stream,
-                Err(_) => return Err(Error::DeadlineExceeded),
-            };
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::DeadlineExceeded);
-            }
-            let rpc_deadline = std::cmp::min(deadline, now + self.shared.rpc_deadline);
-            let result = match timeout_at(
-                rpc_deadline,
-                exchange_once(&self.shared.inner, &mut stream, request),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(Error::DeadlineExceeded),
-            };
-            drop(stream);
-            match result {
-                Ok(response) => return Ok(response),
-                Err(error) if !error.is_retryable() => return Err(error),
-                Err(error) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(error);
+async fn process_request(
+    client: &Client,
+    stream: &mut Option<TsoStream>,
+    request: RevisionRequest,
+    stop: &mut watch::Receiver<bool>,
+) -> RequestOutcome {
+    match request {
+        RevisionRequest::Allocate {
+            count,
+            min_revision,
+            deadline,
+            mut reply,
+        } => {
+            let encoded = encode_tso_allocate(client.cluster_id, count, min_revision);
+            let result = match encoded {
+                Ok(request) => {
+                    match exchange_until_reply(client, stream, request, deadline, &mut reply, stop)
+                        .await
+                    {
+                        ExchangeOutcome::Response(response) => {
+                            decode_tso_allocation(response, client.cluster_id, count, min_revision)
+                                .map_err(|source| revision_failure(Error::Decode(source)))
+                        }
+                        ExchangeOutcome::Error(error) => Err(revision_failure(error)),
+                        ExchangeOutcome::Canceled => return RequestOutcome::Complete,
+                        ExchangeOutcome::Stopped => {
+                            let _ = reply.send(Err(RevisionFailure::Closed));
+                            return RequestOutcome::Stopped;
+                        }
+                        ExchangeOutcome::StopClosed => {
+                            let _ = reply.send(Err(RevisionFailure::Closed));
+                            return RequestOutcome::StopClosed;
+                        }
                     }
-                    let resume = now + self.shared.retry_backoff;
-                    if resume >= deadline {
-                        return Err(error);
+                }
+                Err(error) => Err(revision_failure(Error::Decode(error))),
+            };
+            let _ = reply.send(result);
+        }
+        RevisionRequest::Peek {
+            min_revision,
+            deadline,
+            mut reply,
+        } => {
+            let encoded = encode_tso_peek(client.cluster_id, min_revision);
+            let result = match encoded {
+                Ok(request) => {
+                    match exchange_until_reply(client, stream, request, deadline, &mut reply, stop)
+                        .await
+                    {
+                        ExchangeOutcome::Response(response) => {
+                            decode_tso_peek(response, client.cluster_id, min_revision)
+                                .map_err(|source| revision_failure(Error::Decode(source)))
+                        }
+                        ExchangeOutcome::Error(error) => Err(revision_failure(error)),
+                        ExchangeOutcome::Canceled => return RequestOutcome::Complete,
+                        ExchangeOutcome::Stopped => {
+                            let _ = reply.send(Err(RevisionFailure::Closed));
+                            return RequestOutcome::Stopped;
+                        }
+                        ExchangeOutcome::StopClosed => {
+                            let _ = reply.send(Err(RevisionFailure::Closed));
+                            return RequestOutcome::StopClosed;
+                        }
                     }
-                    sleep_until(resume).await;
+                }
+                Err(error) => Err(revision_failure(Error::Decode(error))),
+            };
+            let _ = reply.send(result);
+        }
+    }
+    RequestOutcome::Complete
+}
+
+async fn exchange_until_reply<T>(
+    client: &Client,
+    stream: &mut Option<TsoStream>,
+    request: native::TsoRequest,
+    deadline: Instant,
+    reply: &mut oneshot::Sender<Result<T, RevisionFailure>>,
+    stop: &mut watch::Receiver<bool>,
+) -> ExchangeOutcome {
+    loop {
+        if reply.is_closed() {
+            stream.take();
+            return ExchangeOutcome::Canceled;
+        }
+        if *stop.borrow_and_update() {
+            stream.take();
+            return ExchangeOutcome::Stopped;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return ExchangeOutcome::Error(Error::DeadlineExceeded);
+        }
+        let rpc_deadline = deadline.min(now + client.rpc_deadline);
+        let result = {
+            let exchange = exchange_once(&client.inner, stream, request.clone());
+            tokio::pin!(exchange);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = reply.closed() => return ExchangeOutcome::Canceled,
+                    changed = stop.changed() => {
+                        if changed.is_err() {
+                            return ExchangeOutcome::StopClosed;
+                        }
+                        if *stop.borrow_and_update() {
+                            return ExchangeOutcome::Stopped;
+                        }
+                    }
+                    result = timeout_at(rpc_deadline, &mut exchange) => {
+                        break match result {
+                            Ok(result) => result,
+                            Err(_) => Err(Error::DeadlineExceeded),
+                        };
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(response) => return ExchangeOutcome::Response(response),
+            Err(error) if !error.is_retryable() => return ExchangeOutcome::Error(error),
+            Err(error) => {
+                let resume = Instant::now() + client.retry_backoff;
+                if resume >= deadline {
+                    return ExchangeOutcome::Error(error);
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => {
+                            stream.take();
+                            return ExchangeOutcome::Canceled;
+                        }
+                        changed = stop.changed() => {
+                            if changed.is_err() {
+                                stream.take();
+                                return ExchangeOutcome::StopClosed;
+                            }
+                            if *stop.borrow_and_update() {
+                                stream.take();
+                                return ExchangeOutcome::Stopped;
+                            }
+                        }
+                        _ = sleep_until(resume) => break,
+                    }
                 }
             }
         }
+    }
+}
+
+fn revision_failure(error: Error) -> RevisionFailure {
+    match error {
+        Error::DeadlineExceeded => RevisionFailure::DeadlineExceeded,
+        Error::Transport(source) => RevisionFailure::Transport(Arc::from(source.to_string())),
+        Error::Endpoint(source) => RevisionFailure::Transport(Arc::from(source.to_string())),
+        Error::Decode(ControlDecodeError::Remote(source)) => {
+            RevisionFailure::Remote(Arc::from(source.to_string()))
+        }
+        Error::Decode(ControlDecodeError::Protocol(source)) => {
+            RevisionFailure::Protocol(Arc::from(source))
+        }
+    }
+}
+
+fn reject_request(request: RevisionRequest) {
+    match request {
+        RevisionRequest::Allocate { reply, .. } => {
+            let _ = reply.send(Err(RevisionFailure::Closed));
+        }
+        RevisionRequest::Peek { reply, .. } => {
+            let _ = reply.send(Err(RevisionFailure::Closed));
+        }
+    }
+}
+
+fn settle_requests(receiver: &mut mpsc::Receiver<RevisionRequest>) {
+    while let Ok(request) = receiver.try_recv() {
+        reject_request(request);
     }
 }
 
@@ -198,70 +324,6 @@ async fn open_stream(client: &SchedulerClient<Channel>) -> Result<TsoStream, Err
     })
 }
 
-fn validate_min_revision(min_revision: i64) -> Result<(), Error> {
-    if min_revision < 0 {
-        return Err(Error::Protocol("minimum TSO revision must be non-negative"));
-    }
-    Ok(())
-}
-
-pub(super) fn validate_tso_allocation(
-    response: &native::TsoResponse,
-    cluster_id: u64,
-    count: NonZeroU32,
-    min_revision: i64,
-) -> Result<TsoRange, Error> {
-    envelope(response.header.as_ref(), cluster_id)?;
-    if response.count != count.get() {
-        return Err(Error::Protocol(
-            "TSO allocation count does not match the request",
-        ));
-    }
-    let minimum = min_revision.max(1);
-    if response.first_revision <= minimum {
-        return Err(Error::Protocol(
-            "TSO allocation first revision does not exceed the minimum",
-        ));
-    }
-    let Some(current_revision) = response
-        .first_revision
-        .checked_add(i64::from(count.get() - 1))
-    else {
-        return Err(Error::Protocol("TSO allocation range overflows"));
-    };
-    if current_revision <= 0 {
-        return Err(Error::Protocol("TSO allocation range is not positive"));
-    }
-    if response.current_revision != current_revision {
-        return Err(Error::Protocol(
-            "TSO allocation current revision does not match the range end",
-        ));
-    }
-    Ok(TsoRange {
-        first_revision: response.first_revision,
-        count,
-        current_revision,
-    })
-}
-
-pub(super) fn validate_tso_peek(
-    response: &native::TsoResponse,
-    cluster_id: u64,
-    min_revision: i64,
-) -> Result<i64, Error> {
-    envelope(response.header.as_ref(), cluster_id)?;
-    if response.first_revision != 0 {
-        return Err(Error::Protocol(
-            "TSO peek response first revision must be zero",
-        ));
-    }
-    if response.count != 0 {
-        return Err(Error::Protocol("TSO peek response count must be zero"));
-    }
-    if response.current_revision < min_revision.max(1) {
-        return Err(Error::Protocol(
-            "TSO peek current revision is below the minimum",
-        ));
-    }
-    Ok(response.current_revision)
-}
+#[cfg(test)]
+#[path = "../../tests/unit/scheduler/tso.rs"]
+mod tests;

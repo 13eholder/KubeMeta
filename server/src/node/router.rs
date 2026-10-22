@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::command::{CommandMeta, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome};
+use crate::command::{
+    CommandMeta, ExecutionError, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome,
+};
 use crate::context::NodeContext;
-use crate::peer::{Peer, PeerError};
+use crate::peer::Peer;
 
 struct PeerState {
     peer: Peer,
@@ -83,7 +85,7 @@ impl Router {
         &self,
         meta: CommandMeta,
         command: TxnCommand,
-    ) -> Result<TxnOutcome, PeerError> {
+    ) -> Result<TxnOutcome, ExecutionError> {
         let peer = self.resolve(&meta)?;
         let deadline = Instant::now() + self.command_timeout();
         peer.txn(meta, deadline, command).await
@@ -93,7 +95,7 @@ impl Router {
         &self,
         meta: CommandMeta,
         command: RangeCommand,
-    ) -> Result<RangeOutcome, PeerError> {
+    ) -> Result<RangeOutcome, ExecutionError> {
         let peer = self.resolve(&meta)?;
         let deadline = Instant::now() + self.command_timeout();
         peer.range(meta, deadline, command).await
@@ -107,15 +109,15 @@ impl Router {
     /// 精确匹配 region_id 后 clone Peer、锁外调用；业务查找要求已 ready，
     /// 请求 epoch 必须与不可变描述严格相等，更高或更低的请求值都不接受，
     /// 也不回写描述。
-    fn resolve(&self, meta: &CommandMeta) -> Result<Peer, PeerError> {
+    fn resolve(&self, meta: &CommandMeta) -> Result<Peer, ExecutionError> {
         let peers = self.peers.read().expect("peer registry lock poisoned");
         let state = peers
             .get(&meta.region_id)
-            .ok_or(PeerError::RegionNotFound {
+            .ok_or(ExecutionError::RegionNotFound {
                 region_id: meta.region_id,
             })?;
         if !state.ready {
-            return Err(PeerError::Unavailable { diagnostic: None });
+            return Err(ExecutionError::Unavailable { diagnostic: None });
         }
         let current_epoch = self
             .ctx
@@ -125,7 +127,7 @@ impl Router {
             .expect("registered peer region must be described")
             .epoch;
         if meta.epoch != current_epoch {
-            return Err(PeerError::EpochMismatch {
+            return Err(ExecutionError::EpochMismatch {
                 region_id: meta.region_id,
                 requested_epoch: meta.epoch,
                 current_epoch,

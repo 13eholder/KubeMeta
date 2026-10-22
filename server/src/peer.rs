@@ -1,109 +1,20 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use tokio::sync::mpsc;
+
 use tokio::time::Instant;
 
 use crate::command::{
-    CommandMeta, KeyRange, RangeCommand, RangeOutcome, RegionEpoch, TxnCommand, TxnOutcome,
+    CommandMeta, ExecutionError, KeyRange, PeerIdentity, PeerProgress, RangeCommand, RangeOutcome,
+    RegionHeartbeat, RevisionRequest, TxnCommand, TxnOutcome,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
-use crate::scheduler::TsoClient;
 use crate::tasks::TaskSet;
 
 mod execution;
 use execution::PeerExecution;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HeartbeatPeer {
-    pub(crate) peer_id: u64,
-    pub(crate) store_id: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HeartbeatProgress {
-    pub(crate) peer_id: u64,
-    pub(crate) matched_index: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HeartbeatSnapshot {
-    pub(crate) region_id: u64,
-    pub(crate) peer_id: u64,
-    pub(crate) store_id: u64,
-    pub(crate) epoch: RegionEpoch,
-    pub(crate) peers: Vec<HeartbeatPeer>,
-    pub(crate) leader_id: Option<u64>,
-    pub(crate) leader_store_id: Option<u64>,
-    pub(crate) leader_term: u64,
-    pub(crate) watermark: i64,
-    pub(crate) leader_last_log_index: Option<u64>,
-    pub(crate) progress: Vec<HeartbeatProgress>,
-}
-
-/// 写提议结果未知的真实分类；在发生处捕获。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutcomeUnknownCause {
-    /// 等待回执/转交超过 deadline，未获得任何结果。
-    Timeout,
-    /// 回执通道在送达结果前丢失。
-    ReplyLost,
-}
-
-impl std::fmt::Display for OutcomeUnknownCause {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Timeout => "timeout",
-            Self::ReplyLost => "reply lost",
-        })
-    }
-}
-
-#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
-pub enum PeerError {
-    /// 本组当前不可用：等待 admission permit、raft admission 或读屏障失败；
-    /// 已知的底层诊断在发生处最小保留，无法获知时为 `None`。
-    #[error("peer is unavailable{}", .diagnostic.as_deref().map(|diagnostic| format!(": {diagnostic}")).unwrap_or_default())]
-    Unavailable { diagnostic: Option<Arc<str>> },
-    /// 写提议结果未知；cause 来自真实发生点。
-    #[error("raft proposal result is unknown (cause: {cause})")]
-    OutcomeUnknown { cause: OutcomeUnknownCause },
-    /// 请求的 revision 高于当前发布视图；保留真实请求/当前值。
-    #[error("etcdserver: mvcc: required revision is a future revision")]
-    FutureRevision {
-        requested_revision: i64,
-        current_revision: i64,
-    },
-    /// 请求路由的 Region 与本组不符；仅比较 region_id，发生在范围/permit 之前。
-    #[error("requested region {requested_region_id} does not match peer region {actual_region_id}")]
-    RegionMismatch {
-        requested_region_id: u64,
-        actual_region_id: u64,
-    },
-    /// Region ID 在注册表中的精确 miss。
-    #[error("region {region_id} is not described")]
-    RegionNotFound { region_id: u64 },
-    /// 请求 epoch 与不可变 Region 描述不符；保留真实 requested/current 领域值。
-    #[error(
-        "region {region_id} epoch mismatch: requested version {} conf_ver {}, current version {} conf_ver {}",
-        .requested_epoch.version,
-        .requested_epoch.conf_ver,
-        .current_epoch.version,
-        .current_epoch.conf_ver
-    )]
-    EpochMismatch {
-        region_id: u64,
-        requested_epoch: RegionEpoch,
-        current_epoch: RegionEpoch,
-    },
-    #[error("key is out of the region key range")]
-    KeyOutOfRegion,
-    #[error("peer is not the leader")]
-    NotLeader {
-        leader_peer_id: Option<u64>,
-        leader_store_id: Option<u64>,
-    },
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerStartMode {
@@ -143,12 +54,12 @@ impl Peer {
         region_id: u64,
         ctx: Arc<NodeContext>,
         raft_group: RaftGroup,
-        tso: TsoClient,
+        revision_tx: mpsc::Sender<RevisionRequest>,
         tasks: Arc<TaskSet>,
     ) -> Self {
         let execution = Arc::new(PeerExecution::new(
             ctx.config.node.admission_permits,
-            tso,
+            revision_tx,
             tasks,
         ));
         let peer = Self {
@@ -267,12 +178,12 @@ impl Peer {
         );
     }
 
-    pub(crate) fn heartbeat_snapshot(&self) -> HeartbeatSnapshot {
+    pub(crate) fn heartbeat_snapshot(&self) -> RegionHeartbeat {
         let metrics = self.raft_group.metrics();
-        let peers: Vec<HeartbeatPeer> = metrics
+        let peers: Vec<PeerIdentity> = metrics
             .membership_config
             .nodes()
-            .map(|(&peer_id, node)| HeartbeatPeer {
+            .map(|(&peer_id, node)| PeerIdentity {
                 peer_id,
                 store_id: node.store_id,
             })
@@ -292,17 +203,20 @@ impl Peer {
         let progress = metrics.replication.as_ref().map_or(Vec::new(), |targets| {
             targets
                 .iter()
-                .map(|(&peer_id, matched)| HeartbeatProgress {
+                .map(|(&peer_id, matched)| PeerProgress {
                     peer_id,
                     matched_index: matched.map(|log| log.index),
                 })
                 .filter(|progress| progress.peer_id != self.peer_id)
                 .collect()
         });
-        HeartbeatSnapshot {
+        let (start_key, end_key) = self.region_bounds();
+        RegionHeartbeat {
             region_id: self.region_id,
-            peer_id: self.peer_id,
             store_id: self.ctx.store_meta.store_id,
+            start_key: start_key.clone(),
+            end_key: end_key.clone(),
+            peer_id: self.peer_id,
             epoch: self.region_meta().epoch,
             peers,
             leader_id: metrics.current_leader,
@@ -341,17 +255,17 @@ impl Peer {
     }
 
     /// 范围门禁（点）：start <= key < end；检查先于 admission。
-    fn ensure_point_in_region(&self, key: &Bytes) -> Result<(), PeerError> {
+    fn ensure_point_in_region(&self, key: &Bytes) -> Result<(), ExecutionError> {
         let (start, end) = self.region_bounds();
         if key < start || key >= end {
-            return Err(PeerError::KeyOutOfRegion);
+            return Err(ExecutionError::KeyOutOfRegion);
         }
         Ok(())
     }
 
     /// 范围门禁（区间）：完整包含于 start..end；无上界区间不可能
     /// 落在有限 Region 内。
-    fn ensure_range_in_region(&self, full: &KeyRange) -> Result<(), PeerError> {
+    fn ensure_range_in_region(&self, full: &KeyRange) -> Result<(), ExecutionError> {
         match full {
             KeyRange::Point(key) => self.ensure_point_in_region(key),
             KeyRange::Interval {
@@ -360,11 +274,11 @@ impl Peer {
             } => {
                 let (start, end) = self.region_bounds();
                 if range_start < start || range_end > end {
-                    return Err(PeerError::KeyOutOfRegion);
+                    return Err(ExecutionError::KeyOutOfRegion);
                 }
                 Ok(())
             }
-            KeyRange::Interval { end: None, .. } => Err(PeerError::KeyOutOfRegion),
+            KeyRange::Interval { end: None, .. } => Err(ExecutionError::KeyOutOfRegion),
         }
     }
 
@@ -375,9 +289,9 @@ impl Peer {
         route: CommandMeta,
         deadline: Instant,
         command: TxnCommand,
-    ) -> Result<TxnOutcome, PeerError> {
+    ) -> Result<TxnOutcome, ExecutionError> {
         if route.region_id != self.region_id {
-            return Err(PeerError::RegionMismatch {
+            return Err(ExecutionError::RegionMismatch {
                 requested_region_id: route.region_id,
                 actual_region_id: self.region_id,
             });
@@ -397,9 +311,9 @@ impl Peer {
         route: CommandMeta,
         deadline: Instant,
         command: RangeCommand,
-    ) -> Result<RangeOutcome, PeerError> {
+    ) -> Result<RangeOutcome, ExecutionError> {
         if route.region_id != self.region_id {
-            return Err(PeerError::RegionMismatch {
+            return Err(ExecutionError::RegionMismatch {
                 requested_region_id: route.region_id,
                 actual_region_id: self.region_id,
             });

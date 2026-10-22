@@ -499,6 +499,171 @@ impl Deployment {
     }
 }
 
+struct RunningServer {
+    address: SocketAddr,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), RunError>>,
+}
+
+async fn start_public_server(config: Config) -> RunningServer {
+    let server = Server::bind(config).unwrap();
+    let address = server.client_addr();
+    let (shutdown, receiver) = oneshot::channel();
+    let task = tokio::spawn(server.run(async move {
+        let _ = receiver.await;
+    }));
+    RunningServer {
+        address,
+        shutdown,
+        task,
+    }
+}
+
+async fn stop_public_server(server: RunningServer) {
+    let _ = server.shutdown.send(());
+    server.task.await.unwrap().unwrap();
+}
+
+async fn reserve_fixed_addresses() -> (SocketAddr, SocketAddr) {
+    let client = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addresses = (client.local_addr().unwrap(), peer.local_addr().unwrap());
+    drop((client, peer));
+    addresses
+}
+
+async fn scan_route(
+    scheduler: &TestScheduler,
+    cluster_id: u64,
+) -> kubemeta_proto::kubemeta::RegionRoute {
+    let mut client = scheduler_client(scheduler.address);
+    let response = client
+        .scan_regions(ScanRegionsRequest {
+            header: Some(RequestHeader { cluster_id }),
+            start_key: None,
+            end_key: None,
+            limit: 10,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let header = response.header.expect("scan regions carries a header");
+    assert!(header.error.is_none());
+    response
+        .routes
+        .into_iter()
+        .next()
+        .expect("scheduler route is present")
+}
+
+
+async fn verify_identity_restart(
+    cluster_id: u64,
+    scheduler: TestScheduler,
+    config: Config,
+    dirs: ServerDirs,
+) {
+    let first = start_public_server(config.clone()).await;
+    let address = first.address;
+    let identity = wait_until_route(&scheduler, cluster_id).await;
+    let mut kv = KvClient::new(connect_channel(address).await);
+    let written = cas_call(&mut kv, create(identity, KEY, b"v1")).await;
+    let original_revision = execution(&written).revision;
+    let original_stores = all_stores(&scheduler, cluster_id).await;
+    assert_eq!(original_stores.len(), 1);
+    let original_store = original_stores[0].clone();
+    let before_route = scan_route(&scheduler, cluster_id).await;
+    let original_region = before_route
+        .region
+        .as_ref()
+        .expect("route carries a region")
+        .clone();
+    stop_public_server(first).await;
+
+    let resumed = start_public_server(config).await;
+    assert_eq!(resumed.address, address);
+    let restored_identity = wait_until_route(&scheduler, cluster_id).await;
+    assert_eq!(restored_identity.cluster_id, identity.cluster_id);
+    assert_eq!(restored_identity.region_id, identity.region_id);
+    assert_eq!(restored_identity.store_id, identity.store_id);
+    assert_eq!(restored_identity.epoch_version, identity.epoch_version);
+    assert_eq!(restored_identity.epoch_conf_ver, identity.epoch_conf_ver);
+    let restored_stores = all_stores(&scheduler, cluster_id).await;
+    assert_eq!(restored_stores.len(), 1);
+    assert_eq!(restored_stores[0].store_id, original_store.store_id);
+    assert_eq!(
+        restored_stores[0].client_address,
+        original_store.client_address
+    );
+    assert_eq!(
+        restored_stores[0].peer_address,
+        original_store.peer_address
+    );
+    let after_route = scan_route(&scheduler, cluster_id).await;
+    let restored_region = after_route
+        .region
+        .as_ref()
+        .expect("route remains present");
+    assert_eq!(restored_region.region_id, original_region.region_id);
+    assert_eq!(restored_region.range, original_region.range);
+    assert_eq!(restored_region.epoch, original_region.epoch);
+    assert_eq!(restored_region.peers, original_region.peers);
+
+    let historical = range_call(&mut kv, range(identity, point(KEY), original_revision)).await;
+    assert_eq!(range_result(&historical).kvs[0].value.as_ref(), b"v1");
+    assert_eq!(
+        range_result(&historical).kvs[0].mod_revision,
+        original_revision
+    );
+    let updated = cas_call(
+        &mut kv,
+        update(identity, KEY, original_revision, b"v2"),
+    )
+    .await;
+    let updated_revision = execution(&updated).revision;
+    assert!(updated_revision > original_revision);
+    let latest = range_call(&mut kv, range(identity, point(KEY), 0)).await;
+    assert_eq!(range_result(&latest).kvs[0].value.as_ref(), b"v2");
+    assert_eq!(range_result(&latest).kvs[0].mod_revision, updated_revision);
+
+    stop_public_server(resumed).await;
+    scheduler.stop().await;
+    dirs.remove();
+}
+
+#[tokio::test]
+async fn test_server_restart_identity_fixed() {
+    let cluster_id = next_cluster_id();
+    let scheduler = TestScheduler::start(cluster_id).await;
+    let (client_address, peer_address) = reserve_fixed_addresses().await;
+    let dirs = ServerDirs::new();
+    let config = Config::new(
+        client_address.to_string(),
+        peer_address.to_string(),
+        scheduler.endpoint(),
+        dirs.data.clone(),
+        dirs.snap.clone(),
+    )
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    verify_identity_restart(cluster_id, scheduler, config, dirs).await;
+}
+
+#[tokio::test]
+async fn test_server_restart_identity_port_zero() {
+    let cluster_id = next_cluster_id();
+    let scheduler = TestScheduler::start(cluster_id).await;
+    let dirs = ServerDirs::new();
+    let config = Config::new(
+        "127.0.0.1:0".to_owned(),
+        "127.0.0.1:0".to_owned(),
+        scheduler.endpoint(),
+        dirs.data.clone(),
+        dirs.snap.clone(),
+    )
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    verify_identity_restart(cluster_id, scheduler, config, dirs).await;
+}
+
 #[tokio::test]
 async fn test_bind_conflict() {
     let cluster_id = next_cluster_id();
@@ -1071,12 +1236,10 @@ async fn test_server_shape_rejections() {
     // 跨资源区间：wire 完整但无法正规化为单资源视图，以类型化领域拒绝返回。
     let cross_resource = range(id, interval(b"/registry/pods/", b"/registry/secrets0"), 0);
     let rejected = range_call(&mut kv, cross_resource).await;
-    let argument = argument_error(range_error(&rejected));
-    assert_eq!(argument.field, "range");
-    assert_eq!(
-        argument.reason,
-        "range cannot be normalized to a single resource view"
-    );
+    assert!(matches!(
+        error_kind(range_error(&rejected)),
+        ErrorKind::UnrepresentableRange(_)
+    ));
     assert!(rejected.execution.is_none());
     assert!(rejected.result.is_none());
 

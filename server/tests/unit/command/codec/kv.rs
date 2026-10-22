@@ -4,7 +4,9 @@ use kubemeta_proto::kubemeta::cas_mutation::Kind as MutationKind;
 use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 
 use super::*;
-use crate::command::{DeleteCommand, KeyRange, TxnFailure, TxnOption, TxnSuccess};
+use crate::command::{
+    DeleteCommand, KeyRange, KeyValue, RangeResult, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+};
 
 fn invalid_argument(error: native::Error) -> (String, String) {
     let Some(native::error::Kind::InvalidRequest(invalid)) = error.kind else {
@@ -177,11 +179,13 @@ fn test_range_unrepresentable() {
     ];
 
     for (name, range) in invalid {
-        let (field, reason) =
-            invalid_argument(RangeCommand::try_from(range_request(range)).unwrap_err());
-        assert_eq!(field, "range", "{name}");
-        assert_eq!(
-            reason, "range cannot be normalized to a single resource view",
+        let error = RangeCommand::try_from(range_request(range)).unwrap_err();
+        assert!(!error.message.is_empty(), "{name}");
+        assert!(
+            matches!(
+                error.kind,
+                Some(native::error::Kind::UnrepresentableRange(_))
+            ),
             "{name}"
         );
     }
@@ -334,4 +338,281 @@ fn test_cas_negative_compare_not_rejected() {
     );
     let command = TxnCommand::try_from(request).unwrap();
     assert_eq!(command.option, TxnOption::IfVersion(-1));
+}
+#[test]
+fn test_command_meta_validation() {
+    let valid_context = native::RegionContext {
+        region_id: 9,
+        epoch: Some(native::RegionEpoch {
+            version: 2,
+            conf_ver: 3,
+        }),
+    };
+
+    assert_eq!(
+        invalid_argument(command_meta(None, Some(valid_context.clone()), 1).unwrap_err()).0,
+        "header"
+    );
+    assert_eq!(
+        invalid_argument(
+            command_meta(Some(native::RequestHeader { cluster_id: 1 }), None, 1).unwrap_err()
+        )
+        .0,
+        "context"
+    );
+    assert_eq!(
+        invalid_argument(
+            command_meta(
+                Some(native::RequestHeader { cluster_id: 1 }),
+                Some(native::RegionContext {
+                    region_id: 9,
+                    epoch: None,
+                }),
+                1,
+            )
+            .unwrap_err()
+        )
+        .0,
+        "context.epoch"
+    );
+
+    let mismatch = command_meta(
+        Some(native::RequestHeader { cluster_id: 2 }),
+        Some(valid_context.clone()),
+        1,
+    )
+    .unwrap_err();
+    let Some(native::error::Kind::InvalidRequest(invalid)) = mismatch.kind else {
+        panic!("cluster mismatch must be InvalidRequest");
+    };
+    assert!(matches!(
+        invalid.cause,
+        Some(native::invalid_request::Cause::ClusterIdMismatch(
+            native::ClusterIdMismatch {
+                expected_cluster_id: 1,
+                actual_cluster_id: 2
+            }
+        ))
+    ));
+
+    assert_eq!(
+        command_meta(
+            Some(native::RequestHeader { cluster_id: 1 }),
+            Some(valid_context),
+            1,
+        )
+        .unwrap(),
+        CommandMeta {
+            region_id: 9,
+            epoch: RegionEpoch {
+                version: 2,
+                conf_ver: 3,
+            },
+        }
+    );
+}
+
+#[test]
+fn test_kv_codec_roundtrip() {
+    let key = Bytes::from_static(b"/registry/pods/default/pod-a");
+    let value = Bytes::from_static(b"v1");
+    let range = range_response(
+        7,
+        8,
+        9,
+        RangeOutcome {
+            revision: 5,
+            raft_term: 3,
+            result: RangeResult {
+                kvs: vec![KeyValue {
+                    key: key.clone(),
+                    value: Some(value.clone()),
+                    create_revision: 2,
+                    mod_revision: 5,
+                    version: 2,
+                }],
+                count: 2,
+                more: true,
+            },
+        },
+    );
+    assert_eq!(range.header.as_ref().unwrap().cluster_id, 7);
+    assert!(range.header.as_ref().unwrap().error.is_none());
+    assert_eq!(
+        range.execution,
+        Some(native::ResultMeta {
+            store_id: 8,
+            region_id: 9,
+            revision: 5,
+            raft_term: 3,
+        })
+    );
+    let result = range.result.unwrap();
+    assert_eq!(result.count, 2);
+    assert!(result.more);
+    assert_eq!(result.kvs.len(), 1);
+    assert_eq!(result.kvs[0].key, key);
+    assert_eq!(result.kvs[0].value, value);
+    assert_eq!(result.kvs[0].create_revision, 2);
+    assert_eq!(result.kvs[0].mod_revision, 5);
+    assert_eq!(result.kvs[0].version, 2);
+
+    let absent = range_response(
+        7,
+        8,
+        9,
+        RangeOutcome {
+            revision: 5,
+            raft_term: 3,
+            result: RangeResult::default(),
+        },
+    );
+    let result = absent.result.unwrap();
+    assert!(result.kvs.is_empty());
+    assert_eq!(result.count, 0);
+    assert!(!result.more);
+
+    let applied_put = cas_response(
+        7,
+        8,
+        9,
+        TxnOutcome {
+            revision: 5,
+            raft_term: 3,
+            result: TxnResult::AppliedPut(Some(KeyValue {
+                key: key.clone(),
+                value: Some(value.clone()),
+                create_revision: 2,
+                mod_revision: 5,
+                version: 2,
+            })),
+        },
+    );
+    assert_eq!(applied_put.header.as_ref().unwrap().cluster_id, 7);
+    assert_eq!(
+        applied_put.execution,
+        Some(native::ResultMeta {
+            store_id: 8,
+            region_id: 9,
+            revision: 5,
+            raft_term: 3,
+        })
+    );
+    let Some(native::cas_result::Kind::AppliedPut(put)) = applied_put.result.unwrap().kind else {
+        panic!("applied put must keep its result branch");
+    };
+    let current = put.current.unwrap();
+    assert_eq!(current.key, key);
+    assert_eq!(current.value, value);
+
+    let applied_delete = cas_response(
+        7,
+        8,
+        9,
+        TxnOutcome {
+            revision: 6,
+            raft_term: 3,
+            result: TxnResult::AppliedDelete(None),
+        },
+    );
+    assert!(matches!(
+        applied_delete.result.unwrap().kind,
+        Some(native::cas_result::Kind::AppliedDelete(
+            native::AppliedDelete { previous: None }
+        ))
+    ));
+    let applied_delete_previous = cas_response(
+        7,
+        8,
+        9,
+        TxnOutcome {
+            revision: 6,
+            raft_term: 3,
+            result: TxnResult::AppliedDelete(Some(KeyValue {
+                key: key.clone(),
+                value: Some(value.clone()),
+                create_revision: 2,
+                mod_revision: 5,
+                version: 2,
+            })),
+        },
+    );
+    let Some(native::cas_result::Kind::AppliedDelete(applied)) =
+        applied_delete_previous.result.unwrap().kind
+    else {
+        panic!("applied delete must keep its result branch");
+    };
+    let previous = applied.previous.unwrap();
+    assert_eq!(previous.key, key);
+    assert_eq!(previous.value, value);
+
+    let failed_nothing = cas_response(
+        7,
+        8,
+        9,
+        TxnOutcome {
+            revision: 7,
+            raft_term: 3,
+            result: TxnResult::FailedNothing,
+        },
+    );
+    assert!(matches!(
+        failed_nothing.result.unwrap().kind,
+        Some(native::cas_result::Kind::FailedNothing(_))
+    ));
+
+    let failed_read_current = cas_response(
+        7,
+        8,
+        9,
+        TxnOutcome {
+            revision: 8,
+            raft_term: 3,
+            result: TxnResult::FailedReadCurrent(None),
+        },
+    );
+    assert!(matches!(
+        failed_read_current.result.unwrap().kind,
+        Some(native::cas_result::Kind::FailedReadCurrent(
+            native::FailedReadCurrent { current: None }
+        ))
+    ));
+    let failed_read_current_record = cas_response(
+        7,
+        8,
+        9,
+        TxnOutcome {
+            revision: 8,
+            raft_term: 3,
+            result: TxnResult::FailedReadCurrent(Some(KeyValue {
+                key: Bytes::from_static(b"/registry/pods/default/pod-a"),
+                value: Some(Bytes::from_static(b"v1")),
+                create_revision: 2,
+                mod_revision: 5,
+                version: 2,
+            })),
+        },
+    );
+    let Some(native::cas_result::Kind::FailedReadCurrent(failed)) =
+        failed_read_current_record.result.unwrap().kind
+    else {
+        panic!("failed read-current must keep its result branch");
+    };
+    assert_eq!(failed.current.unwrap().value, b"v1".as_slice());
+
+    let error = native::Error {
+        message: "invalid".to_owned(),
+        kind: Some(native::error::Kind::UnrepresentableRange(
+            native::UnrepresentableRange {},
+        )),
+    };
+    let range_failure = range_error(7, error.clone());
+    assert_eq!(range_failure.header.unwrap().cluster_id, 7);
+    assert!(range_failure.execution.is_none());
+    assert!(range_failure.result.is_none());
+
+    let cas_failure = cas_error(7, error);
+    assert_eq!(cas_failure.header.unwrap().cluster_id, 7);
+    assert!(cas_failure.execution.is_none());
+    assert!(cas_failure.result.is_none());
 }
