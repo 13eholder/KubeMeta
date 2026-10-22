@@ -1,6 +1,6 @@
 # Tokio 1.53.1：任务汇合与阻塞工作的结束边界
 
-**最后核实**：2026-10-21
+**最后核实**：2026-10-22
 
 ## 适用版本与核实方法
 
@@ -57,6 +57,24 @@ Tokio 1.53.1 `JoinSet::poll_join_next` 遇空集合返回 Ready(None)。该版�
 若应用需要“运行时空集等待新任务”，应明确保留消费者 waker 或通知机制，并让登记方唤醒。等待集合完全结束则保留空集即完成的语义。一个共享 JoinSet 同时只能有一个结果消费者，登记/poll 的短锁不能跨 await。
 
 证据：[JoinSet::poll_join_next](https://docs.rs/tokio/1.53.1/tokio/task/struct.JoinSet.html#method.poll_join_next)；对应发布包 `src/task/join_set.rs::poll_join_next_with_id`、`src/util/idle_notified_set.rs::pop_notified`（169–185）源码。
+
+## watch 传最新状态，不传必须逐条执行的命令
+
+Tokio 1.53.1 的 watch 只保留最后发送值。每个 Receiver 独立记录已读状态；初始值和新 subscribe 时的当前值都视为已读，因此需要先处理当前值，再等待 changed，不能依赖 changed 自动交付初始化状态。
+
+等待变化的循环应使用 borrow_and_update 读取并标记当前值，避免 changed 就绪到 borrow 之间的新发布造成重复处理。读取 guard 应在 await 前释放；若消息用 Arc 持有快照，只克隆 Arc 后进入异步操作。完整 Store 快照可以合并旧状态，但只包含最后一个 Region 的增量会覆盖其他 Region；是否合并由应用合同决定。
+
+changed 在发送端全部关闭且当前值已读时返回错误；最后一份未读值仍可能先被返回。应用应明确正常停止与意外关闭的行为，不能因仍有最后值就永久使用陈旧状态。
+
+证据：[watch 官方文档](https://docs.rs/tokio/1.53.1/tokio/sync/watch/index.html)，重点为 Usage、borrow_and_update versus borrow、Closing；本次以对应版本官方 API 文档核实，没有运行状态通道实验。
+
+## mpsc 背压与 oneshot 取消需要显式桥接
+
+有界 mpsc 满时，发送等待接收方释放容量。Receiver.close 阻止新的普通发送，消费者仍应处理已经接纳的队列；使用 reserve/Permit 时还必须考虑已获 permit 的持有者，不能仅以 close 返回作为所有发送者结束的证据。应用的排队等待需纳入原调用 deadline。
+
+oneshot::Sender::closed 可以观察接收端关闭。把调用转交独立 worker 后，调用方丢弃 reply receiver 不会自动取消 worker 的网络 future；worker 必须同时观察 reply 关闭、操作期限与停止信号，再按协议决定是否丢弃在途流。每个未交付 reply 最终应以结果或通道关闭结束等待。
+
+证据：[mpsc 官方文档](https://docs.rs/tokio/1.53.1/tokio/sync/mpsc/index.html)的 Disconnection/Clean Shutdown、[Receiver::close](https://docs.rs/tokio/1.53.1/tokio/sync/mpsc/struct.Receiver.html#method.close)、[oneshot::Sender::closed](https://docs.rs/tokio/1.53.1/tokio/sync/oneshot/struct.Sender.html#method.closed)。以上是 Tokio 原语行为；网络取消后的响应关联和业务结果确定性由应用协议负责。
 
 ## 重新核实条件
 

@@ -1,6 +1,6 @@
 # API 子集：Kubernetes v1.35.5 实际使用的 etcd v3.6.5 调用面
 
-**最后核实**：2026-10-18
+**最后核实**：2026-10-23
 
 ## 目标范围与当前状态
 
@@ -11,7 +11,7 @@
 | KV（native Kv） | Range、CompareAndMutate | `RangeCommand`、`TxnCommand` | 多 Store、同一 Region 的 Raft 业务路径 |
 | KV | Compact | `CompactCommand`（类型预留） | 服务端无 RPC；不实现，`compact_rev_key` 不放行 |
 | Watch / Lease / Maintenance | K8s 实际使用的消息子集 | 无 Command | 服务端无 RPC；仅 Go 兼容侧消息/ABI 源码声明（client/go，源码级，不可用入口明确 panic） |
-| Scheduler | 13 RPC | 无 Command | 12 个元数据 RPC 与 Tso 双向流已实现并由 `scheduler` 二进制独立运行（业务错误走 ResponseHeader 信封；Tso 逐请求同序响应，peek/count 模式与负下界经 InvalidRequest 信封拒绝，溢出 fail-fast 经 fatal 收束） |
+| Scheduler | 13 RPC | command控制面、心跳与revision领域表达 | 12个元数据RPC与Tso双向流由独立scheduler服务提供，server内Client拥有全部通信，业务拒绝用响应头信封 |
 | Raft（内部 peer 端点） | vote、append_entries、install_snapshot | OpenRaft请求/结果 | 真实网络复制、成员成形与运行中快照追赶 |
 | Cluster / Auth | 不使用 | 不定义 Command | 不属于目标子集 |
 
@@ -23,7 +23,7 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
 - 直接原生请求带负 revision 不在服务端拒绝面：revision 原样透传，MVCC 查询返回空结果（成功信封）；revision `0` 表示读最新（目标为本次新鲜 peek 的当前值 C），正数 R ≤ C 为历史快照目标（分页固定原快照），R > C 返回 `FutureRevision`。负值拒绝对应 Go Client 独占矩阵。
 - 数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`；cluster_id 与节点身份严格相等，不符为 `InvalidRequest.cluster_id_mismatch`；context/epoch缺失为InvalidRequest，命中Region后的epoch与描述不等为EpochMismatch。Region/epoch没有默认兜底，部署形态由[系统不变量](invariants.md)维护。
 - 验证顺序：header 存在且 CID 匹配 → context/epoch 存在 → wire 必需字段与 oneof、数值可表示（失败 → `InvalidRequest`）→ Region 精确匹配（未注册/0 → `RegionNotFound`）→ epoch 严格相等 → Peer 范围门禁。
-- 业务错误放在`ResponseHeader.error`，不携带execution/result。ForwardToLeader对应`NotLeader`，可携带已知leader的Store/peer身份；未知时字段缺失，不能伪造hint。其他确定拒绝、读不可用、未知结果、未来revision、越界和表示性拒绝保持各自类型；确定性、重路由与重放行动以[错误合同](../conventions/error-handling.md)为准。
+- 业务错误放在`ResponseHeader.error`，不携带execution/result。ForwardToLeader对应`NotLeader`，携带可得的leader身份；表示性拒绝使用独立空消息`UnrepresentableRange`，Error.kind编号16，结构错误仍为InvalidRequest。确定性与重试行动见[错误合同](../conventions/error-handling.md)，诊断文本不参与分类。
 - Peer在admission前要求请求完整落入已描述的有限Region；越界不裁剪、不转发、不产生写入副作用。服务端内部围栏拒绝不外显，换号和完成流程由[请求生命周期](request-flow.md)维护。
 - 快照为运行中复制与副本追赶提供状态基线；Store冷启动与旧目录处理遵循[部署前提](invariants.md#受信部署前提)。对外Maintenance API范围仍按下表约束。
 
@@ -58,4 +58,4 @@ peer端点按信封的cluster、Region与目标peer识别请求；错投/解码�
 
 ## 转换层边界
 
-业务wire转换只处理字段/oneof完整性、表示性与无法正规化为单资源视图的领域拒绝；业务形状矩阵由Go兼容层拥有。Go侧先做不依赖身份的参数正规化，再把发现的cluster/Region身份绑定到请求；结果解码与错误适配保持在`internal/compat`。Raft内部编码与网络适配按[模块边界](module-boundaries.md)的专用数据面出口组织，Command保持协议无关。
+command拥有业务wire的纯转换与表示性/完整性校验，领域模型不带wire字段；service取得真实上下文后调用command，不直接组装业务结果。Go兼容层独占业务形状矩阵，先正规化参数、再绑定真实身份；结果解码与错误适配留在internal/compat。Raft内部编码留在专用数据面，完整依赖规则见[模块边界](module-boundaries.md)。

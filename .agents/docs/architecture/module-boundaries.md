@@ -1,6 +1,6 @@
 # 模块边界：封装单元与依赖禁令
 
-**最后核实**：2026-10-22
+**最后核实**：2026-10-23
 
 ## 核心规则
 
@@ -12,29 +12,30 @@
 
 ## 允许依赖与装配白名单
 
-下表限定 `server` crate 生产代码的顶层模块间依赖，不包含标准库和外部依赖；模块内部子模块协作不属于跨顶层依赖。
+下表限定server生产代码的封装边界与依赖方向；协议/框架的专用例外同时列明。模块内部子模块协作通过所属模块根组织，测试装配不能扩大生产权限。
 
 | 调用/使用方 | 允许依赖的顶层模块 | 范围 |
 |---|---|---|
-| service | context、node、command、peer | 原生请求入口、领域转换、PeerError → native `Error` 信封编码；不直读 MVCC/Router 内部 |
+| service | context、node、command | 取得真实身份/范围上下文，调用command解码/编码，经node执行；不构造业务响应字段、不依赖peer错误 |
 | context | config、command | `NodeContext = Config + StoreMeta` 单 Arc 冻结共享；拥有 StoreMeta/RegionMeta/PeerNode与描述校验，不依赖运行时上层 |
-| peer | context、raft、command、scheduler（仅 TSO 窄句柄） | 持有 RaftGroup 与动态 peer 身份，按 `PeerStartMode` 参数成形；Raft 窄能力调用、读视图、NotLeader 领域映射、单组 close/stop；TSO 句柄仅取号/peek |
+| peer | context、raft、command | 持有RaftGroup与动态peer身份；执行安全门禁、完整领域心跳采集、通过中立revision端口取号；不依赖scheduler |
 | raft | context、mvcc、command、config（仅 RaftConfig 只读输入）、kubemeta-proto/tonic（仅 Raft 数据面） | 封装同源 Raft/reader、单组存储、成员成形、逻辑快照与完整视图发布；对外只暴露 metrics/client_write_ff/复制RPC/shutdown/core_stop_reason窄能力，生产 raw getter不存在 |
 | mvcc | command | 纯领域数据与执行，不依赖 raft 或协议层 |
 | tasks | 无其他顶层业务模块 | 节点级 TaskSet：登记/完成流/关闭生产者/稳定归零与单消费者语义；不感知业务类型 |
-| command、config | 无其他顶层业务模块 | 领域类型或配置 schema |
-| bootstrap（装配层） | config、context、node、peer、raft、scheduler、server | Scheduler 发现、目录/共享存储/NodeStorage/启动计划构造；消费 bind 本地地址与心跳配置类型，不启动 Peer、不操作 Raft、不 listen、不拥有停止流程 |
-| server（生命周期与网络服务） | bootstrap、node、service、scheduler、tasks、raft（仅 wire/入站类型） | `Server::bind`只保留双socket；run调用assemble、启动peer listener、经NodeStorage复制入口收vote/append/snapshot、监督心跳/client/TaskSet并统一收尾 |
-| scheduler（网络客户端模块） | 无其他顶层业务模块 | Scheduler 控制面 unary 与心跳双向流的 tonic 封装、类型化远端失败、单次 RPC deadline 与预算内重试、协议无关心跳输入 DTO，以及 TSO 双向流窄句柄；不持有节点或 Raft 状态 |
-| node（节点资源与派发） | context、peer、raft、command、tasks | 持有共享存储、SnapshotManager、TaskSet与唯一Router；start(plan)构造/stage/start/register全部Peer，stop聚合收尾；注入TSO句柄，汇集心跳；不承担网络绑定或控制面发现 |
+| command | kubemeta-proto（仅纯codec） | 拥有领域模型、ExecutionError及KV/控制面/心跳/revision纯转换；纯领域类型不带wire字段，无运行实例依赖 |
+| config | 无其他顶层业务模块 | 配置schema |
+| bootstrap（装配层） | config、context、node、peer、raft、scheduler、command | 本地身份/地址预检、控制面发现、身份持久化、资源与启动计划构造；不依赖server、不spawn、不listen、不拥有停止流程 |
+| server（生命周期与网络服务） | bootstrap、node、service、scheduler、command、tasks、raft（仅wire/入站类型） | 双bind、装配、启动与监督Node观察/Client driver/client/peer/TaskSet，核对带身份readiness，统一停止 |
+| scheduler（网络客户端模块） | command、config（只读通信配置） | Client拥有全部unary/心跳/TSO流、重连/退避/ACK/通信错误；不持Node/Peer/Router/Raft/DB，不向下输出网络句柄 |
+| node（节点资源与派发） | context、peer、raft、command、tasks | 共享存储与唯一Router；启动装配透传revision sender、本地健康与领域心跳watch发布、begin_stop/stop；无scheduler依赖 |
 
-装配层只能消费白名单出口；新增依赖先批准再登记。raft 的 proto/tonic 依赖仅用于 Raft 数据面，控制面与 TSO 网络仍由 scheduler 模块拥有；mvcc 无网络依赖，node 仅注入 TSO 窄句柄与提供只读注册表/心跳。测试装配权限不能扩大生产依赖。
+装配层只能消费白名单出口。raft的proto/tonic依赖仅用于Raft数据面；command的proto依赖仅用于纯转换；mvcc无协议或网络运行依赖。独立scheduler服务crate只作为server的测试依赖，生产经Client通信。
 
 `context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，只依赖标准库与tokio同步原语，不感知写/读业务类型。
 
-启动切片由server与bootstrap共同完成且允许该双向引用：`Server::run`调用`bootstrap::assemble`取得AssembledNode，assemble消费server在bind期记录的本地地址与心跳配置类型；除此之外bootstrap不启动Peer、不listen、不操作Raft、不拥有停止流程。bootstrap/node.rs只准备目录与共享存储、读取`region_has_state`构造启动计划并构造NodeStorage。
+server调用bootstrap的预检与assemble出口，消费返回的真实地址/身份/资源；bootstrap不引用server工具或类型。身份I/O属于bootstrap，启动/取消/停止流程唯一owner为Server；bootstrap/node只准备资源和启动计划。
 
-`server` crate 的 `scheduler` 模块承载 Scheduler 控制面、心跳与 TSO 的 tonic 客户端：封装控制面 unary 与心跳双向流，提供类型化远端失败、单次 RPC deadline 与统一预算内的重试执行器，并定义协议无关的心跳输入 DTO；它只依赖 proto/tonic 与自有类型，不依赖 node/peer/raft。TSO 以 Clone 窄句柄提供 allocate/peek：同一共享流至多一个未完成 exchange、有界序列化，取消已发出的 exchange 时废弃整条未完成流，不将迟到响应留给后续请求；运行期只使用调用方原 deadline。Server 采集心跳快照并显式转换为该 DTO，scheduler 模块只做网络编码。
+Client消费command领域值并拥有全部通信机制。Node/Peer只通过中立channel交接领域观察和revision请求，网络等待不阻塞本地健康检查；具体流、ACK及取消关联的执行顺序见[请求生命周期](request-flow.md)。
 
 Router及其供node调用的方法使用`pub(super)`，不从node根导出。Router内部唯一`PeerState{peer,ready}`：stage核对静态描述/本地身份/Store归属后发布ready=false复制视图；register核对实际完整membership后发布业务ready。复制查找忽略ready，业务txn/range要求ready且epoch严格相等；重复stage/register与未stage register均fail-fast，不覆盖旧Peer。Router另提供全部Peer快照供停止、健康检查与心跳汇集。
 
@@ -77,7 +78,7 @@ use crate::mvcc::{MvccStateMachine, MvccView};
 禁止的依赖（机械检查清单）：
 
 ```text
-command → proto/tonic          Command 是协议无关契约，不感知 wire 类型
+command → context/node/peer/raft/scheduler  领域与纯codec不读取或持有运行实例
 command → mvcc 内部 State      command 只定义数据形状，不触碰状态实现
 mvcc    → proto/tonic          状态机不感知 RPC 层
 mvcc    → 具体 Raft 库          mvcc 不依赖 openraft；apply 由 raft 层驱动
@@ -85,8 +86,8 @@ mvcc    → raft 概念            mvcc 不感知 raft_term（见下方裁定案
 state/key_index → service      mvcc 内部实现对上层完全隐藏
 server、scheduler → rust-rocksdb  共享 RocksDB 机制的唯一直接依赖方是 kubemeta-rocksdb
 internal/compat → client/v3    Go compat 禁止反向依赖 facade（防循环）
-scheduler 模块 → node/peer/raft  网络客户端只依赖 proto/tonic 与自有 DTO
-node/mvcc → 网络客户端         node 仅注入 TSO 句柄；mvcc 无网络依赖；心跳协议无关
+scheduler 模块 → node/peer/raft  Client只消费command领域合同与通信配置
+node/peer/mvcc → scheduler模块  数据层使用中立端口；mvcc无网络依赖
 raft → SchedulerClient/node/service  raft 的网络例外只允许 Raft 数据面，禁止控制面发现与上层依赖
 ```
 
@@ -126,8 +127,8 @@ RaftOutcome::Txn(TxnOutcome { revision, raft_term: entry.log_id.leader_id.term, 
 
 ## 错误的统一暴露
 
-- 共享 `PeerError` 经 peer/router/node 传递；不要求每个透传层额外包装一套错误类型。
-- `service` 将内部错误编码为类型化 native `Error` 放入 `ResponseHeader.error`（gRPC OK，错误响应不携带 execution/result）；wire 解码拒绝（缺必需字段/oneof、未知 enum、区间 `end <= start`、数值不可表示）同样走 `InvalidRequest` 信封；只有 transport/codec 失败才返回 `tonic::Status`。
+- 共享ExecutionError由command定义，经peer/router/node传递，不为纯透传额外套同义错误层。
+- command codec编码类型化native错误信封，service仅提供真实上下文并封装传输响应。错误响应无execution/result，业务拒绝gRPC OK；结构错误与领域拒绝的具体协议由[API子集](api-subset.md)维护。
 - raft/openraft 原生请求错误在 Peer 边界收敛，不直接漏给 service；config 暴露 `ConfigLoadError`，按类型保留配置文件读取的 `std::io::Error` 或 TOML 解析的 `toml::de::Error`。
 - 启动错误按生命周期分层：网络配置与bind失败进入公开不透明`BindError`；装配、目录/DB、Raft状态读取、Scheduler控制面、peer listen、Region启动与统一收尾失败进入公开不透明`RunError`并保留source链；拓扑不匹配具名拒绝，AlreadyBootstrapped匹配采纳。具体行动模式见[错误处理约定](../conventions/error-handling.md)，装配不变量见[系统不变量](invariants.md)。
 - 写结果三分支：成功 → outcome；未入队/原生确定拒绝 → `NotAdmitted`；admission 后超时/回执丢失 → `OutcomeUnknown`（不可区分已提交与否）。`RevisionReject` 是 Raft 围栏的内部无效果回执：允许同一逻辑请求在原 deadline 内换号替换提案，首次之外至多 3 次；取消、过期或次数耗尽后确定未生效归 `NotAdmitted`。读等待/屏障失败 → `ReadUnavailable`。

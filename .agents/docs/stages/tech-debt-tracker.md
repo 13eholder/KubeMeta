@@ -23,3 +23,4 @@
 | 2026-10-16 | Stage 012 端到端验收观察 | 空 keyspace 响应头 revision=0、首次写 revision=1（etcd 语义为空库 revision=1） | Spec 未裁定 revision 起步值；差异影响依赖 etcd revision 起步语义的调用方 | open：兼容目标明确后裁定 |
 | 2026-10-16 | Stage 012 提交前链接检查 | 全仓 md 相对链接复检：1099 条中 24 条失效——历史 Stage 002/003/004/006/009/010 内部跨 Stage 引用与 user_design.md 引用（含既有 2026-09-18/09-23 登记批次）；本轮已修复活文档 domain/openraft.md 的 bootstrap 路径漂移 | 历史 Stage 是归档快照不回写；user_design.md 属未提交设计材料 | open |
 | 2026-10-16 | Stage 012 提交前链接检查；Stage 014 活文档收口 | domain/openraft.md「既有设计来源」节引用 stages/ 路径，不符合活文档防腐规则 | 本轮已把有效事实写成自包含主题，并保留固定版本源码依据，移除历史阶段回链 | closed：2026-10-18 完成，当前活文档路径与编号检查见 Stage 014 验证记录 |
+| 2026-10-23 | Stage 017 封版；ReviewG2/ReviewG3非阻断建议 | 多Region部署时按Region隔离心跳失败计数与重置策略 | 当前为受信单Region，某Region成功重置共享计数的跨Region影响不可达；未来放开多Region前须裁定并验证，当前不新增功能 | open：未来多Region前处理，不阻断本轮 |

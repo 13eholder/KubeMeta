@@ -1,6 +1,6 @@
 # 系统不变量与错误边界
 
-**最后核实**：2026-10-21
+**最后核实**：2026-10-23
 **适用范围**：N Store、单全范围 Region、N voter Multiple-Raft；首次集群启动采用 fresh-start，同一 Store 保留本地 data/snapshot 目录时支持进程重启恢复。
 
 ## 优先级与条款类别
@@ -16,7 +16,7 @@
 ## Store 描述与 Peer 登记
 
 - [不变量] 一个 Store 对同一 Region 至多有一个描述、一个已登记 Peer。Region ID 不为 `0` 或 `u64::MAX`；描述是非空的有限半开区间 `[start, end)` 且 `start < end`，同一 Store 各区间不重叠。重复添加、重复登记、非法 ID、非法或重叠描述均是装配不变量破坏；`Router::register` 的登记唯一性与 `StoreMeta::add_region` 的描述唯一性同受此约束，不得实现为可继续服务的拒绝分支。
-- [不变量] Store 描述经 `StoreMeta::add_region` 建立，移入共享 `GlobalCtx` 后不可变；已发布描述不得修改 Region 身份或范围，已登记 Peer 必须对应其 Store 的描述。
+- [不变量] Store描述经StoreMeta::add_region建立，移入共享NodeContext后不可变；已发布描述不得修改Region身份或范围，已登记Peer必须对应其Store描述。
 - [不变量] region_id、peer_id、store_id 是不同身份，不交叉比较或互相代替；peer_id 是 Region 副本在 Raft 中的身份（OpenRaft NodeId 与 voter/learner），store_id 只标识承载节点。peer_id 在 Region 描述、Peer 持有值与 Raft metrics 三方一致，于 Peer 构造、start 返回前、Router 登记前三阶段核对；完整成员映射包含每个 peer 对应的 store 与 peer 通告地址，不只比较 voter ID。
 - [不变量] 完整成员描述中本地 Peer 的承载 Store 必须与节点 Store 身份一致，在发布描述前核对。
 - [不变量] 不为未描述 Region 创建 Peer，不重复入站登记。
@@ -34,7 +34,7 @@
 - [不变量] 业务 revision 唯一由 Scheduler 的 TSO 发号：有符号 `i64`，与元数据 ID 分配相互独立。Scheduler 维护逻辑当前值 C 与同步持久化的包含端点上界 H，保持 C≤H；扩容窗口先落盘持久化，再发布内存状态并应答。
 - [不变量] 候选号码超出 `i64` 表示范围时在计算时 fail-fast，发生在持久化提交、内存发布和响应之前；不使用回绕、饱和或普通耗尽错误代替。
 - [不变量] 号码一经发出不可回收：调用方取消、响应丢失、窗口重开造成的空洞是合法状态，revision 与数据修改次数解耦。
-- [不变量] Server 只经注入的窄网络句柄取号，任何路径不得回退本地发号、复用缓存 peek 或以旧视图继续提供线性读。
+- [不变量] Peer经注入的中立revision请求—响应端口取号，网络通信由Scheduler客户端拥有；Node仅在启动装配时透传端口，不持具体网络客户端。任何路径不得回退本地发号、复用缓存peek或以旧视图继续提供线性读。
 - [前提] 上界持久化独立于 Store 的恢复能力，只保证已发号码不复用；新建 Scheduler 的 C=1，正常重开设置 C=H 并废弃剩余窗口，Scheduler 元数据恢复合同保持独立。
 
 ## 读屏障与发布视图

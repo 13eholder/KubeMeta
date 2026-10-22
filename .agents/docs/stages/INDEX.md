@@ -18,3 +18,4 @@
 | 014 | multi-node-raft-snapshot | feat | done | server、raft、scheduler、protos、client/go；多节点 Raft、快照与启动成形 | 2026-10-18 — 2026-10-19 |
 | 015 | manual-repo-cleanup | refactor | done | server、scheduler、crates（死码与抽象清理） | 2026-10-19 — 2026-10-21 |
 | 016 | raft-node-lifecycle | refactor | done | server（context、Router、NodeStorage、Peer、bootstrap、Server） | 2026-10-21 — 2026-10-22 |
+| 017 | server-scheduler-boundaries | refactor | done | server（command、service、scheduler、node、peer、bootstrap、生命周期）、proto、client/go、文档 | 2026-10-22 — 2026-10-23 |
