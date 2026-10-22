@@ -131,6 +131,23 @@ func TestDecodeRangeResponse(t *testing.T) {
 		}
 	})
 
+	t.Run("unrepresentable range is read only", func(t *testing.T) {
+		resp := &native.RangeResponse{Header: &native.ResponseHeader{
+			ClusterId: 1,
+			Error:     nativeUnrepresentableRange("range diagnostic"),
+		}}
+		out, decision, err := DecodeRangeResponse(resp, 1)
+		if out != nil {
+			t.Fatalf("DecodeRangeResponse() = %v, want nil response", out)
+		}
+		if want := (ErrorDecision{Retry: RetryNone, Effect: EffectReadOnly}); decision != want {
+			t.Fatalf("decision = %+v, want %+v", decision, want)
+		}
+		if err == nil || status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("error = %v, want InvalidArgument", err)
+		}
+	})
+
 	t.Run("identity mismatch is a permanent rejection", func(t *testing.T) {
 		want := ErrorDecision{Retry: RetryNone, Effect: EffectReadOnly}
 
@@ -387,6 +404,23 @@ func TestDecodeCasResponse(t *testing.T) {
 		}
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("error = %v (code %v), want Unavailable", err, status.Code(err))
+		}
+	})
+
+	t.Run("unrepresentable range is unknown on the write path", func(t *testing.T) {
+		resp := &native.CasResponse{Header: &native.ResponseHeader{
+			ClusterId: 1,
+			Error:     nativeUnrepresentableRange("range diagnostic"),
+		}}
+		out, decision, err := DecodeCasResponse(resp, 1)
+		if out != nil {
+			t.Fatalf("DecodeCasResponse() = %v, want nil response", out)
+		}
+		if want := (ErrorDecision{Retry: RetryNone, Effect: EffectUnknown}); decision != want {
+			t.Fatalf("decision = %+v, want %+v", decision, want)
+		}
+		if err == nil || status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("error = %v, want InvalidArgument", err)
 		}
 	})
 

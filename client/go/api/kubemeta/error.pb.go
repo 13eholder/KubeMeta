@@ -186,6 +186,7 @@ type Error struct {
 	//	*Error_StoreNotFound
 	//	*Error_IdExhausted
 	//	*Error_NotLeader
+	//	*Error_UnrepresentableRange
 	Kind          isError_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -361,6 +362,15 @@ func (x *Error) GetNotLeader() *NotLeader {
 	return nil
 }
 
+func (x *Error) GetUnrepresentableRange() *UnrepresentableRange {
+	if x != nil {
+		if x, ok := x.Kind.(*Error_UnrepresentableRange); ok {
+			return x.UnrepresentableRange
+		}
+	}
+	return nil
+}
+
 type isError_Kind interface {
 	isError_Kind()
 }
@@ -421,6 +431,10 @@ type Error_NotLeader struct {
 	NotLeader *NotLeader `protobuf:"bytes,15,opt,name=not_leader,json=notLeader,proto3,oneof"`
 }
 
+type Error_UnrepresentableRange struct {
+	UnrepresentableRange *UnrepresentableRange `protobuf:"bytes,16,opt,name=unrepresentable_range,json=unrepresentableRange,proto3,oneof"`
+}
+
 func (*Error_InvalidRequest) isError_Kind() {}
 
 func (*Error_RegionNotFound) isError_Kind() {}
@@ -448,6 +462,8 @@ func (*Error_StoreNotFound) isError_Kind() {}
 func (*Error_IdExhausted) isError_Kind() {}
 
 func (*Error_NotLeader) isError_Kind() {}
+
+func (*Error_UnrepresentableRange) isError_Kind() {}
 
 type NotLeader struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1287,6 +1303,42 @@ func (*IdExhausted) Descriptor() ([]byte, []int) {
 	return file_kubemeta_error_proto_rawDescGZIP(), []int{18}
 }
 
+type UnrepresentableRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnrepresentableRange) Reset() {
+	*x = UnrepresentableRange{}
+	mi := &file_kubemeta_error_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnrepresentableRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnrepresentableRange) ProtoMessage() {}
+
+func (x *UnrepresentableRange) ProtoReflect() protoreflect.Message {
+	mi := &file_kubemeta_error_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnrepresentableRange.ProtoReflect.Descriptor instead.
+func (*UnrepresentableRange) Descriptor() ([]byte, []int) {
+	return file_kubemeta_error_proto_rawDescGZIP(), []int{19}
+}
+
 var File_kubemeta_error_proto protoreflect.FileDescriptor
 
 const file_kubemeta_error_proto_rawDesc = "" +
@@ -1298,7 +1350,7 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\x0eResponseHeader\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12%\n" +
-	"\x05error\x18\x02 \x01(\v2\x0f.kubemeta.ErrorR\x05error\"\xe1\a\n" +
+	"\x05error\x18\x02 \x01(\v2\x0f.kubemeta.ErrorR\x05error\"\xb8\b\n" +
 	"\x05Error\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12C\n" +
 	"\x0finvalid_request\x18\x02 \x01(\v2\x18.kubemeta.InvalidRequestH\x00R\x0einvalidRequest\x12D\n" +
@@ -1316,7 +1368,8 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\x0fstore_not_found\x18\r \x01(\v2\x17.kubemeta.StoreNotFoundH\x00R\rstoreNotFound\x12:\n" +
 	"\fid_exhausted\x18\x0e \x01(\v2\x15.kubemeta.IdExhaustedH\x00R\vidExhausted\x124\n" +
 	"\n" +
-	"not_leader\x18\x0f \x01(\v2\x13.kubemeta.NotLeaderH\x00R\tnotLeaderB\x06\n" +
+	"not_leader\x18\x0f \x01(\v2\x13.kubemeta.NotLeaderH\x00R\tnotLeader\x12U\n" +
+	"\x15unrepresentable_range\x18\x10 \x01(\v2\x1e.kubemeta.UnrepresentableRangeH\x00R\x14unrepresentableRangeB\x06\n" +
 	"\x04kind\"\x8a\x01\n" +
 	"\tNotLeader\x12+\n" +
 	"\x0fleader_store_id\x18\x01 \x01(\x04H\x00R\rleaderStoreId\x88\x01\x01\x12)\n" +
@@ -1370,7 +1423,8 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\x0eowner_store_id\x18\x02 \x01(\x04R\fownerStoreId\"*\n" +
 	"\rStoreNotFound\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\x04R\astoreId\"\r\n" +
-	"\vIdExhaustedB<Z:github.com/13eholder/KubeMeta/client/api/kubemeta;kubemetab\x06proto3"
+	"\vIdExhausted\"\x16\n" +
+	"\x14UnrepresentableRangeB<Z:github.com/13eholder/KubeMeta/client/api/kubemeta;kubemetab\x06proto3"
 
 var (
 	file_kubemeta_error_proto_rawDescOnce sync.Once
@@ -1385,31 +1439,32 @@ func file_kubemeta_error_proto_rawDescGZIP() []byte {
 }
 
 var file_kubemeta_error_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_kubemeta_error_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_kubemeta_error_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_kubemeta_error_proto_goTypes = []any{
-	(OutcomeUnknown_Cause)(0),   // 0: kubemeta.OutcomeUnknown.Cause
-	(*RequestHeader)(nil),       // 1: kubemeta.RequestHeader
-	(*ResponseHeader)(nil),      // 2: kubemeta.ResponseHeader
-	(*Error)(nil),               // 3: kubemeta.Error
-	(*NotLeader)(nil),           // 4: kubemeta.NotLeader
-	(*InvalidArgument)(nil),     // 5: kubemeta.InvalidArgument
-	(*ClusterIdMismatch)(nil),   // 6: kubemeta.ClusterIdMismatch
-	(*InvalidRequest)(nil),      // 7: kubemeta.InvalidRequest
-	(*RegionNotFound)(nil),      // 8: kubemeta.RegionNotFound
-	(*RegionMismatch)(nil),      // 9: kubemeta.RegionMismatch
-	(*EpochMismatch)(nil),       // 10: kubemeta.EpochMismatch
-	(*KeyOutOfRegion)(nil),      // 11: kubemeta.KeyOutOfRegion
-	(*NotAdmitted)(nil),         // 12: kubemeta.NotAdmitted
-	(*ReadUnavailable)(nil),     // 13: kubemeta.ReadUnavailable
-	(*OutcomeUnknown)(nil),      // 14: kubemeta.OutcomeUnknown
-	(*FutureRevision)(nil),      // 15: kubemeta.FutureRevision
-	(*AlreadyBootstrapped)(nil), // 16: kubemeta.AlreadyBootstrapped
-	(*AddressOccupied)(nil),     // 17: kubemeta.AddressOccupied
-	(*StoreNotFound)(nil),       // 18: kubemeta.StoreNotFound
-	(*IdExhausted)(nil),         // 19: kubemeta.IdExhausted
-	(*RegionEpoch)(nil),         // 20: kubemeta.RegionEpoch
-	(*KeyRange)(nil),            // 21: kubemeta.KeyRange
-	(*Interval)(nil),            // 22: kubemeta.Interval
+	(OutcomeUnknown_Cause)(0),    // 0: kubemeta.OutcomeUnknown.Cause
+	(*RequestHeader)(nil),        // 1: kubemeta.RequestHeader
+	(*ResponseHeader)(nil),       // 2: kubemeta.ResponseHeader
+	(*Error)(nil),                // 3: kubemeta.Error
+	(*NotLeader)(nil),            // 4: kubemeta.NotLeader
+	(*InvalidArgument)(nil),      // 5: kubemeta.InvalidArgument
+	(*ClusterIdMismatch)(nil),    // 6: kubemeta.ClusterIdMismatch
+	(*InvalidRequest)(nil),       // 7: kubemeta.InvalidRequest
+	(*RegionNotFound)(nil),       // 8: kubemeta.RegionNotFound
+	(*RegionMismatch)(nil),       // 9: kubemeta.RegionMismatch
+	(*EpochMismatch)(nil),        // 10: kubemeta.EpochMismatch
+	(*KeyOutOfRegion)(nil),       // 11: kubemeta.KeyOutOfRegion
+	(*NotAdmitted)(nil),          // 12: kubemeta.NotAdmitted
+	(*ReadUnavailable)(nil),      // 13: kubemeta.ReadUnavailable
+	(*OutcomeUnknown)(nil),       // 14: kubemeta.OutcomeUnknown
+	(*FutureRevision)(nil),       // 15: kubemeta.FutureRevision
+	(*AlreadyBootstrapped)(nil),  // 16: kubemeta.AlreadyBootstrapped
+	(*AddressOccupied)(nil),      // 17: kubemeta.AddressOccupied
+	(*StoreNotFound)(nil),        // 18: kubemeta.StoreNotFound
+	(*IdExhausted)(nil),          // 19: kubemeta.IdExhausted
+	(*UnrepresentableRange)(nil), // 20: kubemeta.UnrepresentableRange
+	(*RegionEpoch)(nil),          // 21: kubemeta.RegionEpoch
+	(*KeyRange)(nil),             // 22: kubemeta.KeyRange
+	(*Interval)(nil),             // 23: kubemeta.Interval
 }
 var file_kubemeta_error_proto_depIdxs = []int32{
 	3,  // 0: kubemeta.ResponseHeader.error:type_name -> kubemeta.Error
@@ -1427,18 +1482,19 @@ var file_kubemeta_error_proto_depIdxs = []int32{
 	18, // 12: kubemeta.Error.store_not_found:type_name -> kubemeta.StoreNotFound
 	19, // 13: kubemeta.Error.id_exhausted:type_name -> kubemeta.IdExhausted
 	4,  // 14: kubemeta.Error.not_leader:type_name -> kubemeta.NotLeader
-	5,  // 15: kubemeta.InvalidRequest.argument:type_name -> kubemeta.InvalidArgument
-	6,  // 16: kubemeta.InvalidRequest.cluster_id_mismatch:type_name -> kubemeta.ClusterIdMismatch
-	20, // 17: kubemeta.EpochMismatch.requested_epoch:type_name -> kubemeta.RegionEpoch
-	20, // 18: kubemeta.EpochMismatch.current_epoch:type_name -> kubemeta.RegionEpoch
-	21, // 19: kubemeta.KeyOutOfRegion.requested_range:type_name -> kubemeta.KeyRange
-	22, // 20: kubemeta.KeyOutOfRegion.current_range:type_name -> kubemeta.Interval
-	0,  // 21: kubemeta.OutcomeUnknown.cause:type_name -> kubemeta.OutcomeUnknown.Cause
-	22, // [22:22] is the sub-list for method output_type
-	22, // [22:22] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+	20, // 15: kubemeta.Error.unrepresentable_range:type_name -> kubemeta.UnrepresentableRange
+	5,  // 16: kubemeta.InvalidRequest.argument:type_name -> kubemeta.InvalidArgument
+	6,  // 17: kubemeta.InvalidRequest.cluster_id_mismatch:type_name -> kubemeta.ClusterIdMismatch
+	21, // 18: kubemeta.EpochMismatch.requested_epoch:type_name -> kubemeta.RegionEpoch
+	21, // 19: kubemeta.EpochMismatch.current_epoch:type_name -> kubemeta.RegionEpoch
+	22, // 20: kubemeta.KeyOutOfRegion.requested_range:type_name -> kubemeta.KeyRange
+	23, // 21: kubemeta.KeyOutOfRegion.current_range:type_name -> kubemeta.Interval
+	0,  // 22: kubemeta.OutcomeUnknown.cause:type_name -> kubemeta.OutcomeUnknown.Cause
+	23, // [23:23] is the sub-list for method output_type
+	23, // [23:23] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_kubemeta_error_proto_init() }
@@ -1462,6 +1518,7 @@ func file_kubemeta_error_proto_init() {
 		(*Error_StoreNotFound)(nil),
 		(*Error_IdExhausted)(nil),
 		(*Error_NotLeader)(nil),
+		(*Error_UnrepresentableRange)(nil),
 	}
 	file_kubemeta_error_proto_msgTypes[3].OneofWrappers = []any{}
 	file_kubemeta_error_proto_msgTypes[6].OneofWrappers = []any{
@@ -1474,7 +1531,7 @@ func file_kubemeta_error_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kubemeta_error_proto_rawDesc), len(file_kubemeta_error_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   19,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

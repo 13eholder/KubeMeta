@@ -47,6 +47,15 @@ func nativeRegionNotFound(region uint64) *native.Error {
 	}
 }
 
+func nativeUnrepresentableRange(message string) *native.Error {
+	return &native.Error{
+		Message: message,
+		Kind: &native.Error_UnrepresentableRange{
+			UnrepresentableRange: &native.UnrepresentableRange{},
+		},
+	}
+}
+
 func nativeRegionMismatch(requested, actual uint64) *native.Error {
 	return &native.Error{
 		Message: fmt.Sprintf("region mismatch: requested %d, actual %d", requested, actual),
@@ -153,6 +162,7 @@ func TestErrorDecisionClassify(t *testing.T) {
 		{"not admitted", nativeNotAdmitted("append rejected"), RetryTemporary, EffectReadOnly, RetryTemporary, EffectNotApplied, false, false},
 		{"read unavailable", nativeReadUnavailable("barrier wait timed out"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, true},
 		{"future revision", nativeFutureRevision(5, 4), RetryNone, EffectReadOnly, RetryNone, EffectNotApplied, false, false},
+		{"unrepresentable range", nativeUnrepresentableRange("range diagnostic"), RetryNone, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"not leader with store hint", nativeNotLeader(7, 3), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
 		{"not leader without a store hint", nativeNotLeader(0, 5), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
 		{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
@@ -242,6 +252,7 @@ func TestErrorDecisionMap(t *testing.T) {
 			contains string
 		}{
 			{"other argument", nativeInvalidArgument("limit", "range limit must not be negative"), codes.InvalidArgument, "range limit must not be negative"},
+			{"unrepresentable range", nativeUnrepresentableRange("range diagnostic"), codes.InvalidArgument, "range diagnostic"},
 			{"empty error without variant", &native.Error{}, codes.Unknown, "no diagnostic provided"},
 			{"region not found", nativeRegionNotFound(9), codes.Unavailable, "region 9 is not registered"},
 			{"region mismatch", nativeRegionMismatch(1, 2), codes.FailedPrecondition, "requested 1, actual 2"},

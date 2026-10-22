@@ -136,6 +136,8 @@ func ClassifyError(op Operation, err *native.Error) (ErrorDecision, error) {
 			return ErrorDecision{Retry: RetryTemporary, Effect: EffectReadOnly}, nil
 		}
 		return ErrorDecision{Retry: RetryNone, Effect: EffectUnknown}, nil
+	case *native.Error_UnrepresentableRange:
+		return ErrorDecision{Retry: RetryNone, Effect: conservativeEffect(op)}, nil
 	case *native.Error_AlreadyBootstrapped, *native.Error_AddressOccupied:
 		return ErrorDecision{Retry: RetryNone, Effect: conservativeEffect(op)}, nil
 	default:
@@ -198,6 +200,8 @@ func MapError(err *native.Error) error {
 		default:
 			return unmappedError("outcome unknown cause is missing or unknown", diagnostic)
 		}
+	case *native.Error_UnrepresentableRange:
+		return status.Errorf(codes.InvalidArgument, "compat: unrepresentable range: %s", diagnostic)
 	case *native.Error_AlreadyBootstrapped, *native.Error_AddressOccupied:
 		// 控制面（Store→Scheduler）结构化结果，不属于 KV 调用面；
 		// 不向 KV 调用者假映射为业务 sentinel。

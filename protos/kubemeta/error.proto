@@ -33,6 +33,7 @@ message Error {
     StoreNotFound store_not_found = 13;
     IdExhausted id_exhausted = 14;
     NotLeader not_leader = 15;
+    UnrepresentableRange unrepresentable_range = 16;
   }
 }
 
@@ -118,3 +119,5 @@ message StoreNotFound {
 }
 
 message IdExhausted {}
+
+message UnrepresentableRange {}
