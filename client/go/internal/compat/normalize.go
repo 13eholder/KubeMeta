@@ -69,13 +69,7 @@ func NormalizeRangeRequest(req *etcdpb.RangeRequest) (*RangeParams, error) {
 	if req.MinModRevision != 0 || req.MaxModRevision != 0 || req.MinCreateRevision != 0 || req.MaxCreateRevision != 0 {
 		return nil, invalidArgument("range revision filters are not supported")
 	}
-	params := &RangeParams{
-		key:       req.Key,
-		revision:  req.Revision,
-		limit:     req.Limit,
-		keysOnly:  req.KeysOnly,
-		countOnly: req.CountOnly,
-	}
+	var end []byte
 	switch {
 	case len(req.RangeEnd) == 0:
 	case len(req.RangeEnd) == 1 && req.RangeEnd[0] == 0:
@@ -83,7 +77,18 @@ func NormalizeRangeRequest(req *etcdpb.RangeRequest) (*RangeParams, error) {
 	case bytes.Compare(req.RangeEnd, req.Key) <= 0:
 		return nil, invalidArgument("range bounds must be ordered")
 	default:
-		params.end = req.RangeEnd
+		if err := checkResourceRange(req.Key, req.RangeEnd); err != nil {
+			return nil, err
+		}
+		end = req.RangeEnd
+	}
+	params := &RangeParams{
+		key:       req.Key,
+		end:       end,
+		revision:  req.Revision,
+		limit:     req.Limit,
+		keysOnly:  req.KeysOnly,
+		countOnly: req.CountOnly,
 	}
 	return params, nil
 }

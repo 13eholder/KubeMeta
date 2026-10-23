@@ -133,6 +133,66 @@ func TestNormalizeRangeRequest(t *testing.T) {
 		}
 	})
 }
+func TestNormalizeResourceRangeShapes(t *testing.T) {
+	tests := []struct {
+		name       string
+		key        string
+		end        string
+		wantAccept bool
+	}{
+		{"A1", "/registry/pods", "/registry/podt", true},
+		{"A2", "/registry/pods/", "/registry/pods0", true},
+		{"A3", "/registry/pods/default/last\x00", "/registry/pods0", true},
+		{"A4", "/registry/pods/default/", "/registry/pods/default0", true},
+		{"A5", "/registry/example.com/widgets", "/registry/example.com/widgett", true},
+		{"A6", "/registry/example.com/widgets/", "/registry/example.com/widgets0", true},
+		{"A7", "/registry/pods/a", "/registry/pods/b", true},
+		{"A8", "/registry/apps/deployments/", "/registry/apps/deployments0", true},
+		{"R1", "/registry/pods/", "/registry/services0", false},
+		{"R2", "/registry/", "/registry0", false},
+		{"R3", "/other/", "/other0", false},
+		{"R4", "/registry/pods", "/registry/pods0", false},
+		{"R5", "/registry/apps/deployments", "/registry/deploymentt", false},
+		{"R6", "/registry/example.com/", "/registry/example.com0", false},
+		{"R7", "/registry//", "/registry/0", false},
+		{"R8", "/registry/pods/", "/registry/pods0/extra", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			params, err := NormalizeRangeRequest(&etcdpb.RangeRequest{Key: []byte(tc.key), RangeEnd: []byte(tc.end)})
+			if tc.wantAccept {
+				if err != nil {
+					t.Fatalf("NormalizeRangeRequest() error = %v", err)
+				}
+				if params == nil {
+					t.Fatal("NormalizeRangeRequest() returned nil params")
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("NormalizeRangeRequest() = %v, want InvalidArgument", params)
+			}
+			if params != nil {
+				t.Fatalf("NormalizeRangeRequest() returned params alongside error %v", err)
+			}
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("error code = %v, want InvalidArgument (err %v)", status.Code(err), err)
+			}
+		})
+	}
+}
+
+func TestNormalizePointReadAcceptsArbitraryKeys(t *testing.T) {
+	for _, key := range [][]byte{[]byte("/other/key"), []byte("arbitrary"), []byte("\xff")} {
+		params, err := NormalizeRangeRequest(&etcdpb.RangeRequest{Key: key})
+		if err != nil {
+			t.Fatalf("NormalizeRangeRequest(%q) error = %v", key, err)
+		}
+		if params == nil || params.end != nil {
+			t.Fatalf("NormalizeRangeRequest(%q) = %v; want point params", key, params)
+		}
+	}
+}
 
 func TestBindRangeRequest(t *testing.T) {
 	header := normalizeTestHeader()

@@ -53,7 +53,7 @@ type ListOptions struct {
 type CountOptions struct{}
 
 // PutOptions 是 OptimisticPut 的参数：GetOnFailure 为真时在 CAS 失败后回读当前
-// 值；LeaseID 原样交给底层写请求。
+// 值；LeaseID 当前仅支持 NoLease（0），非零值在正规化时以 InvalidArgument 拒绝。
 type PutOptions struct {
 	GetOnFailure bool
 	LeaseID      clientv3.LeaseID

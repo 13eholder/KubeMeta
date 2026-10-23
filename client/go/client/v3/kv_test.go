@@ -92,14 +92,14 @@ func TestGetRejectsShapesBeforeDataRPC(t *testing.T) {
 	}
 	if _, err := client.Get(context.Background(), "/registry/pods/", WithRange("/registry1")); err == nil {
 		t.Fatal("Get() accepted a range spanning beyond the routed region")
-	} else if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("Get() cross region error = %v, want FailedPrecondition", err)
+	} else if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Get() cross region error = %v, want InvalidArgument", err)
 	}
 	if cluster.store.rangeCalls() != 0 {
 		t.Fatalf("rejected shapes reached the store: %d range calls", cluster.store.rangeCalls())
 	}
-	if cluster.scheduler.regionCalls() != 1 {
-		t.Fatalf("route lookups = %d, want exactly the cross region probe", cluster.scheduler.regionCalls())
+	if cluster.scheduler.regionCalls() != 0 {
+		t.Fatalf("route lookups = %d, want 0", cluster.scheduler.regionCalls())
 	}
 }
 
