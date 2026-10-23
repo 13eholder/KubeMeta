@@ -19,3 +19,4 @@
 | 015 | manual-repo-cleanup | refactor | done | server、scheduler、crates（死码与抽象清理） | 2026-10-19 — 2026-10-21 |
 | 016 | raft-node-lifecycle | refactor | done | server（context、Router、NodeStorage、Peer、bootstrap、Server） | 2026-10-21 — 2026-10-22 |
 | 017 | server-scheduler-boundaries | refactor | done | server（command、service、scheduler、node、peer、bootstrap、生命周期）、proto、client/go、文档 | 2026-10-22 — 2026-10-23 |
+| 018 | client-exclusive-validation | refactor | draft | client/go、.agents/docs；server/proto 零改动 | 2026-10-23 — |

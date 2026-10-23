@@ -21,6 +21,7 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
 
 - 校验职责：业务形状矩阵由自研 Go Client 独占——空 key、负 revision/limit/compare、资源范围支持形状、CAS 四模板与不支持选项在发出数据 RPC 前拒绝；服务端不重复该校验，只保留 wire 解码（必需字段/oneof 完整性、未知 enum、区间 `end <= start`、数值可表示性）与无法正规化为单资源视图的类型化领域拒绝 `UnrepresentableRange`。
 - 直接原生请求带负 revision 不在服务端拒绝面：revision 原样透传，MVCC 查询返回空结果（成功信封）；revision `0` 表示读最新（目标为本次新鲜 peek 的当前值 C），正数 R ≤ C 为历史快照目标（分页固定原快照），R > C 返回 `FutureRevision`。负值拒绝对应 Go Client 独占矩阵。
+- 校验归属细化：负 limit 在服务端表现为 `i64→usize` 数值可表示性拒绝（InvalidRequest），Go Client 矩阵的非负拒绝是 etcd 兼容语义（InvalidArgument）；两者错误形态与职责不同，各自保留。原生 `KeyInterval` 是有限半开区间合同，`end_key` 缺失属 wire 完整性；proto 的 `optional` 是 prost 编码细节。Scheduler 控制面校验（形状与状态）不属客户端独占矩阵：控制面存在多类调用方（Rust store client、Go discovery、生成代码裸调）且 Scheduler 是元数据权威，校验留在服务端。
 - 数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`；cluster_id 与节点身份严格相等，不符为 `InvalidRequest.cluster_id_mismatch`；context/epoch缺失为InvalidRequest，命中Region后的epoch与描述不等为EpochMismatch。Region/epoch没有默认兜底，部署形态由[系统不变量](invariants.md)维护。
 - 验证顺序：header 存在且 CID 匹配 → context/epoch 存在 → wire 必需字段与 oneof、数值可表示（失败 → `InvalidRequest`）→ Region 精确匹配（未注册/0 → `RegionNotFound`）→ epoch 严格相等 → Peer 范围门禁。
 - 业务错误放在`ResponseHeader.error`，不携带execution/result。ForwardToLeader对应`NotLeader`，携带可得的leader身份；表示性拒绝使用独立空消息`UnrepresentableRange`，Error.kind编号16，结构错误仍为InvalidRequest。确定性与重试行动见[错误合同](../conventions/error-handling.md)，诊断文本不参与分类。
