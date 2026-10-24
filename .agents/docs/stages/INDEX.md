@@ -20,5 +20,6 @@
 | 016 | raft-node-lifecycle | refactor | done | server（context、Router、NodeStorage、Peer、bootstrap、Server） | 2026-10-21 — 2026-10-22 |
 | 017 | server-scheduler-boundaries | refactor | done | server（command、service、scheduler、node、peer、bootstrap、生命周期）、proto、client/go、文档 | 2026-10-22 — 2026-10-23 |
 | 018 | client-exclusive-validation | refactor | done | client/go、.agents/docs；server/proto 零改动 | 2026-10-23 — 2026-10-23 |
-| 019 | manual-opt-refactor | refactor | draft | 待定（用户主刀靶点） | 2026-10-23 — |
-| 020 | server-consistency-review | refactor | in-progress | server、.agents/docs | 2026-10-24 — |
+| 019 | manual-opt-refactor | refactor | superseded | 待定（未实施，由 021 接管） | 2026-10-23 — 2026-10-24 |
+| 020 | server-consistency-review | refactor | done | server、.agents/docs | 2026-10-24 — 2026-10-24 |
+| 021 | startup-module-cleanup | refactor | done | server（command/meta、bootstrap、启动类型） | 2026-10-24 — 2026-10-24 |

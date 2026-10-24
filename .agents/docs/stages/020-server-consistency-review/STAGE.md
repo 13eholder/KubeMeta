@@ -1,8 +1,8 @@
 # Stage 020：Server 一致性审查与重构
 
 **类型**：refactor
-**日期**：2026-10-24 —
-**状态**：in-progress
+**日期**：2026-10-24 — 2026-10-24
+**状态**：done
 **决策者**：项目用户
 
 ## MISSION（本轮目标）
@@ -58,17 +58,18 @@
 
 | 检查项 | 状态 | 证据 |
 |--------|------|------|
-| 骨架、链接与 INDEX 检查 | 通过 | 2026-10-24 检查 12 份本轮/架构文档，无缺失链接；20 个 Stage 与 INDEX ID 一致 |
-| Server 单元与集成测试 | 通过 | `cargo test -p server` 224 项；详见[实施与验证记录](./verify/implementation.md) |
-| Go 测试与协议生成 | 通过 | `client/go/generate.sh`、`go test ./...` |
-| Clippy | 通过 | `cargo clippy -p server --all-targets -- -D warnings` |
+| 骨架、链接与 INDEX 检查 | 通过 | 2026-10-24 封版复检：12 份本轮/架构文档无缺失链接；21 个 Stage 与 INDEX ID 一致 |
+| Server 单元与集成测试 | 通过 | 封版复跑 `cargo test -p server -p scheduler` 393 项（server 224、scheduler 169）；详见[实施与验证记录](./verify/implementation.md) |
+| Go 测试与协议生成 | 通过 | `client/go/generate.sh`、`go test ./...`；封版复跑 Go 全包通过 |
+| 格式与 Clippy | 通过 | 封版复跑 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过 |
 | Reviewer 对抗审查 | 通过 | `Stage020FinalReview` 复审 AGREE；首轮 2 项阻断关闭，无开放 Must/Should fix |
 
 ## 学习摘要
 
-TODO：封版时提炼。
+- 下次这样做：写回执、快照 current 与停止顺序先落 ADR，再按失败来源拆分实现与回归。
+- 下次别这样做：把 Scheduler 元数据就绪当成 Store listener/装配就绪，等待条件必须对准真实交接点。
 
 ## 关联
 
 - 上一轮 Stage：[019](../019-manual-opt-refactor/STAGE.md)
-- 下一轮计划：无（待本轮完成后决定）。
+- 下一轮计划：[021](../021-startup-module-cleanup/STAGE.md) 启动模块清理。
