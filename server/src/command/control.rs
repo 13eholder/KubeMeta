@@ -32,7 +32,8 @@ pub(crate) enum ControlDecodeError {
     Remote(#[source] RemoteRejection),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[error("{message}")]
 pub(crate) struct RemoteRejection {
     kind: RemoteRejectionKind,
     message: String,
@@ -61,11 +62,3 @@ impl RemoteRejection {
         }
     }
 }
-
-impl std::fmt::Display for RemoteRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for RemoteRejection {}

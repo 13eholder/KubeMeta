@@ -27,21 +27,10 @@ use crate::service::KvStore;
 use crate::tasks::{CleanupError, TaskSetError, display_cleanup, drain_workers, push_cleanup};
 pub(crate) const LISTEN_BACKLOG: u32 = 1024;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
 pub struct BindError {
     source: BindErrorSource,
-}
-
-impl std::fmt::Display for BindError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.source)
-    }
-}
-
-impl std::error::Error for BindError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.source()
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,30 +51,10 @@ enum BindErrorSource {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
 pub struct RunError {
     source: Box<RunFailure>,
-}
-impl std::fmt::Display for RunError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.source)?;
-        if let RunFailure::Cleanup { cleanup, .. } = &*self.source {
-            for cleanup in cleanup {
-                let mut source = std::error::Error::source(cleanup);
-                while let Some(error) = source {
-                    write!(formatter, ": {error}")?;
-                    source = std::error::Error::source(error);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for RunError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.source()
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -122,12 +91,25 @@ enum RunFailure {
     WorkerJoin(#[source] JoinError),
     #[error(transparent)]
     TaskCancelled(TaskSetError),
-    #[error("run failed: {primary}; stop cleanup failed: {}", display_cleanup(.cleanup))]
+    #[error("run failed: {primary}; stop cleanup failed: {}", display_cleanup_with_sources(.cleanup))]
     Cleanup {
         #[source]
         primary: Box<RunFailure>,
         cleanup: Vec<RunFailure>,
     },
+}
+
+fn display_cleanup_with_sources(cleanup: &[RunFailure]) -> String {
+    let mut rendered = display_cleanup(cleanup);
+    for failure in cleanup {
+        let mut source = std::error::Error::source(failure);
+        while let Some(error) = source {
+            rendered.push_str(": ");
+            rendered.push_str(&error.to_string());
+            source = std::error::Error::source(error);
+        }
+    }
+    rendered
 }
 
 impl CleanupError for RunFailure {
