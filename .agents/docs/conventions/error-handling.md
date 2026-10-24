@@ -1,6 +1,6 @@
 # 错误处理原则与模式
 
-**最后核实**：2026-10-23
+**最后核实**：2026-10-24
 
 ## 判定顺序：先定消费者
 
@@ -18,7 +18,7 @@
 
 ## 跨边界错误：客户端与其他节点
 
-- **结果确定性是客户端合同**：写回执必须区分确定未生效（可安全重试或重路由）与结果未知（OutcomeUnknown）；未知写禁止重放，也不得误判为未生效。回执机制与换号流程由[请求生命周期](../architecture/request-flow.md)裁定。
+- **结果确定性是客户端合同**：写回执必须区分确定未生效（可安全重试或重路由）与结果未知（OutcomeUnknown）；未知写禁止重放，也不得误判为未生效。取号后的本地非leader检查确定未提交，回执中的ForwardToLeader保守归为未知并保留leader hint。回执机制与换号流程由[请求生命周期](../architecture/request-flow.md)裁定。
 - **网络错误按语义分类**：连接失败/reset/Unavailable 为 Unreachable，deadline 到期为 Timeout，解码失败/错投为 Network；重试、退避与重路由行动按该类型驱动。
 - **远端错误编码保真**：vote/append 只编码实际可能发生的 Fatal，接收方重建后按 RemoteError 传播；install_snapshot 保留完整错误类型，不把远端 Fatal 当作无错误或普通重试拒绝。
 

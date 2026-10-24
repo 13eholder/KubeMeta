@@ -1,6 +1,6 @@
 # 模块边界：封装单元与依赖禁令
 
-**最后核实**：2026-10-23
+**最后核实**：2026-10-24
 
 ## 核心规则
 
@@ -31,7 +31,7 @@
 
 装配层只能消费白名单出口。raft的proto/tonic依赖仅用于Raft数据面；command的proto依赖仅用于纯转换；mvcc无协议或网络运行依赖。独立scheduler服务crate只作为server的测试依赖，生产经Client通信。
 
-`context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，只依赖标准库与tokio同步原语，不感知写/读业务类型。
+`context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，只依赖标准库与tokio同步原语，不感知写/读业务类型；固定worker共用join与cleanup聚合。`server/io.rs`保存client/peer共享的中立连接IO与关闭能力，Raft服务不独占该实现。
 
 server调用bootstrap的预检与assemble出口，消费返回的真实地址/身份/资源；bootstrap不引用server工具或类型。身份I/O属于bootstrap，启动/取消/停止流程唯一owner为Server；bootstrap/node只准备资源和启动计划。
 
@@ -43,7 +43,7 @@ Raft模块拥有SnapshotManager与per-Region SnapStore；NodeStorage在单Store�
 
 Peer构造、start返回与register三阶段复核身份；`PeerStartMode`只作为start参数，不写入Peer或NodeContext。NodeStorage.start在自身调用帧创建RaftGroup与Peer、先全部stage后逐组start/register；失败后已创建资源由Router持有并纳入NodeStorage.stop。Peer.close与接纳/admission/重入共用门禁，Peer.stop只停本组。
 
-`SharedStorage`定义于raft的内部`log_store`子模块，经raft根导出供bootstrap准备与node持有；各Region的LogStore复用同一数据库，`region_has_state`只回答持久化Raft状态事实并保留来源。底层引擎是共享机制crate的`kubemeta_rocksdb::Db`；共享crate拥有打开、全部CF禁用压缩、同步批量写、pinned点查与迭代机制，是workspace内唯一直接依赖`rust-rocksdb`的package，业务CF名称、key布局与编码分别留在server/scheduler，不能下沉到共享crate。
+- `SharedStorage`定义于raft的内部`log_store`子模块，经raft根导出供bootstrap准备与node持有；各Region的LogStore复用同一数据库，`region_has_state`汇总vote、committed、purged与日志事实并保留来源。底层引擎是共享机制crate的`kubemeta_rocksdb::Db`；共享crate拥有打开、全部CF禁用压缩、同步批量写、pinned点查与迭代机制，是workspace内唯一直接依赖`rust-rocksdb`的package，业务CF名称、key布局与编码分别留在server/scheduler，不能下沉到共享crate。OpenRaft调用顺序在async边界保持，真实DB操作经受控阻塞执行段，panic继续fail-fast。
 
 ## scheduler crate 模块边界
 
@@ -129,7 +129,7 @@ RaftOutcome::Txn(TxnOutcome { revision, raft_term: entry.log_id.leader_id.term, 
 
 - 共享ExecutionError由command定义，经peer/router/node传递，不为纯透传额外套同义错误层。
 - command codec编码类型化native错误信封，service仅提供真实上下文并封装传输响应。错误响应无execution/result，业务拒绝gRPC OK；结构错误与领域拒绝的具体协议由[API子集](api-subset.md)维护。
-- raft/openraft 原生请求错误在 Peer 边界收敛，不直接漏给 service；config 暴露 `ConfigLoadError`，按类型保留配置文件读取的 `std::io::Error` 或 TOML 解析的 `toml::de::Error`。
+- raft/openraft 原生请求错误在 Peer 边界收敛，不直接漏给 service；config 暴露 `ConfigLoadError`，按类型保留配置文件读取的 `std::io::Error`、TOML 解析的 `toml::de::Error` 或部署值非法的具名错误。
 - 启动错误按生命周期分层：网络配置与bind失败进入公开不透明`BindError`；装配、目录/DB、Raft状态读取、Scheduler控制面、peer listen、Region启动与统一收尾失败进入公开不透明`RunError`并保留source链；拓扑不匹配具名拒绝，AlreadyBootstrapped匹配采纳。具体行动模式见[错误处理约定](../conventions/error-handling.md)，装配不变量见[系统不变量](invariants.md)。
-- 写结果三分支：成功 → outcome；未入队/原生确定拒绝 → `NotAdmitted`；admission 后超时/回执丢失 → `OutcomeUnknown`（不可区分已提交与否）。`RevisionReject` 是 Raft 围栏的内部无效果回执：允许同一逻辑请求在原 deadline 内换号替换提案，首次之外至多 3 次；取消、过期或次数耗尽后确定未生效归 `NotAdmitted`。读等待/屏障失败 → `ReadUnavailable`。
+- 写结果分类：成功 → outcome；未入队/原生确定拒绝 → `NotAdmitted`；admission 后超时/回执丢失 → `OutcomeUnknown`（不可区分已提交与否）。取号后的本地非leader检查确定未提交，返回`NotLeader`；写回执的`ForwardToLeader`归入`OutcomeUnknown`并保留leader hint，读Advance的同类错误仍可返回`NotLeader`。`RevisionReject` 是 Raft 围栏的内部无效果回执：允许同一逻辑请求在原 deadline 内换号替换提案，首次之外至多 3 次；取消、过期或次数耗尽后确定未生效归 `NotAdmitted`。读等待/屏障失败 → `ReadUnavailable`。
 - Go 兼容映射：`client/go/internal/compat` 先按类型化 kind 做确定性分类（NoEffect/ReadOnly/Unknown × None/RefreshMetadata/Temporary），再把明确变体映射为 etcd sentinel/status；未知或不相容错误保守处理，不重放未知写。

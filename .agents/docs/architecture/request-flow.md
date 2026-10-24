@@ -1,6 +1,6 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
-**最后核实**：2026-10-23
+**最后核实**：2026-10-24
 
 ## 启动装配顺序
 
@@ -34,7 +34,7 @@ Router是唯一Peer注册表：stage后的Peer可经NodeStorage复制入口处�
 
 NodeStorage.start消费计划、revision sender与stop；sender只在当前装配调用帧透传给Peer执行层，Node不长期保存。先核验计划覆盖、构造并stage全部组，再逐组start/register；每组使用独立绝对启动期限。创建工作取得真实完成凭证并交给资源owner后才响应取消，部分资源留在Router供统一清理，元数据提交与初始化不回滚。
 
-所有失败和正常停止走同一顺序：Node.begin_stop并发起client接纳/已接受IO停止 → 停止并join本地观察与Client driver，关闭revision receiver并结清reply → Node.stop停Raft并等数据TaskSet稳定归零 → 等待client transport服务及连接资源真实结束 → 关闭并等待peer listener → finish_stop清登记。begin_stop幂等且不能使stop早退；不能先无限等client graceful drain阻塞数据收尾。原始失败与收尾失败同时保留。连接停止复用既有IO取消能力并等待服务完成，完成Handle不重复消费；库侧凭证语义见[tonic连接生命周期](../domain/tonic-server-lifecycle.md)。
+所有失败和正常停止走同一顺序：Node.begin_stop并发起client接纳/已接受IO停止 → 停止并join本地观察与Client driver，关闭revision receiver并结清reply → Node.stop先等数据TaskSet稳定归零再停Raft → 等待client transport服务及连接资源真实结束 → 关闭并等待peer listener → finish_stop清登记。begin_stop幂等且不能使stop早退；不能先无限等client graceful drain阻塞数据收尾。原始失败与收尾失败同时保留。连接停止复用既有IO取消能力并等待服务完成，完成Handle不重复消费；库侧凭证语义见[tonic连接生命周期](../domain/tonic-server-lifecycle.md)。
 
 项目直接拥有的任务与阻塞工作保持真实完成凭证。固定OpenRaft在new初始读取失败、尚无Raft句柄时，仅由库内部Drop取消tick，公共API不提供该失败路径join凭证；启动错误如实传播，不报告库内tick已退出。成功返回的Raft仍显式shutdown，并按[固定库事实](../domain/openraft.md)核对可观察资源释放；该库边界不能免除项目driver、创建future或TaskSet的结束义务。
 
@@ -42,7 +42,7 @@ NodeStorage.start消费计划、revision sender与stop；sender只在当前装�
 
 Peer从真实Raft metrics、完整AppliedView和静态Region描述产生command领域心跳，Node汇集为完整Pending/Active watch最新值。Active包含全部已登记Region，follower及unknown状态也发布；本地健康检查独立于网络等待，不以日志index替代业务水位F。
 
-Client完整拥有Store/Region心跳和TSO通信worker、建流/重连/退避/ACK，每流最多一个在途交换。角色/term/成员身份变化推进观察代际、取消旧交换并丢流；普通F/index/progress更新只替换后续输入，不重建期限或饿死ACK。身份改变不计网络失败，原报告周期与失败边界保持。
+Client完整拥有Store/Region心跳和TSO通信worker、建流/重连/退避/ACK，每流最多一个在途交换。每个Region有独立心跳worker与连续失败计数，单Region建流或ACK等待不阻塞其他Region。角色/term/成员身份变化推进观察代际、取消旧交换并丢流；普通F/index/progress更新只替换后续输入，不重建期限或饿死ACK。身份改变不计网络失败，原报告周期与失败边界保持。
 
 ACK关联Region、本地peer、观察代际和流代际，codec核对响应cluster/Region。readiness携带已消费的观察身份；Server在start完成后核对其与最新Active集合一致，确认当前leader ACK或Active follower才listen。Pending、发送成功、旧ACK和陈旧readiness均不开门；核对到listen无await，保留一次性开门。
 
@@ -98,13 +98,12 @@ gRPC task
             ├─ ensure_point_in_region(command.key)   越界 → KeyOutOfRegion（admission 前拒绝，不占 permit）
             ├─ permits.acquire_owned（select! 与 sleep_until(deadline) 竞争）   超时 → NotAdmitted（未入队）
             ├─ 入同 Region 共享写队列（PeerExecution）：批次只为当前已等待写取号，
-            │   下界 = max(各成员已观察 F, 当前视图 F)；按 TSO 返回区间固定槽位、次序 admission
-            │   TSO 失败/超时（admission 前）→ NotAdmitted；诊断入 Unavailable
+            │   TSO 失败/超时（admission 前）→ NotAdmitted；诊断随错误保留
+            │   取号后检查本地metrics非leader → NotLeader（未提案，确定未生效）
             ├─ client_write_ff(RaftCommand::Txn{revision, command})   失败/超时 → NotAdmitted（未入队）
-            └─ admission 成功 → permit+receiver 立即移入 TaskSet 子任务（中间不得有任何 await）
                └─ 请求任务等待转交结果：
                    超时 / 结果丢失          → OutcomeUnknown{Timeout|ReplyLost}（不可区分已提交与否）
-                   ForwardToLeader           → NotLeader（该提案确定未提交，保留可得leader身份）
+                   ForwardToLeader           → OutcomeUnknown{ForwardToLeader}（回执结果未知，保留leader hint）
                    其他确定拒绝               → NotAdmitted
                    Ok(Ok(Txn))               → TxnOutcome（RaftOutcome::Txn 解包）
                    Ok(Ok(RevisionReject))    → 仅此回执允许换号重提：首次外至多 3 次，同一逻辑请求
@@ -148,8 +147,7 @@ Normal 臂类型穷尽，无非法变体分支。raft 层在批次末无条件�
 
 ## 逻辑快照与运行中追赶
 
-状态机在串行应用边界捕获同一点的opaque MVCC view、F、完整应用点与成员。独立builder物化全部历史版本（含墓碑），以标准逻辑payload流式编码到临时文件，完成文件同步、rename与目录同步后采纳为current；旧builder不覆盖更先进current。
-
+状态机在串行应用边界捕获同一点的opaque MVCC view、F、完整应用点与成员。独立builder在阻塞任务中按revision归并各资源游标并逐条编码全部历史版本（含墓碑），不在状态机线程收集或排序全量records；临时文件完成文件同步后，在同一个current发布操作中判断新旧、rename并同步目录。只有last_log_id更新才替换current，Obsolete不覆盖或删除正式文件；恢复后的快照序号不复用。
 current元数据与打开的读取句柄必须属于同一版本，旧路径清理与并发传输不能使合法读取失去文件。临时路径guard跨阻塞编解码等待保留，失败或取消释放临时文件；正式current读取句柄关闭不删除文件。
 
 日志策略由OpenRaft触发构建与既有LogStore purge。落后learner不能从已purge日志补齐时，默认SnapshotTransport从current句柄分块发送；复制入站通过已登记组接收，offset/done/snapshot_id边界由库处理。收到完整数据后执行解码/既定校验、内存重建、文件持久化，再一次替换并发布完整业务视图；SnapshotMeta独占应用点与成员，payload保存逻辑版本。
@@ -169,4 +167,4 @@ current元数据与打开的读取句柄必须属于同一版本，旧路径清�
 
 ## 关键配置
 
-Config在进程入口解析一次后由共享上下文消费；组件不重新解析或缓存项目子配置。Raft将只读RaftConfig映射到框架配置，运行deadline与Semaphore属于组件运行状态。client/peer分别绑定IPv4端点，装配消费绑定后的实际地址作为通告值；schema保持严格未知字段。部署与原地址恢复前提由[系统不变量](invariants.md)维护。
+Config在进程入口解析一次并直接产生SocketAddrV4、非零容量与有效时间间隔；共享上下文不重复解析地址。client/peer分别绑定IPv4端点，装配消费绑定后的实际地址作为通告值；schema保持严格未知字段。client/peer连接IO共享中立实现，Raft服务只拥有复制RPC。部署与原地址恢复前提由[系统不变量](invariants.md)维护。

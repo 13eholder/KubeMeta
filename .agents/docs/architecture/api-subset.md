@@ -1,6 +1,6 @@
 # API 子集：Kubernetes v1.35.5 实际使用的 etcd v3.6.5 调用面
 
-**最后核实**：2026-10-23
+**最后核实**：2026-10-24
 
 ## 目标范围与当前状态
 
@@ -9,7 +9,7 @@
 | Service | 目标 RPC / 消息子集 | 内部表示 | 当前实现状态 |
 |---|---|---|---|
 | KV（native Kv） | Range、CompareAndMutate | `RangeCommand`、`TxnCommand` | 多 Store、同一 Region 的 Raft 业务路径 |
-| KV | Compact | `CompactCommand`（类型预留） | 服务端无 RPC；不实现，`compact_rev_key` 不放行 |
+| KV | Compact | 无 Command | 服务端无 RPC；不实现，`compact_rev_key` 不放行 |
 | Watch / Lease / Maintenance | K8s 实际使用的消息子集 | 无 Command | 服务端无 RPC；仅 Go 兼容侧消息/ABI 源码声明（client/go，源码级，不可用入口明确 panic） |
 | Scheduler | 13 RPC | command控制面、心跳与revision领域表达 | 12个元数据RPC与Tso双向流由独立scheduler服务提供，server内Client拥有全部通信，业务拒绝用响应头信封 |
 | Raft（内部 peer 端点） | vote、append_entries、install_snapshot | OpenRaft请求/结果 | 真实网络复制、成员成形与运行中快照追赶 |
@@ -22,9 +22,8 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
 - 校验职责：业务形状矩阵由自研 Go Client 独占——空 key、负 revision/limit/compare、资源范围支持形状、CAS 四模板与不支持选项在发出数据 RPC 前拒绝；服务端不重复该校验，只保留 wire 解码（必需字段/oneof 完整性、未知 enum、区间 `end <= start`、数值可表示性）与无法正规化为单资源视图的类型化领域拒绝 `UnrepresentableRange`。
 - 直接原生请求带负 revision 不在服务端拒绝面：revision 原样透传，MVCC 查询返回空结果（成功信封）；revision `0` 表示读最新（目标为本次新鲜 peek 的当前值 C），正数 R ≤ C 为历史快照目标（分页固定原快照），R > C 返回 `FutureRevision`。负值拒绝对应 Go Client 独占矩阵。
 - 校验归属细化：负 limit 在服务端表现为 `i64→usize` 数值可表示性拒绝（InvalidRequest），Go Client 矩阵的非负拒绝是 etcd 兼容语义（InvalidArgument）；两者错误形态与职责不同，各自保留。原生 `KeyInterval` 是有限半开区间合同，`end_key` 缺失属 wire 完整性；proto 的 `optional` 是 prost 编码细节。Scheduler 控制面校验（形状与状态）不属客户端独占矩阵：控制面存在多类调用方（Rust store client、Go discovery、生成代码裸调）且 Scheduler 是元数据权威，校验留在服务端。
-- 数据面请求必需原生 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}`；cluster_id 与节点身份严格相等，不符为 `InvalidRequest.cluster_id_mismatch`；context/epoch缺失为InvalidRequest，命中Region后的epoch与描述不等为EpochMismatch。Region/epoch没有默认兜底，部署形态由[系统不变量](invariants.md)维护。
+- 业务错误放在`ResponseHeader.error`，不携带execution/result。取号后、Raft admission前的本地非leader检查对应`NotLeader`，携带可得的leader身份且确定未提交；写回执的`ForwardToLeader`对应`OutcomeUnknown`，cause=`FORWARD_TO_LEADER`并携带可得leader身份，禁止按确定失败重放。表示性拒绝使用独立空消息`UnrepresentableRange`，Error.kind编号16，结构错误仍为InvalidRequest。确定性与重试行动见[错误合同](../conventions/error-handling.md)，诊断文本不参与分类。
 - 验证顺序：header 存在且 CID 匹配 → context/epoch 存在 → wire 必需字段与 oneof、数值可表示（失败 → `InvalidRequest`）→ Region 精确匹配（未注册/0 → `RegionNotFound`）→ epoch 严格相等 → Peer 范围门禁。
-- 业务错误放在`ResponseHeader.error`，不携带execution/result。ForwardToLeader对应`NotLeader`，携带可得的leader身份；表示性拒绝使用独立空消息`UnrepresentableRange`，Error.kind编号16，结构错误仍为InvalidRequest。确定性与重试行动见[错误合同](../conventions/error-handling.md)，诊断文本不参与分类。
 - Peer在admission前要求请求完整落入已描述的有限Region；越界不裁剪、不转发、不产生写入副作用。服务端内部围栏拒绝不外显，换号和完成流程由[请求生命周期](request-flow.md)维护。
 - 快照为运行中复制与副本追赶提供状态基线；Store冷启动与旧目录处理遵循[部署前提](invariants.md#受信部署前提)。对外Maintenance API范围仍按下表约束。
 

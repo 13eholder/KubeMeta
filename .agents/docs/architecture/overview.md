@@ -1,6 +1,6 @@
 # 架构总览：分层与依赖方向
 
-**最后核实**：2026-10-23
+**最后核实**：2026-10-24
 
 ## 定位
 
@@ -53,7 +53,7 @@ server内`scheduler::Client`封装与独立Scheduler服务的全部通信；独�
 
 - 采用 `模块名.rs + 模块名/`，不使用 `mod.rs`。
 - `lib.rs`声明顶层模块并集中最小公共入口/错误出口；跨模块能力经所属模块根导出，Rust可见性与架构权限分开。
-- context保存静态上下文；tasks保存通用数据TaskSet；node保存资源与观察/生命周期，内部router保存唯一注册表和派发。
+- context保存静态上下文；tasks保存通用数据TaskSet与固定worker收尾；node保存资源与观察/生命周期，内部router保存唯一注册表和派发；server/io保存client/peer共享连接IO。
 - bootstrap/node负责资源与启动计划；bootstrap身份模块负责本地身份的真实I/O，恢复/启动流程由[请求生命周期](request-flow.md)维护。
 - scheduler模块保存Client及通信worker；command保存领域模型与纯codec。独立Scheduler服务的持久化协调与客户端职责分离。
 - 单元测试文件不在 src，位于 `server/tests/unit/` 并镜像 src 相对路径；规则见[测试规范](../conventions/testing.md)。
@@ -62,7 +62,7 @@ server内`scheduler::Client`封装与独立Scheduler服务的全部通信；独�
 
 - 同一Region由多个Store副本承载。节点内共享DB与不可变上下文，各Raft组独立拥有MVCC writer、发布视图与admission；全局revision由Scheduler TSO发号，Region水位与版本视图按组维护。
 - 冷启动通过Scheduler形成完整成员映射，同一Store重启复用持久身份与原实际地址；启动与业务开门时序由[请求生命周期](request-flow.md)维护。
-- 日志与Raft元数据位于RocksDB，MVCC保持内存模型，快照与日志恢复完整业务视图；部署前提和错误边界见[系统不变量](invariants.md)。
+- 日志与Raft元数据位于RocksDB，MVCC保持单一PrefixBackend内存模型，快照与日志恢复完整业务视图；同步DB、目录和快照编解码经受控阻塞执行段，不在runtime worker执行；部署前提和错误边界见[系统不变量](invariants.md)。
 - 业务请求经service适配为协议无关Command；路由、范围与参数拒绝使用类型化结果，合同由[API子集](api-subset.md)维护。
 - Region边界与目标成员由冷启动确定；运行期没有在线扩缩容、分裂或Store重入入口。Watch/Lease/Compact等业务能力按API子集的当前支持面提供。
 - Scheduler作为独立元数据进程维护集群身份、硬元数据与TSO上界，leader心跳维护路由运行态；其元数据恢复合同与Store业务状态冷启动分开。客户端经Scheduler发现后直接访问Store业务端点。

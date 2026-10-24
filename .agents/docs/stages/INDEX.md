@@ -21,3 +21,4 @@
 | 017 | server-scheduler-boundaries | refactor | done | server（command、service、scheduler、node、peer、bootstrap、生命周期）、proto、client/go、文档 | 2026-10-22 — 2026-10-23 |
 | 018 | client-exclusive-validation | refactor | done | client/go、.agents/docs；server/proto 零改动 | 2026-10-23 — 2026-10-23 |
 | 019 | manual-opt-refactor | refactor | draft | 待定（用户主刀靶点） | 2026-10-23 — |
+| 020 | server-consistency-review | refactor | in-progress | server、.agents/docs | 2026-10-24 — |

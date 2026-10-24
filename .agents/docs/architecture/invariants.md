@@ -1,6 +1,6 @@
 # 系统不变量与错误边界
 
-**最后核实**：2026-10-23
+**最后核实**：2026-10-24
 **适用范围**：N Store、单全范围 Region、N voter Multiple-Raft；首次集群启动采用 fresh-start，同一 Store 保留本地 data/snapshot 目录时支持进程重启恢复。
 
 ## 优先级与条款类别
@@ -27,7 +27,7 @@
 
 - [错误边界] 请求指定的 Region 未注册（含缺失、`0`）→ 可捕获 `RegionNotFound`（`ResponseHeader.error` 信封，gRPC OK）；这是请求失败，不表示描述或登记不变量被破坏。不存在 `0` 号默认 Region。
 - [错误边界] Peer 收到的 `route.region_id` 与自身 Region ID 不一致 → 可捕获 `RegionMismatch`；仅比较 region_id，peer_id 一致性由三方门禁承担。
-- [错误边界] 非 leader 写入或读屏障的 ForwardToLeader → 类型化 NotLeader，携带可得的 leader peer/store 信息供客户端重路由，该拒绝确定未生效；回执丢失与 admission 后超时是结果未知，不能因重路由而重放未知写。
+- [错误边界] 取号后、Raft admission 前的本地非 leader 检查与读屏障的 ForwardToLeader → 类型化 NotLeader，携带可得的 leader peer/store 信息供客户端重路由，该拒绝确定未生效；写回执的 ForwardToLeader → OutcomeUnknown，携带同种 leader hint，不能按确定失败重放。回执丢失与 admission 后超时同样是结果未知。
 
 ## 全局 revision 发号
 
