@@ -87,9 +87,9 @@ pub struct FatalError {
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     #[error("listen scheduler gRPC endpoint")]
-    Listen(#[source] std::io::Error),
+    Listen(#[from] std::io::Error),
     #[error("serve scheduler gRPC endpoint")]
-    Serve(#[source] tonic::transport::Error),
+    Serve(#[from] tonic::transport::Error),
     #[error(transparent)]
     Fatal(Arc<FatalError>),
 }

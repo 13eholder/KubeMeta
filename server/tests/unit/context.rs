@@ -7,7 +7,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::command::{
-    CommandMeta, ExecutionError, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand,
+    ExecutionError, PutCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand,
     TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::node::test_support;
@@ -17,10 +17,10 @@ use crate::tasks::TaskSet;
 
 fn interval(peer_id: u64, start: &[u8], end: Option<&[u8]>) -> RegionMeta {
     RegionMeta {
-        key_range: KeyRange::Interval {
-            start: Bytes::copy_from_slice(start),
-            end: end.map(Bytes::copy_from_slice),
-        },
+        key_range: KeyRange::Interval(KeyInterval {
+            start_key: Bytes::copy_from_slice(start),
+            end_key: end.map(Bytes::copy_from_slice),
+        }),
         epoch: RegionEpoch::default(),
         peer_id,
         peers: BTreeMap::from([(peer_id, crate::context::PeerNode::default())]),
@@ -31,8 +31,8 @@ fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
-fn route(region_id: u64) -> CommandMeta {
-    CommandMeta {
+fn route(region_id: u64) -> RegionContext {
+    RegionContext {
         region_id,
         epoch: RegionEpoch::default(),
     }
@@ -72,7 +72,7 @@ async fn test_region_descriptors_invalid() {
         &mut meta,
         8,
         RegionMeta {
-            key_range: KeyRange::Point(Bytes::copy_from_slice(b"n")),
+            key_range: KeyRange::PointKey(Bytes::copy_from_slice(b"n")),
             epoch: RegionEpoch::default(),
             peer_id: 8,
             peers: BTreeMap::from([(8, crate::context::PeerNode::default())]),
@@ -90,10 +90,10 @@ async fn test_region_descriptors_invalid() {
     assert_eq!(meta.regions().len(), 1);
     assert_eq!(
         meta.regions().get(&7).map(|region| &region.key_range),
-        Some(&KeyRange::Interval {
-            start: Bytes::copy_from_slice(b"a"),
-            end: Some(Bytes::copy_from_slice(b"m")),
-        })
+        Some(&KeyRange::Interval(KeyInterval {
+            start_key: Bytes::copy_from_slice(b"a"),
+            end_key: Some(Bytes::copy_from_slice(b"m")),
+        }))
     );
     assert_eq!(
         meta.regions().get(&7).map(|region| region.epoch),

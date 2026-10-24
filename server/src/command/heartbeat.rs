@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use super::{PeerIdentity, PeerProgress, RegionEpoch};
+use super::{Peer, PeerProgress, RegionEpoch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoreHeartbeat {
@@ -20,7 +20,7 @@ pub(crate) struct RegionHeartbeat {
     pub(crate) end_key: Bytes,
     pub(crate) peer_id: u64,
     pub(crate) epoch: RegionEpoch,
-    pub(crate) peers: Vec<PeerIdentity>,
+    pub(crate) peers: Vec<Peer>,
     pub(crate) leader_id: Option<u64>,
     pub(crate) leader_store_id: Option<u64>,
     pub(crate) leader_term: u64,

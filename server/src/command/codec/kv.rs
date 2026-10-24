@@ -5,9 +5,9 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use kubemeta_proto::kubemeta::{self as native, outcome_unknown};
 
 use crate::command::{
-    CommandMeta, DeleteCommand, ExecutionError, KeyRange, KeyValue, OutcomeUnknownCause,
-    PutCommand, RangeCommand, RangeOption, RangeOutcome, RegionEpoch, TxnCommand, TxnFailure,
-    TxnOption, TxnOutcome, TxnResult, TxnSuccess,
+    DeleteCommand, ExecutionError, KeyInterval, KeyRange, KeyValue, OutcomeUnknownCause,
+    PutCommand, RangeCommand, RangeOption, RangeOutcome, RegionContext, RegionEpoch, TxnCommand,
+    TxnFailure, TxnOption, TxnOutcome, TxnResult, TxnSuccess,
 };
 
 impl TryFrom<native::RangeRequest> for RangeCommand {
@@ -113,7 +113,7 @@ pub(crate) fn command_meta(
     header: Option<native::RequestHeader>,
     context: Option<native::RegionContext>,
     expected_cluster_id: u64,
-) -> Result<CommandMeta, native::Error> {
+) -> Result<RegionContext, native::Error> {
     let Some(header) = header else {
         return Err(invalid_argument("header", "request header is required"));
     };
@@ -130,7 +130,7 @@ pub(crate) fn command_meta(
         ));
     };
 
-    Ok(CommandMeta {
+    Ok(RegionContext {
         region_id: context.region_id,
         epoch: RegionEpoch {
             version: epoch.version,
@@ -294,10 +294,10 @@ pub(crate) fn execution_error(
 
 /// Region 描述的真实有限区间；描述缺失时返回 None，不伪造 actual 范围。
 fn native_interval(range: &KeyRange) -> Option<native::Interval> {
-    let KeyRange::Interval {
-        start,
-        end: Some(end),
-    } = range
+    let KeyRange::Interval(KeyInterval {
+        start_key: start,
+        end_key: Some(end),
+    }) = range
     else {
         return None;
     };

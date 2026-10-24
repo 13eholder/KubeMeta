@@ -4,16 +4,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio::sync::watch;
+
 use super::BootstrapError;
+use crate::command::HeartbeatState;
 use crate::config::Config;
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
 use crate::peer::PeerStartMode;
 use crate::raft::SharedStorage;
-
-use tokio::sync::watch;
-
-use crate::command::HeartbeatState;
 
 pub(crate) async fn bootstrap_node(
     config: Config,

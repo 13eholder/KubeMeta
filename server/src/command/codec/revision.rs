@@ -2,9 +2,8 @@ use std::num::NonZeroU32;
 
 use kubemeta_proto::kubemeta as native;
 
-use crate::command::{ControlDecodeError, TsoRange};
-
 use super::envelope;
+use crate::command::{ControlDecodeError, TsoRange};
 
 pub(crate) fn encode_tso_allocate(
     cluster_id: u64,

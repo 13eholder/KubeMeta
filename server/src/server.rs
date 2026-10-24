@@ -1,7 +1,6 @@
 mod io;
 mod raft;
 
-use crate::bootstrap::{self, AssembledNode, BootstrapError, IdentityError, StoreIdentity};
 use std::any::Any;
 use std::future::Future;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -9,12 +8,6 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use crate::command::{HeartbeatState, ObservationIdentity};
-use crate::config::Config;
-use crate::node::{NodeRuntimeError, NodeStartError, NodeStopError, NodeStorage};
-use crate::scheduler::{ClientRunError, ControlPlaneReadiness};
-use crate::service::KvStore;
-use crate::tasks::{CleanupError, TaskSetError, display_cleanup, drain_workers, push_cleanup};
 use io::{CloseConnections, ConnectionIo, ConnectionSet};
 use kubemeta_proto::kubemeta::kv_server::KvServer;
 pub(crate) use raft::PeerServer;
@@ -24,6 +17,14 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tonic::codegen::tokio_stream::StreamExt;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
+
+use crate::bootstrap::{self, AssembledNode, BootstrapError, IdentityError, StoreIdentity};
+use crate::command::{HeartbeatState, ObservationIdentity};
+use crate::config::Config;
+use crate::node::{NodeRuntimeError, NodeStartError, NodeStopError, NodeStorage};
+use crate::scheduler::{ClientRunError, ControlPlaneReadiness};
+use crate::service::KvStore;
+use crate::tasks::{CleanupError, TaskSetError, display_cleanup, drain_workers, push_cleanup};
 pub(crate) const LISTEN_BACKLOG: u32 = 1024;
 
 #[derive(Debug)]

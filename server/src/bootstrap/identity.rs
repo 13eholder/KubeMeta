@@ -1,11 +1,11 @@
-use fs_err as fs;
-use fs_err::OpenOptions;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use fs_err as fs;
+use fs_err::OpenOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::command::RegionEpoch;

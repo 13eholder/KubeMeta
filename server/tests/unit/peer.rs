@@ -9,8 +9,8 @@ use tokio::sync::watch;
 use super::execution::{AdmissionGate, WriteStage};
 use super::*;
 use crate::command::{
-    PeerIdentity, PutCommand, RangeCommand, RangeOption, RegionEpoch, RevisionRequest, TxnFailure,
-    TxnOption, TxnResult, TxnSuccess, allocate_revision,
+    Peer as CommandPeer, PutCommand, RangeCommand, RangeOption, RegionEpoch, RevisionRequest,
+    TxnFailure, TxnOption, TxnResult, TxnSuccess, allocate_revision,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
 use crate::node::test_support::{TsoFixture, configs, raft_group, tso_fixture, unique_dir};
@@ -28,8 +28,8 @@ fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
     }
 }
 
-fn meta(region_id: u64) -> CommandMeta {
-    CommandMeta {
+fn meta(region_id: u64) -> RegionContext {
+    RegionContext {
         region_id,
         epoch: RegionEpoch::default(),
     }
@@ -619,7 +619,7 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
         assert_eq!(snapshot.leader_last_log_index, metrics.last_log_index);
         assert_eq!(
             snapshot.peers,
-            vec![PeerIdentity {
+            vec![CommandPeer {
                 peer_id: 42,
                 store_id: snapshot.peers[0].store_id,
             }]

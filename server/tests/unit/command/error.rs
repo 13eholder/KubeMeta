@@ -4,7 +4,7 @@ use bytes::Bytes;
 use kubemeta_proto::kubemeta::{self as native};
 
 use super::{ExecutionError, OutcomeUnknownCause};
-use crate::command::{KeyRange, RegionEpoch, execution_error};
+use crate::command::{KeyInterval, KeyRange, RegionEpoch, execution_error};
 
 fn error_kind(error: native::Error) -> native::error::Kind {
     error.kind.expect("business errors must carry a typed kind")
@@ -148,10 +148,10 @@ fn test_execution_error_kinds() {
             b"/secrets/s",
         ))),
     };
-    let current = KeyRange::Interval {
-        start: Bytes::from_static(b"/registry/"),
-        end: Some(Bytes::from_static(b"/registry0")),
-    };
+    let current = KeyRange::Interval(KeyInterval {
+        start_key: Bytes::from_static(b"/registry/"),
+        end_key: Some(Bytes::from_static(b"/registry0")),
+    });
     let native::error::Kind::KeyOutOfRegion(out) = error_kind(execution_error(
         ExecutionError::KeyOutOfRegion,
         1,

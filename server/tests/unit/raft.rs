@@ -7,7 +7,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::command::{
-    CommandMeta, PutCommand, RaftCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand,
+    PutCommand, RaftCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand,
     TxnFailure, TxnOption, TxnSuccess,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
@@ -46,7 +46,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
     )
     .await
     .unwrap();
-    let route = CommandMeta {
+    let route = RegionContext {
         region_id: 1,
         epoch: RegionEpoch::default(),
     };

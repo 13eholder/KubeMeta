@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use openraft::{LogId, SnapshotMeta};
+
 use super::file::{SnapshotFile, TempPath};
 use super::format::{SnapshotDataMeta, encode_payload, read_meta};
 use super::{Node, NodeId, SnapshotStoreError};
 use crate::mvcc::MvccView;
-use openraft::{LogId, SnapshotMeta};
-
 use crate::tasks::join_error;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -243,6 +243,7 @@ impl SnapshotStore {
             PublishOutcome::Published,
         ))
     }
+
     pub(in crate::raft) async fn build(
         &self,
         data_meta: SnapshotDataMeta,

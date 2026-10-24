@@ -56,6 +56,7 @@ impl PrefixBackend {
         }
         result
     }
+
     pub(crate) fn record_count(&self) -> usize {
         self.resources
             .values()

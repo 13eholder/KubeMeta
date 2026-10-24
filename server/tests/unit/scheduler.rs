@@ -9,8 +9,7 @@ use tonic::Status;
 use super::test_support::SchedulerHarness;
 use super::{Client, ClientPolicy, Error};
 use crate::command::{
-    BootstrapInput, ControlDecodeError, PeerIdentity, PeerProgress, RegionEpoch, RegionHeartbeat,
-    StoreRecord,
+    BootstrapInput, ControlDecodeError, Peer, PeerProgress, RegionEpoch, RegionHeartbeat, Store,
 };
 
 const CLUSTER: u64 = 41;
@@ -68,7 +67,7 @@ fn region_input(leader_id: Option<u64>) -> RegionHeartbeat {
             version: 1,
             conf_ver: 1,
         },
-        peers: vec![PeerIdentity {
+        peers: vec![Peer {
             peer_id: PEER,
             store_id: STORE,
         }],
@@ -189,7 +188,7 @@ async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
     let mut stores = Vec::new();
     for index in 0..3u64 {
         let store_id = client.alloc_id(1, deadline).await.unwrap().first_id;
-        let store = StoreRecord {
+        let store = Store {
             store_id,
             client_address: format!("127.0.0.1:254{index}0"),
             peer_address: format!("127.0.0.1:255{index}0"),
@@ -198,10 +197,10 @@ async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
         stores.push(store_id);
     }
     let region_id = client.alloc_id(4, deadline).await.unwrap().first_id;
-    let peers: Vec<PeerIdentity> = stores
+    let peers: Vec<Peer> = stores
         .iter()
         .enumerate()
-        .map(|(offset, store_id)| PeerIdentity {
+        .map(|(offset, store_id)| Peer {
             peer_id: region_id + 1 + offset as u64,
             store_id: *store_id,
         })
@@ -277,7 +276,7 @@ async fn test_bootstrap_multi_peer_roundtrip() {
     let mut stores = Vec::new();
     for index in 0..3u64 {
         let store_id = client.alloc_id(1, deadline).await.unwrap().first_id;
-        let store = StoreRecord {
+        let store = Store {
             store_id,
             client_address: format!("127.0.0.1:250{index}0"),
             peer_address: format!("127.0.0.1:251{index}0"),
@@ -299,10 +298,10 @@ async fn test_bootstrap_multi_peer_roundtrip() {
 
     let ids = client.alloc_id(4, deadline).await.unwrap();
     let region_id = ids.first_id;
-    let peers: Vec<PeerIdentity> = stores
+    let peers: Vec<Peer> = stores
         .iter()
         .enumerate()
-        .map(|(offset, store_id)| PeerIdentity {
+        .map(|(offset, store_id)| Peer {
             peer_id: region_id + 1 + offset as u64,
             store_id: *store_id,
         })
@@ -331,17 +330,23 @@ async fn test_bootstrap_multi_peer_roundtrip() {
         .get_region(Bytes::from_static(b"/registry/pods"), deadline)
         .await
         .unwrap();
-    assert_eq!(route.region_id, region_id);
-    assert_eq!(route.start_key, Bytes::from_static(b"/registry/"));
-    assert_eq!(route.end_key, Bytes::from_static(b"/registry0"));
+    assert_eq!(route.region.region_id, region_id);
     assert_eq!(
-        route.epoch,
+        route.region.range.start_key,
+        Bytes::from_static(b"/registry/")
+    );
+    assert_eq!(
+        route.region.range.end_key,
+        Bytes::from_static(b"/registry0")
+    );
+    assert_eq!(
+        route.region.epoch,
         RegionEpoch {
             version: 1,
             conf_ver: 1,
         }
     );
-    assert_eq!(route.peers, peers);
+    assert_eq!(route.region.peers, peers);
     assert_eq!(route.leader, None);
     assert_eq!(route.leader_term, None);
     assert_eq!(
@@ -362,7 +367,7 @@ async fn test_get_stores_return_registered_addresses() {
     let mut expected = Vec::new();
     for index in 0..2u64 {
         let store_id = client.alloc_id(1, deadline).await.unwrap().first_id;
-        let store = StoreRecord {
+        let store = Store {
             store_id,
             client_address: format!("127.0.0.1:252{index}0"),
             peer_address: format!("127.0.0.1:253{index}0"),

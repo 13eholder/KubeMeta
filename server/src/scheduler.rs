@@ -1,7 +1,6 @@
-use std::sync::Arc;
-
 use std::future::Future;
 use std::panic::resume_unwind;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,7 +15,7 @@ use tonic::{Code, Status, Streaming};
 
 use crate::command::{
     BootstrapInput, ControlDecodeError, HeartbeatState, IdRange, ObservationIdentity,
-    RegionHeartbeat, RegionRoute, RevisionRequest, StoreHeartbeat, StoreRecord, decode_alloc_id,
+    RegionHeartbeat, RegionRoute, RevisionRequest, Store, StoreHeartbeat, decode_alloc_id,
     decode_bootstrap, decode_get_all_stores, decode_get_members, decode_get_region,
     decode_get_region_by_id, decode_put_store, decode_region_heartbeat, decode_store_heartbeat,
     encode_alloc_id, encode_bootstrap, encode_get_all_stores, encode_get_members,
@@ -222,7 +221,9 @@ impl Default for ClientPolicy {
 }
 
 macro_rules! retry_unary {
-    ($client:ident, $request:expr, $deadline:expr, $attempts:expr, $method:ident, $decode:expr) => {{
+    (
+        $client:ident, $request:expr, $deadline:expr, $attempts:expr, $method:ident, $decode:expr
+    ) => {{
         let request = $request;
         let mut attempt = 0;
         loop {
@@ -396,7 +397,7 @@ impl Client {
 
     pub(crate) async fn put_store(
         &mut self,
-        store: &StoreRecord,
+        store: &Store,
         deadline: Instant,
     ) -> Result<(), Error> {
         retry_unary!(
@@ -454,10 +455,7 @@ impl Client {
         )
     }
 
-    pub(crate) async fn get_all_stores(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Vec<StoreRecord>, Error> {
+    pub(crate) async fn get_all_stores(&mut self, deadline: Instant) -> Result<Vec<Store>, Error> {
         retry_unary!(
             self,
             encode_get_all_stores(self.cluster_id),

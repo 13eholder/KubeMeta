@@ -22,19 +22,20 @@ use super::{
     BindErrorSource, RunError, RunFailure, finalize_stop, readiness_matches,
     run_failure_with_cleanup,
 };
+use crate::bootstrap::test_support::server_config;
 use crate::bootstrap::{
     AllocatedIdentity, BootstrapError, BoundIdentity, IdentityError, IdentityPeer, StoreIdentity,
-    load_identity, persist_identity, test_support::server_config,
+    load_identity, persist_identity,
 };
 use crate::command::{
-    HeartbeatState, ObservationIdentity, PeerIdentity, RegionEpoch, RegionHeartbeat,
-    RegionObservation, StoreHeartbeat,
+    HeartbeatState, ObservationIdentity, Peer, RegionEpoch, RegionHeartbeat, RegionObservation,
+    StoreHeartbeat,
 };
 use crate::config::{ClusterConfig, Config};
-use crate::scheduler::{
-    ClientRunError, ControlPlaneReadiness,
-    test_support::{SchedulerHarness, SchedulerView, TempDir, scheduler_client, scheduler_view},
+use crate::scheduler::test_support::{
+    SchedulerHarness, SchedulerView, TempDir, scheduler_client, scheduler_view,
 };
+use crate::scheduler::{ClientRunError, ControlPlaneReadiness};
 use crate::server::test_support::{serve_three_stores, stop_three_stores, wait_for_route_leader};
 
 const CLUSTER: u64 = 73;
@@ -149,7 +150,7 @@ fn test_listener_readiness_requires_the_latest_observation() {
                         version: 1,
                         conf_ver: 1,
                     },
-                    peers: vec![PeerIdentity {
+                    peers: vec![Peer {
                         peer_id: 3,
                         store_id: 10,
                     }],

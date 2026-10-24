@@ -1,8 +1,7 @@
 use kubemeta_proto::kubemeta as native;
 
-use crate::command::{ControlDecodeError, RegionHeartbeat, StoreHeartbeat};
-
 use super::envelope;
+use crate::command::{ControlDecodeError, RegionHeartbeat, StoreHeartbeat, StoreState};
 
 pub(crate) fn encode_store_heartbeat(
     cluster_id: u64,
@@ -74,7 +73,7 @@ pub(crate) fn decode_store_heartbeat(
     cluster_id: u64,
 ) -> Result<(), ControlDecodeError> {
     envelope(response.header, cluster_id)?;
-    if response.store_state != native::StoreState::Up as i32 {
+    if StoreState::from_i32(response.store_state) != Some(StoreState::Up) {
         return Err(ControlDecodeError::Protocol(
             "store heartbeat did not report an up store",
         ));

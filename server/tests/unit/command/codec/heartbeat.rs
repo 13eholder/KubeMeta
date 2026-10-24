@@ -3,7 +3,7 @@ use kubemeta_proto::kubemeta as native;
 
 use super::*;
 use crate::command::{
-    ControlDecodeError, PeerIdentity, PeerProgress, RegionEpoch, RegionHeartbeat, StoreHeartbeat,
+    ControlDecodeError, Peer, PeerProgress, RegionEpoch, RegionHeartbeat, StoreHeartbeat,
 };
 
 const CLUSTER: u64 = 41;
@@ -74,11 +74,11 @@ fn test_heartbeat_decode() {
             conf_ver: 2,
         },
         peers: vec![
-            PeerIdentity {
+            Peer {
                 peer_id: 8,
                 store_id: 6,
             },
-            PeerIdentity {
+            Peer {
                 peer_id: 9,
                 store_id: 7,
             },

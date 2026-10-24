@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::command::{KeyRange, RegionEpoch};
+use crate::command::{KeyInterval, KeyRange, RegionEpoch};
 use crate::config::Config;
 
 /// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 共享；发布后不可变。
@@ -45,10 +45,10 @@ impl RegionMeta {
     /// epoch 为真实的初始版本。
     pub(crate) fn interval(start: Bytes, end: Bytes, peer_id: u64) -> Self {
         Self {
-            key_range: KeyRange::Interval {
-                start,
-                end: Some(end),
-            },
+            key_range: KeyRange::Interval(KeyInterval {
+                start_key: start,
+                end_key: Some(end),
+            }),
             epoch: RegionEpoch::default(),
             peer_id,
             peers: BTreeMap::from([(peer_id, PeerNode::default())]),
@@ -62,10 +62,10 @@ impl RegionMeta {
         peers: BTreeMap<u64, PeerNode>,
     ) -> Self {
         Self {
-            key_range: KeyRange::Interval {
-                start,
-                end: Some(end),
-            },
+            key_range: KeyRange::Interval(KeyInterval {
+                start_key: start,
+                end_key: Some(end),
+            }),
             epoch: RegionEpoch::default(),
             peer_id,
             peers,
@@ -157,10 +157,10 @@ fn region_bounds(region_id: u64, range: &KeyRange) -> (&Bytes, &Bytes) {
 
 fn bounded_interval(range: &KeyRange) -> Option<(&Bytes, &Bytes)> {
     match range {
-        KeyRange::Interval {
-            start,
-            end: Some(end),
-        } => Some((start, end)),
+        KeyRange::Interval(KeyInterval {
+            start_key: start,
+            end_key: Some(end),
+        }) => Some((start, end)),
         _ => None,
     }
 }

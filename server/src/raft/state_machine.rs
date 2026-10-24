@@ -14,7 +14,6 @@ use super::snapshot::{
     write_snapshot_error,
 };
 use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnOutcome};
-
 use crate::mvcc::{MvccSnapshot, MvccStateMachine, MvccView};
 use crate::tasks::join_error;
 

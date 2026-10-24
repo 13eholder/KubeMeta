@@ -11,7 +11,7 @@ use super::{
     wait_for_retry,
 };
 use crate::command::{
-    HeartbeatState, ObservationIdentity, PeerIdentity, PeerProgress, RegionEpoch, RegionHeartbeat,
+    HeartbeatState, ObservationIdentity, Peer, PeerProgress, RegionEpoch, RegionHeartbeat,
     RegionObservation, StoreHeartbeat,
 };
 use crate::scheduler::test_support::SchedulerHarness;
@@ -33,7 +33,7 @@ fn observation(
             end_key: Bytes::from_static(b"/registry0"),
             peer_id,
             epoch: RegionEpoch::default(),
-            peers: vec![PeerIdentity {
+            peers: vec![Peer {
                 peer_id,
                 store_id: 10,
             }],

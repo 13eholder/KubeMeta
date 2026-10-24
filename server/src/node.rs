@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
-    CommandMeta, ExecutionError, HeartbeatState, PeerIdentity, RangeCommand, RangeOutcome,
+    ExecutionError, HeartbeatState, Peer as CommandPeer, RangeCommand, RangeOutcome, RegionContext,
     RegionHeartbeat, RegionObservation, RevisionRequest, StoreHeartbeat, TxnCommand, TxnOutcome,
 };
 use crate::context::{NodeContext, StoreMeta};
@@ -241,6 +241,7 @@ impl NodeStorage {
         }
         Ok(())
     }
+
     pub(crate) async fn observe(
         self: Arc<Self>,
         interval: Duration,
@@ -413,7 +414,7 @@ impl NodeStorage {
 
     pub(crate) async fn txn(
         &self,
-        meta: CommandMeta,
+        meta: RegionContext,
         command: TxnCommand,
     ) -> Result<TxnOutcome, ExecutionError> {
         if self.stopping.load(Ordering::Acquire) {
@@ -424,7 +425,7 @@ impl NodeStorage {
 
     pub(crate) async fn range(
         &self,
-        meta: CommandMeta,
+        meta: RegionContext,
         command: RangeCommand,
     ) -> Result<RangeOutcome, ExecutionError> {
         if self.stopping.load(Ordering::Acquire) {
@@ -449,7 +450,7 @@ struct RegionHeartbeatIdentity {
     peer_id: u64,
     leader_id: Option<u64>,
     leader_term: u64,
-    peers: Vec<PeerIdentity>,
+    peers: Vec<CommandPeer>,
 }
 
 fn observe_generation(

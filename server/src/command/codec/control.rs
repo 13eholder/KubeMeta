@@ -3,12 +3,11 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 
-use crate::command::{
-    BootstrapInput, ControlDecodeError, IdRange, PeerIdentity, RegionEpoch, RegionRoute,
-    StoreRecord,
-};
-
 use super::envelope;
+use crate::command::{
+    BootstrapInput, ControlDecodeError, IdRange, Interval, Peer, Region, RegionEpoch, RegionRoute,
+    Store,
+};
 
 pub(crate) fn encode_get_members() -> native::GetMembersRequest {
     native::GetMembersRequest {}
@@ -68,7 +67,7 @@ pub(crate) fn decode_alloc_id(
     })
 }
 
-pub(crate) fn encode_put_store(cluster_id: u64, store: &StoreRecord) -> native::PutStoreRequest {
+pub(crate) fn encode_put_store(cluster_id: u64, store: &Store) -> native::PutStoreRequest {
     native::PutStoreRequest {
         header: Some(native::RequestHeader { cluster_id }),
         store: Some(native::Store {
@@ -102,7 +101,7 @@ pub(crate) fn encode_bootstrap(
     cluster_id: u64,
     input: &BootstrapInput,
 ) -> native::BootstrapRequest {
-    let mut peers: Vec<&PeerIdentity> = input.peers.iter().collect();
+    let mut peers: Vec<Peer> = input.peers.clone();
     peers.sort_by_key(|peer| peer.peer_id);
     native::BootstrapRequest {
         header: Some(native::RequestHeader { cluster_id }),
@@ -154,7 +153,7 @@ pub(crate) fn decode_get_region(
         ));
     };
     let route = decode_route(route)?;
-    if route.start_key.as_ref() > key || key >= route.end_key.as_ref() {
+    if route.region.range.start_key.as_ref() > key || key >= route.region.range.end_key.as_ref() {
         return Err(ControlDecodeError::Protocol(
             "get region route does not cover the requested key",
         ));
@@ -184,7 +183,7 @@ pub(crate) fn decode_get_region_by_id(
         ));
     };
     let route = decode_route(route)?;
-    if route.region_id != region_id {
+    if route.region.region_id != region_id {
         return Err(ControlDecodeError::Protocol(
             "get region by id response echoes another region",
         ));
@@ -201,7 +200,7 @@ pub(crate) fn encode_get_all_stores(cluster_id: u64) -> native::GetAllStoresRequ
 pub(crate) fn decode_get_all_stores(
     response: native::GetAllStoresResponse,
     cluster_id: u64,
-) -> Result<Vec<StoreRecord>, ControlDecodeError> {
+) -> Result<Vec<Store>, ControlDecodeError> {
     envelope(response.header, cluster_id)?;
     let mut records = Vec::with_capacity(response.stores.len());
     let mut store_ids = HashSet::with_capacity(response.stores.len());
@@ -217,13 +216,13 @@ pub(crate) fn decode_get_all_stores(
     Ok(records)
 }
 
-fn decode_store(store: native::Store) -> Result<StoreRecord, ControlDecodeError> {
+fn decode_store(store: native::Store) -> Result<Store, ControlDecodeError> {
     if store.store_id == 0 {
         return Err(ControlDecodeError::Protocol(
             "store record carries a zero store id",
         ));
     }
-    Ok(StoreRecord {
+    Ok(Store {
         store_id: store.store_id,
         client_address: store.client_address,
         peer_address: store.peer_address,
@@ -268,12 +267,12 @@ fn decode_route(route: native::RegionRoute) -> Result<RegionRoute, ControlDecode
                 "region route peers must have unique peer and store ids",
             ));
         }
-        peers.push(PeerIdentity {
+        peers.push(Peer {
             peer_id: peer.peer_id,
             store_id: peer.store_id,
         });
     }
-    let leader = route.leader.map(|leader| PeerIdentity {
+    let leader = route.leader.map(|leader| Peer {
         peer_id: leader.peer_id,
         store_id: leader.store_id,
     });
@@ -285,14 +284,18 @@ fn decode_route(route: native::RegionRoute) -> Result<RegionRoute, ControlDecode
         ));
     }
     Ok(RegionRoute {
-        region_id: region.region_id,
-        start_key: range.start_key,
-        end_key: range.end_key,
-        epoch: RegionEpoch {
-            version: epoch.version,
-            conf_ver: epoch.conf_ver,
+        region: Region {
+            region_id: region.region_id,
+            range: Interval {
+                start_key: range.start_key,
+                end_key: range.end_key,
+            },
+            epoch: RegionEpoch {
+                version: epoch.version,
+                conf_ver: epoch.conf_ver,
+            },
+            peers,
         },
-        peers,
         leader,
         leader_term: route.leader_term,
     })

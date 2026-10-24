@@ -10,7 +10,7 @@ use bytes::Bytes;
 
 use super::Router;
 use crate::command::{
-    CommandMeta, ExecutionError, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand,
+    ExecutionError, PutCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand,
     TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
@@ -32,8 +32,8 @@ fn ctx() -> Arc<NodeContext> {
     Arc::new(NodeContext { config, store_meta })
 }
 
-fn route(region_id: u64) -> CommandMeta {
-    CommandMeta {
+fn route(region_id: u64) -> RegionContext {
+    RegionContext {
         region_id,
         epoch: RegionEpoch::default(),
     }
@@ -163,7 +163,7 @@ async fn test_router_epoch_mismatch_rejected() {
 
     for (version, conf_ver) in [(2, 1), (1, 2), (0, 0)] {
         let epoch = RegionEpoch { version, conf_ver };
-        let wrong_epoch = CommandMeta {
+        let wrong_epoch = RegionContext {
             region_id: 1,
             epoch,
         };

@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::command::{
-    ExecutionError, HeartbeatState, PeerIdentity, PeerProgress, PutCommand, RangeOption,
+    ExecutionError, HeartbeatState, Peer as CommandPeer, PeerProgress, PutCommand, RangeOption,
     RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
@@ -16,8 +16,8 @@ fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
-fn route(region_id: u64) -> CommandMeta {
-    CommandMeta {
+fn route(region_id: u64) -> RegionContext {
+    RegionContext {
         region_id,
         epoch: RegionEpoch::default(),
     }
@@ -511,7 +511,7 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     );
     assert_eq!(
         after.peers,
-        vec![PeerIdentity {
+        vec![CommandPeer {
             peer_id: 1,
             store_id: after.peers[0].store_id,
         }]
@@ -571,11 +571,11 @@ async fn test_peer_construction_rejects_identity_mismatch() {
 fn test_observation_generation_tracks_only_identity() {
     let mut generations = BTreeMap::new();
     let peers = vec![
-        PeerIdentity {
+        CommandPeer {
             peer_id: 1,
             store_id: 10,
         },
-        PeerIdentity {
+        CommandPeer {
             peer_id: 2,
             store_id: 20,
         },
@@ -612,7 +612,7 @@ fn test_observation_generation_tracks_only_identity() {
     let members = vec![
         peers[0],
         peers[1],
-        PeerIdentity {
+        CommandPeer {
             peer_id: 3,
             store_id: 30,
         },

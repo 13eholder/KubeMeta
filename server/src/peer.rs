@@ -2,12 +2,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
-
 use tokio::time::Instant;
 
 use crate::command::{
-    CommandMeta, ExecutionError, KeyRange, PeerIdentity, PeerProgress, RangeCommand, RangeOutcome,
-    RegionHeartbeat, RevisionRequest, TxnCommand, TxnOutcome,
+    ExecutionError, KeyInterval, KeyRange, Peer as CommandPeer, PeerProgress, RangeCommand,
+    RangeOutcome, RegionContext, RegionHeartbeat, RevisionRequest, TxnCommand, TxnOutcome,
 };
 use crate::context::{NodeContext, RegionMeta, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
@@ -180,10 +179,10 @@ impl Peer {
     pub(crate) fn heartbeat_snapshot(&self) -> RegionHeartbeat {
         let metrics = self.raft_group.metrics();
         let view = self.raft_group.view();
-        let peers: Vec<PeerIdentity> = view
+        let peers: Vec<CommandPeer> = view
             .membership()
             .nodes()
-            .map(|(&peer_id, node)| PeerIdentity {
+            .map(|(&peer_id, node)| CommandPeer {
                 peer_id,
                 store_id: node.store_id,
             })
@@ -243,10 +242,10 @@ impl Peer {
     /// 共享后元数据不可变。
     fn region_bounds(&self) -> (&Bytes, &Bytes) {
         let region = self.region_meta();
-        let KeyRange::Interval {
-            start,
-            end: Some(end),
-        } = &region.key_range
+        let KeyRange::Interval(KeyInterval {
+            start_key: start,
+            end_key: Some(end),
+        }) = &region.key_range
         else {
             unreachable!("region descriptor must be a bounded interval")
         };
@@ -266,18 +265,20 @@ impl Peer {
     /// 落在有限 Region 内。
     fn ensure_range_in_region(&self, full: &KeyRange) -> Result<(), ExecutionError> {
         match full {
-            KeyRange::Point(key) => self.ensure_point_in_region(key),
-            KeyRange::Interval {
-                start: range_start,
-                end: Some(range_end),
-            } => {
+            KeyRange::PointKey(key) => self.ensure_point_in_region(key),
+            KeyRange::Interval(KeyInterval {
+                start_key: range_start,
+                end_key: Some(range_end),
+            }) => {
                 let (start, end) = self.region_bounds();
                 if range_start < start || range_end > end {
                     return Err(ExecutionError::KeyOutOfRegion);
                 }
                 Ok(())
             }
-            KeyRange::Interval { end: None, .. } => Err(ExecutionError::KeyOutOfRegion),
+            KeyRange::Interval(KeyInterval { end_key: None, .. }) => {
+                Err(ExecutionError::KeyOutOfRegion)
+            }
         }
     }
 
@@ -285,7 +286,7 @@ impl Peer {
     /// admission 成功后立即转交完成任务，请求任务只等待转交结果。
     pub(crate) async fn txn(
         &self,
-        route: CommandMeta,
+        route: RegionContext,
         deadline: Instant,
         command: TxnCommand,
     ) -> Result<TxnOutcome, ExecutionError> {
@@ -307,7 +308,7 @@ impl Peer {
     /// 后才归还容量（取消/超时同样不提前释放）。
     pub(crate) async fn range(
         &self,
-        route: CommandMeta,
+        route: RegionContext,
         deadline: Instant,
         command: RangeCommand,
     ) -> Result<RangeOutcome, ExecutionError> {

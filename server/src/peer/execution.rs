@@ -31,6 +31,7 @@ impl AdmissionGate {
     pub(super) fn close(&self) {
         *self.closed.lock().expect("admission gate lock poisoned") = true;
     }
+
     fn check_write(&self) -> Result<(), ExecutionError> {
         if self.is_closed() {
             Err(not_admitted("peer execution is closed to new admissions"))
@@ -48,6 +49,7 @@ impl AdmissionGate {
             Ok(())
         }
     }
+
     fn is_closed(&self) -> bool {
         *self.closed.lock().expect("admission gate lock poisoned")
     }

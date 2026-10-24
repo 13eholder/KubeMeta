@@ -11,14 +11,15 @@ use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::TypeConfig;
-use crate::tasks::join_error;
 use bincode::config::standard;
 use kubemeta_rocksdb::{Db, Direction, IteratorMode, ReadOptions, WriteBatch};
 use openraft::storage::{LogFlushed, RaftLogStorage};
 use openraft::{LogId, LogState, OptionalSend, RaftLogReader, StorageError, StorageIOError, Vote};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use super::TypeConfig;
+use crate::tasks::join_error;
 
 const META_CF: &str = "meta";
 const LOG_CF: &str = "log";

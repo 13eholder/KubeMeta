@@ -5,7 +5,7 @@ pub(crate) use prefix::PrefixBackend;
 
 use super::key_index::{KeyIndex, LATEST_REVISION};
 use super::revision_value::RevisionValueStore;
-use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, TxnOption};
+use crate::command::{KeyInterval, KeyRange, KeyValue, RangeOption, RangeResult, TxnOption};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PutResult {
@@ -46,15 +46,15 @@ impl DualTree {
         limit: usize,
     ) -> (Vec<KeyValue>, usize) {
         match range {
-            KeyRange::Point(key) => {
+            KeyRange::PointKey(key) => {
                 let values = self.get(key, at_revision).into_iter().collect::<Vec<_>>();
                 let count = values.len();
                 (values, count)
             }
-            KeyRange::Interval { start, end } => {
-                let indexes = self
-                    .key_index
-                    .range(start, end.as_deref(), at_revision, limit);
+            KeyRange::Interval(KeyInterval { start_key, end_key }) => {
+                let indexes =
+                    self.key_index
+                        .range(start_key, end_key.as_deref(), at_revision, limit);
                 let count = indexes.count;
                 let values = indexes
                     .mod_revisions
@@ -68,9 +68,10 @@ impl DualTree {
 
     pub(super) fn count(&self, range: &KeyRange, at_revision: i64) -> usize {
         match range {
-            KeyRange::Point(key) => self.key_index.lookup(key, at_revision).is_some() as usize,
-            KeyRange::Interval { start, end } => {
-                self.key_index.count(start, end.as_deref(), at_revision)
+            KeyRange::PointKey(key) => self.key_index.lookup(key, at_revision).is_some() as usize,
+            KeyRange::Interval(KeyInterval { start_key, end_key }) => {
+                self.key_index
+                    .count(start_key, end_key.as_deref(), at_revision)
             }
         }
     }

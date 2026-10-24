@@ -2,7 +2,7 @@ use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 
 use super::*;
-use crate::command::{BootstrapInput, ControlDecodeError, PeerIdentity, RegionEpoch, StoreRecord};
+use crate::command::{BootstrapInput, ControlDecodeError, Peer, RegionEpoch, Store};
 
 const CLUSTER: u64 = 41;
 
@@ -102,7 +102,7 @@ fn test_control_decode() {
         ));
     }
 
-    let store = StoreRecord {
+    let store = Store {
         store_id: 10,
         client_address: String::from("127.0.0.1:2380"),
         peer_address: String::from("127.0.0.1:2381"),
@@ -173,11 +173,11 @@ fn test_control_decode() {
             store_id: 10,
             region_id: 7,
             peers: vec![
-                PeerIdentity {
+                Peer {
                     peer_id: 2,
                     store_id: 20,
                 },
-                PeerIdentity {
+                Peer {
                     peer_id: 1,
                     store_id: 10,
                 },
@@ -232,24 +232,24 @@ fn test_control_decode() {
         b"/registry/pods",
     )
     .unwrap();
-    assert_eq!(route.region_id, 7);
-    assert_eq!(route.start_key.as_ref(), b"/registry/");
-    assert_eq!(route.end_key.as_ref(), b"/registry0");
+    assert_eq!(route.region.region_id, 7);
+    assert_eq!(route.region.range.start_key.as_ref(), b"/registry/");
+    assert_eq!(route.region.range.end_key.as_ref(), b"/registry0");
     assert_eq!(
-        route.epoch,
+        route.region.epoch,
         RegionEpoch {
             version: 1,
             conf_ver: 2
         }
     );
     assert_eq!(
-        route.peers,
+        route.region.peers,
         vec![
-            PeerIdentity {
+            Peer {
                 peer_id: 1,
                 store_id: 10,
             },
-            PeerIdentity {
+            Peer {
                 peer_id: 2,
                 store_id: 20,
             },
@@ -257,7 +257,7 @@ fn test_control_decode() {
     );
     assert_eq!(
         route.leader,
-        Some(PeerIdentity {
+        Some(Peer {
             peer_id: 1,
             store_id: 10
         })

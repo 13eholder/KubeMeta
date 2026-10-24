@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::command::{
-    CommandMeta, ExecutionError, RangeCommand, RangeOutcome, TxnCommand, TxnOutcome,
+    ExecutionError, RangeCommand, RangeOutcome, RegionContext, TxnCommand, TxnOutcome,
 };
 use crate::context::NodeContext;
 use crate::peer::Peer;
@@ -83,7 +83,7 @@ impl Router {
 
     pub(super) async fn txn(
         &self,
-        meta: CommandMeta,
+        meta: RegionContext,
         command: TxnCommand,
     ) -> Result<TxnOutcome, ExecutionError> {
         let peer = self.resolve(&meta, ExecutionError::NotAdmitted { diagnostic: None })?;
@@ -93,7 +93,7 @@ impl Router {
 
     pub(super) async fn range(
         &self,
-        meta: CommandMeta,
+        meta: RegionContext,
         command: RangeCommand,
     ) -> Result<RangeOutcome, ExecutionError> {
         let peer = self.resolve(&meta, ExecutionError::ReadUnavailable { diagnostic: None })?;
@@ -111,7 +111,7 @@ impl Router {
     /// 也不回写描述。
     fn resolve(
         &self,
-        meta: &CommandMeta,
+        meta: &RegionContext,
         not_ready: ExecutionError,
     ) -> Result<Peer, ExecutionError> {
         let peers = self.peers.read().expect("peer registry lock poisoned");

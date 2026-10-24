@@ -2,6 +2,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::meta::{KeyInterval, KeyRange};
+
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeError {
     #[error("range cannot be normalized to a single resource view")]
@@ -73,16 +75,6 @@ pub(crate) struct RangeCommand {
     option: RangeOption,
 }
 
-/// 单个key或半开区间[start, end)的owned视图。
-///
-/// `Point`明确表示单点读取；`Interval`的`end = None`表示资源内无上界。
-/// 不使用空Bytes同时表达单点和无界范围。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum KeyRange {
-    Point(Bytes),
-    Interval { start: Bytes, end: Option<Bytes> },
-}
-
 /// 同一次读取的等价视图。
 /// - `full`: 完整key视图；
 /// - `resource` + `local`: 资源前缀与资源内suffix视图。
@@ -106,9 +98,9 @@ impl ValidatedRange {
             let (resource, _) = split_key(&key);
             let resource_len = resource.len();
             let resource = key.slice(..resource_len);
-            let local = KeyRange::Point(key.slice(resource_len..));
+            let local = KeyRange::PointKey(key.slice(resource_len..));
             return Ok(Self {
-                full: KeyRange::Point(key),
+                full: KeyRange::PointKey(key),
                 resource,
                 local,
             });
@@ -118,15 +110,15 @@ impl ValidatedRange {
         // 合成带尾'/'的资源前缀后等价于该资源内无上界的完整扫描。
         if let Some(resource) = normalize_resource_root(&key, &range_end) {
             return Ok(Self {
-                full: KeyRange::Interval {
-                    start: key,
-                    end: Some(range_end),
-                },
+                full: KeyRange::Interval(KeyInterval {
+                    start_key: key,
+                    end_key: Some(range_end),
+                }),
                 resource,
-                local: KeyRange::Interval {
-                    start: Bytes::new(),
-                    end: None,
-                },
+                local: KeyRange::Interval(KeyInterval {
+                    start_key: Bytes::new(),
+                    end_key: None,
+                }),
             });
         }
 
@@ -151,15 +143,15 @@ impl ValidatedRange {
             Some(range_end.slice(resource_len..))
         };
         Ok(Self {
-            full: KeyRange::Interval {
-                start: key,
-                end: Some(range_end),
-            },
+            full: KeyRange::Interval(KeyInterval {
+                start_key: key,
+                end_key: Some(range_end),
+            }),
             resource,
-            local: KeyRange::Interval {
-                start: local_start,
-                end: local_end,
-            },
+            local: KeyRange::Interval(KeyInterval {
+                start_key: local_start,
+                end_key: local_end,
+            }),
         })
     }
 

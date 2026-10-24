@@ -1,45 +1,23 @@
 use std::env;
-use std::error::Error;
 
+use anyhow::{Context, Result};
 use server::{CONFIG_FILE, Config, Server};
 use tokio::signal;
 
 #[tokio::main]
-async fn main() {
-    // 配置只取自固定路径文件；任何额外参数显式失败。
+async fn main() -> Result<()> {
     if let Some(argument) = env::args_os().nth(1) {
-        let message = format!("unexpected argument {argument:?}: use {}", CONFIG_FILE);
-        panic!("{}", message);
+        anyhow::bail!("unexpected argument {argument:?}: use {CONFIG_FILE}");
     }
 
-    let config = match Config::load() {
-        Ok(config) => config,
-        Err(error) => exit_on_startup_error(&format!("load config {CONFIG_FILE}"), &error),
-    };
-    let server = match Server::bind(config) {
-        Ok(server) => server,
-        Err(error) => exit_on_startup_error("bind server endpoints", &error),
-    };
-
-    if let Err(error) = server
-        .run(async {
-            if let Err(error) = signal::ctrl_c().await {
-                eprintln!("listen for Ctrl-C: {error}");
-            }
-        })
-        .await
-    {
-        exit_on_startup_error("run server", &error);
-    }
+    let config = Config::load().with_context(|| format!("load config {CONFIG_FILE}"))?;
+    let server = Server::bind(config).context("bind server endpoints")?;
+    server.run(handle_signal()).await.context("run server")?;
+    Ok(())
 }
 
-/// 启动失败立即终止：输出错误自身并逐层遍历可得 `source`，不依赖格式化捷径。
-fn exit_on_startup_error(step: &str, error: &dyn Error) -> ! {
-    eprintln!("{step} failed: {error}");
-    let mut source = error.source();
-    while let Some(cause) = source {
-        eprintln!("caused by: {cause}");
-        source = cause.source();
+async fn handle_signal() {
+    if let Err(error) = signal::ctrl_c().await {
+        eprintln!("listen for Ctrl-C: {error}");
     }
-    std::process::exit(1);
 }

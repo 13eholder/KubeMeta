@@ -1,24 +1,11 @@
 use bytes::Bytes;
 
-use crate::command::RegionEpoch;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PeerIdentity {
-    pub(crate) peer_id: u64,
-    pub(crate) store_id: u64,
-}
+use crate::command::{Peer, RegionEpoch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PeerProgress {
     pub(crate) peer_id: u64,
     pub(crate) matched_index: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StoreRecord {
-    pub(crate) store_id: u64,
-    pub(crate) client_address: String,
-    pub(crate) peer_address: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,21 +15,10 @@ pub(crate) struct IdRange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RegionRoute {
-    pub(crate) region_id: u64,
-    pub(crate) start_key: Bytes,
-    pub(crate) end_key: Bytes,
-    pub(crate) epoch: RegionEpoch,
-    pub(crate) peers: Vec<PeerIdentity>,
-    pub(crate) leader: Option<PeerIdentity>,
-    pub(crate) leader_term: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BootstrapInput {
     pub(crate) store_id: u64,
     pub(crate) region_id: u64,
-    pub(crate) peers: Vec<PeerIdentity>,
+    pub(crate) peers: Vec<Peer>,
     pub(crate) start_key: Bytes,
     pub(crate) end_key: Bytes,
     pub(crate) epoch: RegionEpoch,

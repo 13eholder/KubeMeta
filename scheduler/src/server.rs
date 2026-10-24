@@ -36,7 +36,7 @@ impl Server {
             scheduler,
             fatal,
         } = self;
-        let listener = socket.listen(1024).map_err(ServeError::Listen)?;
+        let listener = socket.listen(1024)?;
         let mut fatal_signal = fatal.subscribe();
         let closer = Arc::clone(&fatal);
         let served = TonicServer::builder()
@@ -52,7 +52,8 @@ impl Server {
         if let Some(error) = fatal.error() {
             return Err(ServeError::Fatal(error));
         }
-        served.map_err(ServeError::Serve)
+        served?;
+        Ok(())
     }
 }
 

@@ -5,7 +5,8 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 
 use super::*;
 use crate::command::{
-    DeleteCommand, KeyRange, KeyValue, RangeResult, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+    DeleteCommand, KeyInterval, KeyRange, KeyValue, RangeResult, TxnFailure, TxnOption, TxnResult,
+    TxnSuccess,
 };
 
 fn invalid_argument(error: native::Error) -> (String, String) {
@@ -94,25 +95,25 @@ fn test_range_supported() {
     assert!(range.option().count_only);
     assert_eq!(
         range.range().full(),
-        &KeyRange::Interval {
-            start: Bytes::from_static(b"/registry/pods/"),
-            end: Some(Bytes::from_static(b"/registry/pods0")),
-        }
+        &KeyRange::Interval(KeyInterval {
+            start_key: Bytes::from_static(b"/registry/pods/"),
+            end_key: Some(Bytes::from_static(b"/registry/pods0")),
+        })
     );
     assert_eq!(range.range().resource(), b"/registry/pods/");
     assert_eq!(
         range.range().local(),
-        &KeyRange::Interval {
-            start: Bytes::new(),
-            end: None,
-        }
+        &KeyRange::Interval(KeyInterval {
+            start_key: Bytes::new(),
+            end_key: None,
+        })
     );
 
     // Point 是单点读取，不是空上界的区间。
     let point = RangeCommand::try_from(range_request(point(b"/registry/pods/default/a"))).unwrap();
     assert_eq!(
         point.range().full(),
-        &KeyRange::Point(Bytes::from_static(b"/registry/pods/default/a"))
+        &KeyRange::PointKey(Bytes::from_static(b"/registry/pods/default/a"))
     );
 }
 
@@ -402,7 +403,7 @@ fn test_command_meta_validation() {
             1,
         )
         .unwrap(),
-        CommandMeta {
+        RegionContext {
             region_id: 9,
             epoch: RegionEpoch {
                 version: 2,
@@ -615,4 +616,55 @@ fn test_kv_codec_roundtrip() {
     assert_eq!(cas_failure.header.unwrap().cluster_id, 7);
     assert!(cas_failure.execution.is_none());
     assert!(cas_failure.result.is_none());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum LegacyKeyRange {
+    Point(Bytes),
+    Interval { start: Bytes, end: Option<Bytes> },
+}
+
+#[test]
+fn test_key_range_bincode_compatibility() {
+    let cases = [
+        (
+            KeyRange::PointKey(Bytes::from_static(b"/registry/pods/default/a")),
+            LegacyKeyRange::Point(Bytes::from_static(b"/registry/pods/default/a")),
+        ),
+        (
+            KeyRange::Interval(KeyInterval {
+                start_key: Bytes::from_static(b"/registry/pods/"),
+                end_key: Some(Bytes::from_static(b"/registry/pods0")),
+            }),
+            LegacyKeyRange::Interval {
+                start: Bytes::from_static(b"/registry/pods/"),
+                end: Some(Bytes::from_static(b"/registry/pods0")),
+            },
+        ),
+        (
+            KeyRange::Interval(KeyInterval {
+                start_key: Bytes::new(),
+                end_key: None,
+            }),
+            LegacyKeyRange::Interval {
+                start: Bytes::new(),
+                end: None,
+            },
+        ),
+    ];
+    for (current, legacy) in cases {
+        let current_bytes =
+            bincode::serde::encode_to_vec(&current, bincode::config::standard()).unwrap();
+        let legacy_bytes =
+            bincode::serde::encode_to_vec(&legacy, bincode::config::standard()).unwrap();
+        assert_eq!(current_bytes, legacy_bytes);
+        let (decoded_current, consumed): (KeyRange, usize) =
+            bincode::serde::decode_from_slice(&legacy_bytes, bincode::config::standard()).unwrap();
+        assert_eq!(consumed, legacy_bytes.len());
+        assert_eq!(decoded_current, current);
+        let (decoded_legacy, consumed): (LegacyKeyRange, usize) =
+            bincode::serde::decode_from_slice(&current_bytes, bincode::config::standard()).unwrap();
+        assert_eq!(consumed, current_bytes.len());
+        assert_eq!(decoded_legacy, legacy);
+    }
 }

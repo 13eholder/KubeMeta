@@ -8,11 +8,12 @@ use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 use tokio::sync::{oneshot, watch};
 
+use super::BootstrapError;
 use super::node::bootstrap_node;
 use super::test_support::server_config;
-use super::{BootstrapError, bootstrap_topology, join_topology};
+use super::topology::{bootstrap_topology, join_topology};
 use crate::command::{
-    CommandMeta, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnCommand, TxnFailure,
+    PutCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand, TxnFailure,
     TxnOption, TxnResult, TxnSuccess,
 };
 use crate::config::{ClusterConfig, Config};
@@ -601,8 +602,8 @@ fn restart_store_meta(peer_address: String) -> StoreMeta {
     store_meta
 }
 
-fn route(region_id: u64) -> CommandMeta {
-    CommandMeta {
+fn route(region_id: u64) -> RegionContext {
+    RegionContext {
         region_id,
         epoch: RegionEpoch::default(),
     }
