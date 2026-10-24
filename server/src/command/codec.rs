@@ -14,14 +14,28 @@ pub(crate) use heartbeat::{
     encode_store_heartbeat,
 };
 pub(crate) use kv::{
-    cas_error, cas_response, cluster_id_mismatch, command_meta, execution_error, invalid_argument,
-    range_error, range_response, response_header, result_meta,
+    cas_error, cas_response, command_meta, execution_error, range_error, range_response,
 };
 pub(crate) use revision::{
     decode_tso_allocation, decode_tso_peek, encode_tso_allocate, encode_tso_peek,
 };
 
-use super::{ControlDecodeError, RemoteRejection};
+use super::{ControlDecodeError, RemoteRejection, RemoteRejectionKind};
+
+fn remote_rejection(error: kubemeta_proto::kubemeta::Error) -> ControlDecodeError {
+    let kind = match error.kind {
+        Some(kubemeta_proto::kubemeta::error::Kind::RegionNotFound(_)) => {
+            RemoteRejectionKind::RegionNotFound
+        }
+        Some(kubemeta_proto::kubemeta::error::Kind::AlreadyBootstrapped(error)) => {
+            RemoteRejectionKind::AlreadyBootstrapped {
+                region_id: error.region_id,
+            }
+        }
+        _ => RemoteRejectionKind::Other,
+    };
+    ControlDecodeError::Remote(RemoteRejection::new(kind, error.message))
+}
 
 fn envelope(
     header: Option<kubemeta_proto::kubemeta::ResponseHeader>,
@@ -36,7 +50,7 @@ fn envelope(
         ));
     }
     if let Some(error) = header.error {
-        return Err(ControlDecodeError::Remote(RemoteRejection::new(error)));
+        return Err(remote_rejection(error));
     }
     Ok(())
 }

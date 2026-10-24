@@ -69,7 +69,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
     .unwrap();
 
     // 仅在本模块测试中替换私有 reader，构造旧 leader 的高 index 视图。
-    let mut stale = StateMachine::new(snapshot_store(1));
+    let mut stale = StateMachine::new(snapshot_store(1).await);
     group.view_reader = stale.reader();
     stale
         .apply(vec![Entry {

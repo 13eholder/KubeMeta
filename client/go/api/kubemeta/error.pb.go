@@ -24,9 +24,10 @@ const (
 type OutcomeUnknown_Cause int32
 
 const (
-	OutcomeUnknown_UNSPECIFIED OutcomeUnknown_Cause = 0
-	OutcomeUnknown_TIMEOUT     OutcomeUnknown_Cause = 1
-	OutcomeUnknown_REPLY_LOST  OutcomeUnknown_Cause = 2
+	OutcomeUnknown_UNSPECIFIED       OutcomeUnknown_Cause = 0
+	OutcomeUnknown_TIMEOUT           OutcomeUnknown_Cause = 1
+	OutcomeUnknown_REPLY_LOST        OutcomeUnknown_Cause = 2
+	OutcomeUnknown_FORWARD_TO_LEADER OutcomeUnknown_Cause = 3
 )
 
 // Enum value maps for OutcomeUnknown_Cause.
@@ -35,11 +36,13 @@ var (
 		0: "UNSPECIFIED",
 		1: "TIMEOUT",
 		2: "REPLY_LOST",
+		3: "FORWARD_TO_LEADER",
 	}
 	OutcomeUnknown_Cause_value = map[string]int32{
-		"UNSPECIFIED": 0,
-		"TIMEOUT":     1,
-		"REPLY_LOST":  2,
+		"UNSPECIFIED":       0,
+		"TIMEOUT":           1,
+		"REPLY_LOST":        2,
+		"FORWARD_TO_LEADER": 3,
 	}
 )
 
@@ -1011,6 +1014,8 @@ type OutcomeUnknown struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Cause         OutcomeUnknown_Cause   `protobuf:"varint,1,opt,name=cause,proto3,enum=kubemeta.OutcomeUnknown_Cause" json:"cause,omitempty"`
 	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	LeaderStoreId *uint64                `protobuf:"varint,3,opt,name=leader_store_id,json=leaderStoreId,proto3,oneof" json:"leader_store_id,omitempty"`
+	LeaderPeerId  *uint64                `protobuf:"varint,4,opt,name=leader_peer_id,json=leaderPeerId,proto3,oneof" json:"leader_peer_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1057,6 +1062,20 @@ func (x *OutcomeUnknown) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *OutcomeUnknown) GetLeaderStoreId() uint64 {
+	if x != nil && x.LeaderStoreId != nil {
+		return *x.LeaderStoreId
+	}
+	return 0
+}
+
+func (x *OutcomeUnknown) GetLeaderPeerId() uint64 {
+	if x != nil && x.LeaderPeerId != nil {
+		return *x.LeaderPeerId
+	}
+	return 0
 }
 
 type FutureRevision struct {
@@ -1402,15 +1421,20 @@ const file_kubemeta_error_proto_rawDesc = "" +
 	"\vNotAdmitted\x12\x16\n" +
 	"\x06reason\x18\x01 \x01(\tR\x06reason\")\n" +
 	"\x0fReadUnavailable\x12\x16\n" +
-	"\x06reason\x18\x01 \x01(\tR\x06reason\"\x95\x01\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xab\x02\n" +
 	"\x0eOutcomeUnknown\x124\n" +
 	"\x05cause\x18\x01 \x01(\x0e2\x1e.kubemeta.OutcomeUnknown.CauseR\x05cause\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"5\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12+\n" +
+	"\x0fleader_store_id\x18\x03 \x01(\x04H\x00R\rleaderStoreId\x88\x01\x01\x12)\n" +
+	"\x0eleader_peer_id\x18\x04 \x01(\x04H\x01R\fleaderPeerId\x88\x01\x01\"L\n" +
 	"\x05Cause\x12\x0f\n" +
 	"\vUNSPECIFIED\x10\x00\x12\v\n" +
 	"\aTIMEOUT\x10\x01\x12\x0e\n" +
 	"\n" +
-	"REPLY_LOST\x10\x02\"j\n" +
+	"REPLY_LOST\x10\x02\x12\x15\n" +
+	"\x11FORWARD_TO_LEADER\x10\x03B\x12\n" +
+	"\x10_leader_store_idB\x11\n" +
+	"\x0f_leader_peer_id\"j\n" +
 	"\x0eFutureRevision\x12-\n" +
 	"\x12requested_revision\x18\x01 \x01(\x03R\x11requestedRevision\x12)\n" +
 	"\x10current_revision\x18\x02 \x01(\x03R\x0fcurrentRevision\"f\n" +
@@ -1525,6 +1549,7 @@ func file_kubemeta_error_proto_init() {
 		(*InvalidRequest_Argument)(nil),
 		(*InvalidRequest_ClusterIdMismatch)(nil),
 	}
+	file_kubemeta_error_proto_msgTypes[13].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

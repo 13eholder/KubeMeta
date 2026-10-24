@@ -8,6 +8,7 @@ pub(crate) enum OutcomeUnknownCause {
     Timeout,
     /// 回执通道在送达结果前丢失。
     ReplyLost,
+    ForwardToLeader,
 }
 
 impl std::fmt::Display for OutcomeUnknownCause {
@@ -15,19 +16,24 @@ impl std::fmt::Display for OutcomeUnknownCause {
         f.write_str(match self {
             Self::Timeout => "timeout",
             Self::ReplyLost => "reply lost",
+            Self::ForwardToLeader => "forward to leader",
         })
     }
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub(crate) enum ExecutionError {
-    /// 本组当前不可用：等待 admission permit、raft admission 或读屏障失败；
-    /// 已知的底层诊断在发生处最小保留，无法获知时为 `None`。
     #[error("peer is unavailable{}", .diagnostic.as_deref().map(|diagnostic| format!(": {diagnostic}")).unwrap_or_default())]
-    Unavailable { diagnostic: Option<Arc<str>> },
+    NotAdmitted { diagnostic: Option<Arc<str>> },
+    #[error("peer is unavailable{}", .diagnostic.as_deref().map(|diagnostic| format!(": {diagnostic}")).unwrap_or_default())]
+    ReadUnavailable { diagnostic: Option<Arc<str>> },
     /// 写提议结果未知；cause 来自真实发生点。
     #[error("raft proposal result is unknown (cause: {cause})")]
-    OutcomeUnknown { cause: OutcomeUnknownCause },
+    OutcomeUnknown {
+        cause: OutcomeUnknownCause,
+        leader_peer_id: Option<u64>,
+        leader_store_id: Option<u64>,
+    },
     /// 请求的 revision 高于当前发布视图；保留真实请求/当前值。
     #[error("etcdserver: mvcc: required revision is a future revision")]
     FutureRevision {
@@ -65,14 +71,6 @@ pub(crate) enum ExecutionError {
     },
 }
 
-/// 等待/admission 类不可用的发生路径：同一 `PeerError::Unavailable` 在读路径
-/// 是等待/读屏障失败（ReadUnavailable），在写路径是 admission 前拒绝
-/// （确定未生效，NotAdmitted）。
-#[derive(Clone, Copy)]
-pub(crate) enum UnavailablePath {
-    Read,
-    Write,
-}
 #[cfg(test)]
 #[path = "../../tests/unit/command/error.rs"]
 mod tests;

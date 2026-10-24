@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use openraft::error::ClientWriteError;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
@@ -31,15 +31,23 @@ impl AdmissionGate {
     pub(super) fn close(&self) {
         *self.closed.lock().expect("admission gate lock poisoned") = true;
     }
-
-    fn check(&self) -> Result<(), ExecutionError> {
+    fn check_write(&self) -> Result<(), ExecutionError> {
         if self.is_closed() {
-            Err(unavailable("peer execution is closed to new admissions"))
+            Err(not_admitted("peer execution is closed to new admissions"))
         } else {
             Ok(())
         }
     }
 
+    fn check_read(&self) -> Result<(), ExecutionError> {
+        if self.is_closed() {
+            Err(read_unavailable(
+                "peer execution is closed to new admissions",
+            ))
+        } else {
+            Ok(())
+        }
+    }
     fn is_closed(&self) -> bool {
         *self.closed.lock().expect("admission gate lock poisoned")
     }
@@ -50,7 +58,7 @@ impl AdmissionGate {
     ) -> Result<bool, ExecutionError> {
         let closed = self.closed.lock().expect("admission gate lock poisoned");
         if *closed {
-            return Err(unavailable("peer closed before Raft admission"));
+            return Err(not_admitted("peer closed before Raft admission"));
         }
         Ok(stage.send_if_modified(|stage| {
             if *stage == WriteStage::Waiting {
@@ -108,33 +116,6 @@ impl Drop for CallerLifetime {
     }
 }
 
-struct ReadCallerLifetime {
-    alive: Arc<AtomicBool>,
-    cancellation: Arc<StdMutex<Option<watch::Sender<u64>>>>,
-    completed: bool,
-}
-
-impl ReadCallerLifetime {
-    fn complete(&mut self) {
-        self.completed = true;
-    }
-}
-
-impl Drop for ReadCallerLifetime {
-    fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        if !self.completed
-            && let Some(cancellations) = self
-                .cancellation
-                .lock()
-                .expect("read cancellation lock poisoned")
-                .as_ref()
-        {
-            cancellations.send_modify(|generation| *generation = generation.wrapping_add(1));
-        }
-    }
-}
-
 pub(super) struct PeerExecution {
     permits: Arc<Semaphore>,
     tso: mpsc::Sender<RevisionRequest>,
@@ -170,8 +151,8 @@ impl PeerExecution {
         deadline: Instant,
         command: TxnCommand,
     ) -> Result<TxnOutcome, ExecutionError> {
-        self.admission.check()?;
-        let permit = self.acquire_permit(deadline).await?;
+        self.admission.check_write()?;
+        let permit = self.acquire_permit(deadline).await.map_err(not_admitted)?;
         let (reply, mut reply_rx) = oneshot::channel();
         let (stage_tx, mut stage_rx) = watch::channel(WriteStage::Waiting);
         let alive = Arc::new(AtomicBool::new(true));
@@ -224,12 +205,15 @@ impl PeerExecution {
         deadline: Instant,
         command: RangeCommand,
     ) -> Result<RangeOutcome, ExecutionError> {
-        self.admission.check()?;
-        let permit = self.acquire_permit(deadline).await?;
+        self.admission.check_read()?;
+        let permit = self
+            .acquire_permit(deadline)
+            .await
+            .map_err(read_unavailable)?;
         let (reply, mut reply_rx) = oneshot::channel();
         let alive = Arc::new(AtomicBool::new(true));
         let cancellation = Arc::new(StdMutex::new(None));
-        let mut lifetime = ReadCallerLifetime {
+        let mut lifetime = CallerLifetime {
             alive: Arc::clone(&alive),
             cancellation: Arc::clone(&cancellation),
             completed: false,
@@ -254,7 +238,7 @@ impl PeerExecution {
             biased;
             _ = enqueued => {}
             _ = sleep_until(deadline) => {
-                return Err(unavailable("deadline expired awaiting read queue"));
+                return Err(read_unavailable("deadline expired awaiting read queue"));
             }
         }
 
@@ -265,20 +249,17 @@ impl PeerExecution {
                 lifetime.complete();
                 result
             }
-            _ = sleep_until(deadline) => Err(unavailable("deadline expired awaiting read barrier")),
+            _ = sleep_until(deadline) => Err(read_unavailable("deadline expired awaiting read barrier")),
         }
     }
 
-    async fn acquire_permit(
-        &self,
-        deadline: Instant,
-    ) -> Result<OwnedSemaphorePermit, ExecutionError> {
+    async fn acquire_permit(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, Arc<str>> {
         tokio::select! {
             biased;
             result = Arc::clone(&self.permits).acquire_owned() => {
-                result.map_err(|_| unavailable("admission permit semaphore is closed"))
+                result.map_err(|_| Arc::from("admission permit semaphore is closed"))
             }
-            _ = sleep_until(deadline) => Err(unavailable("deadline expired awaiting admission permit")),
+            _ = sleep_until(deadline) => Err(Arc::from("deadline expired awaiting admission permit")),
         }
     }
 }
@@ -328,7 +309,7 @@ impl WriteCoordinator {
             drop(state);
             finish_write(
                 job,
-                Err(unavailable("deadline expired awaiting write queue")),
+                Err(not_admitted("deadline expired awaiting write queue")),
             );
             return;
         }
@@ -350,7 +331,7 @@ impl WriteCoordinator {
                 drop(state);
                 finish_write(
                     job,
-                    Err(unavailable("task set closed to new write queue tasks")),
+                    Err(not_admitted("task set closed to new write queue tasks")),
                 );
             }
             Err(TaskSetError::Cancelled { .. }) => {
@@ -438,7 +419,7 @@ async fn run_write_batch(
 
     for (slot, job) in jobs.into_iter().enumerate() {
         if !write_job_live(&job) {
-            finish_or_drop_write(job, unavailable("deadline expired before Raft admission"));
+            finish_or_drop_write(job, not_admitted("deadline expired before Raft admission"));
             continue;
         }
         let admitted = match admission.begin_admission(&job.stage) {
@@ -450,6 +431,10 @@ async fn run_write_batch(
         };
         if !admitted {
             drop(job);
+            continue;
+        }
+        if let Err(error) = ensure_write_leader(&raft) {
+            finish_write(job, Err(error));
             continue;
         }
         let offset = i64::try_from(slot).expect("write slot must fit in i64");
@@ -466,12 +451,12 @@ async fn run_write_batch(
         let Some(received) = received else {
             finish_write(
                 job,
-                Err(unavailable("deadline expired awaiting raft admission")),
+                Err(not_admitted("deadline expired awaiting raft admission")),
             );
             continue;
         };
         match received {
-            Err(error) => finish_write(job, Err(unavailable(error.to_string()))),
+            Err(error) => finish_write(job, Err(not_admitted(error.to_string()))),
             Ok(receiver) => {
                 job.stage.send_replace(WriteStage::InFlight);
                 let completion_coordinator = Arc::clone(&coordinator);
@@ -486,9 +471,11 @@ async fn run_write_batch(
                                 job,
                                 Err(ExecutionError::OutcomeUnknown {
                                     cause: OutcomeUnknownCause::ReplyLost,
+                                    leader_peer_id: None,
+                                    leader_store_id: None,
                                 }),
                             ),
-                            Ok(Err(error)) => finish_write(job, Err(client_write_error(error))),
+                            Ok(Err(error)) => finish_write(job, Err(write_client_error(error))),
                             Ok(Ok(response)) => match response.data {
                                 RaftOutcome::Txn(outcome) => finish_write(job, Ok(outcome)),
                                 RaftOutcome::RevisionReject { watermark } => {
@@ -496,7 +483,7 @@ async fn run_write_batch(
                                         if job.replacements >= MAX_REVISION_REPLACEMENTS {
                                             finish_write(
                                                 job,
-                                                Err(unavailable(format!(
+                                                Err(not_admitted(format!(
                                                     "revision rejected at watermark {watermark} after {MAX_REVISION_REPLACEMENTS} replacements"
                                                 ))),
                                             );
@@ -507,7 +494,7 @@ async fn run_write_batch(
                                         } else if Instant::now() >= job.deadline {
                                             finish_write(
                                                 job,
-                                                Err(unavailable(
+                                                Err(not_admitted(
                                                     "deadline expired after revision rejection",
                                                 )),
                                             );
@@ -527,7 +514,7 @@ async fn run_write_batch(
                                     } else {
                                         finish_write(
                                             job,
-                                            Err(unavailable(format!(
+                                            Err(not_admitted(format!(
                                                 "revision rejected at watermark {watermark} after peer close"
                                             ))),
                                         );
@@ -603,7 +590,10 @@ fn prune_write_jobs(jobs: &mut Vec<WriteJob>) {
     let mut active = Vec::with_capacity(jobs.len());
     for job in jobs.drain(..) {
         if now >= job.deadline {
-            finish_or_drop_write(job, unavailable("deadline expired awaiting TSO allocation"));
+            finish_or_drop_write(
+                job,
+                not_admitted("deadline expired awaiting TSO allocation"),
+            );
         } else if write_job_live(&job) {
             active.push(job);
         } else {
@@ -629,7 +619,7 @@ fn finish_or_drop_write(job: WriteJob, error: ExecutionError) {
 fn finish_tso_failed_writes(jobs: Vec<WriteJob>, diagnostic: Arc<str>) {
     for job in jobs {
         if job.alive.load(Ordering::Acquire) && !job.reply.is_closed() {
-            finish_write(job, Err(unavailable(Arc::clone(&diagnostic))));
+            finish_write(job, Err(not_admitted(Arc::clone(&diagnostic))));
         } else {
             drop(job);
         }
@@ -655,9 +645,11 @@ fn write_reply_lost(stage: WriteStage) -> ExecutionError {
     if stage == WriteStage::InFlight {
         ExecutionError::OutcomeUnknown {
             cause: OutcomeUnknownCause::ReplyLost,
+            leader_peer_id: None,
+            leader_store_id: None,
         }
     } else {
-        unavailable("write execution ended before Raft admission")
+        not_admitted("write execution ended before Raft admission")
     }
 }
 
@@ -686,7 +678,7 @@ async fn wait_after_write_deadline(
                     }
                 });
                 if canceled {
-                    return Err(unavailable("deadline expired before Raft admission"));
+                    return Err(not_admitted("deadline expired before Raft admission"));
                 }
             }
             WriteStage::Admitting => {
@@ -712,6 +704,8 @@ async fn wait_after_write_deadline(
                 Err(oneshot::error::TryRecvError::Empty) => {
                     return Err(ExecutionError::OutcomeUnknown {
                         cause: OutcomeUnknownCause::Timeout,
+                        leader_peer_id: None,
+                        leader_store_id: None,
                     });
                 }
             },
@@ -722,7 +716,7 @@ async fn wait_after_write_deadline(
                 };
             }
             WriteStage::Canceled => {
-                return Err(unavailable("deadline expired before Raft admission"));
+                return Err(not_admitted("deadline expired before Raft admission"));
             }
         }
     }
@@ -743,13 +737,13 @@ struct ReadQueueState {
 }
 
 struct ReadCoordinator {
-    state: Mutex<ReadQueueState>,
+    state: StdMutex<ReadQueueState>,
 }
 
 impl ReadCoordinator {
     fn new() -> Self {
         Self {
-            state: Mutex::new(ReadQueueState {
+            state: StdMutex::new(ReadQueueState {
                 pending: VecDeque::new(),
                 running: false,
             }),
@@ -764,7 +758,7 @@ impl ReadCoordinator {
         tasks: Arc<TaskSet>,
         admission: Arc<AdmissionGate>,
     ) {
-        let mut state = self.state.lock().await;
+        let mut state = self.state.lock().expect("read queue lock poisoned");
         if state.running {
             state.pending.push_back(job);
             return;
@@ -800,7 +794,7 @@ async fn run_read_queue(
 ) {
     loop {
         let batch = {
-            let mut state = coordinator.state.lock().await;
+            let mut state = coordinator.state.lock().expect("read queue lock poisoned");
             if state.pending.is_empty() {
                 state.running = false;
                 return;
@@ -843,7 +837,7 @@ async fn process_read_batch(
     if jobs.is_empty() {
         return;
     }
-    if let Err(error) = admission.check() {
+    if let Err(error) = admission.check_read() {
         finish_barrier_failed_reads(jobs, error);
         return;
     }
@@ -935,7 +929,7 @@ async fn process_read_batch(
     if let Some(required_revision) = required_revision
         && view.watermark() < required_revision
     {
-        if let Err(error) = admission.check() {
+        if let Err(error) = admission.check_read() {
             finish_barrier_failed_reads(eligible, error);
             return;
         }
@@ -947,18 +941,18 @@ async fn process_read_batch(
         {
             Ok(receiver) => receiver,
             Err(error) => {
-                finish_barrier_failed_reads(eligible, unavailable(error.to_string()));
+                finish_barrier_failed_reads(eligible, read_unavailable(error.to_string()));
                 return;
             }
         };
         let response = match receiver.await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                finish_barrier_failed_reads(eligible, client_write_error(error));
+                finish_barrier_failed_reads(eligible, read_client_error(error));
                 return;
             }
             Err(_) => {
-                finish_barrier_failed_reads(eligible, unavailable("advance reply lost"));
+                finish_barrier_failed_reads(eligible, read_unavailable("advance reply lost"));
                 return;
             }
         };
@@ -1015,14 +1009,14 @@ fn read_job_live(job: &ReadJob) -> bool {
 
 fn finish_or_drop_read(job: ReadJob, diagnostic: &'static str) {
     if job.alive.load(Ordering::Acquire) && !job.reply.is_closed() {
-        finish_read(job, Err(unavailable(diagnostic)));
+        finish_read(job, Err(read_unavailable(diagnostic)));
     }
 }
 
 fn finish_tso_failed_reads(jobs: Vec<ReadJob>, diagnostic: Arc<str>) {
     for job in jobs {
         if job.alive.load(Ordering::Acquire) && !job.reply.is_closed() {
-            finish_read(job, Err(unavailable(Arc::clone(&diagnostic))));
+            finish_read(job, Err(read_unavailable(Arc::clone(&diagnostic))));
         } else {
             drop(job);
         }
@@ -1054,13 +1048,42 @@ fn finish_read(job: ReadJob, result: Result<RangeOutcome, ExecutionError>) {
     let _ = job.reply.send(result);
 }
 
-fn client_write_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> ExecutionError {
+fn ensure_write_leader(raft: &RaftGroup) -> Result<(), ExecutionError> {
+    let metrics = raft.metrics();
+    if metrics.current_leader == Some(metrics.id) {
+        return Ok(());
+    }
+    let leader_store_id = metrics.current_leader.and_then(|leader| {
+        metrics
+            .membership_config
+            .nodes()
+            .find(|(peer_id, _)| **peer_id == leader)
+            .map(|(_, node)| node.store_id)
+    });
+    Err(ExecutionError::NotLeader {
+        leader_peer_id: metrics.current_leader,
+        leader_store_id,
+    })
+}
+
+fn write_client_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> ExecutionError {
+    match error {
+        ClientWriteError::ForwardToLeader(forward) => ExecutionError::OutcomeUnknown {
+            cause: OutcomeUnknownCause::ForwardToLeader,
+            leader_peer_id: forward.leader_id,
+            leader_store_id: forward.leader_node.map(|node| node.store_id),
+        },
+        error => not_admitted(error.to_string()),
+    }
+}
+
+fn read_client_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> ExecutionError {
     match error {
         ClientWriteError::ForwardToLeader(forward) => ExecutionError::NotLeader {
             leader_peer_id: forward.leader_id,
             leader_store_id: forward.leader_node.map(|node| node.store_id),
         },
-        error => unavailable(error.to_string()),
+        error => read_unavailable(error.to_string()),
     }
 }
 
@@ -1074,8 +1097,14 @@ fn revision_diagnostic(error: RevisionFailure) -> Arc<str> {
     }
 }
 
-fn unavailable(diagnostic: impl Into<Arc<str>>) -> ExecutionError {
-    ExecutionError::Unavailable {
+fn not_admitted(diagnostic: impl Into<Arc<str>>) -> ExecutionError {
+    ExecutionError::NotAdmitted {
+        diagnostic: Some(diagnostic.into()),
+    }
+}
+
+fn read_unavailable(diagnostic: impl Into<Arc<str>>) -> ExecutionError {
+    ExecutionError::ReadUnavailable {
         diagnostic: Some(diagnostic.into()),
     }
 }

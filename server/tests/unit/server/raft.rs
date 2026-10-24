@@ -886,7 +886,7 @@ async fn test_peer_clean_exit_before_shutdown_is_supervised_as_failure() {
     assert!(matches!(finished, Ok(Ok(()))));
     assert!(matches!(
         crate::server::peer_exit(finished),
-        crate::server::ExitEvent::Failure(crate::server::RunFailure::PeerEnded)
+        crate::server::ExitEvent::Failure(boxed) if matches!(*boxed, crate::server::RunFailure::PeerEnded)
     ));
     assert_peer_closed(half_open).await;
     close_fixture(node, tso).await;
@@ -900,7 +900,7 @@ async fn test_peer_cancelled_exit_is_supervised_as_run_failure() {
     assert!(cancelled.is_cancelled());
     assert!(matches!(
         crate::server::peer_exit(Err(cancelled)),
-        crate::server::ExitEvent::Failure(crate::server::RunFailure::PeerCancelled(_))
+        crate::server::ExitEvent::Failure(boxed) if matches!(*boxed, crate::server::RunFailure::PeerCancelled(_))
     ));
 }
 

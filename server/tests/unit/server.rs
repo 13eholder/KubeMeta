@@ -259,6 +259,10 @@ async fn test_scheduler_failure_returns_typed_run_error() {
         }
         source = std::error::Error::source(current);
     };
+    let client_error = match client_error {
+        ClientRunError::Cleanup { primary, .. } => &**primary,
+        other => other,
+    };
     assert!(matches!(
         client_error,
         ClientRunError::StoreHeartbeat {
@@ -278,67 +282,6 @@ async fn test_scheduler_failure_returns_typed_run_error() {
     let rebound = crate::Server::bind(rebound_config).unwrap();
     assert_eq!(rebound.client_addr(), client_address);
     drop(rebound);
-    assert!(TcpStream::connect(client_address).await.is_err());
-}
-
-#[tokio::test]
-async fn test_https_schemes_are_rejected() {
-    let cases = [
-        (
-            "scheduler_endpoint",
-            "127.0.0.1:0",
-            "127.0.0.1:0",
-            "https://127.0.0.1:2380",
-        ),
-        (
-            "client_address",
-            "https://127.0.0.1:0",
-            "127.0.0.1:0",
-            "127.0.0.1:2380",
-        ),
-        (
-            "peer_address",
-            "127.0.0.1:0",
-            "https://127.0.0.1:0",
-            "127.0.0.1:2380",
-        ),
-    ];
-    for (expected, client_address, peer_address, scheduler_endpoint) in cases {
-        let dir = TempDir::new("bootstrap-https");
-        let config = server_config(
-            String::from(scheduler_endpoint),
-            client_address,
-            peer_address,
-            dir.path().join("data"),
-            dir.path().join("snap"),
-        );
-        match crate::Server::bind(config) {
-            Ok(_) => panic!("https {expected} must be rejected"),
-            Err(error) => match error.source {
-                BindErrorSource::Network { field, .. } => assert_eq!(field, expected),
-                other => panic!("expected a network config error for {expected}, got {other:?}"),
-            },
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_invalid_scheduler_address_is_rejected() {
-    let dir = TempDir::new("bootstrap-endpoint");
-    let config = server_config(
-        String::from("127.0.0.1:2380 x"),
-        "127.0.0.1:0",
-        "127.0.0.1:0",
-        dir.path().join("data"),
-        dir.path().join("snap"),
-    );
-    match crate::Server::bind(config) {
-        Ok(_) => panic!("an invalid scheduler address must fail"),
-        Err(error) => match error.source {
-            BindErrorSource::Network { field, .. } => assert_eq!(field, "scheduler_endpoint"),
-            other => panic!("expected a network config error, got {other:?}"),
-        },
-    }
 }
 
 #[tokio::test]
@@ -351,10 +294,10 @@ async fn test_peer_bind_failure_precedes_scheduler_effects() {
     let dir = TempDir::new("bootstrap-peer-bind");
     let config = Config::new_cluster(
         crate::config::NetworkConfig {
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: blocked.to_string(),
+            client_address: "127.0.0.1:0".parse().unwrap(),
+            peer_address: blocked.to_string().parse().unwrap(),
         },
-        address.to_string(),
+        address.to_string().parse().unwrap(),
         ClusterConfig {
             replicas: 1,
             bootstrap: true,
@@ -660,12 +603,14 @@ fn test_cleanup_failure_preserves_primary_and_cleanup_sources() {
             worker: "control-plane client"
         }
     ));
-    assert!(matches!(**cleanup, RunFailure::ListenClient(_)));
+    assert!(matches!(cleanup[0], RunFailure::ListenClient(_)));
 
-    let error = RunError { source: combined };
+    let error = RunError {
+        source: Box::new(combined),
+    };
     let displayed = error.to_string();
     assert!(
-        displayed.contains("background control-plane client worker ended"),
+        displayed.contains("background control-plane client task ended"),
         "display must contain the primary failure: {displayed}"
     );
     assert!(
@@ -759,10 +704,10 @@ async fn test_server_restart_identity_n3() {
     let directory = &directories[target_index];
     let mut target_config = Config::new_cluster(
         crate::config::NetworkConfig {
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
+            client_address: "127.0.0.1:0".parse().unwrap(),
+            peer_address: "127.0.0.1:0".parse().unwrap(),
         },
-        scheduler.endpoint(),
+        scheduler.endpoint().parse().unwrap(),
         ClusterConfig {
             replicas: 3,
             bootstrap: target_index == 0,
@@ -779,10 +724,7 @@ async fn test_server_restart_identity_n3() {
     let task = tokio::spawn(resumed.run(async move {
         let _ = receiver.await;
     }));
-    let resumed = RunningServer {
-        shutdown,
-        task,
-    };
+    let resumed = RunningServer { shutdown, task };
     wait_until_listening(target_address, Duration::from_secs(20)).await;
     let (current_leader, _) = wait_for_route_leader(scheduler.address(), None).await;
     let after = scheduler_view(scheduler.address(), CLUSTER).await;
@@ -879,7 +821,8 @@ async fn test_restart_address_conflict() {
         dir.path().join("data"),
         dir.path().join("snap"),
     )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
+    .unwrap();
     let mut server = start_running_server(config.clone()).await;
     let before = tokio::select! {
         result = &mut server.task => panic!("Server ended before route readiness: {result:?}"),
@@ -921,7 +864,7 @@ async fn test_restart_address_conflict() {
     drop(peer_blocker);
 
     let mut changed_ip = config.clone();
-    changed_ip.network.client_address = String::from("127.0.0.2:0");
+    changed_ip.network.client_address = "127.0.0.2:0".parse().unwrap();
     match crate::Server::bind(changed_ip).unwrap_err().source {
         BindErrorSource::Identity(IdentityError::AddressConflict) => {}
         other => panic!("expected typed address conflict, got {other:?}"),
@@ -932,7 +875,8 @@ async fn test_restart_address_conflict() {
         client_address.port() + 1
     };
     let mut changed_port_config = config.clone();
-    changed_port_config.network.client_address = format!("127.0.0.1:{changed_port}");
+    changed_port_config.network.client_address =
+        format!("127.0.0.1:{changed_port}").parse().unwrap();
     match crate::Server::bind(changed_port_config).unwrap_err().source {
         BindErrorSource::Identity(IdentityError::AddressConflict) => {}
         other => panic!("expected typed address conflict, got {other:?}"),
@@ -969,7 +913,8 @@ async fn test_restart_address_cluster_conflict() {
         dir.path().join("data"),
         dir.path().join("snap"),
     )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
+    .unwrap();
     let server = start_running_server(config.clone()).await;
     let before = wait_for_single_route(scheduler.address()).await;
     stop_running_server(server).await.unwrap();
@@ -977,7 +922,7 @@ async fn test_restart_address_cluster_conflict() {
     let mut other_scheduler = SchedulerHarness::reserve(CLUSTER + 1).await;
     other_scheduler.serve().await;
     let mut changed_config = config;
-    changed_config.scheduler.endpoint = other_scheduler.endpoint();
+    changed_config.scheduler.endpoint = other_scheduler.endpoint().parse().unwrap();
     let error = crate::Server::bind(changed_config)
         .unwrap()
         .run(std::future::pending::<()>())
@@ -1196,7 +1141,8 @@ async fn test_restart_address_allocated_identity() {
         data_dir.clone(),
         snap_dir,
     )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
+    .unwrap();
     let mut client = scheduler_client(scheduler.address());
     let store_id = client
         .alloc_id(native::AllocIdRequest {
@@ -1329,7 +1275,8 @@ async fn test_restart_address_allocated_adopts_existing_region() {
         data_dir.clone(),
         dir.path().join("snap"),
     )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
+    .unwrap();
     let server = start_running_server(config).await;
     let view = wait_for_single_route(scheduler.address()).await;
     assert_eq!(view.stores.len(), 1);

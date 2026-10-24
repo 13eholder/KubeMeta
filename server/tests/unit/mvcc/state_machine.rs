@@ -4,7 +4,6 @@ use super::*;
 use crate::command::{
     DeleteCommand, KeyValue, PutCommand, RangeCommand, RangeOption, TxnOption, TxnResult,
 };
-use crate::mvcc::backend::PrefixBackend;
 
 fn create_txn(key: &'static [u8], value: &'static [u8]) -> TxnCommand {
     TxnCommand {
@@ -40,11 +39,7 @@ fn delete_txn(key: &'static [u8], mod_revision: i64) -> TxnCommand {
 }
 
 /// 纯执行器读取出口：经 MvccView 点读（不接触 State 字段）。
-fn point(
-    machine: &MvccStateMachine<PrefixBackend>,
-    key: &'static [u8],
-    read_revision: i64,
-) -> Option<KeyValue> {
+fn point(machine: &MvccStateMachine, key: &'static [u8], read_revision: i64) -> Option<KeyValue> {
     let command = RangeCommand::new(
         Bytes::from_static(key),
         Bytes::new(),
@@ -61,7 +56,7 @@ fn point(
 
 #[test]
 fn test_state_machine_create() {
-    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/pod-a";
 
     let outcome = machine.apply_txn(create_txn(key, b"v1"), 10);
@@ -76,7 +71,7 @@ fn test_state_machine_create() {
 
 #[test]
 fn test_state_machine_compare_failed() {
-    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/pod-a";
     assert!(matches!(
         machine.apply_txn(create_txn(key, b"v1"), 10),
@@ -96,7 +91,7 @@ fn test_state_machine_compare_failed() {
 
 #[test]
 fn test_state_machine_delete() {
-    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/pod-a";
     assert!(matches!(
         machine.apply_txn(create_txn(key, b"v1"), 10),
@@ -118,7 +113,7 @@ fn test_state_machine_delete() {
 
 #[test]
 fn test_state_machine_empty_delete() {
-    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/missing";
 
     let outcome = machine.apply_txn(delete_txn(key, 0), 77);
@@ -135,7 +130,7 @@ fn test_state_machine_empty_delete() {
 
 #[test]
 fn test_view_uses_explicit_read_revision() {
-    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/pod-a";
     assert!(matches!(
         machine.apply_txn(create_txn(key, b"v1"), 10),
@@ -168,7 +163,7 @@ fn test_view_uses_explicit_read_revision() {
 
 #[test]
 fn test_view_snapshot_restore_roundtrip() {
-    let mut machine = MvccStateMachine::<PrefixBackend>::new();
+    let mut machine = MvccStateMachine::new();
     let pod = b"/registry/pods/default/pod-a";
     let secret = b"/registry/secrets/default/s";
     assert!(matches!(
@@ -192,12 +187,12 @@ fn test_view_snapshot_restore_roundtrip() {
         TxnResult::AppliedPut(Some(_))
     ));
 
-    let view: crate::mvcc::MvccView<PrefixBackend> = machine.view();
+    let view: crate::mvcc::MvccView = machine.view();
     assert!(matches!(
         machine.apply_txn(create_txn(b"/registry/pods/default/late", b"late"), 60),
         TxnResult::AppliedPut(Some(_))
     ));
-    let MvccSnapshot { records } = view.snapshot();
+    let records = view.records().cloned().collect::<Vec<_>>();
     assert_eq!(
         records.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
         vec![10, 20, 30, 40, 50]
@@ -213,7 +208,7 @@ fn test_view_snapshot_restore_roundtrip() {
             .all(|kv| kv.key.as_ref() != b"/registry/pods/default/late")
     );
 
-    let mut restored = MvccStateMachine::<PrefixBackend>::restore(MvccSnapshot { records });
+    let mut restored = MvccStateMachine::restore(MvccSnapshot { records });
     for machine in [&machine, &restored] {
         assert_kv_read(point(machine, pod, 50), pod, b"rebuilt", 50, 50, 1);
         assert_kv_read(point(machine, pod, 60), pod, b"rebuilt", 50, 50, 1);

@@ -7,7 +7,7 @@ use kubemeta_proto::kubemeta::{self as native, outcome_unknown};
 use crate::command::{
     CommandMeta, DeleteCommand, ExecutionError, KeyRange, KeyValue, OutcomeUnknownCause,
     PutCommand, RangeCommand, RangeOption, RangeOutcome, RegionEpoch, TxnCommand, TxnFailure,
-    TxnOption, TxnOutcome, TxnResult, TxnSuccess, UnavailablePath,
+    TxnOption, TxnOutcome, TxnResult, TxnSuccess,
 };
 
 impl TryFrom<native::RangeRequest> for RangeCommand {
@@ -205,32 +205,37 @@ pub(crate) fn execution_error(
     region_id: u64,
     requested_range: Option<native::KeyRange>,
     current_range: Option<&KeyRange>,
-    path: UnavailablePath,
 ) -> native::Error {
     let message = error.to_string();
     let kind = match error {
-        ExecutionError::Unavailable { diagnostic } => {
+        ExecutionError::NotAdmitted { diagnostic } => {
             let reason = diagnostic
                 .map(|diagnostic| diagnostic.to_string())
                 .unwrap_or_else(|| message.clone());
-            match path {
-                UnavailablePath::Read => {
-                    native::error::Kind::ReadUnavailable(native::ReadUnavailable { reason })
-                }
-                UnavailablePath::Write => {
-                    native::error::Kind::NotAdmitted(native::NotAdmitted { reason })
-                }
-            }
+            native::error::Kind::NotAdmitted(native::NotAdmitted { reason })
         }
-        ExecutionError::OutcomeUnknown { cause } => {
+        ExecutionError::ReadUnavailable { diagnostic } => {
+            let reason = diagnostic
+                .map(|diagnostic| diagnostic.to_string())
+                .unwrap_or_else(|| message.clone());
+            native::error::Kind::ReadUnavailable(native::ReadUnavailable { reason })
+        }
+        ExecutionError::OutcomeUnknown {
+            cause,
+            leader_peer_id,
+            leader_store_id,
+        } => {
             let reason = cause.to_string();
             let cause = match cause {
                 OutcomeUnknownCause::Timeout => outcome_unknown::Cause::Timeout,
                 OutcomeUnknownCause::ReplyLost => outcome_unknown::Cause::ReplyLost,
+                OutcomeUnknownCause::ForwardToLeader => outcome_unknown::Cause::ForwardToLeader,
             };
             native::error::Kind::OutcomeUnknown(native::OutcomeUnknown {
                 cause: cause as i32,
                 reason,
+                leader_peer_id,
+                leader_store_id,
             })
         }
         ExecutionError::FutureRevision {

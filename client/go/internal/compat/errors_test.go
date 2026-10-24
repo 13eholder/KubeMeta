@@ -167,6 +167,7 @@ func TestErrorDecisionClassify(t *testing.T) {
 		{"not leader without a store hint", nativeNotLeader(0, 5), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
 		{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
+		{"outcome forward to leader", nativeOutcomeUnknown(native.OutcomeUnknown_FORWARD_TO_LEADER, "leader changed"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, ""), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"outcome unknown cause value", nativeOutcomeUnknown(native.OutcomeUnknown_Cause(99), "future cause"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"already bootstrapped", nativeAlreadyBootstrapped(), RetryNone, EffectReadOnly, RetryNone, EffectUnknown, false, false},
@@ -263,6 +264,7 @@ func TestErrorDecisionMap(t *testing.T) {
 			{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), codes.DeadlineExceeded, "deadline elapsed"},
 			{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), codes.Unknown, "may have taken effect"},
 			{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, "cause missing"), codes.Unknown, "cause missing"},
+			{"outcome forward to leader", nativeOutcomeUnknown(native.OutcomeUnknown_FORWARD_TO_LEADER, "leader changed"), codes.Unknown, "may have taken effect"},
 			{"unknown variant", &native.Error{Message: "opaque"}, codes.Unknown, "opaque"},
 			{"already bootstrapped", nativeAlreadyBootstrapped(), codes.Unknown, "control-plane"},
 		}

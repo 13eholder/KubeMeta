@@ -93,9 +93,12 @@ message OutcomeUnknown {
     UNSPECIFIED = 0;
     TIMEOUT = 1;
     REPLY_LOST = 2;
+    FORWARD_TO_LEADER = 3;
   }
   Cause cause = 1;
   string reason = 2;
+  optional uint64 leader_store_id = 3;
+  optional uint64 leader_peer_id = 4;
 }
 
 message FutureRevision {

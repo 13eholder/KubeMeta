@@ -14,7 +14,9 @@ use super::snapshot::{
     write_snapshot_error,
 };
 use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnOutcome};
+
 use crate::mvcc::{MvccSnapshot, MvccStateMachine, MvccView};
+use crate::tasks::join_error;
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
@@ -25,6 +27,7 @@ pub(crate) struct AppliedView {
     mvcc: MvccView,
     watermark: i64,
     last_applied: Option<LogId<NodeId>>,
+    membership: StoredMembership<NodeId, Node>,
 }
 
 /// 持有发布点的并发Reader,加载最近一次完整发布的不可变视图
@@ -59,6 +62,10 @@ impl AppliedView {
         self.last_applied
     }
 
+    pub(crate) fn membership(&self) -> &StoredMembership<NodeId, Node> {
+        &self.membership
+    }
+
     pub(crate) fn range(
         &self,
         command: &RangeCommand,
@@ -81,6 +88,7 @@ impl StateMachine {
             mvcc: mvcc.view(),
             watermark: 0,
             last_applied: None,
+            membership: StoredMembership::default(),
         }));
         Self {
             store,
@@ -106,6 +114,7 @@ impl StateMachine {
             mvcc: self.mvcc.view(),
             watermark: self.watermark,
             last_applied: self.applied,
+            membership: self.membership.clone(),
         }));
     }
 
@@ -116,6 +125,7 @@ impl StateMachine {
         if let Some((meta, mut file)) = self
             .store
             .open_current()
+            .await
             .map_err(|error| read_snapshot_error(None, &error))?
         {
             let signature = Some(meta.signature());
@@ -125,7 +135,7 @@ impl StateMachine {
                 .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
             let (payload, _) = tokio::task::spawn_blocking(move || decode_payload(file))
                 .await
-                .map_err(io::Error::other)
+                .map_err(|error| io::Error::other(join_error(error)))
                 .and_then(|result| result)
                 .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
             validate_meta(&payload.meta, &meta, self.store.region_id())
@@ -210,15 +220,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             last_membership: self.membership.clone(),
             snapshot_id: String::new(),
         };
-        let payload = SnapshotData {
-            meta: SnapshotDataMeta {
-                snapshot_meta: meta,
-                region_id: self.store.region_id(),
-                watermark: self.watermark,
-            },
-            records: self.mvcc.view().snapshot().records,
+        let data_meta = SnapshotDataMeta {
+            snapshot_meta: meta,
+            region_id: self.store.region_id(),
+            watermark: self.watermark,
         };
-        SnapshotBuilder::new(self.store.clone(), payload)
+        SnapshotBuilder::new(self.store.clone(), (data_meta, self.mvcc.view()))
     }
 
     async fn begin_receiving_snapshot(
@@ -246,7 +253,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 
         let (payload, std_file) = tokio::task::spawn_blocking(move || decode_payload(std_file))
             .await
-            .map_err(io::Error::other)
+            .map_err(|error| io::Error::other(join_error(error)))
             .and_then(|result| result)
             .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
 
@@ -279,6 +286,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let current = self
             .store
             .open_current()
+            .await
             .map_err(|error| read_snapshot_error(None, &error))?;
         Ok(current.map(|(meta, file)| Snapshot {
             meta,

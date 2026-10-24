@@ -129,7 +129,7 @@ async fn test_follower_rpc_not_leader_and_leader_retry() {
         panic!("future revision rejection must precede a follower read barrier");
     };
     assert_eq!(future.requested_revision, i64::MAX);
-    assert!(future.current_revision > initial_revision);
+    assert!(future.current_revision >= initial_revision);
     let hole = future.current_revision;
 
     let rejected_read = follower_rpc

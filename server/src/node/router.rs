@@ -86,7 +86,7 @@ impl Router {
         meta: CommandMeta,
         command: TxnCommand,
     ) -> Result<TxnOutcome, ExecutionError> {
-        let peer = self.resolve(&meta)?;
+        let peer = self.resolve(&meta, ExecutionError::NotAdmitted { diagnostic: None })?;
         let deadline = Instant::now() + self.command_timeout();
         peer.txn(meta, deadline, command).await
     }
@@ -96,7 +96,7 @@ impl Router {
         meta: CommandMeta,
         command: RangeCommand,
     ) -> Result<RangeOutcome, ExecutionError> {
-        let peer = self.resolve(&meta)?;
+        let peer = self.resolve(&meta, ExecutionError::ReadUnavailable { diagnostic: None })?;
         let deadline = Instant::now() + self.command_timeout();
         peer.range(meta, deadline, command).await
     }
@@ -109,7 +109,11 @@ impl Router {
     /// 精确匹配 region_id 后 clone Peer、锁外调用；业务查找要求已 ready，
     /// 请求 epoch 必须与不可变描述严格相等，更高或更低的请求值都不接受，
     /// 也不回写描述。
-    fn resolve(&self, meta: &CommandMeta) -> Result<Peer, ExecutionError> {
+    fn resolve(
+        &self,
+        meta: &CommandMeta,
+        not_ready: ExecutionError,
+    ) -> Result<Peer, ExecutionError> {
         let peers = self.peers.read().expect("peer registry lock poisoned");
         let state = peers
             .get(&meta.region_id)
@@ -117,7 +121,7 @@ impl Router {
                 region_id: meta.region_id,
             })?;
         if !state.ready {
-            return Err(ExecutionError::Unavailable { diagnostic: None });
+            return Err(not_ready);
         }
         let current_epoch = self
             .ctx

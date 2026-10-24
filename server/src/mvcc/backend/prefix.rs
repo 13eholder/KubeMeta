@@ -1,6 +1,9 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use bytes::Bytes;
 
-use super::{Backend, DualTree, PutResult, finish_range};
+use super::{DualTree, PutResult, finish_range};
 use crate::command::{KeyValue, RangeOption, RangeResult, TxnOption, ValidatedRange, split_key};
 
 #[derive(Debug, Clone, Default)]
@@ -8,8 +11,13 @@ pub(crate) struct PrefixBackend {
     resources: imbl::OrdMap<Bytes, DualTree>,
 }
 
-impl Backend for PrefixBackend {
-    fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult {
+impl PrefixBackend {
+    pub(crate) fn range(
+        &self,
+        range: &ValidatedRange,
+        at_revision: i64,
+        option: RangeOption,
+    ) -> RangeResult {
         let resource = self.resources.get(range.resource());
         if option.count_only {
             let count = resource.map_or(0, |resource| resource.count(range.local(), at_revision));
@@ -26,7 +34,7 @@ impl Backend for PrefixBackend {
         finish_range(values, count, option)
     }
 
-    fn put(
+    pub(crate) fn put(
         &mut self,
         key: Bytes,
         value: Option<Bytes>,
@@ -48,17 +56,36 @@ impl Backend for PrefixBackend {
         }
         result
     }
-
-    fn records(&self) -> Vec<KeyValue> {
-        let mut records = Vec::new();
-        for (_, resource) in self.resources.iter() {
-            records.extend(resource.records().cloned());
-        }
-        records.sort_by_key(|record| record.mod_revision);
-        records
+    pub(crate) fn record_count(&self) -> usize {
+        self.resources
+            .values()
+            .map(|resource| resource.records().count())
+            .sum()
     }
 
-    fn restore(records: Vec<KeyValue>) -> Self {
+    pub(crate) fn records(&self) -> impl Iterator<Item = &KeyValue> {
+        let mut records = self
+            .resources
+            .values()
+            .map(|resource| resource.records().peekable())
+            .collect::<Vec<_>>();
+        let mut next = BinaryHeap::new();
+        for (index, records) in records.iter_mut().enumerate() {
+            if let Some(record) = records.peek() {
+                next.push(Reverse((record.mod_revision, index)));
+            }
+        }
+        std::iter::from_fn(move || {
+            let Reverse((_, index)) = next.pop()?;
+            let record = records[index].next();
+            if let Some(next_record) = records[index].peek() {
+                next.push(Reverse((next_record.mod_revision, index)));
+            }
+            record
+        })
+    }
+
+    pub(crate) fn restore(records: Vec<KeyValue>) -> Self {
         let mut backend = PrefixBackend::default();
         for record in records {
             let (prefix, _) = split_key(&record.key);

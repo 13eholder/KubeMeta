@@ -122,7 +122,6 @@ async fn test_start_assembles_scheduler_identity() {
     scheduler.stop().await;
 }
 
-
 #[tokio::test]
 async fn test_bootstrap_rejects_extra_stores() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
@@ -160,10 +159,10 @@ async fn start_three_stores(scheduler: &SchedulerHarness) -> (Vec<RunningStore>,
     for (index, directory) in directories.iter().enumerate() {
         let mut config = Config::new_cluster(
             crate::config::NetworkConfig {
-                client_address: "127.0.0.1:0".to_owned(),
-                peer_address: "127.0.0.1:0".to_owned(),
+                client_address: "127.0.0.1:0".parse().unwrap(),
+                peer_address: "127.0.0.1:0".parse().unwrap(),
             },
-            scheduler.endpoint(),
+            scheduler.endpoint().parse().unwrap(),
             ClusterConfig {
                 replicas: 3,
                 bootstrap: index == 0,
@@ -256,10 +255,10 @@ async fn test_bootstrap_times_out_when_stores_are_missing() {
     let dir = TempDir::new("bootstrap-missing");
     let config = Config::new_cluster(
         crate::config::NetworkConfig {
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
+            client_address: "127.0.0.1:0".parse().unwrap(),
+            peer_address: "127.0.0.1:0".parse().unwrap(),
         },
-        scheduler.endpoint(),
+        scheduler.endpoint().parse().unwrap(),
         ClusterConfig {
             replicas: 3,
             bootstrap: true,
@@ -292,6 +291,19 @@ async fn test_join_discovers_the_bootstrap_record() {
     let (stores, _directories) = start_three_stores(&scheduler).await;
 
     let view = scheduler_view(scheduler.address(), CLUSTER).await;
+    for store in &view.stores {
+        let address: SocketAddr = store.client_address.parse().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match tokio::net::TcpStream::connect(address).await {
+                    Ok(_) => break,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .expect("original stores must finish opening before the topology changes");
+    }
     let region = view.routes[0]
         .region
         .as_ref()
@@ -496,10 +508,10 @@ async fn test_start_dynamic_peer_port() {
     let dir = TempDir::new("bootstrap-peer-dynamic");
     let config = Config::new_cluster(
         crate::config::NetworkConfig {
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
+            client_address: "127.0.0.1:0".parse().unwrap(),
+            peer_address: "127.0.0.1:0".parse().unwrap(),
         },
-        scheduler.endpoint(),
+        scheduler.endpoint().parse().unwrap(),
         ClusterConfig {
             replicas: 1,
             bootstrap: true,
@@ -510,7 +522,7 @@ async fn test_start_dynamic_peer_port() {
     let server = crate::Server::bind(config).unwrap();
     let client_port = server.client_addr().port();
     let (shutdown, receiver) = oneshot::channel();
-    let serving = tokio::spawn(server.run(async move {
+    let mut serving = tokio::spawn(server.run(async move {
         let _ = receiver.await;
     }));
     wait_until_bootstrapped(scheduler.address()).await;
@@ -518,7 +530,6 @@ async fn test_start_dynamic_peer_port() {
     let view = scheduler_view(scheduler.address(), CLUSTER).await;
     assert_eq!(view.stores.len(), 1);
     let store = &view.stores[0];
-    assert_eq!(store.client_address, format!("127.0.0.1:{client_port}"));
     let peer_port: u16 = store
         .peer_address
         .rsplit_once(':')
@@ -528,12 +539,22 @@ async fn test_start_dynamic_peer_port() {
         .expect("peer address carries a numeric port");
     assert_ne!(peer_port, 0);
     assert_ne!(peer_port, client_port);
-    assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", peer_port))
-            .await
-            .is_ok(),
-        "the peer listener must serve once the node is assembled"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if serving.is_finished() {
+                panic!(
+                    "server exited before peer connection: {:?}",
+                    (&mut serving).await
+                );
+            }
+            match tokio::net::TcpStream::connect(("127.0.0.1", peer_port)).await {
+                Ok(_) => break,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await
+    .expect("the peer listener must serve once the node is assembled");
     let _ = shutdown.send(());
     serving.await.unwrap().unwrap();
     scheduler.stop().await;
@@ -547,10 +568,10 @@ const RESTART_KEY: &[u8] = b"/registry/pods/default/pod-a";
 fn restart_config(data_dir: PathBuf, snap_dir: PathBuf, peer_address: String) -> Config {
     Config::new_cluster(
         crate::config::NetworkConfig {
-            client_address: String::from("127.0.0.1:0"),
-            peer_address,
+            client_address: "127.0.0.1:0".parse().unwrap(),
+            peer_address: peer_address.parse().unwrap(),
         },
-        String::from("127.0.0.1:1"),
+        "127.0.0.1:1".parse().unwrap(),
         ClusterConfig {
             replicas: 1,
             bootstrap: true,

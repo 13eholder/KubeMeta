@@ -22,7 +22,7 @@ use crate::command::{
 use crate::context::{NodeContext, StoreMeta};
 use crate::peer::{Peer, PeerStartMode, RaftStopError};
 use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
-use crate::tasks::{TaskSet, TaskSetError};
+use crate::tasks::{CleanupError, TaskSet, TaskSetError, display_cleanup, push_cleanup};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeStartError {
@@ -52,12 +52,33 @@ pub(crate) enum NodeStopError {
         #[from]
         source: TaskSetError,
     },
-    #[error("node cleanup failed after {primary}; cleanup: {cleanup}")]
+    #[error("node cleanup failed after {primary}; cleanup: {}", display_cleanup(.cleanup))]
     Cleanup {
         #[source]
         primary: Box<NodeStopError>,
-        cleanup: Box<NodeStopError>,
+        cleanup: Vec<NodeStopError>,
     },
+}
+
+impl CleanupError for NodeStopError {
+    fn append_cleanup(self, cleanup: Self) -> Self {
+        match self {
+            Self::Cleanup {
+                primary,
+                cleanup: mut cleanups,
+            } => {
+                cleanups.push(cleanup);
+                Self::Cleanup {
+                    primary,
+                    cleanup: cleanups,
+                }
+            }
+            primary => Self::Cleanup {
+                primary: Box::new(primary),
+                cleanup: vec![cleanup],
+            },
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,7 +87,7 @@ pub(crate) enum NodeRuntimeError {
     GroupFatal {
         region_id: u64,
         #[source]
-        source: openraft::error::Fatal<u64>,
+        source: Box<openraft::error::Fatal<u64>>,
     },
     #[error("node stop signal closed")]
     StopClosed,
@@ -178,31 +199,20 @@ impl NodeStorage {
         }
         self.begin_stop();
         let peers = self.router.peers();
-        let mut failure: Option<NodeStopError> = None;
+        let mut failure = self
+            .tasks
+            .wait()
+            .await
+            .err()
+            .map(|source| NodeStopError::Tasks { source });
         for peer in &peers {
             if let Err(source) = peer.stop().await {
                 let error = NodeStopError::Region {
                     region_id: peer.region_id(),
                     source,
                 };
-                failure = Some(match failure {
-                    None => error,
-                    Some(primary) => NodeStopError::Cleanup {
-                        primary: Box::new(primary),
-                        cleanup: Box::new(error),
-                    },
-                });
+                push_cleanup(&mut failure, error);
             }
-        }
-        if let Err(source) = self.tasks.wait().await {
-            let cleanup = NodeStopError::Tasks { source };
-            failure = Some(match failure {
-                None => cleanup,
-                Some(primary) => NodeStopError::Cleanup {
-                    primary: Box::new(primary),
-                    cleanup: Box::new(cleanup),
-                },
-            });
         }
         self.stop_complete.store(true, Ordering::Release);
         failure.map_or(Ok(()), Err)
@@ -225,7 +235,7 @@ impl NodeStorage {
                 }
                 return Err(NodeRuntimeError::GroupFatal {
                     region_id: peer.region_id(),
-                    source,
+                    source: Box::new(source),
                 });
             }
         }
@@ -296,7 +306,7 @@ impl NodeStorage {
             };
             let changed = {
                 let current = self.heartbeats.borrow();
-                &**current != &state
+                **current != state
             };
             if changed {
                 self.heartbeats.send_replace(Arc::new(state));
@@ -389,6 +399,7 @@ impl NodeStorage {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn heartbeat_snapshot(&self, region_id: u64) -> RegionHeartbeat {
         let Some(peer) = self.router.peer(region_id) else {
             panic!("region {region_id} is not registered");
@@ -406,7 +417,7 @@ impl NodeStorage {
         command: TxnCommand,
     ) -> Result<TxnOutcome, ExecutionError> {
         if self.stopping.load(Ordering::Acquire) {
-            return Err(ExecutionError::Unavailable { diagnostic: None });
+            return Err(ExecutionError::NotAdmitted { diagnostic: None });
         }
         self.router.txn(meta, command).await
     }
@@ -417,7 +428,7 @@ impl NodeStorage {
         command: RangeCommand,
     ) -> Result<RangeOutcome, ExecutionError> {
         if self.stopping.load(Ordering::Acquire) {
-            return Err(ExecutionError::Unavailable { diagnostic: None });
+            return Err(ExecutionError::ReadUnavailable { diagnostic: None });
         }
         self.router.range(meta, command).await
     }
@@ -487,14 +498,13 @@ pub(crate) mod test_support {
     /// 同 crate 测试共享的完整配置：唯一临时目录与默认等待期限/容量。
     pub(crate) fn configs() -> Config {
         Config::new(
-            String::from("127.0.0.1:2379"),
-            String::from("127.0.0.1:2381"),
-            String::from("127.0.0.1:2380"),
+            "127.0.0.1:2379".parse().unwrap(),
+            "127.0.0.1:2381".parse().unwrap(),
+            "127.0.0.1:2380".parse().unwrap(),
             unique_dir("data"),
             unique_dir("snap"),
         )
     }
-
     /// 独立真实 RaftGroup。
     pub(crate) async fn raft_group() -> crate::raft::RaftGroup {
         let config = configs();
@@ -505,9 +515,10 @@ pub(crate) mod test_support {
             .unwrap()
     }
 
-    pub(crate) fn snapshot_store(region_id: u64) -> crate::raft::SnapshotStore {
+    pub(crate) async fn snapshot_store(region_id: u64) -> crate::raft::SnapshotStore {
         crate::raft::SnapshotManager::new(unique_dir("snap"))
             .create_store(region_id)
+            .await
             .unwrap()
     }
 
@@ -597,11 +608,11 @@ pub(crate) mod test_support {
         )
         .await
         .expect("scheduler discovery must succeed");
-        let permit_capacity = configs().node.admission_permits * 3;
+        let permit_capacity = configs().node.admission_permits.get() * 3;
         let (revision_tx, revision_rx) = mpsc::channel(permit_capacity);
-        let (heartbeats, heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
         let (stop, stop_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = watch::channel(ControlPlaneReadiness::Pending);
+        let (heartbeats, heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
         let heartbeat_config =
             HeartbeatConfig::new(Duration::from_secs(60), Duration::from_secs(60));
         let client_task = tokio::spawn(client.run(

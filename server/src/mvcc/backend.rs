@@ -1,16 +1,11 @@
-#![allow(unused_imports)]
-mod etcd;
 mod prefix;
-mod triple_map;
 
 use bytes::Bytes;
-pub(crate) use etcd::EtcdBackend;
 pub(crate) use prefix::PrefixBackend;
-pub(crate) use triple_map::TripleMapBackend;
 
 use super::key_index::{KeyIndex, LATEST_REVISION};
 use super::revision_value::RevisionValueStore;
-use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, TxnOption, ValidatedRange};
+use crate::command::{KeyRange, KeyValue, RangeOption, RangeResult, TxnOption};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PutResult {
@@ -22,28 +17,6 @@ pub(crate) enum PutResult {
     Noop,
     /// 条件不成立，携带判定时的当前值。
     CompareFailed(Option<KeyValue>),
-}
-
-/// 轻量级的句柄,底层持有ibml::OrdMap(有引用即COW的可变结构体)
-///
-/// K8S中的事务操作不会重叠,一次只修改一个Key,因此唯一对应一个Rev,不需要考虑(Main,Sub)布局,
-/// 使用i64表示revision足够
-///
-/// TODO(ZMY): 目前设计三种后端,等到实际性能测试后决定保留哪个
-pub(crate) trait Backend: Clone + Default {
-    fn range(&self, range: &ValidatedRange, at_revision: i64, option: RangeOption) -> RangeResult;
-
-    fn put(
-        &mut self,
-        key: Bytes,
-        value: Option<Bytes>,
-        write_revision: i64,
-        option: TxnOption,
-    ) -> PutResult;
-
-    fn records(&self) -> Vec<KeyValue>;
-
-    fn restore(records: Vec<KeyValue>) -> Self;
 }
 
 #[derive(Debug, Clone, Default)]

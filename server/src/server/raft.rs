@@ -1,21 +1,16 @@
-use std::collections::BTreeMap;
-use std::future::Future;
-use std::io;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::raft_server::{Raft, RaftServer};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::codegen::tokio_stream::StreamExt;
 use tonic::transport::Server as TonicServer;
-use tonic::transport::server::{Connected, TcpConnectInfo, TcpIncoming};
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 
+use super::io::{CloseConnections, ConnectionIo, ConnectionSet};
 use crate::node::NodeStorage;
 use crate::raft::wire;
 
@@ -136,158 +131,24 @@ impl Raft for RaftService {
     }
 }
 
-#[derive(Default)]
-pub(super) struct PeerConnections {
-    next_id: u64,
-    closing: bool,
-    senders: BTreeMap<u64, oneshot::Sender<()>>,
-}
-
-pub(super) struct CloseConnections(Arc<Mutex<PeerConnections>>);
-
-impl CloseConnections {
-    pub(super) fn new(connections: Arc<Mutex<PeerConnections>>) -> Self {
-        Self(connections)
-    }
-}
-
-impl Drop for CloseConnections {
-    fn drop(&mut self) {
-        let mut connections = self.0.lock().unwrap();
-        connections.closing = true;
-        connections.senders.clear();
-    }
-}
-
-pub(super) struct PeerIo {
-    stream: Option<TcpStream>,
-    info: TcpConnectInfo,
-    cancelled: oneshot::Receiver<()>,
-    connections: Arc<Mutex<PeerConnections>>,
-    id: u64,
-}
-
-impl PeerIo {
-    pub(super) fn new(stream: TcpStream, connections: Arc<Mutex<PeerConnections>>) -> Self {
-        let info = stream.connect_info();
-        let (cancel, cancelled) = oneshot::channel();
-        let id = {
-            let mut state = connections.lock().unwrap();
-            let id = state.next_id;
-            state.next_id = id
-                .checked_add(1)
-                .expect("peer connection identity exhausted");
-            if !state.closing {
-                state.senders.insert(id, cancel);
-            }
-            id
-        };
-        Self {
-            stream: Some(stream),
-            info,
-            cancelled,
-            connections,
-            id,
-        }
-    }
-
-    fn poll_closed(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.stream.is_some() && Pin::new(&mut self.cancelled).poll(cx).is_ready() {
-            self.stream.take();
-        }
-        self.stream.is_none()
-    }
-}
-
-impl Drop for PeerIo {
-    fn drop(&mut self) {
-        self.connections.lock().unwrap().senders.remove(&self.id);
-    }
-}
-
-impl Connected for PeerIo {
-    type ConnectInfo = TcpConnectInfo;
-
-    fn connect_info(&self) -> Self::ConnectInfo {
-        self.info.clone()
-    }
-}
-
-impl AsyncRead for PeerIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.poll_closed(cx) {
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(self.stream.as_mut().unwrap()).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for PeerIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if self.poll_closed(cx) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        Pin::new(self.stream.as_mut().unwrap()).poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        if self.poll_closed(cx) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        Pin::new(self.stream.as_mut().unwrap()).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream
-            .as_ref()
-            .is_some_and(AsyncWrite::is_write_vectored)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.poll_closed(cx) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        Pin::new(self.stream.as_mut().unwrap()).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.poll_closed(cx) {
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(self.stream.as_mut().unwrap()).poll_shutdown(cx)
-    }
-}
-
 pub(crate) struct PeerServer {
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<(), tonic::transport::Error>>,
-    connections: Arc<Mutex<PeerConnections>>,
+    connections: Arc<Mutex<ConnectionSet>>,
 }
 
 impl PeerServer {
     pub(crate) fn serve(listener: TcpListener, node: Arc<NodeStorage>) -> Self {
         let (shutdown, signal) = oneshot::channel::<()>();
         let service = RaftServer::new(RaftService::new(node));
-        let connections = Arc::new(Mutex::new(PeerConnections::default()));
+        let connections = Arc::new(Mutex::new(ConnectionSet::default()));
         let incoming_connections = connections.clone();
         let incoming = TcpIncoming::from(listener).map(move |result| {
-            result.map(|stream| PeerIo::new(stream, incoming_connections.clone()))
+            result.map(|stream| ConnectionIo::new(stream, incoming_connections.clone()))
         });
-        let close = CloseConnections(connections.clone());
+        let close = CloseConnections::new(connections.clone());
+        let close_on_shutdown = CloseConnections::new(connections.clone());
         let task = tokio::spawn(async move {
-            let close_on_shutdown = CloseConnections(close.0.clone());
             let result = TonicServer::builder()
                 .add_service(service)
                 .serve_with_incoming_shutdown(incoming, async move {

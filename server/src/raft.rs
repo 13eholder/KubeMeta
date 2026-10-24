@@ -164,12 +164,10 @@ pub(crate) async fn create_raft(
     storage: &SharedStorage,
 ) -> Result<RaftGroup, RaftStartError> {
     let log_store: RaftLogStore = storage.log_store(region_id);
-    let snapshot_store = match snapshot_manager.get(region_id) {
-        Some(store) => store,
-        None => snapshot_manager
-            .create_store(region_id)
-            .map_err(|source| RaftStartError::SnapshotStore { source })?,
-    };
+    let snapshot_store = snapshot_manager
+        .create_store(region_id)
+        .await
+        .map_err(|source| RaftStartError::SnapshotStore { source })?;
     let state_machine = StateMachine::new(snapshot_store);
     let view_reader = state_machine.reader();
     let config = openraft::Config {

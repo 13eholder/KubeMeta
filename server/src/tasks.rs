@@ -1,10 +1,63 @@
+use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::Notify;
+use tokio::task::{JoinError, JoinSet};
 
+pub(crate) fn join_error(error: JoinError) -> JoinError {
+    match error.try_into_panic() {
+        Ok(payload) => resume_unwind(payload),
+        Err(error) => error,
+    }
+}
+
+pub(crate) trait CleanupError: Sized {
+    fn append_cleanup(self, cleanup: Self) -> Self;
+}
+
+pub(crate) fn push_cleanup<E: CleanupError>(slot: &mut Option<E>, cleanup: E) {
+    *slot = Some(match slot.take() {
+        Some(primary) => primary.append_cleanup(cleanup),
+        None => cleanup,
+    });
+}
+
+pub(crate) fn display_cleanup<E: std::fmt::Display>(errors: &[E]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+pub(crate) async fn drain_workers<W, E, J>(
+    workers: &mut JoinSet<(W, Result<(), E>)>,
+    join_error: J,
+    panic: &mut Option<Box<dyn Any + Send>>,
+) -> Option<E>
+where
+    W: 'static,
+    E: CleanupError + 'static,
+    J: Fn(JoinError) -> E + 'static,
+{
+    let mut failure = None;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok((_, Ok(()))) => {}
+            Ok((_, Err(error))) => push_cleanup(&mut failure, error),
+            Err(error) if error.is_panic() => {
+                if panic.is_none() {
+                    *panic = Some(error.into_panic());
+                }
+            }
+            Err(error) => push_cleanup(&mut failure, join_error(error)),
+        }
+    }
+    failure
+}
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TaskSetError {
     #[error("task set is closed to new root tasks")]
@@ -191,6 +244,7 @@ impl TaskSet {
             );
         }
         let _slot = ConsumerSlot::acquire(&self.consumer);
+        let mut failure = None;
         loop {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
@@ -200,14 +254,20 @@ impl TaskSet {
                     drop(state);
                     Some(end)
                 } else if state.live == 0 {
-                    return Ok(());
+                    return failure.map_or(Ok(()), Err);
                 } else {
                     notified.as_mut().enable();
                     None
                 }
             };
             match ready {
-                Some(end) => end.settle()?,
+                Some(end) => {
+                    if let Err(error) = end.settle()
+                        && failure.is_none()
+                    {
+                        failure = Some(error);
+                    }
+                }
                 None => notified.await,
             }
         }

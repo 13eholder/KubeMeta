@@ -8,14 +8,15 @@ use crate::command::{
 };
 use crate::node::test_support::{snapshot_store, unique_dir};
 
-fn machine() -> StateMachine {
-    StateMachine::new(snapshot_store(1))
+async fn machine() -> StateMachine {
+    StateMachine::new(snapshot_store(1).await)
 }
 
-fn machine_in(snap_root: std::path::PathBuf) -> StateMachine {
+async fn machine_in(snap_root: std::path::PathBuf) -> StateMachine {
     StateMachine::new(
         crate::raft::SnapshotManager::new(snap_root)
             .create_store(1)
+            .await
             .unwrap(),
     )
 }
@@ -78,7 +79,7 @@ fn point(
 
 #[tokio::test]
 async fn test_apply_blank() {
-    let mut machine = machine();
+    let mut machine = machine().await;
     let reader = machine.reader();
 
     let results = machine
@@ -96,7 +97,7 @@ async fn test_apply_blank() {
 
 #[tokio::test]
 async fn test_apply_batch() {
-    let mut machine = machine();
+    let mut machine = machine().await;
     let reader = machine.reader();
     let key = b"/registry/pods/default/pod-a";
 
@@ -135,7 +136,7 @@ async fn test_apply_batch() {
 
 #[tokio::test]
 async fn test_apply_failed() {
-    let mut machine = machine();
+    let mut machine = machine().await;
     let reader = machine.reader();
     let key = b"/registry/pods/default/pod-a";
 
@@ -197,7 +198,7 @@ async fn test_apply_failed() {
 
 #[tokio::test]
 async fn test_empty_delete_advances_watermark_without_mvcc_version() {
-    let mut machine = machine();
+    let mut machine = machine().await;
     let reader = machine.reader();
     let key = b"/registry/pods/default/missing";
 
@@ -248,7 +249,7 @@ async fn test_empty_delete_advances_watermark_without_mvcc_version() {
 
 #[tokio::test]
 async fn test_apply_membership() {
-    let mut machine = machine();
+    let mut machine = machine().await;
     let reader = machine.reader();
     let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
 
@@ -268,7 +269,7 @@ async fn test_apply_membership() {
 
 #[tokio::test]
 async fn test_advance_monotonic_watermark() {
-    let mut machine = machine();
+    let mut machine = machine().await;
     let reader = machine.reader();
     let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
     assert_eq!(reader.load().watermark(), 0);
@@ -328,7 +329,7 @@ async fn test_advance_monotonic_watermark() {
 
 #[tokio::test]
 async fn test_range_explicit_revisions() {
-    let mut machine = machine();
+    let mut machine = machine().await;
     let reader = machine.reader();
     let key = b"/registry/pods/default/pod-a";
     machine
@@ -373,7 +374,7 @@ async fn test_range_explicit_revisions() {
 #[tokio::test]
 async fn test_build_snapshot_payload() {
     let snap_root = unique_dir("snap");
-    let mut machine = machine_in(snap_root.clone());
+    let mut machine = machine_in(snap_root.clone()).await;
     let reader = machine.reader();
     let key = b"/registry/pods/default/pod-a";
     let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
@@ -425,7 +426,7 @@ async fn test_restart_recovers_persisted_snapshot() {
     let snap_root = unique_dir("snap");
     let key = b"/registry/pods/default/pod-a";
     let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
-    let mut original = machine_in(snap_root.clone());
+    let mut original = machine_in(snap_root.clone()).await;
     original
         .apply(vec![
             entry(1, EntryPayload::Blank),
@@ -441,7 +442,7 @@ async fn test_restart_recovers_persisted_snapshot() {
     drop(snapshot);
     drop(original);
 
-    let mut restored = machine_in(snap_root);
+    let mut restored = machine_in(snap_root).await;
     let reader = restored.reader();
     let (applied, restored_membership) = restored.applied_state().await.unwrap();
     assert_eq!(applied, snapshot_meta.last_log_id);
@@ -463,7 +464,7 @@ async fn test_restart_recovers_persisted_snapshot() {
 #[tokio::test]
 async fn test_stale_builder_does_not_replace_current() {
     let snap_root = unique_dir("snap");
-    let mut machine = machine_in(snap_root.clone());
+    let mut machine = machine_in(snap_root.clone()).await;
     let key = b"/registry/pods/default/pod-a";
     machine
         .apply(vec![
@@ -496,7 +497,7 @@ async fn test_stale_builder_does_not_replace_current() {
 
 #[tokio::test]
 async fn test_install_snapshot() {
-    let mut source = machine();
+    let mut source = machine().await;
     let key = b"/registry/pods/default/pod-a";
     let membership = Membership::new(vec![std::collections::BTreeSet::from([1])], ());
     source
@@ -515,7 +516,7 @@ async fn test_install_snapshot() {
     source_file.read_to_end(&mut bytes).await.unwrap();
 
     let target_root = unique_dir("snap");
-    let mut target = machine_in(target_root.clone());
+    let mut target = machine_in(target_root.clone()).await;
     let reader = target.reader();
     let mut incoming = target.begin_receiving_snapshot().await.unwrap();
     incoming.as_mut().write_all(&bytes).await.unwrap();
@@ -559,7 +560,7 @@ async fn test_install_snapshot() {
 #[tokio::test]
 async fn test_install_rejects_foreign_region() {
     let snap_root = unique_dir("snap");
-    let mut target = machine_in(snap_root.clone());
+    let mut target = machine_in(snap_root.clone()).await;
     let meta = install_meta(3);
     let payload = crate::raft::snapshot::SnapshotData {
         meta: crate::raft::snapshot::SnapshotDataMeta {
@@ -577,7 +578,7 @@ async fn test_install_rejects_foreign_region() {
 #[tokio::test]
 async fn test_install_rejects_corrupt_payload() {
     let snap_root = unique_dir("snap");
-    let mut target = machine_in(snap_root.clone());
+    let mut target = machine_in(snap_root.clone()).await;
     let mut incoming = target.begin_receiving_snapshot().await.unwrap();
     incoming.as_mut().write_all(&[0xFFu8; 6]).await.unwrap();
     incoming.as_mut().shutdown().await.unwrap();
@@ -589,7 +590,7 @@ async fn test_install_rejects_corrupt_payload() {
 #[tokio::test]
 async fn test_install_rejects_stale_snapshot() {
     let snap_root = unique_dir("snap");
-    let mut target = machine_in(snap_root.clone());
+    let mut target = machine_in(snap_root.clone()).await;
     let key = b"/registry/pods/default/pod-a";
     target
         .apply(vec![
@@ -647,7 +648,13 @@ async fn encoded_incoming(
 ) -> Box<crate::raft::snapshot::SnapshotFile> {
     let mut incoming = *target.begin_receiving_snapshot().await.unwrap();
     let std_file = incoming.lend_std().await.unwrap();
-    let std_file = crate::raft::snapshot::encode_payload(std_file, payload).unwrap();
+    let std_file = crate::raft::snapshot::encode_payload(
+        std_file,
+        payload.meta,
+        payload.records.len() as u64,
+        payload.records,
+    )
+    .unwrap();
     incoming.reclaim_std(std_file);
     Box::new(incoming)
 }

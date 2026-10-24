@@ -23,6 +23,8 @@ pub(crate) enum WireError {
     Encode(#[from] bincode::error::EncodeError),
     #[error("bincode decode failed: {0}")]
     Decode(#[from] bincode::error::DecodeError),
+    #[error("bincode payload has trailing bytes")]
+    TrailingBytes,
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Bytes, WireError> {
@@ -32,9 +34,12 @@ fn encode<T: Serialize>(value: &T) -> Result<Bytes, WireError> {
 }
 
 fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, WireError> {
-    bincode::serde::decode_from_slice(payload, bincode::config::standard())
-        .map(|(value, _)| value)
-        .map_err(WireError::Decode)
+    let (value, consumed) = bincode::serde::decode_from_slice(payload, bincode::config::standard())
+        .map_err(WireError::Decode)?;
+    if consumed != payload.len() {
+        return Err(WireError::TrailingBytes);
+    }
+    Ok(value)
 }
 
 pub(crate) fn encode_vote_request(value: &VoteRequestPayload) -> Result<Bytes, WireError> {

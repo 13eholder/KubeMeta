@@ -1,3 +1,4 @@
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,11 +16,25 @@ const VALID_TOML: &str = r#"
             snap_dir = "/tmp/kube-meta/snapshots"
         "#;
 
+fn addr(value: &str) -> SocketAddrV4 {
+    value.parse().unwrap()
+}
+
+#[test]
+fn test_config_invalid_addresses_rejected() {
+    for contents in [
+        VALID_TOML.replacen("127.0.0.1:2379", "https://127.0.0.1:2379", 1),
+        VALID_TOML.replacen("127.0.0.1:2380", "127.0.0.1:2380 x", 1),
+    ] {
+        assert!(Config::from_toml(&contents).is_err());
+    }
+}
+
 fn new_config() -> Config {
     Config::new(
-        "127.0.0.1:2379".to_string(),
-        "127.0.0.1:2381".to_string(),
-        "127.0.0.1:2380".to_string(),
+        addr("127.0.0.1:2379"),
+        addr("127.0.0.1:2381"),
+        addr("127.0.0.1:2380"),
         PathBuf::from("/tmp/kube-meta/data"),
         PathBuf::from("/tmp/kube-meta/snapshots"),
     )
@@ -39,9 +54,9 @@ fn test_config_client_endpoint_fields() {
             snap_dir = "/tmp/kube-meta/snapshots"
         "#;
     let config = Config::from_toml(contents).unwrap();
-    assert_eq!(config.network.client_address, "10.0.0.1:12379");
-    assert_eq!(config.network.peer_address, "10.0.0.1:12381");
-    assert_eq!(config.scheduler.endpoint, "10.0.0.1:12380");
+    assert_eq!(config.network.client_address, addr("10.0.0.1:12379"));
+    assert_eq!(config.network.peer_address, addr("10.0.0.1:12381"));
+    assert_eq!(config.scheduler.endpoint, addr("10.0.0.1:12380"));
 }
 
 #[test]
@@ -99,19 +114,19 @@ fn test_scheduler_heartbeat_intervals_default() {
 fn test_node_absent_fields_default() {
     let config = Config::from_toml(VALID_TOML).unwrap();
     assert_eq!(config.node.command_timeout_ms, 3000);
-    assert_eq!(config.node.admission_permits, 128);
+    assert_eq!(config.node.admission_permits.get(), 128);
 }
 
 #[test]
 fn test_config_new_fields() {
     let config = new_config();
-    assert_eq!(config.network.client_address, "127.0.0.1:2379");
-    assert_eq!(config.network.peer_address, "127.0.0.1:2381");
-    assert_eq!(config.scheduler.endpoint, "127.0.0.1:2380");
+    assert_eq!(config.network.client_address, addr("127.0.0.1:2379"));
+    assert_eq!(config.network.peer_address, addr("127.0.0.1:2381"));
+    assert_eq!(config.scheduler.endpoint, addr("127.0.0.1:2380"));
     assert_eq!(config.scheduler.store_heartbeat_interval_ms, 10_000);
     assert_eq!(config.scheduler.region_heartbeat_interval_ms, 60_000);
     assert_eq!(config.node.command_timeout_ms, 3000);
-    assert_eq!(config.node.admission_permits, 128);
+    assert_eq!(config.node.admission_permits.get(), 128);
     assert_eq!(
         config.storage.data_dir,
         PathBuf::from("/tmp/kube-meta/data")
@@ -124,10 +139,25 @@ fn test_config_new_fields() {
 
 #[test]
 fn test_config_heartbeat_intervals_override() {
-    let config =
-        new_config().with_heartbeat_intervals(Duration::from_millis(1500), Duration::from_secs(5));
+    let config = new_config()
+        .with_heartbeat_intervals(Duration::from_millis(1500), Duration::from_secs(5))
+        .unwrap();
     assert_eq!(config.scheduler.store_heartbeat_interval_ms, 1500);
     assert_eq!(config.scheduler.region_heartbeat_interval_ms, 5000);
+}
+
+#[test]
+fn test_config_zero_heartbeat_interval_rejected() {
+    let error = new_config()
+        .with_heartbeat_intervals(Duration::ZERO, Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigLoadError::Invalid {
+            field: "scheduler.store_heartbeat_interval_ms",
+            ..
+        }
+    ));
 }
 
 #[test]

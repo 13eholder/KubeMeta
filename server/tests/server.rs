@@ -409,9 +409,9 @@ async fn all_stores(scheduler: &TestScheduler, cluster_id: u64) -> Vec<Store> {
 fn deployment_config(scheduler: &TestScheduler, client_address: String) -> (Config, ServerDirs) {
     let dirs = ServerDirs::new();
     let config = Config::new(
-        client_address,
-        PEER_ADDRESS.to_owned(),
-        scheduler.endpoint(),
+        client_address.parse().unwrap(),
+        PEER_ADDRESS.parse().unwrap(),
+        scheduler.endpoint().parse().unwrap(),
         dirs.data.clone(),
         dirs.snap.clone(),
     );
@@ -556,7 +556,6 @@ async fn scan_route(
         .expect("scheduler route is present")
 }
 
-
 async fn verify_identity_restart(
     cluster_id: u64,
     scheduler: TestScheduler,
@@ -595,31 +594,22 @@ async fn verify_identity_restart(
         restored_stores[0].client_address,
         original_store.client_address
     );
-    assert_eq!(
-        restored_stores[0].peer_address,
-        original_store.peer_address
-    );
+    assert_eq!(restored_stores[0].peer_address, original_store.peer_address);
     let after_route = scan_route(&scheduler, cluster_id).await;
-    let restored_region = after_route
-        .region
-        .as_ref()
-        .expect("route remains present");
+    let restored_region = after_route.region.as_ref().expect("route remains present");
     assert_eq!(restored_region.region_id, original_region.region_id);
     assert_eq!(restored_region.range, original_region.range);
     assert_eq!(restored_region.epoch, original_region.epoch);
     assert_eq!(restored_region.peers, original_region.peers);
 
+    let mut kv = KvClient::new(connect_channel(address).await);
     let historical = range_call(&mut kv, range(identity, point(KEY), original_revision)).await;
     assert_eq!(range_result(&historical).kvs[0].value.as_ref(), b"v1");
     assert_eq!(
         range_result(&historical).kvs[0].mod_revision,
         original_revision
     );
-    let updated = cas_call(
-        &mut kv,
-        update(identity, KEY, original_revision, b"v2"),
-    )
-    .await;
+    let updated = cas_call(&mut kv, update(identity, KEY, original_revision, b"v2")).await;
     let updated_revision = execution(&updated).revision;
     assert!(updated_revision > original_revision);
     let latest = range_call(&mut kv, range(identity, point(KEY), 0)).await;
@@ -638,13 +628,14 @@ async fn test_server_restart_identity_fixed() {
     let (client_address, peer_address) = reserve_fixed_addresses().await;
     let dirs = ServerDirs::new();
     let config = Config::new(
-        client_address.to_string(),
-        peer_address.to_string(),
-        scheduler.endpoint(),
+        client_address.to_string().parse().unwrap(),
+        peer_address.to_string().parse().unwrap(),
+        scheduler.endpoint().parse().unwrap(),
         dirs.data.clone(),
         dirs.snap.clone(),
     )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
+    .unwrap();
     verify_identity_restart(cluster_id, scheduler, config, dirs).await;
 }
 
@@ -654,13 +645,14 @@ async fn test_server_restart_identity_port_zero() {
     let scheduler = TestScheduler::start(cluster_id).await;
     let dirs = ServerDirs::new();
     let config = Config::new(
-        "127.0.0.1:0".to_owned(),
-        "127.0.0.1:0".to_owned(),
-        scheduler.endpoint(),
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        scheduler.endpoint().parse().unwrap(),
         dirs.data.clone(),
         dirs.snap.clone(),
     )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20));
+    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
+    .unwrap();
     verify_identity_restart(cluster_id, scheduler, config, dirs).await;
 }
 
@@ -675,9 +667,9 @@ async fn test_bind_conflict() {
     let address = blocker.local_addr().unwrap();
     let dirs = ServerDirs::new();
     let config = Config::new(
-        address.to_string(),
-        PEER_ADDRESS.to_owned(),
-        scheduler.endpoint(),
+        address.to_string().parse().unwrap(),
+        PEER_ADDRESS.parse().unwrap(),
+        scheduler.endpoint().parse().unwrap(),
         dirs.data.clone(),
         dirs.snap.clone(),
     );
@@ -745,48 +737,6 @@ async fn test_client_address_ephemeral_port_route() {
     assert_eq!(range_result(&read).kvs[0].value.as_ref(), b"v1");
 
     deployment.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_network_rejections() {
-    let cases = [
-        (
-            "scheduler_endpoint",
-            "https://127.0.0.1:2380",
-            "127.0.0.1:0",
-            "127.0.0.1:2381",
-        ),
-        (
-            "client_address",
-            "127.0.0.1:2380",
-            "https://127.0.0.1:0",
-            "127.0.0.1:2381",
-        ),
-        (
-            "peer_address",
-            "127.0.0.1:2380",
-            "127.0.0.1:0",
-            "https://127.0.0.1:2381",
-        ),
-    ];
-    for (field, scheduler_endpoint, client_address, peer_address) in cases {
-        let dirs = ServerDirs::new();
-        let config = Config::new(
-            client_address.to_owned(),
-            peer_address.to_owned(),
-            scheduler_endpoint.to_owned(),
-            dirs.data.clone(),
-            dirs.snap.clone(),
-        );
-        let error = Server::bind(config).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.starts_with(&format!("invalid network config {field}")),
-            "{field} violation must be reported by bind, got: {message}"
-        );
-        assert!(!dirs.data.exists(), "{field}");
-        assert!(!dirs.snap.exists(), "{field}");
-    }
 }
 
 #[tokio::test]

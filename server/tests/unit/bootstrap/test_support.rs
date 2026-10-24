@@ -10,9 +10,9 @@ pub(crate) fn server_config(
     snap_dir: PathBuf,
 ) -> Config {
     Config::new(
-        client_address.to_owned(),
-        peer_address.to_owned(),
-        scheduler_endpoint,
+        client_address.parse().unwrap(),
+        peer_address.parse().unwrap(),
+        scheduler_endpoint.parse().unwrap(),
         data_dir,
         snap_dir,
     )

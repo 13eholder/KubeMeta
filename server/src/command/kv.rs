@@ -48,11 +48,6 @@ pub(crate) struct PutCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeleteCommand;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CompactCommand {
-    pub(crate) revision: i64,
-}
-
 /// Kubernetes 读取不使用 sort、min/max mod revision、min/max create revision 和 serializable。
 /// 只保留单点/前缀读取、limit、revision、count_only 和 keys_only。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,14 +289,21 @@ pub(crate) fn split_key(key: &[u8]) -> (&[u8], &[u8]) {
     if !key.starts_with(b"/registry") {
         return (&[], key);
     }
-    let segments = key.splitn(5, |byte| *byte == b'/').collect::<Vec<_>>();
-    if segments.len() < 3 {
+    let mut segments = key.splitn(5, |byte| *byte == b'/');
+    segments.next();
+    segments.next();
+    let Some(third) = segments.next() else {
         return (&[], key);
-    }
-    let split_offset = std::cmp::min(
-        segments.len() - 1,
-        if segments[2].contains(&b'.') { 4 } else { 3 },
-    );
-    let prefix_end = segments[split_offset].as_ptr() as usize - key.as_ptr() as usize;
+    };
+    let prefix_segment = if let Some(fourth) = segments.next() {
+        if third.contains(&b'.') {
+            segments.next().unwrap_or(fourth)
+        } else {
+            fourth
+        }
+    } else {
+        third
+    };
+    let prefix_end = prefix_segment.as_ptr() as usize - key.as_ptr() as usize;
     (&key[..prefix_end], &key[prefix_end..])
 }

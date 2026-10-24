@@ -5,8 +5,8 @@ use kubemeta_proto::kubemeta::{self as native};
 use tonic::{Request, Response, Status};
 
 use crate::command::{
-    RangeCommand, TxnCommand, UnavailablePath, cas_error, cas_response, command_meta,
-    execution_error, range_error, range_response,
+    RangeCommand, TxnCommand, cas_error, cas_response, command_meta, execution_error, range_error,
+    range_response,
 };
 use crate::node::NodeStorage;
 
@@ -55,13 +55,7 @@ impl Kv for KvStore {
                     .regions()
                     .get(&region_id)
                     .map(|region| &region.key_range);
-                let error = execution_error(
-                    error,
-                    region_id,
-                    requested_range,
-                    current_range,
-                    UnavailablePath::Read,
-                );
+                let error = execution_error(error, region_id, requested_range, current_range);
                 Ok(Response::new(range_error(cluster_id, error)))
             }
         }
@@ -105,7 +99,6 @@ impl Kv for KvStore {
                         kind: Some(native::key_range::Kind::PointKey(requested_key)),
                     }),
                     current_range,
-                    UnavailablePath::Write,
                 );
                 Ok(Response::new(cas_error(cluster_id, error)))
             }

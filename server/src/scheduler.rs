@@ -27,6 +27,8 @@ use crate::command::{
 mod heartbeat;
 mod tso;
 
+use crate::tasks::{CleanupError, display_cleanup, drain_workers};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ControlPlaneReadiness {
     Pending,
@@ -171,12 +173,33 @@ pub(crate) enum ClientRunError {
     WorkerExited { worker: &'static str },
     #[error("client worker join failed")]
     WorkerJoin(#[source] JoinError),
-    #[error("client worker cleanup failed after {primary}; cleanup: {cleanup}")]
+    #[error("client worker cleanup failed after {primary}; cleanup: {}", display_cleanup(.cleanup))]
     Cleanup {
         #[source]
         primary: Box<ClientRunError>,
-        cleanup: Box<ClientRunError>,
+        cleanup: Vec<ClientRunError>,
     },
+}
+
+impl CleanupError for ClientRunError {
+    fn append_cleanup(self, cleanup: Self) -> Self {
+        match self {
+            Self::Cleanup {
+                primary,
+                cleanup: mut cleanups,
+            } => {
+                cleanups.push(cleanup);
+                Self::Cleanup {
+                    primary,
+                    cleanup: cleanups,
+                }
+            }
+            primary => Self::Cleanup {
+                primary: Box::new(primary),
+                cleanup: vec![cleanup],
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +221,26 @@ impl Default for ClientPolicy {
     }
 }
 
+macro_rules! retry_unary {
+    ($client:ident, $request:expr, $deadline:expr, $attempts:expr, $method:ident, $decode:expr) => {{
+        let request = $request;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let attempt_deadline = $client.attempt_deadline($deadline)?;
+            let call = $client.inner.$method(request.clone());
+            match timed(call, attempt_deadline).await {
+                Ok(response) => return ($decode)(response).map_err(Error::Decode),
+                Err(error) => {
+                    $client
+                        .backoff(error, $deadline, attempt, $attempts)
+                        .await?
+                }
+            }
+        }
+    }};
+}
+
 #[derive(Clone)]
 pub(crate) struct Client {
     inner: SchedulerClient<Channel>,
@@ -207,8 +250,11 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) async fn connect(endpoint: &str, deadline: Instant) -> Result<Self, Error> {
-        Self::connect_with_deadline(endpoint, deadline, ClientPolicy::default()).await
+    pub(crate) async fn connect(
+        endpoint: impl std::fmt::Display,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        Self::connect_with_deadline(&endpoint.to_string(), deadline, ClientPolicy::default()).await
     }
 
     #[cfg(test)]
@@ -273,7 +319,6 @@ impl Client {
         });
 
         let mut primary = None;
-        let mut cleanup = None;
         let mut panic = None;
         loop {
             tokio::select! {
@@ -301,40 +346,14 @@ impl Client {
             }
         }
         worker_stop.send_replace(true);
-        while let Some(joined) = workers.join_next().await {
-            match joined {
-                Ok((_, Ok(()))) => {}
-                Ok((_, Err(error))) => {
-                    cleanup = Some(match cleanup {
-                        None => error,
-                        Some(previous) => ClientRunError::Cleanup {
-                            primary: Box::new(previous),
-                            cleanup: Box::new(error),
-                        },
-                    });
-                }
-                Err(error) if error.is_panic() => {
-                    panic.get_or_insert_with(|| error.into_panic());
-                }
-                Err(error) => {
-                    let error = ClientRunError::WorkerJoin(error);
-                    cleanup = Some(match cleanup {
-                        None => error,
-                        Some(previous) => ClientRunError::Cleanup {
-                            primary: Box::new(previous),
-                            cleanup: Box::new(error),
-                        },
-                    });
-                }
-            };
-        }
+        let cleanup = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
         if let Some(panic) = panic {
             resume_unwind(panic);
         }
         match (primary, cleanup) {
             (Some(primary), Some(cleanup)) => Err(ClientRunError::Cleanup {
                 primary: Box::new(primary),
-                cleanup: Box::new(cleanup),
+                cleanup: vec![cleanup],
             }),
             (Some(primary), None) => Err(primary),
             (None, Some(cleanup)) => Err(cleanup),
@@ -343,19 +362,14 @@ impl Client {
     }
 
     async fn discover_cluster(&mut self, deadline: Instant) -> Result<u64, Error> {
-        let request = encode_get_members();
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let attempt_deadline = self.attempt_deadline(deadline)?;
-            let call = self.inner.get_members(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => {
-                    return decode_get_members(response).map_err(Error::Decode);
-                }
-                Err(error) => self.backoff(error, deadline, attempt, u32::MAX).await?,
-            }
-        }
+        retry_unary!(
+            self,
+            encode_get_members(),
+            deadline,
+            u32::MAX,
+            get_members,
+            decode_get_members
+        )
     }
 }
 
@@ -370,20 +384,14 @@ impl Client {
                 "allocated id count must be positive",
             )));
         }
-        let request = encode_alloc_id(self.cluster_id, count);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let attempt_deadline = self.attempt_deadline(deadline)?;
-            let call = self.inner.alloc_id(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => {
-                    return decode_alloc_id(response, self.cluster_id, count)
-                        .map_err(Error::Decode);
-                }
-                Err(error) => self.backoff(error, deadline, attempt, u32::MAX).await?,
-            }
-        }
+        retry_unary!(
+            self,
+            encode_alloc_id(self.cluster_id, count),
+            deadline,
+            u32::MAX,
+            alloc_id,
+            |response| decode_alloc_id(response, self.cluster_id, count)
+        )
     }
 
     pub(crate) async fn put_store(
@@ -391,20 +399,14 @@ impl Client {
         store: &StoreRecord,
         deadline: Instant,
     ) -> Result<(), Error> {
-        let request = encode_put_store(self.cluster_id, store);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let attempt_deadline = self.attempt_deadline(deadline)?;
-            let call = self.inner.put_store(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => {
-                    return decode_put_store(response, self.cluster_id, store.store_id)
-                        .map_err(Error::Decode);
-                }
-                Err(error) => self.backoff(error, deadline, attempt, u32::MAX).await?,
-            }
-        }
+        retry_unary!(
+            self,
+            encode_put_store(self.cluster_id, store),
+            deadline,
+            u32::MAX,
+            put_store,
+            |response| decode_put_store(response, self.cluster_id, store.store_id)
+        )
     }
 
     pub(crate) async fn bootstrap(
@@ -412,22 +414,14 @@ impl Client {
         input: &BootstrapInput,
         deadline: Instant,
     ) -> Result<(), Error> {
-        let request = encode_bootstrap(self.cluster_id, input);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let attempt_deadline = self.attempt_deadline(deadline)?;
-            let call = self.inner.bootstrap(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => {
-                    return decode_bootstrap(response, self.cluster_id).map_err(Error::Decode);
-                }
-                Err(error) => {
-                    self.backoff(error, deadline, attempt, BOOTSTRAP_ATTEMPTS)
-                        .await?
-                }
-            }
-        }
+        retry_unary!(
+            self,
+            encode_bootstrap(self.cluster_id, input),
+            deadline,
+            BOOTSTRAP_ATTEMPTS,
+            bootstrap,
+            |response| decode_bootstrap(response, self.cluster_id)
+        )
     }
 
     pub(crate) async fn get_region(
@@ -435,20 +429,14 @@ impl Client {
         key: Bytes,
         deadline: Instant,
     ) -> Result<RegionRoute, Error> {
-        let request = encode_get_region(self.cluster_id, key.clone());
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let attempt_deadline = self.attempt_deadline(deadline)?;
-            let call = self.inner.get_region(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => {
-                    return decode_get_region(response, self.cluster_id, &key)
-                        .map_err(Error::Decode);
-                }
-                Err(error) => self.backoff(error, deadline, attempt, u32::MAX).await?,
-            }
-        }
+        retry_unary!(
+            self,
+            encode_get_region(self.cluster_id, key.clone()),
+            deadline,
+            u32::MAX,
+            get_region,
+            |response| decode_get_region(response, self.cluster_id, &key)
+        )
     }
 
     pub(crate) async fn get_region_by_id(
@@ -456,39 +444,28 @@ impl Client {
         region_id: u64,
         deadline: Instant,
     ) -> Result<RegionRoute, Error> {
-        let request = encode_get_region_by_id(self.cluster_id, region_id);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let attempt_deadline = self.attempt_deadline(deadline)?;
-            let call = self.inner.get_region_by_id(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => {
-                    return decode_get_region_by_id(response, self.cluster_id, region_id)
-                        .map_err(Error::Decode);
-                }
-                Err(error) => self.backoff(error, deadline, attempt, u32::MAX).await?,
-            }
-        }
+        retry_unary!(
+            self,
+            encode_get_region_by_id(self.cluster_id, region_id),
+            deadline,
+            u32::MAX,
+            get_region_by_id,
+            |response| decode_get_region_by_id(response, self.cluster_id, region_id)
+        )
     }
 
     pub(crate) async fn get_all_stores(
         &mut self,
         deadline: Instant,
     ) -> Result<Vec<StoreRecord>, Error> {
-        let request = encode_get_all_stores(self.cluster_id);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let attempt_deadline = self.attempt_deadline(deadline)?;
-            let call = self.inner.get_all_stores(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => {
-                    return decode_get_all_stores(response, self.cluster_id).map_err(Error::Decode);
-                }
-                Err(error) => self.backoff(error, deadline, attempt, u32::MAX).await?,
-            }
-        }
+        retry_unary!(
+            self,
+            encode_get_all_stores(self.cluster_id),
+            deadline,
+            u32::MAX,
+            get_all_stores,
+            |response| decode_get_all_stores(response, self.cluster_id)
+        )
     }
 
     async fn store_heartbeat(

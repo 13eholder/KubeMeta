@@ -1,24 +1,26 @@
-use super::backend::{Backend, PrefixBackend};
+use super::backend::PrefixBackend;
 use crate::command::{
     KeyValue, RangeCommand, RangeResult, TxnCommand, TxnFailure, TxnResult, TxnSuccess,
 };
 
-pub(crate) struct MvccStateMachine<B: Backend = PrefixBackend> {
-    be: B,
+pub(crate) struct MvccStateMachine {
+    be: PrefixBackend,
 }
 
 #[derive(Clone)]
-pub(crate) struct MvccView<B: Backend = PrefixBackend> {
-    be: B,
+pub(crate) struct MvccView {
+    be: PrefixBackend,
 }
 
 pub(crate) struct MvccSnapshot {
     pub(crate) records: Vec<KeyValue>,
 }
 
-impl<B: Backend> MvccStateMachine<B> {
+impl MvccStateMachine {
     pub(crate) fn new() -> Self {
-        Self { be: B::default() }
+        Self {
+            be: PrefixBackend::default(),
+        }
     }
 
     /// 应用一条 Kubernetes 单点写事务。
@@ -48,19 +50,19 @@ impl<B: Backend> MvccStateMachine<B> {
         }
     }
 
-    pub(crate) fn view(&self) -> MvccView<B> {
+    pub(crate) fn view(&self) -> MvccView {
         MvccView::new(self.be.clone())
     }
 
     pub(crate) fn restore(snapshot: MvccSnapshot) -> Self {
         Self {
-            be: B::restore(snapshot.records),
+            be: PrefixBackend::restore(snapshot.records),
         }
     }
 }
 
-impl<B: Backend> MvccView<B> {
-    pub(super) fn new(be: B) -> Self {
+impl MvccView {
+    pub(super) fn new(be: PrefixBackend) -> Self {
         Self { be }
     }
 
@@ -69,10 +71,12 @@ impl<B: Backend> MvccView<B> {
         self.be.range(command.range(), read_revision, option)
     }
 
-    pub(crate) fn snapshot(self) -> MvccSnapshot {
-        MvccSnapshot {
-            records: self.be.records(),
-        }
+    pub(crate) fn record_count(&self) -> usize {
+        self.be.record_count()
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = &KeyValue> {
+        self.be.records()
     }
 }
 

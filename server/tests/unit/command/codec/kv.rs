@@ -350,7 +350,7 @@ fn test_command_meta_validation() {
     };
 
     assert_eq!(
-        invalid_argument(command_meta(None, Some(valid_context.clone()), 1).unwrap_err()).0,
+        invalid_argument(command_meta(None, Some(valid_context), 1).unwrap_err()).0,
         "header"
     );
     assert_eq!(
@@ -378,7 +378,7 @@ fn test_command_meta_validation() {
 
     let mismatch = command_meta(
         Some(native::RequestHeader { cluster_id: 2 }),
-        Some(valid_context.clone()),
+        Some(valid_context),
         1,
     )
     .unwrap_err();

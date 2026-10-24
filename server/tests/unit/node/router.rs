@@ -97,12 +97,12 @@ async fn test_stage_publishes_replication_view_only() {
         .txn(route(1), put_txn(b"/registry/pods/default/p", b"v"))
         .await
         .unwrap_err();
-    assert_eq!(write, ExecutionError::Unavailable { diagnostic: None });
+    assert_eq!(write, ExecutionError::NotAdmitted { diagnostic: None });
     let read = router
         .range(route(1), point_range(b"/registry/pods/default/p"))
         .await
         .unwrap_err();
-    assert_eq!(read, ExecutionError::Unavailable { diagnostic: None });
+    assert_eq!(read, ExecutionError::ReadUnavailable { diagnostic: None });
     // 未登记 Region 不因 fail-fast 变成不可捕获的失败，且是精确 miss。
     let missing = router
         .txn(route(9), put_txn(b"/registry/pods/default/p", b"v"))

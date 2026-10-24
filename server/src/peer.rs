@@ -48,7 +48,6 @@ pub(crate) struct Peer {
 
 impl Peer {
     /// 构造 Region 执行句柄；permit 容量取自共享 Config，自建本组
-    /// Semaphore。
     pub(crate) fn new(
         peer_id: u64,
         region_id: u64,
@@ -58,7 +57,7 @@ impl Peer {
         tasks: Arc<TaskSet>,
     ) -> Self {
         let execution = Arc::new(PeerExecution::new(
-            ctx.config.node.admission_permits,
+            ctx.config.node.admission_permits.get(),
             revision_tx,
             tasks,
         ));
@@ -118,8 +117,8 @@ impl Peer {
 
     pub(crate) fn assert_membership(&self) {
         let expected = &self.region_meta().peers;
-        let metrics = self.raft_group.metrics();
-        let membership = metrics.membership_config.membership();
+        let view = self.raft_group.view();
+        let membership = view.membership().membership();
         assert!(
             membership.get_joint_config().len() == 1 && membership.nodes().eq(expected.iter()),
             "region {} formed membership {:?} does not match the described peers {:?}",
@@ -180,8 +179,9 @@ impl Peer {
 
     pub(crate) fn heartbeat_snapshot(&self) -> RegionHeartbeat {
         let metrics = self.raft_group.metrics();
-        let peers: Vec<PeerIdentity> = metrics
-            .membership_config
+        let view = self.raft_group.view();
+        let peers: Vec<PeerIdentity> = view
+            .membership()
             .nodes()
             .map(|(&peer_id, node)| PeerIdentity {
                 peer_id,
@@ -189,8 +189,7 @@ impl Peer {
             })
             .collect();
         let leader_store_id = metrics.current_leader.and_then(|leader| {
-            metrics
-                .membership_config
+            view.membership()
                 .nodes()
                 .find(|(peer_id, _)| **peer_id == leader)
                 .map(|(_, node)| node.store_id)
@@ -219,10 +218,10 @@ impl Peer {
             peer_id: self.peer_id,
             epoch: self.region_meta().epoch,
             peers,
+            watermark: view.watermark(),
             leader_id: metrics.current_leader,
             leader_store_id,
             leader_term: metrics.current_term,
-            watermark: self.raft_group.view().watermark(),
             leader_last_log_index: metrics.last_log_index,
             progress,
         }

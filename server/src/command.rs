@@ -1,20 +1,14 @@
-#![allow(dead_code)]
-
 mod codec;
 mod control;
 mod error;
 mod heartbeat;
 mod kv;
-mod lease;
-mod maintenance;
 mod result;
 mod revision;
-mod watch;
 
 pub(crate) use codec::{
     cas_error, cas_response, command_meta, execution_error, range_error, range_response,
 };
-pub(crate) use codec::{cluster_id_mismatch, invalid_argument, response_header, result_meta};
 pub(crate) use codec::{
     decode_alloc_id, decode_bootstrap, decode_get_all_stores, decode_get_members,
     decode_get_region, decode_get_region_by_id, decode_put_store, decode_region_heartbeat,
@@ -25,9 +19,9 @@ pub(crate) use codec::{
 };
 pub(crate) use control::{
     BootstrapInput, ControlDecodeError, IdRange, PeerIdentity, PeerProgress, RegionRoute,
-    RemoteRejection, StoreRecord,
+    RemoteRejection, RemoteRejectionKind, StoreRecord,
 };
-pub(crate) use error::{ExecutionError, OutcomeUnknownCause, UnavailablePath};
+pub(crate) use error::{ExecutionError, OutcomeUnknownCause};
 pub(crate) use heartbeat::{
     HeartbeatState, ObservationIdentity, RegionHeartbeat, RegionObservation, StoreHeartbeat,
 };

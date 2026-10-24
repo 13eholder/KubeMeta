@@ -1,5 +1,4 @@
 use bytes::Bytes;
-use kubemeta_proto::kubemeta as native;
 
 use crate::command::RegionEpoch;
 
@@ -59,24 +58,29 @@ pub(crate) enum ControlDecodeError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteRejection {
-    error: native::Error,
+    kind: RemoteRejectionKind,
+    message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteRejectionKind {
+    RegionNotFound,
+    AlreadyBootstrapped { region_id: u64 },
+    Other,
 }
 
 impl RemoteRejection {
-    pub(super) fn new(error: native::Error) -> Self {
-        Self { error }
+    pub(super) fn new(kind: RemoteRejectionKind, message: String) -> Self {
+        Self { kind, message }
     }
 
     pub(crate) fn is_region_not_found(&self) -> bool {
-        matches!(
-            &self.error.kind,
-            Some(native::error::Kind::RegionNotFound(_))
-        )
+        self.kind == RemoteRejectionKind::RegionNotFound
     }
 
     pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {
-        match &self.error.kind {
-            Some(native::error::Kind::AlreadyBootstrapped(error)) => Some(error.region_id),
+        match self.kind {
+            RemoteRejectionKind::AlreadyBootstrapped { region_id } => Some(region_id),
             _ => None,
         }
     }
@@ -84,7 +88,7 @@ impl RemoteRejection {
 
 impl std::fmt::Display for RemoteRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.error.message)
+        f.write_str(&self.message)
     }
 }
 

@@ -119,7 +119,6 @@ async fn wait_until_connectable(address: SocketAddr) {
     .expect("scheduler endpoint must become connectable");
 }
 
-
 pub(crate) struct SchedulerView {
     pub(crate) bootstrapped: bool,
     pub(crate) stores: Vec<native::Store>,

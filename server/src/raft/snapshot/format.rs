@@ -98,16 +98,25 @@ pub(super) fn read_meta(file: fs_err::File) -> io::Result<SnapshotDataMeta> {
     bincode::serde::decode_from_std_read(&mut reader, standard()).map_err(io::Error::other)
 }
 
-pub(in crate::raft) fn encode_payload(
+pub(in crate::raft) fn encode_payload<I>(
     file: fs_err::File,
-    payload: SnapshotData,
-) -> io::Result<fs_err::File> {
+    meta: SnapshotDataMeta,
+    count: u64,
+    records: I,
+) -> io::Result<fs_err::File>
+where
+    I: IntoIterator<Item = KeyValue>,
+{
     let mut writer = std::io::BufWriter::new(file);
     let mut hashing = CrcWriter::new(&mut writer);
-    bincode::serde::encode_into_std_write(&payload.meta, &mut hashing, standard())
+    bincode::serde::encode_into_std_write(&meta, &mut hashing, standard())
         .map_err(io::Error::other)?;
-    bincode::serde::encode_into_std_write(&payload.records, &mut hashing, standard())
+    bincode::serde::encode_into_std_write(count, &mut hashing, standard())
         .map_err(io::Error::other)?;
+    for record in records {
+        bincode::serde::encode_into_std_write(&record, &mut hashing, standard())
+            .map_err(io::Error::other)?;
+    }
     let checksum = hashing.finish();
     writer.write_all(&checksum.to_le_bytes())?;
     writer.into_inner().map_err(|error| error.into_error())
@@ -134,8 +143,20 @@ pub(in crate::raft) fn decode_payload(
     let mut reader = std::io::BufReader::new(CrcReader::new(file.take(len - 4)));
     let meta =
         bincode::serde::decode_from_std_read(&mut reader, standard()).map_err(io::Error::other)?;
-    let records =
+    let count: u64 =
         bincode::serde::decode_from_std_read(&mut reader, standard()).map_err(io::Error::other)?;
+    let count = usize::try_from(count).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot record count is not representable",
+        )
+    })?;
+    let mut records = Vec::new();
+    for _ in 0..count {
+        let record = bincode::serde::decode_from_std_read(&mut reader, standard())
+            .map_err(io::Error::other)?;
+        records.push(record);
+    }
 
     let mut trailing = [0u8; 8192];
     if reader.read(&mut trailing)? != 0 {

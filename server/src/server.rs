@@ -1,5 +1,7 @@
+mod io;
 mod raft;
 
+use crate::bootstrap::{self, AssembledNode, BootstrapError, IdentityError, StoreIdentity};
 use std::any::Any;
 use std::future::Future;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -7,16 +9,15 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use crate::bootstrap::{self, AssembledNode, BootstrapError, IdentityError, StoreIdentity};
 use crate::command::{HeartbeatState, ObservationIdentity};
-use crate::config::{Config, NetworkConfig};
+use crate::config::Config;
 use crate::node::{NodeRuntimeError, NodeStartError, NodeStopError, NodeStorage};
 use crate::scheduler::{ClientRunError, ControlPlaneReadiness};
 use crate::service::KvStore;
-use crate::tasks::TaskSetError;
+use crate::tasks::{CleanupError, TaskSetError, display_cleanup, drain_workers, push_cleanup};
+use io::{CloseConnections, ConnectionIo, ConnectionSet};
 use kubemeta_proto::kubemeta::kv_server::KvServer;
 pub(crate) use raft::PeerServer;
-use raft::{CloseConnections, PeerConnections, PeerIo};
 use tokio::net::TcpSocket;
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
@@ -44,8 +45,6 @@ impl std::error::Error for BindError {
 
 #[derive(Debug, thiserror::Error)]
 enum BindErrorSource {
-    #[error("invalid network config {field}: {reason}")]
-    Network { field: &'static str, reason: String },
     #[error("prepare store identity for bind")]
     Identity(#[source] IdentityError),
     #[error("bind client endpoint {address}")]
@@ -64,17 +63,18 @@ enum BindErrorSource {
 
 #[derive(Debug)]
 pub struct RunError {
-    source: RunFailure,
+    source: Box<RunFailure>,
 }
-
 impl std::fmt::Display for RunError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}", self.source)?;
-        if let RunFailure::Cleanup { cleanup, .. } = &self.source {
-            let mut source = std::error::Error::source(&**cleanup);
-            while let Some(error) = source {
-                write!(formatter, ": {error}")?;
-                source = std::error::Error::source(error);
+        if let RunFailure::Cleanup { cleanup, .. } = &*self.source {
+            for cleanup in cleanup {
+                let mut source = std::error::Error::source(cleanup);
+                while let Some(error) = source {
+                    write!(formatter, ": {error}")?;
+                    source = std::error::Error::source(error);
+                }
             }
         }
         Ok(())
@@ -121,22 +121,45 @@ enum RunFailure {
     WorkerJoin(#[source] JoinError),
     #[error(transparent)]
     TaskCancelled(TaskSetError),
-    #[error("run failed: {primary}; stop cleanup failed: {cleanup}")]
+    #[error("run failed: {primary}; stop cleanup failed: {}", display_cleanup(.cleanup))]
     Cleanup {
         #[source]
         primary: Box<RunFailure>,
-        cleanup: Box<RunFailure>,
+        cleanup: Vec<RunFailure>,
     },
 }
 
+impl CleanupError for RunFailure {
+    fn append_cleanup(self, cleanup: Self) -> Self {
+        match self {
+            Self::Cleanup {
+                primary,
+                cleanup: mut cleanups,
+            } => {
+                cleanups.push(cleanup);
+                Self::Cleanup {
+                    primary,
+                    cleanup: cleanups,
+                }
+            }
+            primary => Self::Cleanup {
+                primary: Box::new(primary),
+                cleanup: vec![cleanup],
+            },
+        }
+    }
+}
+
 enum ExitEvent {
+    Failure(Box<RunFailure>),
     Shutdown,
-    Failure(RunFailure),
     Panic(Box<dyn Any + Send>),
 }
 
+type WorkerJoin = Option<Result<(&'static str, Result<(), RunFailure>), JoinError>>;
+
 struct ClientServer {
-    connections: Arc<Mutex<PeerConnections>>,
+    connections: Arc<Mutex<ConnectionSet>>,
     task: Option<JoinHandle<Result<(), RunFailure>>>,
 }
 
@@ -146,10 +169,10 @@ impl ClientServer {
         node: Arc<NodeStorage>,
         stop: watch::Receiver<bool>,
     ) -> Self {
-        let connections = Arc::new(Mutex::new(PeerConnections::default()));
+        let connections = Arc::new(Mutex::new(ConnectionSet::default()));
         let incoming_connections = Arc::clone(&connections);
         let incoming = TcpIncoming::from(listener).map(move |result| {
-            result.map(|stream| PeerIo::new(stream, Arc::clone(&incoming_connections)))
+            result.map(|stream| ConnectionIo::new(stream, Arc::clone(&incoming_connections)))
         });
         let connection_closer = CloseConnections::new(Arc::clone(&connections));
         let connection_closer_on_shutdown = CloseConnections::new(Arc::clone(&connections));
@@ -198,13 +221,6 @@ pub struct Server {
 
 impl Server {
     pub fn bind(config: Config) -> Result<Server, BindError> {
-        if let Some((field, reason)) =
-            network_violation(&config.network, &config.scheduler.endpoint)
-        {
-            return Err(BindError {
-                source: BindErrorSource::Network { field, reason },
-            });
-        }
         let prepared = bootstrap::prepare_bind(&config).map_err(|source| BindError {
             source: BindErrorSource::Identity(source),
         })?;
@@ -213,7 +229,7 @@ impl Server {
             peer_address,
             identity,
         } = prepared;
-        let client_socket = bind_client_socket(client_address).map_err(|source| BindError {
+        let client_socket = bind_socket(client_address).map_err(|source| BindError {
             source: BindErrorSource::Client {
                 address: SocketAddr::V4(client_address),
                 source,
@@ -228,7 +244,7 @@ impl Server {
             SocketAddr::V4(address) => address,
             SocketAddr::V6(_) => unreachable!("IPv4 socket returned an IPv6 address"),
         };
-        let peer_socket = bind_peer_socket(peer_address).map_err(|source| BindError {
+        let peer_socket = bind_socket(peer_address).map_err(|source| BindError {
             source: BindErrorSource::Peer {
                 address: SocketAddr::V4(peer_address),
                 source,
@@ -296,7 +312,7 @@ impl Server {
             Err(BootstrapError::Canceled) if canceled_during_assembly => return Ok(()),
             Err(source) => {
                 return Err(RunError {
-                    source: RunFailure::Assemble(source),
+                    source: Box::new(RunFailure::Assemble(source)),
                 });
             }
         };
@@ -468,16 +484,16 @@ impl Server {
                 completed = node_tasks.next_completed() => match completed {
                     Some(Ok(())) => continue,
                     Some(Err(source)) => {
-                        gate_event = Some(ExitEvent::Failure(RunFailure::TaskCancelled(source)));
+                        gate_event = Some(ExitEvent::Failure(Box::new(RunFailure::TaskCancelled(source))));
                         break;
                     }
                     None => panic!("managed data tasks drained before shutdown"),
                 },
                 changed = ready_rx.changed() => {
                     if changed.is_err() {
-                        gate_event = Some(ExitEvent::Failure(RunFailure::ClientRun(
+                        gate_event = Some(ExitEvent::Failure(Box::new(RunFailure::ClientRun(
                             ClientRunError::ReadinessClosed,
-                        )));
+                        ))));
                         break;
                     }
                 }
@@ -497,7 +513,7 @@ impl Server {
             .await;
             return match event {
                 ExitEvent::Shutdown => finish_run(None, cleanup),
-                ExitEvent::Failure(primary) => finish_run(Some(primary), cleanup),
+                ExitEvent::Failure(primary) => finish_run(Some(*primary), cleanup),
                 ExitEvent::Panic(payload) => {
                     let _ = cleanup;
                     std::panic::resume_unwind(payload)
@@ -545,7 +561,7 @@ impl Server {
                 completed = node_tasks.next_completed() => match completed {
                     Some(Ok(())) => continue,
                     Some(Err(source)) => {
-                        break ExitEvent::Failure(RunFailure::TaskCancelled(source));
+                        break ExitEvent::Failure(Box::new(RunFailure::TaskCancelled(source)));
                     }
                     None => panic!("managed data tasks drained before shutdown"),
                 },
@@ -571,7 +587,7 @@ impl Server {
         .await;
         match event {
             ExitEvent::Shutdown => finish_run(None, cleanup),
-            ExitEvent::Failure(primary) => finish_run(Some(primary), cleanup),
+            ExitEvent::Failure(primary) => finish_run(Some(*primary), cleanup),
             ExitEvent::Panic(payload) => {
                 let _ = cleanup;
                 std::panic::resume_unwind(payload)
@@ -593,40 +609,27 @@ async fn finalize_stop(
     peer_shutdown: Option<oneshot::Sender<()>>,
     peer_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
 ) -> StopOutcome {
-    node.begin_stop();
     stop.send_replace(true);
+    let mut panic = None;
     if let Some(client_server) = &client_server {
         client_server.close_connections();
     }
-    let mut failure = None;
-    let mut panic = None;
-    while let Some(joined) = workers.join_next().await {
-        match joined {
-            Ok((_, Ok(()))) => {}
-            Ok((_, Err(source))) => push_cleanup_failure(&mut failure, source),
-            Err(source) if source.is_panic() => {
-                if panic.is_none() {
-                    panic = Some(source.into_panic());
-                }
-            }
-            Err(source) => push_cleanup_failure(&mut failure, RunFailure::WorkerJoin(source)),
-        }
-    }
+    let mut failure = drain_workers(workers, RunFailure::WorkerJoin, &mut panic).await;
     if let Err(source) = node.stop().await {
-        push_cleanup_failure(&mut failure, RunFailure::Stop(source));
+        push_cleanup(&mut failure, RunFailure::Stop(source));
     }
     if let Some(mut client_server) = client_server
         && let Some(client_task) = client_server.task.take()
     {
         match client_task.await {
             Ok(Ok(())) => {}
-            Ok(Err(source)) => push_cleanup_failure(&mut failure, source),
+            Ok(Err(source)) => push_cleanup(&mut failure, source),
             Err(source) if source.is_panic() => {
                 if panic.is_none() {
                     panic = Some(source.into_panic());
                 }
             }
-            Err(source) => push_cleanup_failure(&mut failure, RunFailure::ClientJoin(source)),
+            Err(source) => push_cleanup(&mut failure, RunFailure::ClientJoin(source)),
         }
     }
     if let Some(peer_shutdown) = peer_shutdown {
@@ -636,7 +639,7 @@ async fn finalize_stop(
         match peer_task.await {
             Ok(Ok(())) => {}
             Ok(Err(source)) => {
-                push_cleanup_failure(&mut failure, RunFailure::PeerTransport(source));
+                push_cleanup(&mut failure, RunFailure::PeerTransport(source));
             }
             Err(source) if source.is_panic() => {
                 if panic.is_none() {
@@ -644,22 +647,12 @@ async fn finalize_stop(
                 }
             }
             Err(source) => {
-                push_cleanup_failure(&mut failure, RunFailure::PeerCancelled(source));
+                push_cleanup(&mut failure, RunFailure::PeerCancelled(source));
             }
         }
     }
     node.finish_stop();
     StopOutcome { failure, panic }
-}
-
-fn push_cleanup_failure(failure: &mut Option<RunFailure>, cleanup: RunFailure) {
-    *failure = Some(match failure.take() {
-        Some(primary) => RunFailure::Cleanup {
-            primary: Box::new(primary),
-            cleanup: Box::new(cleanup),
-        },
-        None => cleanup,
-    });
 }
 
 fn finish_run(primary: Option<RunFailure>, outcome: StopOutcome) -> Result<(), RunError> {
@@ -671,7 +664,11 @@ fn finish_run(primary: Option<RunFailure>, outcome: StopOutcome) -> Result<(), R
         Some(primary) => Some(run_failure_with_cleanup(primary, cleanup)),
         None => cleanup.err(),
     };
-    failure.map_or(Ok(()), |source| Err(RunError { source }))
+    failure.map_or(Ok(()), |source| {
+        Err(RunError {
+            source: Box::new(source),
+        })
+    })
 }
 
 fn run_failure_with_cleanup(primary: RunFailure, cleanup: Result<(), RunFailure>) -> RunFailure {
@@ -679,38 +676,38 @@ fn run_failure_with_cleanup(primary: RunFailure, cleanup: Result<(), RunFailure>
         Ok(()) => primary,
         Err(cleanup) => RunFailure::Cleanup {
             primary: Box::new(primary),
-            cleanup: Box::new(cleanup),
+            cleanup: vec![cleanup],
         },
     }
 }
 
-fn background_exit(
-    joined: Option<Result<(&'static str, Result<(), RunFailure>), JoinError>>,
-) -> ExitEvent {
+fn background_exit(joined: WorkerJoin) -> ExitEvent {
     match joined {
-        Some(Ok((worker, Ok(())))) => ExitEvent::Failure(RunFailure::WorkerEnded { worker }),
-        Some(Ok((_, Err(source)))) => ExitEvent::Failure(source),
+        Some(Ok((worker, Ok(())))) => {
+            ExitEvent::Failure(Box::new(RunFailure::WorkerEnded { worker }))
+        }
+        Some(Ok((_, Err(source)))) => ExitEvent::Failure(Box::new(source)),
         Some(Err(source)) if source.is_panic() => ExitEvent::Panic(source.into_panic()),
-        Some(Err(source)) => ExitEvent::Failure(RunFailure::WorkerJoin(source)),
-        None => ExitEvent::Failure(RunFailure::WorkerEnded { worker: "all" }),
+        Some(Err(source)) => ExitEvent::Failure(Box::new(RunFailure::WorkerJoin(source))),
+        None => ExitEvent::Failure(Box::new(RunFailure::WorkerEnded { worker: "all" })),
     }
 }
 
 fn client_exit(result: Result<Result<(), RunFailure>, JoinError>) -> ExitEvent {
     match result {
-        Ok(Ok(())) => ExitEvent::Failure(RunFailure::ClientEnded),
-        Ok(Err(source)) => ExitEvent::Failure(source),
+        Ok(Ok(())) => ExitEvent::Failure(Box::new(RunFailure::ClientEnded)),
+        Ok(Err(source)) => ExitEvent::Failure(Box::new(source)),
         Err(source) if source.is_panic() => ExitEvent::Panic(source.into_panic()),
-        Err(source) => ExitEvent::Failure(RunFailure::ClientJoin(source)),
+        Err(source) => ExitEvent::Failure(Box::new(RunFailure::ClientJoin(source))),
     }
 }
 
 fn peer_exit(result: Result<Result<(), tonic::transport::Error>, JoinError>) -> ExitEvent {
     match result {
-        Ok(Ok(())) => ExitEvent::Failure(RunFailure::PeerEnded),
-        Ok(Err(source)) => ExitEvent::Failure(RunFailure::PeerTransport(source)),
+        Ok(Ok(())) => ExitEvent::Failure(Box::new(RunFailure::PeerEnded)),
+        Ok(Err(source)) => ExitEvent::Failure(Box::new(RunFailure::PeerTransport(source))),
         Err(source) if source.is_panic() => ExitEvent::Panic(source.into_panic()),
-        Err(source) => ExitEvent::Failure(RunFailure::PeerCancelled(source)),
+        Err(source) => ExitEvent::Failure(Box::new(RunFailure::PeerCancelled(source))),
     }
 }
 
@@ -739,36 +736,12 @@ fn readiness_matches(readiness: &ControlPlaneReadiness, state: &HeartbeatState) 
 }
 
 /// 只执行 `TcpSocket::bind`，不调用 listen，先于任何 Scheduler 副作用。
-fn bind_client_socket(address: SocketAddrV4) -> std::io::Result<TcpSocket> {
+fn bind_socket(address: SocketAddrV4) -> std::io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
     socket.bind(SocketAddr::V4(address))?;
     Ok(socket)
 }
-
-fn bind_peer_socket(address: SocketAddrV4) -> std::io::Result<TcpSocket> {
-    let socket = TcpSocket::new_v4()?;
-    socket.set_reuseaddr(true)?;
-    socket.bind(SocketAddr::V4(address))?;
-    Ok(socket)
-}
-
-fn network_violation(
-    network: &NetworkConfig,
-    scheduler_endpoint: &str,
-) -> Option<(&'static str, String)> {
-    if let Err(error) = scheduler_endpoint.parse::<SocketAddrV4>() {
-        return Some(("scheduler_endpoint", error.to_string()));
-    }
-    if let Err(error) = network.client_address.parse::<SocketAddrV4>() {
-        return Some(("client_address", error.to_string()));
-    }
-    if let Err(error) = network.peer_address.parse::<SocketAddrV4>() {
-        return Some(("peer_address", error.to_string()));
-    }
-    None
-}
-
 
 #[cfg(test)]
 #[path = "../tests/unit/server.rs"]

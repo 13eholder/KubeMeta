@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::{Client, ClientRunError, ControlPlaneReadiness, Error, HeartbeatConfig};
 use crate::command::{HeartbeatState, ObservationIdentity, RegionObservation};
+use crate::tasks::drain_workers;
 
 pub(super) async fn run_store(
     mut client: Client,
@@ -92,199 +94,293 @@ pub(super) async fn run_store(
 }
 
 pub(super) async fn run_regions(
-    mut client: Client,
+    client: Client,
     mut observations: watch::Receiver<Arc<HeartbeatState>>,
     ready: watch::Sender<ControlPlaneReadiness>,
     config: HeartbeatConfig,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), ClientRunError> {
-    let mut state = observations.borrow_and_update().clone();
-    let mut streams = BTreeMap::new();
-    let mut stream_observations = BTreeMap::new();
+    let (worker_stop, worker_stop_rx) = watch::channel(false);
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
+    let mut workers = JoinSet::new();
+    let mut started = BTreeSet::new();
     let mut acknowledged = BTreeMap::new();
-    let mut reported_at = BTreeMap::new();
-    let mut next_stream_generation = 0u64;
-    let mut failures = 0;
     let mut published = None;
+    let mut panic = None;
+    let context = RegionWorkerContext {
+        client,
+        observations: observations.clone(),
+        ack: ack_tx.clone(),
+        config,
+        stop: worker_stop_rx,
+    };
+
+    let primary = loop {
+        let state = observations.borrow_and_update().clone();
+        spawn_region_workers(&context, &state, &mut workers, &mut started);
+        acknowledged.retain(|region_id, identity| {
+            observation_identity_in(&state, *region_id) == Some(*identity)
+        });
+        if let Err(error) =
+            publish_readiness(&ready, &mut published, readiness_for(&state, &acknowledged))
+        {
+            break Err(error);
+        }
+
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                match changed {
+                    Err(_) => break Err(ClientRunError::StopClosed),
+                    Ok(()) if !*stop.borrow_and_update() => continue,
+                    Ok(()) => break Ok(()),
+                }
+            }
+            changed = observations.changed() => {
+                if changed.is_err() {
+                    break Err(ClientRunError::HeartbeatStateClosed);
+                }
+            }
+            Some(identity) = ack_rx.recv() => {
+                acknowledged.insert(identity.region_id, identity);
+            }
+            joined = workers.join_next(), if !workers.is_empty() => {
+                break match joined {
+                    Some(Ok((region_id, Ok(())))) => Err(ClientRunError::RegionHeartbeat {
+                        region_id,
+                        consecutive_failures: 0,
+                        source: Error::Transport(tonic::Status::unavailable("region heartbeat worker ended")),
+                    }),
+                    Some(Ok((_, Err(error)))) => Err(error),
+                    Some(Err(error)) if error.is_panic() => {
+                        panic = Some(error.into_panic());
+                        break Ok(());
+                    }
+                    Some(Err(error)) => Err(ClientRunError::WorkerJoin(error)),
+                    None => Err(ClientRunError::WorkerExited { worker: "all region heartbeats" }),
+                };
+            }
+        }
+    };
+    worker_stop.send_replace(true);
+    drop(ack_tx);
+    let cleanup = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
+    if let Some(panic) = panic {
+        std::panic::resume_unwind(panic);
+    }
+    match (primary, cleanup) {
+        (Ok(()), None) => Ok(()),
+        (Err(primary), None) => Err(primary),
+        (Ok(()), Some(cleanup)) => Err(cleanup),
+        (Err(primary), Some(cleanup)) => Err(ClientRunError::Cleanup {
+            primary: Box::new(primary),
+            cleanup: vec![cleanup],
+        }),
+    }
+}
+
+struct RegionWorkerContext {
+    client: Client,
+    observations: watch::Receiver<Arc<HeartbeatState>>,
+    ack: mpsc::UnboundedSender<ObservationIdentity>,
+    config: HeartbeatConfig,
+    stop: watch::Receiver<bool>,
+}
+
+fn spawn_region_workers(
+    context: &RegionWorkerContext,
+    state: &HeartbeatState,
+    workers: &mut JoinSet<(u64, Result<(), ClientRunError>)>,
+    started: &mut BTreeSet<u64>,
+) {
+    let HeartbeatState::Active { regions, .. } = state else {
+        return;
+    };
+    for &region_id in regions.keys() {
+        if !started.insert(region_id) {
+            continue;
+        }
+        let client = context.client.clone();
+        let observations = context.observations.clone();
+        let ack = context.ack.clone();
+        let config = context.config;
+        let stop = context.stop.clone();
+        workers.spawn(async move {
+            (
+                region_id,
+                run_region(client, region_id, observations, ack, config, stop).await,
+            )
+        });
+    }
+}
+
+async fn run_region(
+    mut client: Client,
+    region_id: u64,
+    mut observations: watch::Receiver<Arc<HeartbeatState>>,
+    ack: mpsc::UnboundedSender<ObservationIdentity>,
+    config: HeartbeatConfig,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), ClientRunError> {
+    let mut state = observations.borrow_and_update().clone();
+    let mut stream = None;
+    let mut stream_identity = None;
+    let mut reported_at = None;
+    let mut failures = 0;
 
     loop {
         if *stop.borrow_and_update() {
             return Ok(());
         }
-        let HeartbeatState::Active { regions, .. } = state.as_ref() else {
-            streams.clear();
-            stream_observations.clear();
-            acknowledged.clear();
-            reported_at.clear();
-            publish_readiness(&ready, &mut published, ControlPlaneReadiness::Pending)?;
+        let observation = region_observation(&state, region_id).cloned();
+        let Some(observation) = observation.filter(is_local_leader) else {
+            stream = None;
+            stream_identity = None;
+            reported_at = None;
             match wait_event(&mut observations, &mut stop, None).await? {
-                WaitEvent::StateChanged => state = observations.borrow_and_update().clone(),
+                WaitEvent::StateChanged => {
+                    state = observations.borrow_and_update().clone();
+                }
                 WaitEvent::Due => unreachable!(),
                 WaitEvent::Stopped => return Ok(()),
             }
             continue;
         };
-
-        let stale: Vec<_> = stream_observations
-            .iter()
-            .filter_map(|(&region_id, (identity, _))| {
-                (observation_identity_in(&state, region_id) != Some(*identity)).then_some(region_id)
-            })
-            .collect();
-        for region_id in stale {
-            streams.remove(&region_id);
-            stream_observations.remove(&region_id);
-            acknowledged.remove(&region_id);
-            reported_at.remove(&region_id);
-        }
-        publish_readiness(&ready, &mut published, readiness_for(&state, &acknowledged))?;
-
-        let mut failure = None;
-        let mut identity_changed = false;
-        for (&region_id, observation) in regions {
-            if !is_local_leader(observation) {
-                continue;
-            }
-            let identity = observation_identity(region_id, observation);
-            let due = reported_at
-                .get(&region_id)
-                .map_or_else(Instant::now, |reported| *reported + config.region_interval);
-            if acknowledged.get(&region_id) == Some(&identity) && Instant::now() < due {
-                continue;
-            }
-
-            let mut stream = streams.remove(&region_id);
-            if stream.is_none() {
-                let deadline = Instant::now() + config.ack_deadline;
-                match wait_for_identity(
-                    client.region_heartbeat(region_id),
-                    &mut observations,
-                    &mut stop,
-                    identity,
-                    deadline,
-                )
-                .await?
-                {
-                    IdentityOutcome::Complete(Ok(new_stream)) => {
-                        stream = Some(new_stream);
-                        next_stream_generation = next_stream_generation
-                            .checked_add(1)
-                            .expect("heartbeat stream generation exhausted");
-                        stream_observations.insert(region_id, (identity, next_stream_generation));
-                    }
-                    IdentityOutcome::Complete(Err(source)) => {
-                        failure = Some((region_id, identity, source));
-                        break;
-                    }
-                    IdentityOutcome::Changed => {
-                        identity_changed = true;
-                        break;
-                    }
-                    IdentityOutcome::Stopped => return Ok(()),
-                }
-            }
-
-            let stream_generation = stream_observations
-                .get(&region_id)
-                .expect("opened heartbeat stream carries its identity")
-                .1;
-            let input = observation.heartbeat.clone();
-            let deadline = Instant::now() + config.ack_deadline;
-            let exchanged = wait_for_identity(
-                stream
-                    .as_mut()
-                    .expect("heartbeat stream was opened before exchange")
-                    .exchange(&input),
-                &mut observations,
-                &mut stop,
-                identity,
-                deadline,
-            )
-            .await?;
-            match exchanged {
-                IdentityOutcome::Complete(Ok(())) => {
-                    let current = observations.borrow_and_update().clone();
-                    if observation_identity_in(&current, region_id) == Some(identity)
-                        && stream_observations.get(&region_id).is_some_and(
-                            |(current, generation)| {
-                                *current == identity && *generation == stream_generation
-                            },
-                        )
-                    {
-                        acknowledged.insert(region_id, identity);
-                        reported_at.insert(region_id, Instant::now());
-                        streams.insert(
-                            region_id,
-                            stream
-                                .take()
-                                .expect("acknowledged stream remains available"),
-                        );
-                        failures = 0;
-                    } else {
-                        stream_observations.remove(&region_id);
-                        acknowledged.remove(&region_id);
-                        reported_at.remove(&region_id);
-                        identity_changed = true;
-                        break;
-                    }
-                }
-                IdentityOutcome::Complete(Err(source)) => {
-                    stream_observations.remove(&region_id);
-                    failure = Some((region_id, identity, source));
-                    break;
-                }
-                IdentityOutcome::Changed => {
-                    stream_observations.remove(&region_id);
-                    acknowledged.remove(&region_id);
-                    reported_at.remove(&region_id);
-                    identity_changed = true;
-                    break;
-                }
-                IdentityOutcome::Stopped => return Ok(()),
-            }
+        let identity = observation_identity(region_id, &observation);
+        if stream_identity != Some(identity) {
+            stream = None;
+            stream_identity = Some(identity);
+            reported_at = None;
         }
 
-        state = observations.borrow_and_update().clone();
-        publish_readiness(&ready, &mut published, readiness_for(&state, &acknowledged))?;
-        if identity_changed {
-            continue;
-        }
-        if let Some((region_id, identity, source)) = failure {
-            failures += 1;
-            if failures >= config.max_consecutive_failures {
-                return Err(ClientRunError::RegionHeartbeat {
-                    region_id,
-                    consecutive_failures: failures,
-                    source,
-                });
-            }
-            match wait_for_retry(
-                &mut observations,
-                &mut stop,
-                identity,
-                Instant::now() + config.retry_backoff,
-            )
-            .await?
-            {
-                RetryOutcome::Due => {
-                    state = observations.borrow_and_update().clone();
-                }
-                RetryOutcome::IdentityChanged => {
-                    state = observations.borrow_and_update().clone();
-                    continue;
-                }
-                RetryOutcome::Stopped => return Ok(()),
-            }
-        } else {
-            failures = 0;
-            let due = next_region_deadline(&state, &acknowledged, &reported_at, config);
+        let due = reported_at.map_or_else(Instant::now, |reported: Instant| {
+            reported + config.region_interval
+        });
+        if Instant::now() < due {
             match wait_event(&mut observations, &mut stop, Some(due)).await? {
                 WaitEvent::StateChanged | WaitEvent::Due => {
                     state = observations.borrow_and_update().clone();
                 }
                 WaitEvent::Stopped => return Ok(()),
             }
+            continue;
         }
+
+        if stream.is_none() {
+            let deadline = Instant::now() + config.ack_deadline;
+            match wait_for_identity(
+                client.region_heartbeat(region_id),
+                &mut observations,
+                &mut stop,
+                identity,
+                deadline,
+            )
+            .await?
+            {
+                IdentityOutcome::Complete(Ok(new_stream)) => stream = Some(new_stream),
+                IdentityOutcome::Complete(Err(source)) => {
+                    failures += 1;
+                    if failures >= config.max_consecutive_failures {
+                        return Err(ClientRunError::RegionHeartbeat {
+                            region_id,
+                            consecutive_failures: failures,
+                            source,
+                        });
+                    }
+                    wait_region_retry(
+                        &mut observations,
+                        &mut state,
+                        &mut stop,
+                        identity,
+                        Instant::now() + config.retry_backoff,
+                    )
+                    .await?;
+                    continue;
+                }
+                IdentityOutcome::Changed => {
+                    state = observations.borrow_and_update().clone();
+                    continue;
+                }
+                IdentityOutcome::Stopped => return Ok(()),
+            }
+        }
+
+        let input = observation.heartbeat.clone();
+        let deadline = Instant::now() + config.ack_deadline;
+        let exchanged = wait_for_identity(
+            stream
+                .as_mut()
+                .expect("heartbeat stream was opened before exchange")
+                .exchange(&input),
+            &mut observations,
+            &mut stop,
+            identity,
+            deadline,
+        )
+        .await?;
+        match exchanged {
+            IdentityOutcome::Complete(Ok(())) => {
+                let current = observations.borrow_and_update().clone();
+                if observation_identity_in(&current, region_id) != Some(identity) {
+                    state = current;
+                    continue;
+                }
+                ack.send(identity)
+                    .map_err(|_| ClientRunError::ReadinessClosed)?;
+                reported_at = Some(Instant::now());
+                failures = 0;
+                state = current;
+            }
+            IdentityOutcome::Complete(Err(source)) => {
+                stream = None;
+                reported_at = None;
+                failures += 1;
+                if failures >= config.max_consecutive_failures {
+                    return Err(ClientRunError::RegionHeartbeat {
+                        region_id,
+                        consecutive_failures: failures,
+                        source,
+                    });
+                }
+                wait_region_retry(
+                    &mut observations,
+                    &mut state,
+                    &mut stop,
+                    identity,
+                    Instant::now() + config.retry_backoff,
+                )
+                .await?;
+            }
+            IdentityOutcome::Changed => {
+                stream = None;
+                reported_at = None;
+                state = observations.borrow_and_update().clone();
+            }
+            IdentityOutcome::Stopped => return Ok(()),
+        }
+    }
+}
+
+async fn wait_region_retry(
+    observations: &mut watch::Receiver<Arc<HeartbeatState>>,
+    state: &mut Arc<HeartbeatState>,
+    stop: &mut watch::Receiver<bool>,
+    identity: ObservationIdentity,
+    deadline: Instant,
+) -> Result<(), ClientRunError> {
+    match wait_for_retry(observations, stop, identity, deadline).await? {
+        RetryOutcome::Due | RetryOutcome::IdentityChanged => {
+            *state = observations.borrow_and_update().clone();
+        }
+        RetryOutcome::Stopped => {}
+    }
+    Ok(())
+}
+
+fn region_observation(state: &HeartbeatState, region_id: u64) -> Option<&RegionObservation> {
+    match state {
+        HeartbeatState::Pending => None,
+        HeartbeatState::Active { regions, .. } => regions.get(&region_id),
     }
 }
 
@@ -489,32 +585,6 @@ fn publish_readiness(
         *previous = Some(readiness);
     }
     Ok(())
-}
-
-fn next_region_deadline(
-    state: &HeartbeatState,
-    acknowledged: &BTreeMap<u64, ObservationIdentity>,
-    reported_at: &BTreeMap<u64, Instant>,
-    config: HeartbeatConfig,
-) -> Instant {
-    let HeartbeatState::Active { regions, .. } = state else {
-        return Instant::now() + config.region_interval;
-    };
-    regions
-        .iter()
-        .filter(|(_, observation)| is_local_leader(observation))
-        .map(|(&region_id, observation)| {
-            let identity = observation_identity(region_id, observation);
-            if acknowledged.get(&region_id) != Some(&identity) {
-                Instant::now()
-            } else {
-                reported_at
-                    .get(&region_id)
-                    .map_or_else(Instant::now, |reported| *reported + config.region_interval)
-            }
-        })
-        .min()
-        .unwrap_or_else(|| Instant::now() + config.region_interval)
 }
 
 #[cfg(test)]

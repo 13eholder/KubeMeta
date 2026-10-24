@@ -164,7 +164,7 @@ async fn test_begin_stop_then_stop_after_start_failure() {
         )
         .await
         .unwrap_err();
-    assert_eq!(write, ExecutionError::Unavailable { diagnostic: None });
+    assert_eq!(write, ExecutionError::NotAdmitted { diagnostic: None });
 
     assert!(node.check_raft_groups().await.is_ok());
     node.begin_stop();
@@ -182,7 +182,7 @@ async fn test_begin_stop_then_stop_after_start_failure() {
         )
         .await
         .unwrap_err();
-    assert_eq!(write, ExecutionError::Unavailable { diagnostic: None });
+    assert_eq!(write, ExecutionError::NotAdmitted { diagnostic: None });
 
     node.finish_stop();
     let write = node
@@ -274,7 +274,7 @@ async fn test_peer_registration_visibility() {
             .txn(route(1), command.clone())
             .await
             .unwrap_err(),
-        ExecutionError::Unavailable { diagnostic: None }
+        ExecutionError::NotAdmitted { diagnostic: None }
     );
     staged_node.stop().await.unwrap();
     staged_node.finish_stop();

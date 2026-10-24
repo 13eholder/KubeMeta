@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use kubemeta_proto::kubemeta::{self as native};
 
-use super::{ExecutionError, OutcomeUnknownCause, UnavailablePath};
+use super::{ExecutionError, OutcomeUnknownCause};
 use crate::command::{KeyRange, RegionEpoch, execution_error};
 
 fn error_kind(error: native::Error) -> native::error::Kind {
@@ -12,30 +12,29 @@ fn error_kind(error: native::Error) -> native::error::Kind {
 
 #[test]
 fn test_execution_error_kinds() {
-    let unavailable = || ExecutionError::Unavailable {
-        diagnostic: Some(Arc::from("read barrier failed")),
-    };
     let native::error::Kind::ReadUnavailable(read) = error_kind(execution_error(
-        unavailable(),
+        ExecutionError::ReadUnavailable {
+            diagnostic: Some(Arc::from("read barrier failed")),
+        },
         1,
         None,
         None,
-        UnavailablePath::Read,
     )) else {
         panic!("read path must encode ReadUnavailable");
     };
     assert_eq!(read.reason, "read barrier failed");
 
     let native::error::Kind::NotAdmitted(write) = error_kind(execution_error(
-        unavailable(),
+        ExecutionError::NotAdmitted {
+            diagnostic: Some(Arc::from("admission failed")),
+        },
         1,
         None,
         None,
-        UnavailablePath::Write,
     )) else {
         panic!("write path must encode NotAdmitted");
     };
-    assert_eq!(write.reason, "read barrier failed");
+    assert_eq!(write.reason, "admission failed");
 
     for (cause, expected, reason) in [
         (
@@ -48,18 +47,28 @@ fn test_execution_error_kinds() {
             native::outcome_unknown::Cause::ReplyLost,
             "reply lost",
         ),
+        (
+            OutcomeUnknownCause::ForwardToLeader,
+            native::outcome_unknown::Cause::ForwardToLeader,
+            "forward to leader",
+        ),
     ] {
         let native::error::Kind::OutcomeUnknown(unknown) = error_kind(execution_error(
-            ExecutionError::OutcomeUnknown { cause },
+            ExecutionError::OutcomeUnknown {
+                cause,
+                leader_peer_id: Some(3),
+                leader_store_id: Some(7),
+            },
             1,
             None,
             None,
-            UnavailablePath::Write,
         )) else {
             panic!("outcome-unknown error must keep its kind");
         };
         assert_eq!(unknown.cause, expected as i32);
         assert_eq!(unknown.reason, reason);
+        assert_eq!(unknown.leader_peer_id, Some(3));
+        assert_eq!(unknown.leader_store_id, Some(7));
     }
 
     let native::error::Kind::FutureRevision(future) = error_kind(execution_error(
@@ -70,7 +79,6 @@ fn test_execution_error_kinds() {
         1,
         None,
         None,
-        UnavailablePath::Read,
     )) else {
         panic!("future revision must keep its kind");
     };
@@ -85,7 +93,6 @@ fn test_execution_error_kinds() {
         1,
         None,
         None,
-        UnavailablePath::Read,
     )) else {
         panic!("region mismatch must keep its kind");
     };
@@ -97,7 +104,6 @@ fn test_execution_error_kinds() {
         9,
         None,
         None,
-        UnavailablePath::Read,
     )) else {
         panic!("missing region must keep its kind");
     };
@@ -118,7 +124,6 @@ fn test_execution_error_kinds() {
         1,
         None,
         None,
-        UnavailablePath::Read,
     )) else {
         panic!("epoch mismatch must keep its kind");
     };
@@ -152,7 +157,6 @@ fn test_execution_error_kinds() {
         1,
         Some(requested.clone()),
         Some(&current),
-        UnavailablePath::Read,
     )) else {
         panic!("out-of-region error must keep its kind");
     };
@@ -171,7 +175,6 @@ fn test_execution_error_kinds() {
         9,
         None,
         None,
-        UnavailablePath::Read,
     )) else {
         panic!("out-of-region error must keep its kind");
     };
@@ -185,7 +188,6 @@ fn test_execution_error_kinds() {
         1,
         None,
         None,
-        UnavailablePath::Write,
     )) else {
         panic!("not-leader error must keep its kind");
     };

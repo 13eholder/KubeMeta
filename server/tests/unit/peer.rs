@@ -540,7 +540,7 @@ async fn test_peer_expired_write_does_not_consume_revision() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(expired, ExecutionError::Unavailable { .. }));
+    assert!(matches!(expired, ExecutionError::NotAdmitted { .. }));
     let write = peer
         .txn(
             meta(1),
@@ -786,7 +786,7 @@ async fn test_close_rejects_new_admissions() {
     peer.close();
     peer.close();
     let key = b"/registry/pods/default/closed";
-    let closed = ExecutionError::Unavailable {
+    let closed = ExecutionError::NotAdmitted {
         diagnostic: Some(Arc::from("peer execution is closed to new admissions")),
     };
     let write = peer
@@ -798,7 +798,12 @@ async fn test_close_rejects_new_admissions() {
         .range(meta(1), far_deadline(), point_range(key))
         .await
         .unwrap_err();
-    assert_eq!(read, closed);
+    assert_eq!(
+        read,
+        ExecutionError::ReadUnavailable {
+            diagnostic: Some(Arc::from("peer execution is closed to new admissions")),
+        }
+    );
     stop_peer(&peer, &tasks, fixture).await;
 }
 
@@ -839,7 +844,10 @@ async fn test_close_rejects_queued_work_before_admission() {
         let error = result.unwrap_err();
         assert!(matches!(
             error,
-            ExecutionError::NotLeader { .. } | ExecutionError::Unavailable { .. }
+            ExecutionError::NotLeader { .. }
+                | ExecutionError::NotAdmitted { .. }
+                | ExecutionError::ReadUnavailable { .. }
+                | ExecutionError::OutcomeUnknown { .. }
         ));
     }
     assert_eq!(peer.raft_group.view().watermark(), 0);
@@ -849,7 +857,7 @@ async fn test_close_rejects_queued_work_before_admission() {
         .unwrap_err();
     assert_eq!(
         write,
-        ExecutionError::Unavailable {
+        ExecutionError::NotAdmitted {
             diagnostic: Some(Arc::from("peer execution is closed to new admissions")),
         }
     );
@@ -894,7 +902,7 @@ async fn test_close_lets_admitted_work_settle_with_real_results() {
             .unwrap();
         match result {
             Ok(outcome) => revisions.push(outcome.revision),
-            Err(ExecutionError::Unavailable { .. }) => {}
+            Err(ExecutionError::NotAdmitted { .. }) => {}
             Err(error) => panic!("close must not corrupt admitted work: {error}"),
         }
     }
@@ -917,7 +925,7 @@ fn test_admission_gate_rejects_waiting_to_admitting_after_close() {
     let (waiting_stage, waiting_rx) = watch::channel(WriteStage::Waiting);
     assert!(matches!(
         gate.begin_admission(&waiting_stage).unwrap_err(),
-        ExecutionError::Unavailable { .. }
+        ExecutionError::NotAdmitted { .. }
     ));
     assert_eq!(*waiting_rx.borrow(), WriteStage::Waiting);
 }

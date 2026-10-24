@@ -1,4 +1,5 @@
-use std::fs;
+use std::net::SocketAddrV4;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,6 +16,11 @@ pub enum ConfigLoadError {
     Io(#[from] std::io::Error),
     #[error("parse config file failed")]
     Toml(#[from] toml::de::Error),
+    #[error("invalid config {field}: {reason}")]
+    Invalid {
+        field: &'static str,
+        reason: &'static str,
+    },
 }
 
 /// 配置由部署方保证正确；本类型只定义分层 TOML schema。
@@ -34,14 +40,14 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkConfig {
-    pub(crate) client_address: String,
-    pub(crate) peer_address: String,
+    pub(crate) client_address: SocketAddrV4,
+    pub(crate) peer_address: SocketAddrV4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SchedulerConfig {
-    pub(crate) endpoint: String,
+    pub(crate) endpoint: SocketAddrV4,
     #[serde(default = "default_store_heartbeat_interval_ms")]
     pub(crate) store_heartbeat_interval_ms: u64,
     #[serde(default = "default_region_heartbeat_interval_ms")]
@@ -64,15 +70,15 @@ pub(crate) struct NodeConfig {
     pub(crate) command_timeout_ms: u64,
     /// per-Region admission permit 容量。
     #[serde(default = "default_admission_permits")]
-    pub(crate) admission_permits: usize,
+    pub(crate) admission_permits: NonZeroUsize,
 }
 
 fn default_command_timeout_ms() -> u64 {
     3000
 }
 
-fn default_admission_permits() -> usize {
-    128
+fn default_admission_permits() -> NonZeroUsize {
+    NonZeroUsize::new(128).expect("default admission permits must be nonzero")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -174,16 +180,18 @@ fn default_region_start_timeout_ms() -> u64 {
 impl Config {
     /// 读取固定 TOML 文件。字段值及启动前 data_dir 状态由部署方保证。
     pub fn load() -> Result<Self, ConfigLoadError> {
-        let contents = fs::read_to_string(CONFIG_FILE)?;
-        Ok(Self::from_toml(&contents)?)
+        let contents = fs_err::read_to_string(CONFIG_FILE)?;
+        let config = Self::from_toml(&contents)?;
+        config.validate()?;
+        Ok(config)
     }
 
     /// 构造与配置文件同形的可信配置；等待期限与容量按默认值。
     /// 监听地址与通告 URL 由调用方独立提供并原样保存，不互相推导。
     pub fn new(
-        client_address: String,
-        peer_address: String,
-        scheduler_endpoint: String,
+        client_address: SocketAddrV4,
+        peer_address: SocketAddrV4,
+        scheduler_endpoint: SocketAddrV4,
         data_dir: PathBuf,
         snap_dir: PathBuf,
     ) -> Self {
@@ -202,7 +210,7 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn new_cluster(
         network: NetworkConfig,
-        scheduler_endpoint: String,
+        scheduler_endpoint: SocketAddrV4,
         cluster: ClusterConfig,
         data_dir: PathBuf,
         snap_dir: PathBuf,
@@ -214,7 +222,7 @@ impl Config {
     fn from_parts(
         network: NetworkConfig,
         cluster: ClusterConfig,
-        scheduler_endpoint: String,
+        scheduler_endpoint: SocketAddrV4,
         data_dir: PathBuf,
         snap_dir: PathBuf,
     ) -> Self {
@@ -235,16 +243,71 @@ impl Config {
         }
     }
 
-    pub fn with_heartbeat_intervals(mut self, store: Duration, region: Duration) -> Self {
-        self.scheduler.store_heartbeat_interval_ms = store.as_millis() as u64;
-        self.scheduler.region_heartbeat_interval_ms = region.as_millis() as u64;
-        self
+    pub fn with_heartbeat_intervals(
+        mut self,
+        store: Duration,
+        region: Duration,
+    ) -> Result<Self, ConfigLoadError> {
+        self.scheduler.store_heartbeat_interval_ms =
+            heartbeat_millis(store, "scheduler.store_heartbeat_interval_ms")?;
+        self.scheduler.region_heartbeat_interval_ms =
+            heartbeat_millis(region, "scheduler.region_heartbeat_interval_ms")?;
+        Ok(self)
     }
 
     /// 解析 TOML 内容；语法与 schema 错误按原生解析错误返回。
     fn from_toml(contents: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(contents)
     }
+
+    fn validate(&self) -> Result<(), ConfigLoadError> {
+        for (field, value) in [
+            (
+                "scheduler.store_heartbeat_interval_ms",
+                self.scheduler.store_heartbeat_interval_ms,
+            ),
+            (
+                "scheduler.region_heartbeat_interval_ms",
+                self.scheduler.region_heartbeat_interval_ms,
+            ),
+            ("node.command_timeout_ms", self.node.command_timeout_ms),
+            (
+                "raft.snapshot_chunk_bytes",
+                self.raft.snapshot_chunk_bytes as u64,
+            ),
+            (
+                "raft.max_payload_entries",
+                self.raft.max_payload_entries as u64,
+            ),
+            (
+                "raft.install_snapshot_timeout_ms",
+                self.raft.install_snapshot_timeout_ms,
+            ),
+            (
+                "raft.region_start_timeout_ms",
+                self.raft.region_start_timeout_ms,
+            ),
+        ] {
+            if value == 0 {
+                return Err(ConfigLoadError::Invalid {
+                    field,
+                    reason: "value must be positive",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn heartbeat_millis(value: Duration, field: &'static str) -> Result<u64, ConfigLoadError> {
+    let millis = value.as_millis();
+    if millis == 0 || millis > u128::from(u64::MAX) {
+        return Err(ConfigLoadError::Invalid {
+            field,
+            reason: "duration must be between 1ms and u64::MAX ms",
+        });
+    }
+    Ok(millis as u64)
 }
 
 #[cfg(test)]

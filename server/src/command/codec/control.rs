@@ -21,9 +21,7 @@ pub(crate) fn decode_get_members(
         return Err(ControlDecodeError::Protocol("response header is missing"));
     };
     if let Some(error) = header.error {
-        return Err(ControlDecodeError::Remote(
-            super::super::RemoteRejection::new(error),
-        ));
+        return Err(super::remote_rejection(error));
     }
     if header.cluster_id == 0 {
         return Err(ControlDecodeError::Protocol(

@@ -107,66 +107,71 @@ async fn process_request(
             count,
             min_revision,
             deadline,
-            mut reply,
+            reply,
         } => {
-            let encoded = encode_tso_allocate(client.cluster_id, count, min_revision);
-            let result = match encoded {
-                Ok(request) => {
-                    match exchange_until_reply(client, stream, request, deadline, &mut reply, stop)
-                        .await
-                    {
-                        ExchangeOutcome::Response(response) => {
-                            decode_tso_allocation(response, client.cluster_id, count, min_revision)
-                                .map_err(|source| revision_failure(Error::Decode(source)))
-                        }
-                        ExchangeOutcome::Error(error) => Err(revision_failure(error)),
-                        ExchangeOutcome::Canceled => return RequestOutcome::Complete,
-                        ExchangeOutcome::Stopped => {
-                            let _ = reply.send(Err(RevisionFailure::Closed));
-                            return RequestOutcome::Stopped;
-                        }
-                        ExchangeOutcome::StopClosed => {
-                            let _ = reply.send(Err(RevisionFailure::Closed));
-                            return RequestOutcome::StopClosed;
-                        }
-                    }
-                }
-                Err(error) => Err(revision_failure(Error::Decode(error))),
-            };
-            let _ = reply.send(result);
+            process_operation(
+                client,
+                stream,
+                encode_tso_allocate(client.cluster_id, count, min_revision),
+                deadline,
+                reply,
+                stop,
+                |response| decode_tso_allocation(response, client.cluster_id, count, min_revision),
+            )
+            .await
         }
         RevisionRequest::Peek {
             min_revision,
             deadline,
-            mut reply,
+            reply,
         } => {
-            let encoded = encode_tso_peek(client.cluster_id, min_revision);
-            let result = match encoded {
-                Ok(request) => {
-                    match exchange_until_reply(client, stream, request, deadline, &mut reply, stop)
-                        .await
-                    {
-                        ExchangeOutcome::Response(response) => {
-                            decode_tso_peek(response, client.cluster_id, min_revision)
-                                .map_err(|source| revision_failure(Error::Decode(source)))
-                        }
-                        ExchangeOutcome::Error(error) => Err(revision_failure(error)),
-                        ExchangeOutcome::Canceled => return RequestOutcome::Complete,
-                        ExchangeOutcome::Stopped => {
-                            let _ = reply.send(Err(RevisionFailure::Closed));
-                            return RequestOutcome::Stopped;
-                        }
-                        ExchangeOutcome::StopClosed => {
-                            let _ = reply.send(Err(RevisionFailure::Closed));
-                            return RequestOutcome::StopClosed;
-                        }
-                    }
-                }
-                Err(error) => Err(revision_failure(Error::Decode(error))),
-            };
-            let _ = reply.send(result);
+            process_operation(
+                client,
+                stream,
+                encode_tso_peek(client.cluster_id, min_revision),
+                deadline,
+                reply,
+                stop,
+                |response| decode_tso_peek(response, client.cluster_id, min_revision),
+            )
+            .await
         }
     }
+}
+
+async fn process_operation<T, D>(
+    client: &Client,
+    stream: &mut Option<TsoStream>,
+    encoded: Result<native::TsoRequest, ControlDecodeError>,
+    deadline: Instant,
+    mut reply: oneshot::Sender<Result<T, RevisionFailure>>,
+    stop: &mut watch::Receiver<bool>,
+    decode: D,
+) -> RequestOutcome
+where
+    D: FnOnce(native::TsoResponse) -> Result<T, ControlDecodeError>,
+{
+    let result = match encoded {
+        Ok(request) => {
+            match exchange_until_reply(client, stream, request, deadline, &mut reply, stop).await {
+                ExchangeOutcome::Response(response) => {
+                    decode(response).map_err(|source| revision_failure(Error::Decode(source)))
+                }
+                ExchangeOutcome::Error(error) => Err(revision_failure(error)),
+                ExchangeOutcome::Canceled => return RequestOutcome::Complete,
+                ExchangeOutcome::Stopped => {
+                    let _ = reply.send(Err(RevisionFailure::Closed));
+                    return RequestOutcome::Stopped;
+                }
+                ExchangeOutcome::StopClosed => {
+                    let _ = reply.send(Err(RevisionFailure::Closed));
+                    return RequestOutcome::StopClosed;
+                }
+            }
+        }
+        Err(error) => Err(revision_failure(Error::Decode(error))),
+    };
+    let _ = reply.send(result);
     RequestOutcome::Complete
 }
 
@@ -193,7 +198,7 @@ async fn exchange_until_reply<T>(
         }
         let rpc_deadline = deadline.min(now + client.rpc_deadline);
         let result = {
-            let exchange = exchange_once(&client.inner, stream, request.clone());
+            let exchange = exchange_once(&client.inner, stream, request);
             tokio::pin!(exchange);
             loop {
                 tokio::select! {

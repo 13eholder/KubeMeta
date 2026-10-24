@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::file::{SnapshotFile, TempPath};
+use super::format::{SnapshotDataMeta, encode_payload, read_meta};
+use super::{Node, NodeId, SnapshotStoreError};
+use crate::mvcc::MvccView;
 use openraft::{LogId, SnapshotMeta};
 
-use super::file::{SnapshotFile, TempPath};
-use super::format::{SnapshotData, SnapshotDataMeta, encode_payload, read_meta};
-use super::{Node, NodeId, SnapshotStoreError};
+use crate::tasks::join_error;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct SnapshotKey {
@@ -36,7 +38,7 @@ struct StoreInner {
     region_id: u64,
     dir: PathBuf,
     snap_id: AtomicU64,
-    snapshots: Mutex<BTreeMap<SnapshotKey, SnapshotMeta<NodeId, Node>>>,
+    current: Mutex<Option<SnapshotMeta<NodeId, Node>>>,
 }
 
 impl SnapshotStore {
@@ -62,19 +64,21 @@ impl SnapshotStore {
             }
 
             let (key, meta, id) = Self::recover(entry, region_id)?;
-            snap_id = snap_id.max(id);
+            snap_id = snap_id.max(
+                id.checked_add(1)
+                    .expect("snapshot identifier space exhausted"),
+            );
             snapshots.insert(key, meta);
         }
 
-        if let Some((current, _)) = snapshots.last_key_value() {
-            let current = current.clone();
-            let stale: Vec<_> = snapshots
-                .keys()
-                .filter(|key| *key != &current)
-                .map(|key| snapshot_path(&dir, &key.snapshot_id))
-                .collect();
+        let current = snapshots.pop_last().map(|(_, meta)| meta);
+        if let Some(current) = &current {
+            let stale = snapshots
+                .values()
+                .filter(|meta| meta.snapshot_id != current.snapshot_id)
+                .map(|meta| snapshot_path(&dir, &meta.snapshot_id))
+                .collect::<Vec<_>>();
             remove_files(stale);
-            snapshots.retain(|key, _| key == &current);
         }
 
         Ok(Self {
@@ -82,7 +86,7 @@ impl SnapshotStore {
                 region_id,
                 dir,
                 snap_id: AtomicU64::new(snap_id),
-                snapshots: Mutex::new(snapshots),
+                current: Mutex::new(current),
             }),
         })
     }
@@ -152,19 +156,23 @@ impl SnapshotManager {
         }
     }
 
-    pub(crate) fn create_store(&self, region_id: u64) -> Result<SnapshotStore, SnapshotStoreError> {
-        let mut stores = self.stores.lock().unwrap();
-        assert!(
-            !stores.contains_key(&region_id),
-            "snapshot store for region {region_id} already exists"
-        );
-        let store = SnapshotStore::new(self.dir.clone(), region_id)?;
-        stores.insert(region_id, store.clone());
-        Ok(store)
-    }
-
-    pub(crate) fn get(&self, region_id: u64) -> Option<SnapshotStore> {
-        self.stores.lock().unwrap().get(&region_id).cloned()
+    pub(crate) async fn create_store(
+        &self,
+        region_id: u64,
+    ) -> Result<SnapshotStore, SnapshotStoreError> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut stores = manager.stores.lock().unwrap();
+            assert!(
+                !stores.contains_key(&region_id),
+                "snapshot store for region {region_id} already exists"
+            );
+            let store = SnapshotStore::new(manager.dir.clone(), region_id)?;
+            stores.insert(region_id, store.clone());
+            Ok(store)
+        })
+        .await
+        .map_err(|error| io::Error::other(join_error(error)))?
     }
 }
 
@@ -206,30 +214,58 @@ impl SnapshotStore {
         file: fs_err::File,
         temp_path: PathBuf,
         final_path: PathBuf,
+        meta: SnapshotMeta<NodeId, Node>,
         write: impl FnOnce(fs_err::File) -> io::Result<fs_err::File>,
-    ) -> io::Result<fs_err::File> {
+    ) -> io::Result<(fs_err::File, PublishOutcome)> {
         let mut temp = TempPath::new(temp_path);
         let file = write(file)?;
         file.sync_all()?;
+        let mut current = self.inner.current.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|current| meta.last_log_id <= current.last_log_id)
+        {
+            temp.keep();
+            return Ok((file, PublishOutcome::Obsolete));
+        }
         temp.rename_to(&final_path)?;
         self.sync_dir()?;
+        let stale = current
+            .replace(meta)
+            .map(|old| self.snap_file_path(&old.snapshot_id));
+        drop(current);
+        if let Some(stale) = stale {
+            remove_files([stale]);
+        }
         temp.keep();
-        Ok(fs_err::File::from_parts(file.into_file(), final_path))
+        Ok((
+            fs_err::File::from_parts(file.into_file(), final_path),
+            PublishOutcome::Published,
+        ))
     }
-
-    pub(in crate::raft) async fn build(&self, payload: SnapshotData) -> io::Result<SnapshotFile> {
-        let final_path = self.snap_file_path(&payload.meta.snapshot_meta.snapshot_id);
+    pub(in crate::raft) async fn build(
+        &self,
+        data_meta: SnapshotDataMeta,
+        view: MvccView,
+    ) -> io::Result<(SnapshotFile, PublishOutcome)> {
+        let final_path = self.snap_file_path(&data_meta.snapshot_meta.snapshot_id);
+        let meta = data_meta.snapshot_meta.clone();
         let store = self.clone();
-        let file = tokio::task::spawn_blocking(move || {
+        let (file, outcome) = tokio::task::spawn_blocking(move || {
             let file = store.create_temp_file()?;
             let temp_path = file.path().to_path_buf();
-            store.persist(file, temp_path, final_path, |file| {
-                encode_payload(file, payload)
+            store.persist(file, temp_path, final_path, meta, move |file| {
+                let count = u64::try_from(view.record_count()).map_err(io::Error::other)?;
+                encode_payload(file, data_meta, count, view.records().cloned())
             })
         })
         .await
-        .map_err(io::Error::other)??;
-        Ok(SnapshotFile::from_file(file, true))
+        .map_err(|error| io::Error::other(join_error(error)))??;
+        let mut file = SnapshotFile::from_file(file, true);
+        if matches!(outcome, PublishOutcome::Published) {
+            file.set_keep();
+        }
+        Ok((file, outcome))
     }
 
     pub(in crate::raft) async fn commit(
@@ -241,14 +277,14 @@ impl SnapshotStore {
         let final_path = self.snap_file_path(&meta.snapshot_id);
         let std_file = file.lend_std().await?;
         let store = self.clone();
-        let std_file =
-            tokio::task::spawn_blocking(move || store.persist(std_file, temp_path, final_path, Ok))
-                .await
-                .map_err(io::Error::other)??;
+        let meta = meta.clone();
+        let (std_file, outcome) = tokio::task::spawn_blocking(move || {
+            store.persist(std_file, temp_path, final_path, meta, Ok)
+        })
+        .await
+        .map_err(|error| io::Error::other(join_error(error)))??;
 
         file.reclaim_std(std_file);
-
-        let outcome = self.publish(meta.clone());
         if matches!(&outcome, PublishOutcome::Published) {
             file.set_keep();
         }
@@ -261,48 +297,29 @@ impl SnapshotStore {
 
     #[cfg(test)]
     pub(super) fn current(&self) -> Option<(SnapshotMeta<NodeId, Node>, PathBuf)> {
-        let snapshots = self.inner.snapshots.lock().unwrap();
-        snapshots
-            .last_key_value()
-            .map(|(key, meta)| (meta.clone(), self.snap_file_path(&key.snapshot_id)))
+        let current = self.inner.current.lock().unwrap();
+        current
+            .as_ref()
+            .map(|meta| (meta.clone(), self.snap_file_path(&meta.snapshot_id)))
     }
 
-    pub(in crate::raft) fn open_current(
+    pub(in crate::raft) async fn open_current(
         &self,
     ) -> io::Result<Option<(SnapshotMeta<NodeId, Node>, SnapshotFile)>> {
-        let snapshots = self.inner.snapshots.lock().unwrap();
-        let Some((key, meta)) = snapshots.last_key_value() else {
-            return Ok(None);
-        };
-        let path = self.snap_file_path(&key.snapshot_id);
-        let file = SnapshotFile::from_file(fs_err::File::open(&path)?, false);
-        Ok(Some((meta.clone(), file)))
-    }
-
-    pub(in crate::raft) fn publish(&self, meta: SnapshotMeta<NodeId, Node>) -> PublishOutcome {
-        let key = snapshot_key(&meta);
-        let stale = {
-            let mut snapshots = self.inner.snapshots.lock().unwrap();
-            if snapshots
-                .last_key_value()
-                .is_some_and(|(latest, _)| key.last_log_id <= latest.last_log_id)
-            {
-                return PublishOutcome::Obsolete;
-            }
-
-            let stale: Vec<PathBuf> = std::mem::take(&mut *snapshots)
-                .into_keys()
-                .filter(|old| old.snapshot_id != key.snapshot_id)
-                .map(|old| self.snap_file_path(&old.snapshot_id))
-                .collect();
-            snapshots.insert(key, meta);
-            stale
-        };
-        remove_files(stale);
-        PublishOutcome::Published
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let current = store.inner.current.lock().unwrap();
+            let Some(meta) = current.as_ref() else {
+                return Ok(None);
+            };
+            let path = store.snap_file_path(&meta.snapshot_id);
+            let file = SnapshotFile::from_file(fs_err::File::open(&path)?, false);
+            Ok(Some((meta.clone(), file)))
+        })
+        .await
+        .map_err(|error| io::Error::other(join_error(error)))?
     }
 }
-
 fn remove_files(paths: impl IntoIterator<Item = PathBuf>) {
     for path in paths {
         let _ = fs_err::remove_file(path);
@@ -311,13 +328,6 @@ fn remove_files(paths: impl IntoIterator<Item = PathBuf>) {
 
 fn snapshot_path(dir: &Path, snapshot_id: &str) -> PathBuf {
     dir.join(format!("{snapshot_id}.snap"))
-}
-
-fn snapshot_key(meta: &SnapshotMeta<NodeId, Node>) -> SnapshotKey {
-    SnapshotKey {
-        last_log_id: meta.last_log_id,
-        snapshot_id: meta.snapshot_id.clone(),
-    }
 }
 
 fn is_snapshot_file(path: &Path) -> bool {

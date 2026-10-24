@@ -197,6 +197,8 @@ func MapError(err *native.Error) error {
 		case native.OutcomeUnknown_REPLY_LOST:
 			// 回执丢失：不编造超时，明确说明可能已生效。
 			return status.Errorf(codes.Unknown, "compat: outcome unknown after reply loss, the write may have taken effect: %s", diagnostic)
+		case native.OutcomeUnknown_FORWARD_TO_LEADER:
+			return status.Errorf(codes.Unknown, "compat: outcome unknown after leadership changed, the write may have taken effect: %s", diagnostic)
 		default:
 			return unmappedError("outcome unknown cause is missing or unknown", diagnostic)
 		}
