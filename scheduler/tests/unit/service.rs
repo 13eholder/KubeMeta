@@ -77,8 +77,8 @@ async fn open_with(dir: &Path, record: AllocatorRecord) -> Fixture {
     let (metadata, _initial, tso_record) =
         Metadata::open(&config, Arc::clone(&fatal)).await.unwrap();
     metadata.persist_allocator(record).await.unwrap();
-    let allocator = Allocator::new(Arc::clone(&metadata), record).unwrap();
-    let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record).unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), record);
+    let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record);
     let scheduler = Scheduler::new(
         Arc::clone(&metadata),
         Arc::clone(&allocator),

@@ -1,6 +1,6 @@
 # 模块边界：封装单元与依赖禁令
 
-**最后核实**：2026-10-24
+**最后核实**：2026-10-30
 
 ## 核心规则
 
@@ -31,7 +31,7 @@
 
 装配层只能消费白名单出口。raft的proto/tonic依赖仅用于Raft数据面；command的proto依赖仅用于纯转换；mvcc无协议或网络运行依赖。独立scheduler服务crate只作为server的测试依赖，生产经Client通信。
 
-`context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，只依赖标准库与tokio同步原语，不感知写/读业务类型；固定worker共用join与cleanup聚合。`server/io.rs`保存client/peer共享的中立连接IO与关闭能力，Raft服务不独占该实现。
+`context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，依赖标准库、tokio同步原语与tracing，不感知写/读业务类型；固定worker共用join、首个运行失败返回及额外失败日志。`server/io.rs`保存client/peer共享的中立连接IO与关闭能力，Raft服务不独占该实现。
 
 server调用bootstrap的预检与assemble出口，消费返回的真实地址/身份/资源；bootstrap不引用server工具或类型。身份I/O属于bootstrap/identity，拓扑发现与严格校验属于bootstrap/topology，资源与启动计划属于bootstrap/node；启动/取消/停止流程唯一owner为Server。
 
@@ -44,6 +44,8 @@ Raft模块拥有SnapshotManager与per-Region SnapStore；NodeStorage在单Store�
 Peer构造、start返回与register三阶段复核身份；`PeerStartMode`只作为start参数，不写入Peer或NodeContext。NodeStorage.start在自身调用帧创建RaftGroup与Peer、先全部stage后逐组start/register；失败后已创建资源由Router持有并纳入NodeStorage.stop。Peer.close与接纳/admission/重入共用门禁，Peer.stop只停本组。
 
 - `SharedStorage`定义于raft的内部`log_store`子模块，经raft根导出供bootstrap准备与node持有；各Region的LogStore复用同一数据库，`region_has_state`汇总vote、committed、purged与日志事实并保留来源。底层引擎是共享机制crate的`kubemeta_rocksdb::Db`；共享crate拥有打开、全部CF禁用压缩、同步批量写、pinned点查与迭代机制，是workspace内唯一直接依赖`rust-rocksdb`的package，业务CF名称、key布局与编码分别留在server/scheduler，不能下沉到共享crate。OpenRaft调用顺序在async边界保持，真实DB操作经受控阻塞执行段，panic继续fail-fast。
+
+MVCC 根出口包含候选恢复所需的 RestoreError，持有纯领域 revision 与诊断，不携带 Raft/Region 概念。Raft 在快照边界消费恢复结果，持有 metadata、水位与持久提交/发布责任。tracing 是两个 Rust crate 的事件依赖，tracing-subscriber 只在可执行入口安装，不创建日志机制 crate。
 
 ## scheduler crate 模块边界
 

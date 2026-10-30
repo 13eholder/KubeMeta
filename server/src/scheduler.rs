@@ -26,7 +26,7 @@ use crate::command::{
 mod heartbeat;
 mod tso;
 
-use crate::tasks::{CleanupError, display_cleanup, drain_workers};
+use crate::tasks::drain_workers;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ControlPlaneReadiness {
@@ -148,8 +148,6 @@ impl Error {
 pub(crate) enum ClientRunError {
     #[error("revision request receiver closed before stop")]
     RevisionRequestsClosed,
-    #[error("client stop signal closed before stop")]
-    StopClosed,
     #[error("heartbeat state receiver closed")]
     HeartbeatStateClosed,
     #[error("control-plane readiness receiver closed")]
@@ -172,33 +170,6 @@ pub(crate) enum ClientRunError {
     WorkerExited { worker: &'static str },
     #[error("client worker join failed")]
     WorkerJoin(#[source] JoinError),
-    #[error("client worker cleanup failed after {primary}; cleanup: {}", display_cleanup(.cleanup))]
-    Cleanup {
-        #[source]
-        primary: Box<ClientRunError>,
-        cleanup: Vec<ClientRunError>,
-    },
-}
-
-impl CleanupError for ClientRunError {
-    fn append_cleanup(self, cleanup: Self) -> Self {
-        match self {
-            Self::Cleanup {
-                primary,
-                cleanup: mut cleanups,
-            } => {
-                cleanups.push(cleanup);
-                Self::Cleanup {
-                    primary,
-                    cleanup: cleanups,
-                }
-            }
-            primary => Self::Cleanup {
-                primary: Box::new(primary),
-                cleanup: vec![cleanup],
-            },
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,10 +296,9 @@ impl Client {
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    match changed {
-                        Err(_) => primary = Some(ClientRunError::StopClosed),
-                        Ok(()) if !*stop.borrow_and_update() => continue,
-                        Ok(()) => {}
+                    changed.expect("client stop sender must outlive the driver");
+                    if !*stop.borrow_and_update() {
+                        continue;
                     }
                     break;
                 }
@@ -347,19 +317,18 @@ impl Client {
             }
         }
         worker_stop.send_replace(true);
-        let cleanup = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
+        let secondary = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
         if let Some(panic) = panic {
             resume_unwind(panic);
         }
-        match (primary, cleanup) {
-            (Some(primary), Some(cleanup)) => Err(ClientRunError::Cleanup {
-                primary: Box::new(primary),
-                cleanup: vec![cleanup],
-            }),
-            (Some(primary), None) => Err(primary),
-            (None, Some(cleanup)) => Err(cleanup),
-            (None, None) => Ok(()),
+        if let Some(error) = secondary {
+            if primary.is_some() {
+                tracing::error!(event = "worker.failed", phase = "client_drain", error = ?error);
+            } else {
+                primary = Some(error);
+            }
         }
+        primary.map_or(Ok(()), Err)
     }
 
     async fn discover_cluster(&mut self, deadline: Instant) -> Result<u64, Error> {
@@ -529,12 +498,11 @@ struct RegionHeartbeatStream {
 
 impl RegionHeartbeatStream {
     async fn exchange(&mut self, input: &RegionHeartbeat) -> Result<(), Error> {
-        if input.region_id != self.region_id {
-            return Err(Error::Decode(ControlDecodeError::Protocol(
-                "region heartbeat input does not match the stream region",
-            )));
-        }
-        let request = encode_region_heartbeat(self.cluster_id, input).map_err(Error::Decode)?;
+        assert_eq!(
+            input.region_id, self.region_id,
+            "heartbeat input must match its stream region"
+        );
+        let request = encode_region_heartbeat(self.cluster_id, input);
         self.requests.send(request).await.map_err(|_| {
             Error::Transport(Status::unavailable(
                 "region heartbeat request stream is closed",

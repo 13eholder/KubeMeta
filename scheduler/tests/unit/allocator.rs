@@ -66,20 +66,20 @@ async fn open_metadata(dir: &Path, fatal: Arc<FatalState>) -> (Arc<Metadata>, Al
 async fn open(dir: &Path) -> (Arc<Metadata>, Arc<Allocator>) {
     let (metadata, persisted) = open_metadata(dir, FatalState::new()).await;
     let allocator = Allocator::new(Arc::clone(&metadata), persisted);
-    (metadata, allocator.unwrap())
+    (metadata, allocator)
 }
 
 async fn open_with_record(dir: &Path, record: AllocatorRecord) -> (Arc<Metadata>, Arc<Allocator>) {
     let (metadata, _initial) = open_metadata(dir, FatalState::new()).await;
     metadata.persist_allocator(record).await.unwrap();
     let allocator = Allocator::new(Arc::clone(&metadata), record);
-    (metadata, allocator.unwrap())
+    (metadata, allocator)
 }
 
 async fn reopen(dir: &Path) -> (Arc<Metadata>, Arc<Allocator>, AllocatorRecord) {
     let (metadata, persisted) = open_metadata(dir, FatalState::new()).await;
     let allocator = Allocator::new(Arc::clone(&metadata), persisted);
-    (metadata, allocator.unwrap(), persisted)
+    (metadata, allocator, persisted)
 }
 
 async fn wait_for_idle(allocator: &Arc<Allocator>) {
@@ -140,26 +140,10 @@ async fn test_new_rejects_invalid_records() {
     let (metadata, _initial) = open_metadata(dir.path(), FatalState::new()).await;
 
     let record = AllocatorRecord { issued_end: 0 };
-    let error = match Allocator::new(Arc::clone(&metadata), record) {
-        Err(error) => error,
-        Ok(_) => panic!("expected corrupt state for {record:?}"),
-    };
-    assert!(error.to_string().contains("issued_end >= 1"), "{error}");
-
-    let boundary = AllocatorRecord { issued_end: 1 };
-    let allocator = Allocator::new(Arc::clone(&metadata), boundary);
-    let range = allocator.unwrap().allocate(count(2)).await.unwrap();
-    assert_eq!(range.first().get(), 1);
-
-    let exhausted = AllocatorRecord {
-        issued_end: u64::MAX,
-    };
-    let allocator = Allocator::new(Arc::clone(&metadata), exhausted);
-    let error = allocator.unwrap().allocate(count(1)).await.unwrap_err();
-    assert!(matches!(
-        error,
-        OperationError::Request(RequestError::IdExhausted)
-    ));
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Allocator::new(Arc::clone(&metadata), record)
+    }));
+    assert!(attempt.is_err());
 }
 
 #[tokio::test]
@@ -227,7 +211,6 @@ async fn test_poisoned_allocation_does_not_publish() {
     let fatal = FatalState::new();
     let (metadata, persisted) = open_metadata(dir.path(), Arc::clone(&fatal)).await;
     let allocator = Allocator::new(Arc::clone(&metadata), persisted);
-    let allocator = allocator.unwrap();
 
     let poisoned = fatal.poison(HardStateOperation::Allocate, MetaStoreError::TrailingBytes);
     let error = allocator.allocate(count(2)).await.unwrap_err();

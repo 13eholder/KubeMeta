@@ -9,27 +9,30 @@ pub(crate) fn encode_tso_allocate(
     cluster_id: u64,
     count: NonZeroU32,
     min_revision: i64,
-) -> Result<native::TsoRequest, ControlDecodeError> {
-    validate_min_revision(min_revision)?;
-    Ok(native::TsoRequest {
+) -> native::TsoRequest {
+    assert!(
+        min_revision >= 0,
+        "minimum TSO revision must be non-negative"
+    );
+    native::TsoRequest {
         header: Some(native::RequestHeader { cluster_id }),
         count: count.get(),
         peek: false,
         min_revision,
-    })
+    }
 }
 
-pub(crate) fn encode_tso_peek(
-    cluster_id: u64,
-    min_revision: i64,
-) -> Result<native::TsoRequest, ControlDecodeError> {
-    validate_min_revision(min_revision)?;
-    Ok(native::TsoRequest {
+pub(crate) fn encode_tso_peek(cluster_id: u64, min_revision: i64) -> native::TsoRequest {
+    assert!(
+        min_revision >= 0,
+        "minimum TSO revision must be non-negative"
+    );
+    native::TsoRequest {
         header: Some(native::RequestHeader { cluster_id }),
         count: 0,
         peek: true,
         min_revision,
-    })
+    }
 }
 
 pub(crate) fn decode_tso_allocation(
@@ -99,14 +102,6 @@ pub(crate) fn decode_tso_peek(
     Ok(response.current_revision)
 }
 
-fn validate_min_revision(min_revision: i64) -> Result<(), ControlDecodeError> {
-    if min_revision < 0 {
-        return Err(ControlDecodeError::Protocol(
-            "minimum TSO revision must be non-negative",
-        ));
-    }
-    Ok(())
-}
 #[cfg(test)]
 #[path = "../../../tests/unit/command/codec/revision.rs"]
 mod tests;

@@ -1,6 +1,6 @@
 # 架构总览：分层与依赖方向
 
-**最后核实**：2026-10-24
+**最后核实**：2026-10-30
 
 ## 定位
 
@@ -18,7 +18,7 @@ service        tonic入口：获取真实上下文，调用command codec，经no
   │
 context        节点静态上下文：NodeContext、StoreMeta、RegionMeta、PeerNode 与描述校验；发布后不可变
   │
-node           节点资源与生命周期：持有共享存储、TaskSet 与 Router；start(plan) 创建并成形全部 Peer，stop 聚合收尾
+node           节点资源与生命周期：持有共享存储、TaskSet 与 Router；start(plan) 创建并成形全部 Peer，stop 收束资源并报告真实运行失败
   │
 node::router   唯一 Peer 注册表：stage 发布复制视图，register 发布业务 ready，精确匹配 region_id
   │

@@ -28,27 +28,30 @@ impl Server {
 
     pub async fn serve<F>(self, shutdown: F) -> Result<(), ServeError>
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: Future<Output = ()> + Send,
     {
         let Self {
             socket,
-            local_addr: _,
+            local_addr,
             scheduler,
             fatal,
         } = self;
         let listener = socket.listen(1024)?;
         let mut fatal_signal = fatal.subscribe();
+        tracing::info!(event = "process.ready", phase = "scheduler", address = %local_addr);
         let closer = Arc::clone(&fatal);
         let served = TonicServer::builder()
             .add_service(SchedulerServer::new(scheduler))
             .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
-                tokio::select! {
-                    () = shutdown => {}
-                    _ = fatal_signal.wait_for(|poisoned| *poisoned) => {}
-                }
+                let reason = tokio::select! {
+                    () = shutdown => "requested",
+                    _ = fatal_signal.wait_for(|poisoned| *poisoned) => "fatal",
+                };
+                tracing::info!(event = "shutdown.started", phase = "scheduler", reason);
                 closer.close();
             })
             .await;
+        tracing::info!(event = "shutdown.completed", phase = "scheduler");
         if let Some(error) = fatal.error() {
             return Err(ServeError::Fatal(error));
         }
@@ -62,8 +65,8 @@ pub async fn start(config: Config) -> Result<Server, StartupError> {
     let local_addr = socket.local_addr()?;
     let fatal = FatalState::new();
     let (metadata, persisted, tso_record) = Metadata::open(&config, Arc::clone(&fatal)).await?;
-    let allocator = Allocator::new(Arc::clone(&metadata), persisted)?;
-    let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record)?;
+    let allocator = Allocator::new(Arc::clone(&metadata), persisted);
+    let tso = TsoAllocator::new(Arc::clone(&metadata), tso_record);
     Ok(Server {
         socket,
         local_addr,

@@ -241,13 +241,17 @@ func (c *child) stop() {
 		return
 	default:
 	}
-	_ = c.cmd.Process.Signal(syscall.SIGTERM)
+	if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		fmt.Fprintf(os.Stderr, "shutdown.signal_error child=%s: %v\n", c.name, err)
+	}
 	select {
 	case <-c.done:
 		return
 	case <-time.After(stopGrace):
 	}
-	_ = c.cmd.Process.Kill()
+	if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		fmt.Fprintf(os.Stderr, "shutdown.kill_error child=%s: %v\n", c.name, err)
+	}
 	select {
 	case <-c.done:
 	case <-time.After(stopGrace):
@@ -259,7 +263,11 @@ func waitSchedulerReady(scheduler *child, clusterID uint64, options launchOption
 	if err != nil {
 		return fmt.Errorf("dial scheduler endpoint: %w", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if err := conn.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "connection.close_failed phase=scheduler_readiness: %v\n", err)
+		}
+	}()
 	client := kubemeta.NewSchedulerClient(conn)
 	return waitReady("scheduler readiness", sigCh, []*child{scheduler}, func(ctx context.Context) bool {
 		response, err := client.GetMembers(ctx, &kubemeta.GetMembersRequest{})
@@ -280,7 +288,11 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 	if err != nil {
 		return clusterReadiness{}, fmt.Errorf("dial scheduler route endpoint: %w", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if err := conn.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "connection.close_failed phase=route_readiness: %v\n", err)
+		}
+	}()
 	control := kubemeta.NewSchedulerClient(conn)
 	client, err := clientv3.New(clientv3.Config{Endpoints: []string{options.schedulerAddress()}, DialTimeout: probeTimeout})
 	if err != nil {

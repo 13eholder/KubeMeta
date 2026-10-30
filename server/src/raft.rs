@@ -96,8 +96,11 @@ impl RaftGroup {
         self.raft.install_snapshot(rpc).await
     }
 
-    pub(crate) async fn shutdown(&self) -> Result<(), tokio::task::JoinError> {
-        self.raft.shutdown().await
+    pub(crate) async fn shutdown(&self) {
+        self.raft
+            .shutdown()
+            .await
+            .expect("OpenRaft 0.9.25 shutdown always returns Ok");
     }
 
     pub(crate) async fn core_stop_reason(&self) -> Option<openraft::error::Fatal<u64>> {
@@ -135,8 +138,12 @@ pub enum RaftStartError {
         #[source]
         source: openraft::error::RaftError<u64, openraft::error::ClientWriteError<u64, PeerNode>>,
     },
-    #[error("learner {peer_id} did not catch up before the deadline")]
-    CatchUp { peer_id: u64 },
+    #[error("wait for learner {peer_id} to catch up")]
+    CatchUp {
+        peer_id: u64,
+        #[source]
+        source: openraft::metrics::WaitError,
+    },
     #[error("membership for {peer_id} did not converge before the deadline")]
     MembershipWait {
         peer_id: u64,
@@ -257,7 +264,7 @@ pub(crate) async fn start_bootstrap(
                         "bootstrap learner catch-up",
                     )
                     .await
-                    .map_err(|_| RaftStartError::CatchUp { peer_id })?;
+                    .map_err(|source| RaftStartError::CatchUp { peer_id, source })?;
             }
 
             let voters = peers.keys().copied().collect::<BTreeSet<_>>();

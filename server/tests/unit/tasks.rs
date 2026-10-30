@@ -187,3 +187,30 @@ async fn test_task_panic_resumes_unwind_at_observer() {
     set.close_external_producers();
     assert!(set.wait().await.is_ok());
 }
+
+#[tokio::test]
+async fn test_drain_keeps_first_failure_and_joins_all_workers() {
+    let mut workers = JoinSet::new();
+    let (first_done, first_result) = oneshot::channel();
+    workers.spawn(async move {
+        first_done.send(()).unwrap();
+        ("first", Err("first failure"))
+    });
+    first_result.await.unwrap();
+    let (release, released) = oneshot::channel();
+    workers.spawn(async move {
+        released.await.unwrap();
+        ("second", Err("second failure"))
+    });
+    let mut panic = None;
+    let mut draining = Box::pin(drain_workers(&mut workers, |_| "join failure", &mut panic));
+    tokio::select! {
+        biased;
+        result = &mut draining => panic!("drain returned before the second worker completed: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    release.send(()).unwrap();
+    assert_eq!(draining.await, Some("first failure"));
+    assert!(workers.is_empty());
+    assert!(panic.is_none());
+}

@@ -67,39 +67,22 @@ fn initialize_all(ctx: &Arc<NodeContext>) -> BTreeMap<u64, PeerStartMode> {
         .collect()
 }
 
-/// 启动计划必须恰好覆盖全部已描述 Region：缺失与多余都返回类型化错误。
 #[tokio::test]
 async fn test_start_plan_mismatch() {
     let ctx = context_with_regions(&[(1, b"a", b"m")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
 
-    let error = node
-        .start(BTreeMap::new(), fixture.client(), fixture.stop_receiver())
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        NodeStartError::PlanMismatch {
-            ref missing,
-            ref extra,
-        } if missing == &vec![1] && extra.is_empty()
-    ));
-    let error = node
-        .start(
-            BTreeMap::from([(1, PeerStartMode::Initialize), (2, PeerStartMode::Join)]),
-            fixture.client(),
-            fixture.stop_receiver(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        NodeStartError::PlanMismatch {
-            ref missing,
-            ref extra,
-        } if missing.is_empty() && extra == &vec![2]
-    ));
+    for plan in [
+        BTreeMap::new(),
+        BTreeMap::from([(1, PeerStartMode::Initialize), (2, PeerStartMode::Join)]),
+    ] {
+        let node = Arc::clone(&node);
+        let client = fixture.client();
+        let stop = fixture.stop_receiver();
+        let attempt = tokio::spawn(async move { node.start(plan, client, stop).await });
+        assert!(attempt.await.unwrap_err().is_panic());
+    }
     assert!(node.registered_raft_group_for_test(1).is_none());
     fixture.close().await;
 }
@@ -153,7 +136,7 @@ async fn test_begin_stop_then_stop_after_start_failure() {
     assert_eq!(region_id, 1);
     assert!(matches!(
         source,
-        RaftStartError::CatchUp { peer_id: 2 } | RaftStartError::Deadline { peer_id: 1 }
+        RaftStartError::CatchUp { peer_id: 2, .. } | RaftStartError::Deadline { peer_id: 1 }
     ));
 
     assert!(node.registered_raft_group_for_test(1).is_some());
@@ -565,7 +548,7 @@ async fn test_peer_construction_rejects_identity_mismatch() {
         Peer::new(7, 1, ctx, group, revision_tx, Arc::new(TaskSet::new()))
     }));
     assert!(attempt.is_err());
-    cleanup_group.shutdown().await.unwrap();
+    cleanup_group.shutdown().await;
 }
 #[test]
 fn test_observation_generation_tracks_only_identity() {

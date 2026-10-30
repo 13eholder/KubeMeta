@@ -49,11 +49,7 @@ pub(super) async fn run(
         let request = tokio::select! {
             biased;
             changed = stop.changed() => {
-                if changed.is_err() {
-                    receiver.close();
-                    settle_requests(&mut receiver);
-                    return Err(ClientRunError::StopClosed);
-                }
+                changed.expect("client stop sender must outlive the TSO worker");
                 if *stop.borrow_and_update() {
                     receiver.close();
                     settle_requests(&mut receiver);
@@ -73,11 +69,6 @@ pub(super) async fn run(
                 settle_requests(&mut receiver);
                 return Ok(());
             }
-            RequestOutcome::StopClosed => {
-                receiver.close();
-                settle_requests(&mut receiver);
-                return Err(ClientRunError::StopClosed);
-            }
         }
     }
 }
@@ -85,7 +76,6 @@ pub(super) async fn run(
 enum RequestOutcome {
     Complete,
     Stopped,
-    StopClosed,
 }
 
 enum ExchangeOutcome {
@@ -93,7 +83,6 @@ enum ExchangeOutcome {
     Error(Error),
     Canceled,
     Stopped,
-    StopClosed,
 }
 
 async fn process_request(
@@ -142,7 +131,7 @@ async fn process_request(
 async fn process_operation<T, D>(
     client: &Client,
     stream: &mut Option<TsoStream>,
-    encoded: Result<native::TsoRequest, ControlDecodeError>,
+    request: native::TsoRequest,
     deadline: Instant,
     mut reply: oneshot::Sender<Result<T, RevisionFailure>>,
     stop: &mut watch::Receiver<bool>,
@@ -151,26 +140,18 @@ async fn process_operation<T, D>(
 where
     D: FnOnce(native::TsoResponse) -> Result<T, ControlDecodeError>,
 {
-    let result = match encoded {
-        Ok(request) => {
-            match exchange_until_reply(client, stream, request, deadline, &mut reply, stop).await {
-                ExchangeOutcome::Response(response) => {
-                    decode(response).map_err(|source| revision_failure(Error::Decode(source)))
-                }
-                ExchangeOutcome::Error(error) => Err(revision_failure(error)),
-                ExchangeOutcome::Canceled => return RequestOutcome::Complete,
-                ExchangeOutcome::Stopped => {
-                    let _ = reply.send(Err(RevisionFailure::Closed));
-                    return RequestOutcome::Stopped;
-                }
-                ExchangeOutcome::StopClosed => {
-                    let _ = reply.send(Err(RevisionFailure::Closed));
-                    return RequestOutcome::StopClosed;
-                }
+    let result =
+        match exchange_until_reply(client, stream, request, deadline, &mut reply, stop).await {
+            ExchangeOutcome::Response(response) => {
+                decode(response).map_err(|source| revision_failure(Error::Decode(source)))
             }
-        }
-        Err(error) => Err(revision_failure(Error::Decode(error))),
-    };
+            ExchangeOutcome::Error(error) => Err(revision_failure(error)),
+            ExchangeOutcome::Canceled => return RequestOutcome::Complete,
+            ExchangeOutcome::Stopped => {
+                let _ = reply.send(Err(RevisionFailure::Closed));
+                return RequestOutcome::Stopped;
+            }
+        };
     let _ = reply.send(result);
     RequestOutcome::Complete
 }
@@ -205,9 +186,7 @@ async fn exchange_until_reply<T>(
                     biased;
                     _ = reply.closed() => return ExchangeOutcome::Canceled,
                     changed = stop.changed() => {
-                        if changed.is_err() {
-                            return ExchangeOutcome::StopClosed;
-                        }
+                        changed.expect("client stop sender must outlive the TSO exchange");
                         if *stop.borrow_and_update() {
                             return ExchangeOutcome::Stopped;
                         }
@@ -237,10 +216,7 @@ async fn exchange_until_reply<T>(
                             return ExchangeOutcome::Canceled;
                         }
                         changed = stop.changed() => {
-                            if changed.is_err() {
-                                stream.take();
-                                return ExchangeOutcome::StopClosed;
-                            }
+                            changed.expect("client stop sender must outlive the TSO retry");
                             if *stop.borrow_and_update() {
                                 stream.take();
                                 return ExchangeOutcome::Stopped;
@@ -257,14 +233,7 @@ async fn exchange_until_reply<T>(
 fn revision_failure(error: Error) -> RevisionFailure {
     match error {
         Error::DeadlineExceeded => RevisionFailure::DeadlineExceeded,
-        Error::Transport(source) => RevisionFailure::Transport(Arc::from(source.to_string())),
-        Error::Endpoint(source) => RevisionFailure::Transport(Arc::from(source.to_string())),
-        Error::Decode(ControlDecodeError::Remote(source)) => {
-            RevisionFailure::Remote(Arc::from(source.to_string()))
-        }
-        Error::Decode(ControlDecodeError::Protocol(source)) => {
-            RevisionFailure::Protocol(Arc::from(source))
-        }
+        error => RevisionFailure::Diagnostic(Arc::from(error.to_string())),
     }
 }
 

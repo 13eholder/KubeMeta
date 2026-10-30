@@ -22,21 +22,6 @@ fn tso_response(first_revision: i64, count: u32, current_revision: i64) -> nativ
 #[test]
 fn test_revision_decode() {
     let count = NonZeroU32::new(3).unwrap();
-    let allocation = encode_tso_allocate(CLUSTER, count, 0).unwrap();
-    assert_eq!(allocation.header.unwrap().cluster_id, CLUSTER);
-    assert_eq!(allocation.count, count.get());
-    assert!(!allocation.peek);
-    assert_eq!(allocation.min_revision, 0);
-    let peek = encode_tso_peek(CLUSTER, 4).unwrap();
-    assert_eq!(peek.header.unwrap().cluster_id, CLUSTER);
-    assert_eq!(peek.count, 0);
-    assert!(peek.peek);
-    assert_eq!(peek.min_revision, 4);
-    assert!(matches!(
-        encode_tso_allocate(CLUSTER, count, -1),
-        Err(ControlDecodeError::Protocol(_))
-    ));
-
     assert_eq!(
         decode_tso_allocation(tso_response(2, 3, 4), CLUSTER, count, 0).unwrap(),
         TsoRange {

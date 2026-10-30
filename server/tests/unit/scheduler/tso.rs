@@ -96,7 +96,7 @@ async fn test_revision_original_deadline() {
     .expect("TSO retries must remain within the original deadline");
     assert!(matches!(
         result,
-        Err(RevisionFailure::DeadlineExceeded | RevisionFailure::Transport(_))
+        Err(RevisionFailure::DeadlineExceeded | RevisionFailure::Diagnostic(_))
     ));
     assert!(Instant::now() <= outer_deadline);
     fixture.close().await;

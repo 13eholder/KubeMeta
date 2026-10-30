@@ -15,9 +15,7 @@ pub(crate) struct TsoRange {
 pub(crate) enum RevisionFailure {
     DeadlineExceeded,
     Closed,
-    Transport(Arc<str>),
-    Remote(Arc<str>),
-    Protocol(Arc<str>),
+    Diagnostic(Arc<str>),
 }
 
 pub(crate) enum RevisionRequest {

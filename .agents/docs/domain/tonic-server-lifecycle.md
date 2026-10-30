@@ -1,6 +1,6 @@
 # tonic 0.14.6：服务关闭、连接资源与原端口重绑
 
-**最后核实**：2026-10-23
+**最后核实**：2026-10-30
 
 ## 适用版本与核实方法
 
@@ -15,6 +15,8 @@
 源码事实：连接收到watch信号后调用Hyper graceful_shutdown，再继续等待连接future。仅提出graceful请求不能证明阻塞I/O或未完成流已终结。需要有界资源退出的调用方应纳管真实IO关闭和服务future完成；项目已有受监督IO可通过取消结束读写/半握手，随后仍须驱动tonic完成，不能用abort或丢future代替证明。
 
 证据：tonic 0.14.6发布包transport/server/mod.rs的serve_internal（827～877）和serve_connection（925～966）；[对应官方发布源码](https://docs.rs/tonic/0.14.6/src/tonic/transport/server/mod.rs.html)。
+
+关闭信号参数 `F` 的库约束仅为 `Future<Output = ()>`，没有 `'static` 约束。入口可以让信号适配 future 借用监听结果，等待 serve future 返回后再读取结果，无需额外共享状态；引用不会替代服务完成等待。证据为同一发布源码的 `Router::serve_with_incoming_shutdown`（1094～1114）。
 
 ## socket复用与连接关闭是两件事
 

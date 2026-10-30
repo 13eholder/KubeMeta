@@ -23,6 +23,8 @@ crc32fast.workspace = true
 fs-err.workspace = true
 kubemeta-rocksdb.workspace = true
 anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 scheduler = { path = "../scheduler" }

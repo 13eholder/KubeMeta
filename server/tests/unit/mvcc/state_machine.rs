@@ -208,7 +208,7 @@ fn test_view_snapshot_restore_roundtrip() {
             .all(|kv| kv.key.as_ref() != b"/registry/pods/default/late")
     );
 
-    let mut restored = MvccStateMachine::restore(MvccSnapshot { records });
+    let mut restored = MvccStateMachine::restore(MvccSnapshot { records }).unwrap();
     for machine in [&machine, &restored] {
         assert_kv_read(point(machine, pod, 50), pod, b"rebuilt", 50, 50, 1);
         assert_kv_read(point(machine, pod, 60), pod, b"rebuilt", 50, 50, 1);
@@ -254,4 +254,39 @@ fn assert_kv_read(
             version,
         })
     );
+}
+
+#[test]
+fn test_restore_rejects_invalid_history() {
+    let record = |mod_revision, create_revision, version, value: Option<&'static [u8]>| KeyValue {
+        key: Bytes::from_static(b"/registry/pods/default/pod-a"),
+        value: value.map(Bytes::from_static),
+        create_revision,
+        mod_revision,
+        version,
+    };
+    for records in [
+        vec![record(0, 0, 1, Some(b"v"))],
+        vec![record(-1, -1, 1, Some(b"v"))],
+        vec![record(10, 9, 1, Some(b"v"))],
+        vec![record(10, 10, 0, Some(b"v"))],
+        vec![record(10, 10, 2, Some(b"v"))],
+        vec![record(10, 10, 1, None)],
+        vec![record(10, 10, 1, Some(b"v")), record(10, 10, 2, Some(b"v"))],
+        vec![record(10, 10, 1, Some(b"v")), record(9, 10, 2, Some(b"v"))],
+        vec![record(10, 10, 1, Some(b"v")), record(20, 10, 3, Some(b"v"))],
+        vec![record(10, 10, 1, Some(b"v")), record(20, 20, 2, None)],
+        vec![
+            record(10, 10, 1, Some(b"v")),
+            record(20, 10, 2, None),
+            record(30, 10, 3, None),
+        ],
+        vec![
+            record(10, 10, 1, Some(b"v")),
+            record(20, 10, 2, None),
+            record(30, 10, 1, Some(b"v")),
+        ],
+    ] {
+        assert!(MvccStateMachine::restore(MvccSnapshot { records }).is_err());
+    }
 }

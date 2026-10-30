@@ -190,13 +190,8 @@ impl Replica {
             .unwrap();
         node.finish_stop();
         match stopped {
-            Err(crate::node::NodeStopError::Region {
-                source:
-                    crate::peer::RaftStopError::Fatal {
-                        source: openraft::error::Fatal::StorageError(_),
-                    },
-                ..
-            }) => {}
+            Err(crate::node::NodeRuntimeError::GroupFatal { source, .. })
+                if matches!(*source, openraft::error::Fatal::StorageError(_)) => {}
             other => panic!("the killed core must stop with its snapshot fatal: {other:?}"),
         }
         assert!(TcpStream::connect(peer_addr).await.is_err());

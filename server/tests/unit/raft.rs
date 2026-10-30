@@ -136,7 +136,7 @@ async fn test_bootstrap_unreachable_learner_deadline() {
     let result = start_bootstrap(&group, 1, &peers, deadline).await;
     assert!(matches!(
         result,
-        Err(RaftStartError::CatchUp { peer_id: 2 }) | Err(RaftStartError::Deadline { peer_id: 1 })
+        Err(RaftStartError::CatchUp { peer_id: 2, .. }) | Err(RaftStartError::Deadline { peer_id: 1 })
     ));
     let metrics = group.raft_for_test().metrics();
     let metrics = metrics.borrow();
@@ -219,7 +219,7 @@ async fn test_join_without_leader() {
 async fn test_core_stop_reason_observes_lifecycle() {
     let group = raft_group().await;
     assert_eq!(group.core_stop_reason().await, None);
-    group.shutdown().await.unwrap();
+    group.shutdown().await;
     assert_eq!(
         group.core_stop_reason().await,
         Some(openraft::error::Fatal::Stopped)

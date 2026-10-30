@@ -39,7 +39,7 @@ Config 支持矩阵：消费 `Endpoints`、`DialTimeout`、`Context`、`MaxUnary
 
 每次调用把原 context 与客户端关闭 context 合并。尝试上限为 1+`MaxUnaryRetries`（零值 3 次总尝试），默认退避 50ms，等待可取消：读的 transport 失败与暂时拒绝在预算内重试；写只重试确定未生效的拒绝（`NotAdmitted`、`RegionNotFound`/`RegionMismatch`/`EpochMismatch`/`KeyOutOfRegion`），已发出的 transport 失败与 `OutcomeUnknown` 保守返回、不重放——禁用 gRPC 默认重试，不装重试 interceptor。
 
-响应 `cluster_id` 与绑定值不匹配时返回 canonical sentinel `rpctypes.ErrClusterIDMismatch`（经 compat 的身份不匹配路径与 `MapError`；服务端未给出结构化原因时是协议失败，不伪造 sentinel），客户端记 sticky 失败：后续调用直接返回同一 sentinel 且不再发起 RPC，不自动重新绑定，调用方须新建 `Client`。`Close` 幂等，取消后台与在途等待并释放 Scheduler 与 Store 的全部连接；`Ctx` 在 `Close` 后结束。
+响应 `cluster_id` 与绑定值不匹配时返回 canonical sentinel `rpctypes.ErrClusterIDMismatch`（经 compat 的身份不匹配路径与 `MapError`；服务端未给出结构化原因时是协议失败，不伪造 sentinel），客户端记 sticky 失败：后续调用直接返回同一 sentinel 且不再发起 RPC，不自动重新绑定，调用方须新建 `Client`。`Close` 幂等，先取消后台与在途等待，再释放 Scheduler 与 Store 的全部连接；`Ctx` 在 `Close` 后结束。各连接关闭异常由 Client 通过配置的 zap 记录为 `connection.close_failed`，继续关闭其余连接，`Close() error` 返回 nil；默认 Nop logger 保持，调用方拥有注入 logger 的 flush/关闭。
 
 ### 适配层 `internal/compat`
 

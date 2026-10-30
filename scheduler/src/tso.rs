@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, oneshot};
 
-use crate::error::{CorruptState, OperationError};
+use crate::error::FatalError;
 use crate::meta_store::TsoRecord;
 use crate::metadata::Metadata;
 
@@ -28,27 +28,25 @@ pub(crate) struct TsoAllocation {
 }
 
 impl TsoAllocator {
-    pub(crate) fn new(
-        metadata: Arc<Metadata>,
-        persisted: TsoRecord,
-    ) -> Result<Arc<TsoAllocator>, CorruptState> {
-        if persisted.reserved_end < 1 {
-            return Err(CorruptState::new("TSO reserved_end must be positive"));
-        }
-        Ok(Arc::new(Self {
+    pub(crate) fn new(metadata: Arc<Metadata>, persisted: TsoRecord) -> Arc<TsoAllocator> {
+        assert!(
+            persisted.reserved_end >= 1,
+            "TSO reserved_end must be positive"
+        );
+        Arc::new(Self {
             metadata,
             state: Mutex::new(TsoState {
                 current_revision: persisted.reserved_end,
                 reserved_end: persisted.reserved_end,
             }),
-        }))
+        })
     }
 
     pub(crate) async fn allocate(
         self: &Arc<Self>,
         count: NonZeroU32,
         min_revision: i64,
-    ) -> Result<TsoAllocation, OperationError> {
+    ) -> Result<TsoAllocation, Arc<FatalError>> {
         let allocator = Arc::clone(self);
         run_supervised(Arc::clone(&self.metadata), async move {
             allocator.allocate_committed(count, min_revision).await
@@ -56,7 +54,7 @@ impl TsoAllocator {
         .await
     }
 
-    pub(crate) async fn peek(self: &Arc<Self>, min_revision: i64) -> Result<i64, OperationError> {
+    pub(crate) async fn peek(self: &Arc<Self>, min_revision: i64) -> Result<i64, Arc<FatalError>> {
         let allocator = Arc::clone(self);
         run_supervised(Arc::clone(&self.metadata), async move {
             allocator.peek_committed(min_revision).await
@@ -68,11 +66,9 @@ impl TsoAllocator {
         &self,
         count: NonZeroU32,
         min_revision: i64,
-    ) -> Result<TsoAllocation, OperationError> {
+    ) -> Result<TsoAllocation, Arc<FatalError>> {
         let mut state = self.state.lock().await;
-        self.metadata
-            .ensure_serving()
-            .map_err(OperationError::Fatal)?;
+        self.metadata.ensure_serving()?;
         let base = state.current_revision.max(min_revision);
         let current_revision = base
             .checked_add(i64::from(count.get()))
@@ -89,11 +85,9 @@ impl TsoAllocator {
         })
     }
 
-    async fn peek_committed(&self, min_revision: i64) -> Result<i64, OperationError> {
+    async fn peek_committed(&self, min_revision: i64) -> Result<i64, Arc<FatalError>> {
         let mut state = self.state.lock().await;
-        self.metadata
-            .ensure_serving()
-            .map_err(OperationError::Fatal)?;
+        self.metadata.ensure_serving()?;
         let current_revision = state.current_revision.max(min_revision);
         self.ensure_reserved(&mut state, current_revision).await?;
         state.current_revision = current_revision;
@@ -104,7 +98,7 @@ impl TsoAllocator {
         &self,
         state: &mut TsoState,
         current_revision: i64,
-    ) -> Result<(), OperationError> {
+    ) -> Result<(), Arc<FatalError>> {
         if current_revision <= state.reserved_end {
             return Ok(());
         }
@@ -112,26 +106,23 @@ impl TsoAllocator {
             .min(i128::from(i64::MAX)) as i64;
         self.metadata
             .persist_tso(TsoRecord { reserved_end })
-            .await
-            .map_err(OperationError::Fatal)?;
+            .await?;
         state.reserved_end = reserved_end;
         Ok(())
     }
 }
 
-async fn run_supervised<T, F>(metadata: Arc<Metadata>, operation: F) -> Result<T, OperationError>
+async fn run_supervised<T, F>(metadata: Arc<Metadata>, operation: F) -> Result<T, Arc<FatalError>>
 where
     T: Send + 'static,
-    F: Future<Output = Result<T, OperationError>> + Send + 'static,
+    F: Future<Output = Result<T, Arc<FatalError>>> + Send + 'static,
 {
     let (response, result) = oneshot::channel();
     let task = tokio::spawn(operation);
     tokio::spawn(async move {
         let result = match task.await {
             Ok(result) => result,
-            Err(source) => Err(OperationError::Fatal(
-                metadata.report_tso_task_failure(source),
-            )),
+            Err(source) => Err(metadata.report_tso_task_failure(source)),
         };
         let _ = response.send(result);
     });

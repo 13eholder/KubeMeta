@@ -21,20 +21,6 @@ pub(crate) enum PeerStartMode {
     Join,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum RaftStopError {
-    #[error("raft core task did not stop cleanly")]
-    Join {
-        #[source]
-        source: tokio::task::JoinError,
-    },
-    #[error("raft core stopped with a fatal error")]
-    Fatal {
-        #[from]
-        source: openraft::error::Fatal<u64>,
-    },
-}
-
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
@@ -99,14 +85,11 @@ impl Peer {
         self.execution.close();
     }
 
-    pub(crate) async fn stop(&self) -> Result<(), RaftStopError> {
-        self.raft_group
-            .shutdown()
-            .await
-            .map_err(|source| RaftStopError::Join { source })?;
+    pub(crate) async fn stop(&self) -> Result<(), openraft::error::Fatal<u64>> {
+        self.raft_group.shutdown().await;
         match self.core_stop_reason().await {
             None | Some(openraft::error::Fatal::Stopped) => Ok(()),
-            Some(source) => Err(RaftStopError::Fatal { source }),
+            Some(source) => Err(source),
         }
     }
 

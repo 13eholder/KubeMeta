@@ -49,6 +49,8 @@ bincode = { version = "2", features = ["serde"] }
 rust-rocksdb = { version = "0.25", default-features = false }
 crc32fast = "1"
 fs-err = { version = "3", features = ["tokio"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "registry", "std"] }
 # 本地依赖
 kubemeta-proto = { path = "crates/kubemeta-proto" }
 kubemeta-rocksdb = { path = "crates/kubemeta-rocksdb" }

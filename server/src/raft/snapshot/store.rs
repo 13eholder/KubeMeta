@@ -323,7 +323,11 @@ impl SnapshotStore {
 }
 fn remove_files(paths: impl IntoIterator<Item = PathBuf>) {
     for path in paths {
-        let _ = fs_err::remove_file(path);
+        if let Err(error) = fs_err::remove_file(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(event = "snapshot.cleanup_failed", phase = "snapshot_store", path = %path.display(), error = ?error);
+        }
     }
 }
 

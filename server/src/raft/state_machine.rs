@@ -132,27 +132,57 @@ impl StateMachine {
                 .lend_std()
                 .await
                 .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
-            let (payload, _) = tokio::task::spawn_blocking(move || decode_payload(file))
-                .await
-                .map_err(|error| io::Error::other(join_error(error)))
-                .and_then(|result| result)
-                .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
-            validate_meta(&payload.meta, &meta, self.store.region_id())
-                .map_err(|message| invalid_snapshot_error(signature, message))?;
-            self.restore_snapshot(&meta, payload);
+
+            let expected_meta = meta.clone();
+            let region_id = self.store.region_id();
+            let (mvcc, watermark) = tokio::task::spawn_blocking(move || {
+                let (payload, _) = decode_payload(file)?;
+                Self::restore_candidate(payload, &expected_meta, region_id)
+            })
+            .await
+            .map_err(|error| io::Error::other(join_error(error)))
+            .and_then(|result| result)
+            .map_err(|error| read_snapshot_error(signature, &error))?;
+            self.publish_restored(&meta, mvcc, watermark);
         }
         self.recovered = true;
         Ok(())
     }
 
-    fn restore_snapshot(&mut self, meta: &SnapshotMeta<NodeId, Node>, payload: SnapshotData) {
-        let SnapshotData {
-            meta: data_meta,
-            records,
-        } = payload;
+    fn restore_candidate(
+        payload: SnapshotData,
+        meta: &SnapshotMeta<NodeId, Node>,
+        region_id: u64,
+    ) -> io::Result<(MvccStateMachine, i64)> {
+        validate_meta(&payload.meta, meta, region_id)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+        let watermark = payload.meta.watermark;
+        if watermark < 0
+            || payload
+                .records
+                .last()
+                .is_some_and(|record| record.mod_revision > watermark)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot watermark does not cover its records",
+            ));
+        }
+        let mvcc = MvccStateMachine::restore(MvccSnapshot {
+            records: payload.records,
+        })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok((mvcc, watermark))
+    }
 
-        self.mvcc = MvccStateMachine::restore(MvccSnapshot { records });
-        self.watermark = data_meta.watermark;
+    fn publish_restored(
+        &mut self,
+        meta: &SnapshotMeta<NodeId, Node>,
+        mvcc: MvccStateMachine,
+        watermark: i64,
+    ) {
+        self.mvcc = mvcc;
+        self.watermark = watermark;
         self.applied = meta.last_log_id;
         self.membership = meta.last_membership.clone();
         self.recovered = true;
@@ -250,16 +280,21 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .await
             .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
 
-        let (payload, std_file) = tokio::task::spawn_blocking(move || decode_payload(std_file))
-            .await
-            .map_err(|error| io::Error::other(join_error(error)))
-            .and_then(|result| result)
-            .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
+        let expected_meta = meta.clone();
+        let region_id = self.store.region_id();
+        let ((mvcc, watermark), std_file) = tokio::task::spawn_blocking(move || {
+            let (payload, file) = decode_payload(std_file)?;
+            Ok::<_, io::Error>((
+                Self::restore_candidate(payload, &expected_meta, region_id)?,
+                file,
+            ))
+        })
+        .await
+        .map_err(|error| io::Error::other(join_error(error)))
+        .and_then(|result| result)
+        .map_err(|error| read_snapshot_error(signature.clone(), &error))?;
 
         file.reclaim_std(std_file);
-
-        validate_meta(&payload.meta, meta, self.store.region_id())
-            .map_err(|message| invalid_snapshot_error(signature.clone(), message))?;
 
         match self
             .store
@@ -275,7 +310,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 ));
             }
         }
-        self.restore_snapshot(meta, payload);
+        self.publish_restored(meta, mvcc, watermark);
         Ok(())
     }
 

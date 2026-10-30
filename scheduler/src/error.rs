@@ -40,7 +40,7 @@ pub enum MetaStoreError {
     Decode(#[source] bincode::error::DecodeError),
     #[error("decoded scheduler metadata has trailing bytes")]
     TrailingBytes,
-    #[error("scheduler blocking storage task failed")]
+    #[error("scheduler task failed")]
     Join(#[source] tokio::task::JoinError),
 }
 

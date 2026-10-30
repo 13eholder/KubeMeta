@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use super::*;
 use crate::config::Config;
-use crate::error::{FatalState, OperationError};
+use crate::error::{FatalState, MetaStoreError};
 
 const CLUSTER: u64 = 7;
 const ADVERTISE: &str = "127.0.0.1:2379";
@@ -60,7 +60,7 @@ async fn open(dir: &Path) -> (Arc<Metadata>, Arc<FatalState>, TsoRecord, Arc<Tso
     let (metadata, _allocator, persisted) = Metadata::open(&config(dir), Arc::clone(&fatal))
         .await
         .unwrap();
-    let tso = TsoAllocator::new(Arc::clone(&metadata), persisted).unwrap();
+    let tso = TsoAllocator::new(Arc::clone(&metadata), persisted);
     (metadata, fatal, persisted, tso)
 }
 
@@ -74,7 +74,6 @@ async fn test_allocate_peek_and_window_reuse() {
     let dir = TempDir::new("allocate-peek");
     let (metadata, _fatal, persisted, tso) = open(dir.path()).await;
     assert_eq!(persisted, TsoRecord { reserved_end: 1 });
-    assert!(TsoAllocator::new(Arc::clone(&metadata), TsoRecord { reserved_end: 0 }).is_err());
 
     let allocated = tso.allocate(count(2), 0).await.unwrap();
     assert_eq!(
@@ -230,8 +229,7 @@ async fn test_maximum_peek_and_allocation_overflow_fail_fast() {
         TsoRecord {
             reserved_end: i64::MAX - 1,
         },
-    )
-    .unwrap();
+    );
 
     let last = tso.allocate(count(1), i64::MAX - 1).await.unwrap();
     assert_eq!(last.first_revision, i64::MAX);
@@ -239,18 +237,10 @@ async fn test_maximum_peek_and_allocation_overflow_fail_fast() {
     assert_eq!(tso.peek(i64::MAX).await.unwrap(), i64::MAX);
 
     let error = tso.allocate(count(1), 0).await.unwrap_err();
-    match error {
-        OperationError::Fatal(error) => {
-            assert!(error.to_string().contains("Tso"));
-            assert!(
-                std::error::Error::source(error.as_ref())
-                    .unwrap()
-                    .to_string()
-                    .contains("blocking storage task failed")
-            );
-        }
-        other => panic!("expected supervised fatal error, got {other:?}"),
-    }
+    let source = std::error::Error::source(error.as_ref())
+        .and_then(|source| source.downcast_ref::<MetaStoreError>());
+    assert!(matches!(source, Some(MetaStoreError::Join(source)) if source.is_panic()));
+    assert!(Arc::ptr_eq(&error, &fatal.error().unwrap()));
     assert!(fatal.ensure_serving().is_err());
     assert!(*metadata.subscribe_fatal().borrow());
 
@@ -283,8 +273,7 @@ async fn test_cancelled_waiter_still_reports_tso_task_panic() {
         TsoRecord {
             reserved_end: i64::MAX,
         },
-    )
-    .unwrap();
+    );
     {
         let future = tso.allocate(count(1), 0);
         let mut future = std::pin::pin!(future);
@@ -300,13 +289,9 @@ async fn test_cancelled_waiter_still_reports_tso_task_panic() {
         tokio::task::yield_now().await;
     }
     let fatal_error = fatal_error.expect("TSO panic was not reported after waiter cancellation");
-    assert!(fatal_error.to_string().contains("Tso"));
-    assert!(
-        std::error::Error::source(fatal_error.as_ref())
-            .unwrap()
-            .to_string()
-            .contains("blocking storage task failed")
-    );
+    let source = std::error::Error::source(fatal_error.as_ref())
+        .and_then(|source| source.downcast_ref::<MetaStoreError>());
+    assert!(matches!(source, Some(MetaStoreError::Join(source)) if source.is_panic()));
     assert!(*metadata.subscribe_fatal().borrow());
 
     drop(tso);

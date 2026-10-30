@@ -20,14 +20,12 @@ use crate::command::{
     RegionHeartbeat, RegionObservation, RevisionRequest, StoreHeartbeat, TxnCommand, TxnOutcome,
 };
 use crate::context::{NodeContext, StoreMeta};
-use crate::peer::{Peer, PeerStartMode, RaftStopError};
+use crate::peer::{Peer, PeerStartMode};
 use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
-use crate::tasks::{CleanupError, TaskSet, TaskSetError, display_cleanup, push_cleanup};
+use crate::tasks::{TaskSet, TaskSetError};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeStartError {
-    #[error("start plan does not match described regions (missing: {missing:?}, extra: {extra:?})")]
-    PlanMismatch { missing: Vec<u64>, extra: Vec<u64> },
     #[error("node start was canceled")]
     Canceled,
     #[error("start region {region_id}")]
@@ -39,58 +37,15 @@ pub(crate) enum NodeStartError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum NodeStopError {
-    #[error("stop region {region_id}")]
-    Region {
-        region_id: u64,
-        #[source]
-        source: RaftStopError,
-    },
-    #[error("managed data tasks did not drain cleanly")]
-    Tasks {
-        #[from]
-        source: TaskSetError,
-    },
-    #[error("node cleanup failed after {primary}; cleanup: {}", display_cleanup(.cleanup))]
-    Cleanup {
-        #[source]
-        primary: Box<NodeStopError>,
-        cleanup: Vec<NodeStopError>,
-    },
-}
-
-impl CleanupError for NodeStopError {
-    fn append_cleanup(self, cleanup: Self) -> Self {
-        match self {
-            Self::Cleanup {
-                primary,
-                cleanup: mut cleanups,
-            } => {
-                cleanups.push(cleanup);
-                Self::Cleanup {
-                    primary,
-                    cleanup: cleanups,
-                }
-            }
-            primary => Self::Cleanup {
-                primary: Box::new(primary),
-                cleanup: vec![cleanup],
-            },
-        }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeRuntimeError {
+    #[error("managed data tasks did not drain cleanly")]
+    DataTasks(#[source] TaskSetError),
     #[error("raft group for region {region_id} reached a fatal state")]
     GroupFatal {
         region_id: u64,
         #[source]
         source: Box<openraft::error::Fatal<u64>>,
     },
-    #[error("node stop signal closed")]
-    StopClosed,
 }
 
 pub(crate) struct NodeStorage {
@@ -134,19 +89,10 @@ impl NodeStorage {
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), NodeStartError> {
         let regions = self.ctx.store_meta.regions();
-        let missing = regions
-            .keys()
-            .filter(|region_id| !plan.contains_key(region_id))
-            .copied()
-            .collect::<Vec<_>>();
-        let extra = plan
-            .keys()
-            .filter(|region_id| !regions.contains_key(region_id))
-            .copied()
-            .collect::<Vec<_>>();
-        if !missing.is_empty() || !extra.is_empty() {
-            return Err(NodeStartError::PlanMismatch { missing, extra });
-        }
+        assert!(
+            regions.keys().eq(plan.keys()),
+            "start plan must match described regions"
+        );
         if *stop.borrow_and_update() {
             return Err(NodeStartError::Canceled);
         }
@@ -193,7 +139,7 @@ impl NodeStorage {
         self.tasks.close_external_producers();
     }
 
-    pub(crate) async fn stop(&self) -> Result<(), NodeStopError> {
+    pub(crate) async fn stop(&self) -> Result<(), NodeRuntimeError> {
         if self.stop_complete.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -204,14 +150,18 @@ impl NodeStorage {
             .wait()
             .await
             .err()
-            .map(|source| NodeStopError::Tasks { source });
+            .map(NodeRuntimeError::DataTasks);
         for peer in &peers {
             if let Err(source) = peer.stop().await {
-                let error = NodeStopError::Region {
+                let error = NodeRuntimeError::GroupFatal {
                     region_id: peer.region_id(),
-                    source,
+                    source: Box::new(source),
                 };
-                push_cleanup(&mut failure, error);
+                if failure.is_some() {
+                    tracing::error!(event = "worker.failed", phase = "node_stop", cluster_id = self.ctx.store_meta.cluster_id, store_id = self.ctx.store_meta.store_id, error = ?error);
+                } else {
+                    failure = Some(error);
+                }
             }
         }
         self.stop_complete.store(true, Ordering::Release);
@@ -255,9 +205,7 @@ impl NodeStorage {
             let health = tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() {
-                        return Err(NodeRuntimeError::StopClosed);
-                    }
+                    changed.expect("node stop sender must outlive the observer");
                     if *stop.borrow_and_update() {
                         return Ok(());
                     }
@@ -316,9 +264,7 @@ impl NodeStorage {
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() {
-                        return Err(NodeRuntimeError::StopClosed);
-                    }
+                        changed.expect("node stop sender must outlive the observer");
                     if *stop.borrow_and_update() {
                         return Ok(());
                     }

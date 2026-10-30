@@ -19,16 +19,14 @@ pub(crate) fn encode_store_heartbeat(
 pub(crate) fn encode_region_heartbeat(
     cluster_id: u64,
     input: &RegionHeartbeat,
-) -> Result<native::RegionHeartbeatRequest, ControlDecodeError> {
-    let Some(leader_id) = input.leader_id else {
-        return Err(ControlDecodeError::Protocol(
-            "region heartbeat requires an elected leader",
-        ));
-    };
+) -> native::RegionHeartbeatRequest {
+    let leader_id = input
+        .leader_id
+        .expect("region heartbeat requires an elected leader");
     let leader_store_id = input
         .leader_store_id
         .expect("region heartbeat input carries the elected leader store");
-    Ok(native::RegionHeartbeatRequest {
+    native::RegionHeartbeatRequest {
         header: Some(native::RequestHeader { cluster_id }),
         region: Some(native::Region {
             region_id: input.region_id,
@@ -65,7 +63,7 @@ pub(crate) fn encode_region_heartbeat(
                 matched_index: progress.matched_index,
             })
             .collect(),
-    })
+    }
 }
 
 pub(crate) fn decode_store_heartbeat(

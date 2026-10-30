@@ -141,8 +141,7 @@ func (rc *routeCache) invalidateIfCurrent(used *regionRoute) {
 }
 
 type attemptError struct {
-	err   error
-	retry bool
+	err error
 }
 
 func (e *attemptError) Error() string {
@@ -154,10 +153,6 @@ func (e *attemptError) Unwrap() error {
 }
 
 func retryableFailure(err error) error {
-	return &attemptError{err: err, retry: true}
-}
-
-func permanentFailure(err error) error {
 	return &attemptError{err: err}
 }
 
@@ -165,12 +160,12 @@ func classifiedFailure(decision compat.ErrorDecision, err error) error {
 	if decision.Retry != compat.RetryNone {
 		return retryableFailure(err)
 	}
-	return permanentFailure(err)
+	return err
 }
 
 func retryable(err error) bool {
 	var attempt *attemptError
-	return errors.As(err, &attempt) && attempt.retry
+	return errors.As(err, &attempt)
 }
 
 func cause(err error) error {
@@ -362,14 +357,18 @@ func (c *Client) discover() error {
 		scheduler := native.NewSchedulerClient(conn)
 		resp, err := scheduler.GetMembers(ctx, &native.GetMembersRequest{})
 		if err != nil {
-			_ = conn.Close()
+			if closeErr := conn.Close(); closeErr != nil {
+				c.log.Warn("connection.close_failed", zap.String("phase", "discovery"), zap.String("endpoint", endpoint), zap.Error(closeErr))
+			}
 			lastErr = err
 			c.log.Warn("scheduler endpoint is unreachable", zap.String("endpoint", endpoint), zap.Error(err))
 			continue
 		}
 		cluster, err := bindMembers(resp)
 		if err != nil {
-			_ = conn.Close()
+			if closeErr := conn.Close(); closeErr != nil {
+				c.log.Warn("connection.close_failed", zap.String("phase", "discovery"), zap.String("endpoint", endpoint), zap.Error(closeErr))
+			}
 			lastErr = err
 			c.log.Warn("scheduler endpoint returned an unusable membership response", zap.String("endpoint", endpoint), zap.Error(err))
 			continue
@@ -416,7 +415,7 @@ func (c *Client) route(ctx context.Context, params routed) (*regionRoute, error)
 	}
 	scheduler, err := c.schedulerClient()
 	if err != nil {
-		return nil, permanentFailure(err)
+		return nil, err
 	}
 	seq := c.routes.nextSeq()
 	resp, err := scheduler.GetRegion(ctx, &native.GetRegionRequest{Header: c.requestHeader(), Key: params.RouteKey()})
@@ -425,11 +424,11 @@ func (c *Client) route(ctx context.Context, params routed) (*regionRoute, error)
 	}
 	header := resp.GetHeader()
 	if header == nil {
-		return nil, permanentFailure(protocolFailure("get region response is missing its header"))
+		return nil, protocolFailure("get region response is missing its header")
 	}
 	if nativeErr := header.GetError(); nativeErr != nil {
 		if resp.GetRoute() != nil {
-			return nil, permanentFailure(protocolFailure("region error response also carries a route"))
+			return nil, protocolFailure("region error response also carries a route")
 		}
 		mapped := compat.MapError(nativeErr)
 		if mapped == rpctypes.ErrClusterIDMismatch {
@@ -437,19 +436,19 @@ func (c *Client) route(ctx context.Context, params routed) (*regionRoute, error)
 		}
 		decision, classifyErr := compat.ClassifyError(compat.OperationRead, nativeErr)
 		if classifyErr != nil {
-			return nil, permanentFailure(protocolFailure("malformed region error response: %v", classifyErr))
+			return nil, protocolFailure("malformed region error response: %v", classifyErr)
 		}
 		return nil, classifiedFailure(decision, mapped)
 	}
 	if err := c.checkCluster(header); err != nil {
-		return nil, permanentFailure(err)
+		return nil, err
 	}
 	route := routeFromNative(resp.GetRoute())
 	if route == nil {
-		return nil, permanentFailure(protocolFailure("get region response is missing its route"))
+		return nil, protocolFailure("get region response is missing its route")
 	}
 	if !params.CoveredBy(route.start, route.end) {
-		return nil, permanentFailure(status.Errorf(codes.FailedPrecondition, "compat: region %d does not cover the complete range", route.regionID))
+		return nil, status.Errorf(codes.FailedPrecondition, "compat: region %d does not cover the complete range", route.regionID)
 	}
 	c.routes.put(route, seq)
 	if !route.leader {
@@ -472,7 +471,7 @@ func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClie
 		seq := c.nextStoreSeq()
 		scheduler, err := c.schedulerClient()
 		if err != nil {
-			return nil, permanentFailure(err)
+			return nil, err
 		}
 		resp, err := scheduler.GetStore(ctx, &native.GetStoreRequest{Header: c.requestHeader(), StoreId: storeID})
 		if err != nil {
@@ -480,11 +479,11 @@ func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClie
 		}
 		header := resp.GetHeader()
 		if header == nil {
-			return nil, permanentFailure(protocolFailure("get store response is missing its header"))
+			return nil, protocolFailure("get store response is missing its header")
 		}
 		if nativeErr := header.GetError(); nativeErr != nil {
 			if resp.GetStore() != nil {
-				return nil, permanentFailure(protocolFailure("store error response also carries a store"))
+				return nil, protocolFailure("store error response also carries a store")
 			}
 			mapped := compat.MapError(nativeErr)
 			if mapped == rpctypes.ErrClusterIDMismatch {
@@ -492,26 +491,26 @@ func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClie
 			}
 			decision, classifyErr := compat.ClassifyError(compat.OperationRead, nativeErr)
 			if classifyErr != nil {
-				return nil, permanentFailure(protocolFailure("malformed store error response: %v", classifyErr))
+				return nil, protocolFailure("malformed store error response: %v", classifyErr)
 			}
 			return nil, classifiedFailure(decision, mapped)
 		}
 		if err := c.checkCluster(header); err != nil {
-			return nil, permanentFailure(err)
+			return nil, err
 		}
 		address := resp.GetStore().GetClientAddress()
 		if address == "" {
-			return nil, permanentFailure(protocolFailure("get store response is missing the store client address"))
+			return nil, protocolFailure("get store response is missing the store client address")
 		}
 		target, err = dialTarget(address)
 		if err != nil {
-			return nil, permanentFailure(err)
+			return nil, err
 		}
 		c.putStoreTarget(storeID, target, seq)
 	}
 	conn, err := c.storeConn(target)
 	if err != nil {
-		return nil, permanentFailure(err)
+		return nil, err
 	}
 	return native.NewKvClient(conn), nil
 }

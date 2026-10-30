@@ -634,6 +634,90 @@ async fn test_install_rejects_stale_snapshot() {
     );
 }
 
+#[tokio::test]
+async fn test_install_rejects_invalid_history() {
+    let snap_root = unique_dir("snap");
+    let mut target = machine_in(snap_root.clone()).await;
+    let key = b"/registry/pods/default/pod-a";
+    target
+        .apply(vec![entry(1, EntryPayload::Normal(txn(key, b"v1", 0, 10)))])
+        .await
+        .unwrap();
+    let current = target
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
+    let current_meta = current.meta.clone();
+    drop(current);
+    let before = target.reader().load();
+    let meta = install_meta(3);
+    let payload = SnapshotData {
+        meta: SnapshotDataMeta {
+            snapshot_meta: meta.clone(),
+            region_id: 1,
+            watermark: 20,
+        },
+        records: vec![crate::command::KeyValue {
+            key: Bytes::from_static(key),
+            value: None,
+            create_revision: 10,
+            mod_revision: 20,
+            version: 2,
+        }],
+    };
+    let incoming = encoded_incoming(&mut target, payload).await;
+    target.install_snapshot(&meta, incoming).await.unwrap_err();
+    assert!(Arc::ptr_eq(&before, &target.reader().load()));
+    let installed = target.get_current_snapshot().await.unwrap().unwrap();
+    assert_eq!(installed.meta, current_meta);
+    drop(installed);
+    assert_eq!(
+        region_file_names(&snap_root),
+        vec![format!("{}.snap", current_meta.snapshot_id)]
+    );
+    drop(target);
+    let mut restored = machine_in(snap_root).await;
+    assert_eq!(
+        restored.applied_state().await.unwrap().0,
+        current_meta.last_log_id
+    );
+    assert_eq!(
+        point(&restored.reader().load(), key, 10)
+            .unwrap()
+            .value
+            .as_deref(),
+        Some(b"v1".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn test_install_rejects_invalid_watermark() {
+    for watermark in [-1, 9] {
+        let snap_root = unique_dir("snap");
+        let mut target = machine_in(snap_root.clone()).await;
+        let meta = install_meta(3);
+        let payload = SnapshotData {
+            meta: SnapshotDataMeta {
+                snapshot_meta: meta.clone(),
+                region_id: 1,
+                watermark,
+            },
+            records: vec![crate::command::KeyValue {
+                key: Bytes::from_static(b"/registry/pods/default/pod-a"),
+                value: Some(Bytes::from_static(b"v")),
+                create_revision: 10,
+                mod_revision: 10,
+                version: 1,
+            }],
+        };
+        let incoming = encoded_incoming(&mut target, payload).await;
+        target.install_snapshot(&meta, incoming).await.unwrap_err();
+        assert_install_rejected(&mut target, &snap_root).await;
+    }
+}
+
 fn install_meta(index: u64) -> SnapshotMeta<u64, Node> {
     SnapshotMeta {
         last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), index)),

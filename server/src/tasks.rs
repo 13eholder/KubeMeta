@@ -14,46 +14,40 @@ pub(crate) fn join_error(error: JoinError) -> JoinError {
     }
 }
 
-pub(crate) trait CleanupError: Sized {
-    fn append_cleanup(self, cleanup: Self) -> Self;
-}
-
-pub(crate) fn push_cleanup<E: CleanupError>(slot: &mut Option<E>, cleanup: E) {
-    *slot = Some(match slot.take() {
-        Some(primary) => primary.append_cleanup(cleanup),
-        None => cleanup,
-    });
-}
-
-pub(crate) fn display_cleanup<E: std::fmt::Display>(errors: &[E]) -> String {
-    errors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 pub(crate) async fn drain_workers<W, E, J>(
     workers: &mut JoinSet<(W, Result<(), E>)>,
     join_error: J,
     panic: &mut Option<Box<dyn Any + Send>>,
 ) -> Option<E>
 where
-    W: 'static,
-    E: CleanupError + 'static,
+    W: std::fmt::Display + 'static,
+    E: std::fmt::Debug + 'static,
     J: Fn(JoinError) -> E + 'static,
 {
     let mut failure = None;
     while let Some(joined) = workers.join_next().await {
         match joined {
             Ok((_, Ok(()))) => {}
-            Ok((_, Err(error))) => push_cleanup(&mut failure, error),
+            Ok((worker, Err(error))) => {
+                if failure.is_some() {
+                    tracing::error!(event = "worker.failed", phase = "drain", worker = %worker, error = ?error);
+                } else {
+                    failure = Some(error);
+                }
+            }
             Err(error) if error.is_panic() => {
                 if panic.is_none() {
                     *panic = Some(error.into_panic());
                 }
             }
-            Err(error) => push_cleanup(&mut failure, join_error(error)),
+            Err(error) => {
+                let error = join_error(error);
+                if failure.is_some() {
+                    tracing::error!(event = "worker.failed", phase = "drain", worker = "join", error = ?error);
+                } else {
+                    failure = Some(error);
+                }
+            }
         }
     }
     failure

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Mutex;
 
-use crate::error::{CorruptState, OperationError, RequestError};
+use crate::error::{OperationError, RequestError};
 use crate::meta_store::AllocatorRecord;
 use crate::metadata::Metadata;
 use crate::model::{IdRange, IssuedId, MetaId};
@@ -20,15 +20,11 @@ struct AllocatorState {
 }
 
 impl Allocator {
-    pub(crate) fn new(
-        metadata: Arc<Metadata>,
-        persisted: AllocatorRecord,
-    ) -> Result<Arc<Self>, CorruptState> {
-        if persisted.issued_end == 0 {
-            return Err(CorruptState::new(
-                "allocator record requires issued_end >= 1",
-            ));
-        }
+    pub(crate) fn new(metadata: Arc<Metadata>, persisted: AllocatorRecord) -> Arc<Self> {
+        assert!(
+            persisted.issued_end >= 1,
+            "allocator record requires issued_end >= 1"
+        );
         let allocator = Self {
             metadata,
             state: Mutex::new(AllocatorState {
@@ -36,7 +32,7 @@ impl Allocator {
             }),
             issued_end: AtomicU64::new(persisted.issued_end),
         };
-        Ok(Arc::new(allocator))
+        Arc::new(allocator)
     }
 
     pub(crate) async fn allocate(

@@ -1093,9 +1093,7 @@ fn revision_diagnostic(error: RevisionFailure) -> Arc<str> {
     match error {
         RevisionFailure::DeadlineExceeded => Arc::from("TSO request deadline exceeded"),
         RevisionFailure::Closed => Arc::from("TSO request channel closed"),
-        RevisionFailure::Transport(message)
-        | RevisionFailure::Remote(message)
-        | RevisionFailure::Protocol(message) => message,
+        RevisionFailure::Diagnostic(message) => message,
     }
 }
 

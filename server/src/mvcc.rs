@@ -8,4 +8,5 @@ mod key_index;
 mod revision_value;
 mod state_machine;
 
+pub(crate) use backend::RestoreError;
 pub(crate) use state_machine::{MvccSnapshot, MvccStateMachine, MvccView};

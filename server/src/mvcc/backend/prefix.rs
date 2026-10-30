@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 
 use bytes::Bytes;
 
-use super::{DualTree, PutResult, finish_range};
+use super::{DualTree, PutResult, RestoreError, finish_range};
 use crate::command::{KeyValue, RangeOption, RangeResult, TxnOption, ValidatedRange, split_key};
 
 #[derive(Debug, Clone, Default)]
@@ -86,16 +86,24 @@ impl PrefixBackend {
         })
     }
 
-    pub(crate) fn restore(records: Vec<KeyValue>) -> Self {
+    pub(crate) fn restore(records: Vec<KeyValue>) -> Result<Self, RestoreError> {
         let mut backend = PrefixBackend::default();
+        let mut previous = 0;
         for record in records {
+            if record.mod_revision <= previous {
+                return Err(RestoreError {
+                    revision: record.mod_revision,
+                    reason: "mod_revision must be positive and strictly increasing",
+                });
+            }
+            previous = record.mod_revision;
             let (prefix, _) = split_key(&record.key);
             let prefix_len = prefix.len();
             let prefix = record.key.slice(..prefix_len);
             let suffix = record.key.slice(prefix_len..);
             let resource = backend.resources.entry(prefix).or_default();
-            resource.replay(suffix, record);
+            resource.replay(suffix, record)?;
         }
-        backend
+        Ok(backend)
     }
 }

@@ -563,7 +563,7 @@ async fn test_peer_new_rejects_identity_mismatch() {
         Peer::new(7, 1, ctx, group, revision_tx, Arc::new(TaskSet::new()))
     }));
     assert!(attempt.is_err());
-    cleanup_group.shutdown().await.unwrap();
+    cleanup_group.shutdown().await;
 }
 
 #[tokio::test]

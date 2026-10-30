@@ -16,6 +16,7 @@ pub(super) async fn run_store(
     config: HeartbeatConfig,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), ClientRunError> {
+    let cluster_id = client.cluster_id;
     let mut state = observations.borrow_and_update().clone();
     let mut failures = 0;
     let mut due = Instant::now();
@@ -52,9 +53,7 @@ pub(super) async fn run_store(
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() {
-                        return Err(ClientRunError::StopClosed);
-                    }
+                    changed.expect("client stop sender must outlive the store heartbeat");
                     if *stop.borrow_and_update() {
                         return Ok(());
                     }
@@ -75,10 +74,21 @@ pub(super) async fn run_store(
         };
         match result {
             Ok(()) => {
+                if failures != 0 {
+                    tracing::info!(
+                        event = "control_plane.recovered",
+                        phase = "store_heartbeat",
+                        cluster_id,
+                        store_id = input.store_id
+                    );
+                }
                 failures = 0;
                 due = Instant::now() + config.store_interval;
             }
             Err(source) => {
+                if failures == 0 {
+                    tracing::warn!(event = "control_plane.degraded", phase = "store_heartbeat", cluster_id, store_id = input.store_id, error = ?source);
+                }
                 failures += 1;
                 if failures >= config.max_consecutive_failures {
                     return Err(ClientRunError::StoreHeartbeat {
@@ -130,11 +140,11 @@ pub(super) async fn run_regions(
         tokio::select! {
             biased;
             changed = stop.changed() => {
-                match changed {
-                    Err(_) => break Err(ClientRunError::StopClosed),
-                    Ok(()) if !*stop.borrow_and_update() => continue,
-                    Ok(()) => break Ok(()),
+                changed.expect("client stop sender must outlive region workers");
+                if !*stop.borrow_and_update() {
+                    continue;
                 }
+                break Ok(());
             }
             changed = observations.changed() => {
                 if changed.is_err() {
@@ -164,18 +174,17 @@ pub(super) async fn run_regions(
     };
     worker_stop.send_replace(true);
     drop(ack_tx);
-    let cleanup = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
+    let secondary = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
     if let Some(panic) = panic {
         std::panic::resume_unwind(panic);
     }
-    match (primary, cleanup) {
+    match (primary, secondary) {
         (Ok(()), None) => Ok(()),
-        (Err(primary), None) => Err(primary),
-        (Ok(()), Some(cleanup)) => Err(cleanup),
-        (Err(primary), Some(cleanup)) => Err(ClientRunError::Cleanup {
-            primary: Box::new(primary),
-            cleanup: vec![cleanup],
-        }),
+        (Err(primary), None) | (Ok(()), Some(primary)) => Err(primary),
+        (Err(primary), Some(secondary)) => {
+            tracing::error!(event = "worker.failed", phase = "region_drain", error = ?secondary);
+            Err(primary)
+        }
     }
 }
 
@@ -279,6 +288,9 @@ async fn run_region(
             {
                 IdentityOutcome::Complete(Ok(new_stream)) => stream = Some(new_stream),
                 IdentityOutcome::Complete(Err(source)) => {
+                    if failures == 0 {
+                        tracing::warn!(event = "control_plane.degraded", phase = "region_heartbeat", cluster_id = client.cluster_id, region_id, error = ?source);
+                    }
                     failures += 1;
                     if failures >= config.max_consecutive_failures {
                         return Err(ClientRunError::RegionHeartbeat {
@@ -328,12 +340,23 @@ async fn run_region(
                 ack.send(identity)
                     .map_err(|_| ClientRunError::ReadinessClosed)?;
                 reported_at = Some(Instant::now());
+                if failures != 0 {
+                    tracing::info!(
+                        event = "control_plane.recovered",
+                        phase = "region_heartbeat",
+                        cluster_id = client.cluster_id,
+                        region_id
+                    );
+                }
                 failures = 0;
                 state = current;
             }
             IdentityOutcome::Complete(Err(source)) => {
                 stream = None;
                 reported_at = None;
+                if failures == 0 {
+                    tracing::warn!(event = "control_plane.degraded", phase = "region_heartbeat", cluster_id = client.cluster_id, region_id, error = ?source);
+                }
                 failures += 1;
                 if failures >= config.max_consecutive_failures {
                     return Err(ClientRunError::RegionHeartbeat {
@@ -404,9 +427,7 @@ async fn wait_event(
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() {
-                        return Err(ClientRunError::StopClosed);
-                    }
+                    changed.expect("client stop sender must outlive heartbeat waits");
                     if *stop.borrow_and_update() {
                         return Ok(WaitEvent::Stopped);
                     }
@@ -424,9 +445,7 @@ async fn wait_event(
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
-                    if changed.is_err() {
-                        return Err(ClientRunError::StopClosed);
-                    }
+                    changed.expect("client stop sender must outlive heartbeat waits");
                     if *stop.borrow_and_update() {
                         return Ok(WaitEvent::Stopped);
                     }
@@ -503,9 +522,7 @@ async fn wait_for_identity<T>(
         tokio::select! {
             biased;
             changed = stop.changed() => {
-                if changed.is_err() {
-                    return Err(ClientRunError::StopClosed);
-                }
+                changed.expect("client stop sender must outlive heartbeat exchanges");
                 if *stop.borrow_and_update() {
                     return Ok(IdentityOutcome::Stopped);
                 }

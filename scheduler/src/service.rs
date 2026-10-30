@@ -510,8 +510,7 @@ async fn tso_response(
                 count: 0,
                 current_revision,
             }),
-            Err(OperationError::Request(error)) => Ok(tso_error(cluster_id, error)),
-            Err(OperationError::Fatal(error)) => Err(unavailable(error)),
+            Err(error) => Err(unavailable(error)),
         },
         TsoRequestMode::Allocate {
             count,
@@ -523,8 +522,7 @@ async fn tso_response(
                 count: allocation.count.get(),
                 current_revision: allocation.current_revision,
             }),
-            Err(OperationError::Request(error)) => Ok(tso_error(cluster_id, error)),
-            Err(OperationError::Fatal(error)) => Err(unavailable(error)),
+            Err(error) => Err(unavailable(error)),
         },
     }
 }

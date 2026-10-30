@@ -7,6 +7,13 @@ use super::key_index::{KeyIndex, LATEST_REVISION};
 use super::revision_value::RevisionValueStore;
 use crate::command::{KeyInterval, KeyRange, KeyValue, RangeOption, RangeResult, TxnOption};
 
+#[derive(Debug, thiserror::Error)]
+#[error("invalid MVCC record at revision {revision}: {reason}")]
+pub(crate) struct RestoreError {
+    revision: i64,
+    reason: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PutResult {
     /// 条件成立，新记录已写入。
@@ -128,7 +135,28 @@ impl DualTree {
         self.revision_values.iter()
     }
 
-    pub(super) fn replay(&mut self, index_key: Bytes, record: KeyValue) {
+    pub(super) fn replay(
+        &mut self,
+        index_key: Bytes,
+        record: KeyValue,
+    ) -> Result<(), RestoreError> {
+        let valid = match self.key_index.lookup(index_key.as_ref(), LATEST_REVISION) {
+            Some(current) => {
+                record.create_revision == current.create_revision
+                    && Some(record.version) == current.version.checked_add(1)
+            }
+            None => {
+                record.value.is_some()
+                    && record.create_revision == record.mod_revision
+                    && record.version == 1
+            }
+        };
+        if !valid {
+            return Err(RestoreError {
+                revision: record.mod_revision,
+                reason: "record does not continue a live generation or start a new one",
+            });
+        }
         let revision = record.mod_revision;
         let is_put = record.value.is_some();
         self.revision_values.insert(record);
@@ -137,6 +165,7 @@ impl DualTree {
         } else {
             self.key_index.tombstone(index_key.as_ref(), revision);
         }
+        Ok(())
     }
 
     pub(super) fn is_empty(&self) -> bool {

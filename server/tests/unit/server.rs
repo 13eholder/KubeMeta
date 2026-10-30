@@ -18,10 +18,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
-use super::{
-    BindErrorSource, RunError, RunFailure, finalize_stop, readiness_matches,
-    run_failure_with_cleanup,
-};
+use super::{BindErrorSource, RunError, RunFailure, finalize_stop, readiness_matches};
 use crate::bootstrap::test_support::server_config;
 use crate::bootstrap::{
     AllocatedIdentity, BootstrapError, BoundIdentity, IdentityError, IdentityPeer, StoreIdentity,
@@ -259,10 +256,6 @@ async fn test_scheduler_failure_returns_typed_run_error() {
             break client_error;
         }
         source = std::error::Error::source(current);
-    };
-    let client_error = match client_error {
-        ClientRunError::Cleanup { primary, .. } => &**primary,
-        other => other,
     };
     assert!(matches!(
         client_error,
@@ -558,79 +551,45 @@ async fn test_finalize_stop_skips_consumed_peer_task() {
     let mut workers = tokio::task::JoinSet::new();
     super::finish_run(
         None,
-        finalize_stop(&node, &stop, &mut workers, None, None, None).await,
+        finalize_stop(&node, &stop, &mut workers, None, None, None, "requested").await,
     )
     .expect("cleanup must succeed when the peer handle was already consumed");
     let mut workers = tokio::task::JoinSet::new();
     super::finish_run(
         None,
-        finalize_stop(&node, &stop, &mut workers, None, None, None).await,
+        finalize_stop(&node, &stop, &mut workers, None, None, None, "requested").await,
     )
     .expect("cleanup must stay idempotent after finish_stop");
     fixture.close().await;
 }
 
 #[test]
-fn test_cleanup_failure_preserves_primary_and_cleanup_sources() {
-    use std::error::Error as _;
-
-    let primary = RunFailure::WorkerEnded {
-        worker: "control-plane client",
-    };
-    let combined = run_failure_with_cleanup(
-        primary,
-        Err(RunFailure::ListenClient(std::io::Error::new(
+fn test_finish_run_preserves_primary_failure() {
+    let error = super::finish_run(
+        Some(RunFailure::ListenClient(std::io::Error::from(
             std::io::ErrorKind::BrokenPipe,
-            "listener gone",
         ))),
+        super::StopOutcome {
+            runtime_failure: Some(RunFailure::WorkerEnded { worker: "observer" }),
+            panic: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error.source.as_ref(), RunFailure::ListenClient(source) if source.kind() == std::io::ErrorKind::BrokenPipe)
     );
-    assert!(matches!(
-        run_failure_with_cleanup(
-            RunFailure::WorkerEnded {
-                worker: "control-plane client",
-            },
-            Ok(())
-        ),
-        RunFailure::WorkerEnded {
-            worker: "control-plane client"
-        }
-    ));
-    let RunFailure::Cleanup { primary, cleanup } = &combined else {
-        panic!("cleanup failure must combine primary and cleanup sources");
-    };
-    assert!(matches!(
-        **primary,
-        RunFailure::WorkerEnded {
-            worker: "control-plane client"
-        }
-    ));
-    assert!(matches!(cleanup[0], RunFailure::ListenClient(_)));
 
-    let error = RunError {
-        source: Box::new(combined),
-    };
-    let displayed = error.to_string();
-    assert!(
-        displayed.contains("background control-plane client task ended"),
-        "display must contain the primary failure: {displayed}"
-    );
-    assert!(
-        displayed.contains("stop cleanup failed: listen client endpoint"),
-        "display must contain the cleanup failure: {displayed}"
-    );
-    assert!(
-        displayed.ends_with(": listener gone"),
-        "display must chain the cleanup's underlying io error: {displayed}"
-    );
-    let source = error.source().expect("primary chain must be preserved");
-    let boxed = source
-        .downcast_ref::<Box<RunFailure>>()
-        .expect("primary failure must stay typed");
+    let error = super::finish_run(
+        None,
+        super::StopOutcome {
+            runtime_failure: Some(RunFailure::WorkerEnded { worker: "observer" }),
+            panic: None,
+        },
+    )
+    .unwrap_err();
     assert!(matches!(
-        **boxed,
-        RunFailure::WorkerEnded {
-            worker: "control-plane client"
-        }
+        error.source.as_ref(),
+        RunFailure::WorkerEnded { worker: "observer" }
     ));
 }
 

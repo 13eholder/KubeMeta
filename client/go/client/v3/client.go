@@ -93,20 +93,16 @@ func (c *Client) Close() error {
 	}
 	c.closed = true
 	cancel := c.cancel
-	conns := make([]*grpc.ClientConn, 0, len(c.conns))
-	for _, conn := range c.conns {
-		conns = append(conns, conn)
-	}
+	conns := c.conns
 	c.conns = nil
 	c.mu.Unlock()
 	cancel()
-	var err error
-	for _, conn := range conns {
-		if closeErr := conn.Close(); closeErr != nil && err == nil {
-			err = closeErr
+	for endpoint, conn := range conns {
+		if err := conn.Close(); err != nil {
+			c.log.Warn("connection.close_failed", zap.String("phase", "client_close"), zap.String("endpoint", endpoint), zap.Error(err))
 		}
 	}
-	return err
+	return nil
 }
 
 // Ctx 返回客户端生命周期上下文：Close 后结束。

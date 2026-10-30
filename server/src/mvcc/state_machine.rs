@@ -1,3 +1,4 @@
+use super::RestoreError;
 use super::backend::PrefixBackend;
 use crate::command::{
     KeyValue, RangeCommand, RangeResult, TxnCommand, TxnFailure, TxnResult, TxnSuccess,
@@ -54,10 +55,10 @@ impl MvccStateMachine {
         MvccView::new(self.be.clone())
     }
 
-    pub(crate) fn restore(snapshot: MvccSnapshot) -> Self {
-        Self {
-            be: PrefixBackend::restore(snapshot.records),
-        }
+    pub(crate) fn restore(snapshot: MvccSnapshot) -> Result<Self, RestoreError> {
+        Ok(Self {
+            be: PrefixBackend::restore(snapshot.records)?,
+        })
     }
 }
 
