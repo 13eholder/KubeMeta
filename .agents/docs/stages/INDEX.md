@@ -23,3 +23,4 @@
 | 019 | manual-opt-refactor | refactor | superseded | 待定（未实施，由 021 接管） | 2026-10-23 — 2026-10-24 |
 | 020 | server-consistency-review | refactor | done | server、.agents/docs | 2026-10-24 — 2026-10-24 |
 | 021 | startup-module-cleanup | refactor | done | server（command/meta、bootstrap、启动类型） | 2026-10-24 — 2026-10-24 |
+| 022 | error-thiserror-cleanup | refactor | done | server（错误类型与 source 链） | 2026-10-24 — 2026-10-24 |

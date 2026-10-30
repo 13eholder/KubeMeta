@@ -22,9 +22,9 @@
 | raft | context、mvcc、command、config（仅 RaftConfig 只读输入）、kubemeta-proto/tonic（仅 Raft 数据面） | 封装同源 Raft/reader、单组存储、成员成形、逻辑快照与完整视图发布；对外只暴露 metrics/client_write_ff/复制RPC/shutdown/core_stop_reason窄能力，生产 raw getter不存在 |
 | mvcc | command | 纯领域数据与执行，不依赖 raft 或协议层 |
 | tasks | 无其他顶层业务模块 | 节点级 TaskSet：登记/完成流/关闭生产者/稳定归零与单消费者语义；不感知业务类型 |
-| command | kubemeta-proto（仅纯codec） | 拥有领域模型、ExecutionError及KV/控制面/心跳/revision纯转换；纯领域类型不带wire字段，无运行实例依赖 |
+| command | kubemeta-proto（仅纯codec） | 拥有领域模型、ExecutionError及KV/控制面/心跳/revision纯转换；meta 领域类型以 `command/meta.rs` 为唯一正本，纯领域类型不带wire字段，无运行实例依赖 |
 | config | 无其他顶层业务模块 | 配置schema |
-| bootstrap（装配层） | config、context、node、peer、raft、scheduler、command | 本地身份/地址预检、控制面发现、身份持久化、资源与启动计划构造；不依赖server、不spawn、不listen、不拥有停止流程 |
+| bootstrap（装配层） | config、context、node、peer、raft、scheduler、command | 本地身份/地址预检、控制面发现、身份持久化、资源与启动计划构造；拓扑发现/等待/采纳/校验在 `bootstrap/topology.rs`；不依赖server、不spawn、不listen、不拥有停止流程 |
 | server（生命周期与网络服务） | bootstrap、node、service、scheduler、command、tasks、raft（仅wire/入站类型） | 双bind、装配、启动与监督Node观察/Client driver/client/peer/TaskSet，核对带身份readiness，统一停止 |
 | scheduler（网络客户端模块） | command、config（只读通信配置） | Client拥有全部unary/心跳/TSO流、重连/退避/ACK/通信错误；不持Node/Peer/Router/Raft/DB，不向下输出网络句柄 |
 | node（节点资源与派发） | context、peer、raft、command、tasks | 共享存储与唯一Router；启动装配透传revision sender、本地健康与领域心跳watch发布、begin_stop/stop；无scheduler依赖 |
@@ -33,7 +33,7 @@
 
 `context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，只依赖标准库与tokio同步原语，不感知写/读业务类型；固定worker共用join与cleanup聚合。`server/io.rs`保存client/peer共享的中立连接IO与关闭能力，Raft服务不独占该实现。
 
-server调用bootstrap的预检与assemble出口，消费返回的真实地址/身份/资源；bootstrap不引用server工具或类型。身份I/O属于bootstrap，启动/取消/停止流程唯一owner为Server；bootstrap/node只准备资源和启动计划。
+server调用bootstrap的预检与assemble出口，消费返回的真实地址/身份/资源；bootstrap不引用server工具或类型。身份I/O属于bootstrap/identity，拓扑发现与严格校验属于bootstrap/topology，资源与启动计划属于bootstrap/node；启动/取消/停止流程唯一owner为Server。
 
 Client消费command领域值并拥有全部通信机制。Node/Peer只通过中立channel交接领域观察和revision请求，网络等待不阻塞本地健康检查；具体流、ACK及取消关联的执行顺序见[请求生命周期](request-flow.md)。
 

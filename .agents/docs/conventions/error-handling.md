@@ -32,7 +32,7 @@
 2. 处理点需要按类别决策时使用最小类型化枚举；同一来源类型的不同操作用显式 `map_err` 附 source 区分，不制造重复 From。
 3. 多个底层类型需要一个返回类型时使用最小枚举或必要组合层；不为纯转发函数创造同义错误层。
 
-禁止：从错误字符串、布尔标志或错误链 downcast 推导公开类别；把不同原始错误统一装入 `Box<dyn Error>`/`anyhow::Error` 迫使调用方 downcast 才能常规分类；在最终报告出口之外使用 `anyhow`。
+禁止：从错误字符串、布尔标志或错误链 downcast 推导公开类别；把不同原始错误统一装入 `Box<dyn Error>`/`anyhow::Error` 迫使调用方 downcast 才能常规分类；在最终报告出口之外使用 `anyhow`；错误类型手写 `impl std::error::Error`、`Display` 或 `source()`——错误类型统一用 `thiserror` 派生，自定义聚合展示放在 `#[error(...)]` 辅助函数中。非错误值类型可保留手写 `Display`。
 
 ### 第三方来源保真边界
 
