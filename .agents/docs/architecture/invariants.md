@@ -1,6 +1,6 @@
 # 系统不变量与错误边界
 
-**最后核实**：2026-10-24
+**最后核实**：2026-10-31
 **适用范围**：N Store、单全范围 Region、N voter Multiple-Raft；首次集群启动采用 fresh-start，同一 Store 保留本地 data/snapshot 目录时支持进程重启恢复。
 
 ## 优先级与条款类别
@@ -17,11 +17,20 @@
 
 - [不变量] 一个 Store 对同一 Region 至多有一个描述、一个已登记 Peer。Region ID 不为 `0` 或 `u64::MAX`；描述是非空的有限半开区间 `[start, end)` 且 `start < end`，同一 Store 各区间不重叠。重复添加、重复登记、非法 ID、非法或重叠描述均是装配不变量破坏；`Router::register` 的登记唯一性与 `StoreMeta::add_region` 的描述唯一性同受此约束，不得实现为可继续服务的拒绝分支。
 - [不变量] Store描述经StoreMeta::add_region建立，移入共享NodeContext后不可变；已发布描述不得修改Region身份或范围，已登记Peer必须对应其Store描述。
-- [不变量] region_id、peer_id、store_id 是不同身份，不交叉比较或互相代替；peer_id 是 Region 副本在 Raft 中的身份（OpenRaft NodeId 与 voter/learner），store_id 只标识承载节点。peer_id 在 Region 描述、Peer 持有值与 Raft metrics 三方一致，于 Peer 构造、start 返回前、Router 登记前三阶段核对；完整成员映射包含每个 peer 对应的 store 与 peer 通告地址，不只比较 voter ID。
+- [不变量] region_id、peer_id、store_id 是不同身份，不交叉比较或互相代替；peer_id 是 Region 副本在 Raft 中的身份（OpenRaft NodeId 与 voter/learner），store_id 只标识承载节点。peer_id 在 Region 描述、Peer 持有值与 Raft metrics 三方一致，于 Peer 构造、start 返回前、Router 登记前三阶段核对；完整成员映射包含每个 peer 对应的 store，不只比较 voter ID。
 - [不变量] 完整成员描述中本地 Peer 的承载 Store 必须与节点 Store 身份一致，在发布描述前核对。
 - [不变量] 不为未描述 Region 创建 Peer，不重复入站登记。
 - [前提] 生产装配的成员描述来自真实 Scheduler 拓扑；crate 内显式单副本测试装配可使用既定默认成员描述。
 - [错误边界] 真实创建、初始化与就绪失败保留运行错误来源。
+
+## 持久元数据与启动
+
+- [不变量] 已有 Region 描述或 Raft 数据时，其所需的 Store 及关联 Region/peer 身份必须齐备；成功读取后发现必要身份缺失即 fail-fast，不重新分配身份、不补造描述，不降级为可捕获的启动拒绝。
+- [不变量] 先同步持久化 Store 身份与完整 Region/peer 元数据，再启动对应 Raft 组。元数据已落盘而 Raft 尚未初始化是允许的中间状态；启动沿用已有身份和描述，不能仅因 Region 记录存在就认定 Raft 已初始化。
+- [不变量] 网络地址属于运行态，由本次配置、实际 bind 与当前注册/发现提供；Store 身份、Region 元数据、Scheduler 硬元数据以及 Raft membership 日志和快照均不持久化网络地址。持久成员映射保留 peer/store 身份，复制连接使用当前运行地址。
+- [错误边界] 身份与 Region 元数据的真实 I/O、编码或解码失败保留来源并传播，不解释为记录缺失。
+- [错误边界] Raft 组启动、复制入口可达、成员成形与业务入口开放分阶段可见，不提供跨 Store 原子开门。过渡期间连接不可用、目标 Peer 尚未 stage/ready 或 leader 未确定，可正常返回相应错误；客户端及 Raft 调用方按既有结果确定性与原预算重试，已发送写的结果未知仍禁止自动重放。
+- [前提] 开发期只采用当前实现的元数据模型与 RPC 协议，代码及全部消费方同步切换；不设置历史格式或历史请求的兼容、识别、专用拒绝或迁移流程。当前数据的真实损坏与当前请求的执行安全门禁按各自错误边界处理。
 
 ## 请求 Region 与 Peer 错误
 
@@ -63,7 +72,7 @@
 - [不变量] 快照覆盖构建点全部 MVCC revision（含墓碑），构建点的 MVCC、水位、完整 LogId 与 membership 一致；构建在独立任务执行，只有 last_log_id 更新才替换 current。
 - [不变量] 快照文件提交按 sync 文件 → rename → sync 目录的顺序；安装按 decode/校验 → 内存重建 → 文件持久化 → 原子替换并发布完整 `AppliedView` 的顺序执行，任何失败都不得部分发布；安装后应用进度、membership 和后续 append 保持一致。
 - [不变量] 同一 Store 重启保留原有 data_dir 与 snap_dir，Raft Group 身份不变；StateMachine 在 applied_state 返回前从 current 快照恢复 MVCC、水位、last_log_id 和 membership 并发布 `AppliedView`，随后重放该快照之后的已提交日志。
-- [错误边界] 快照元数据、格式、Region 或数据损坏时传播启动/存储错误，不以空状态继续；格式版本不匹配的历史快照不做隐式迁移。
+- [错误边界] 当前快照元数据、格式、Region 或数据损坏时传播启动/存储错误，不以空状态继续。
 - [前提] 启动扫描 Region 快照目录，清理未完成的 incoming 文件，从有效正式文件中选择完整 LogId 最新者恢复。
 
 ## 共享 RocksDB 机制与 Column Family
@@ -77,9 +86,9 @@
 - [前提] 运行拓扑为 N Store 承载同一 Region，最终 N voter；默认与验收 N=3，N=1 保留。Region 范围固定 `[/registry/, /registry0)`，epoch 固定 `(1,1)`，不固定 Region 1。
 - [前提] Server 仅经 Scheduler 动态装配：cluster 身份来自 GetMembers，Store/Region/peer 身份由统一 Allocator 分配并全局 claim。
 - [前提] client 与 peer socket 在任何 Scheduler 副作用前 bind；每个 Store 注册真实 client/peer 通告地址。
-- [前提] AlreadyBootstrapped 时校验既有 Store 集合、范围与 epoch：匹配则采纳既有映射，不匹配具名失败，不覆盖已有记录；Scheduler 持久记录校验 peer/store 身份唯一且有效，旧格式明确拒绝。
+- [前提] AlreadyBootstrapped 时校验既有 Store 集合、范围与 epoch：匹配则采纳既有映射，不匹配具名失败，不覆盖已有记录；Scheduler 持久记录校验 peer/store 身份唯一且有效。
 - [前提] 心跳流运行期断流按既定退避与连续失败边界终止节点；数据面不以陈旧状态静默服务。
 - [前提] 数据面是可信自研客户端的原生调用面：业务参数正确性由客户端在发出数据 RPC 前建立，协议合同由 [API 子集](api-subset.md)裁定；服务端保留依赖接收方实时状态的执行安全门禁（身份、Region/epoch、范围、admission、读屏障），客户端检查不能替代。
-- [前提] 首次部署要求 Scheduler、Store data_dir 与 snap_dir 满足 fresh-start 前提；同一 Store 重启保留 data_dir 与 snap_dir 以恢复 Raft 元数据、日志与快照；节点重入、旧数据迁移与滚动升级不在能力范围。
+- [前提] 首次运行使用空业务状态；同一 Store 重启保留 data_dir 与 snap_dir，以恢复当前实现产生的 Raft 元数据、日志与快照。
 - [前提] Raft 单条日志完整编码后的请求负载不超过 tonic 默认 4 MiB gRPC 消息上限（含协议信封）；不新增越界时的容错、退避或恢复路径。
 - [错误边界] 受信前提不免除错误传播：目录创建、数据库打开及 Raft 启动失败仍是应传播的运行错误。

@@ -1,6 +1,6 @@
 # 模块边界：封装单元与依赖禁令
 
-**最后核实**：2026-10-30
+**最后核实**：2026-10-31
 
 ## 核心规则
 
@@ -17,33 +17,33 @@
 | 调用/使用方 | 允许依赖的顶层模块 | 范围 |
 |---|---|---|
 | service | context、node、command | 取得真实身份/范围上下文，调用command解码/编码，经node执行；不构造业务响应字段、不依赖peer错误 |
-| context | config、command | `NodeContext = Config + StoreMeta` 单 Arc 冻结共享；拥有 StoreMeta/RegionMeta/PeerNode与描述校验，不依赖运行时上层 |
+| context | config、command | 不可变静态上下文、StoreMeta 聚合与描述校验；消费 command 领域值，不依赖运行时上层 |
 | peer | context、raft、command | 持有RaftGroup与动态peer身份；执行安全门禁、完整领域心跳采集、通过中立revision端口取号；不依赖scheduler |
-| raft | context、mvcc、command、config（仅 RaftConfig 只读输入）、kubemeta-proto/tonic（仅 Raft 数据面） | 封装同源 Raft/reader、单组存储、成员成形、逻辑快照与完整视图发布；对外只暴露 metrics/client_write_ff/复制RPC/shutdown/core_stop_reason窄能力，生产 raw getter不存在 |
+| raft | context、mvcc、command、config（仅 RaftConfig 只读输入）、kubemeta-proto/tonic（仅 Raft 数据面） | 封装同源 Raft/reader、单组存储、初始化事实、成员成形、快照与完整视图发布；数据面 NetworkFactory 持中立地址端口及连接缓存，不持具体 Scheduler Client |
 | mvcc | command | 纯领域数据与执行，不依赖 raft 或协议层 |
 | tasks | 无其他顶层业务模块 | 节点级 TaskSet：登记/完成流/关闭生产者/稳定归零与单消费者语义；不感知业务类型 |
 | command | kubemeta-proto（仅纯codec） | 拥有领域模型、ExecutionError及KV/控制面/心跳/revision纯转换；meta 领域类型以 `command/meta.rs` 为唯一正本，纯领域类型不带wire字段，无运行实例依赖 |
 | config | 无其他顶层业务模块 | 配置schema |
-| bootstrap（装配层） | config、context、node、peer、raft、scheduler、command | 本地身份/地址预检、控制面发现、身份持久化、资源与启动计划构造；拓扑发现/等待/采纳/校验在 `bootstrap/topology.rs`；不依赖server、不spawn、不listen、不拥有停止流程 |
+| bootstrap（装配层） | config、context、node、peer、raft、scheduler、command | 共享资源准备、元数据读写协调与控制面拓扑装配；拓扑发现/等待/采纳/校验在 `bootstrap/topology.rs`；不依赖server、不spawn、不listen、不拥有停止流程 |
 | server（生命周期与网络服务） | bootstrap、node、service、scheduler、command、tasks、raft（仅wire/入站类型） | 双bind、装配、启动与监督Node观察/Client driver/client/peer/TaskSet，核对带身份readiness，统一停止 |
-| scheduler（网络客户端模块） | command、config（只读通信配置） | Client拥有全部unary/心跳/TSO流、重连/退避/ACK/通信错误；不持Node/Peer/Router/Raft/DB，不向下输出网络句柄 |
-| node（节点资源与派发） | context、peer、raft、command、tasks | 共享存储与唯一Router；启动装配透传revision sender、本地健康与领域心跳watch发布、begin_stop/stop；无scheduler依赖 |
+| scheduler（网络客户端模块） | command、config（只读通信配置） | Client拥有全部unary/心跳/TSO/地址发现、重连/退避/ACK/通信错误；不持Node/Peer/Router/Raft/DB，不向下输出网络句柄 |
+| node（节点资源与派发） | context、peer、raft、command、tasks | 共享资源与唯一Router；在装配调用帧透传中立revision/地址端口，发布本地健康与领域观察，拥有begin_stop/stop；无scheduler依赖 |
 
 装配层只能消费白名单出口。raft的proto/tonic依赖仅用于Raft数据面；command的proto依赖仅用于纯转换；mvcc无协议或网络运行依赖。独立scheduler服务crate只作为server的测试依赖，生产经Client通信。
 
-`context.rs` 是节点静态上下文正本：NodeContext以单Arc持有Config与StoreMeta，StoreMeta/RegionMeta/PeerNode和描述校验同属该模块；发布后不可变，不含Peer表、启动方式或生命周期方法。`tasks.rs` 是通用TaskSet正本，依赖标准库、tokio同步原语与tracing，不感知写/读业务类型；固定worker共用join、首个运行失败返回及额外失败日志。`server/io.rs`保存client/peer共享的中立连接IO与关闭能力，Raft服务不独占该实现。
+`context.rs` 是节点静态上下文正本：StoreMeta 聚合既有 Region，拥有描述发布前的校验；发布后不可变，不含执行 Peer 表、启动方式或生命周期方法。领域值以 command/meta 为正本。`tasks.rs` 是通用TaskSet正本，依赖标准库、tokio同步原语与tracing，不感知写/读业务类型；固定worker共用join、首个运行失败返回及额外失败日志。`server/io.rs`保存client/peer共享的中立连接IO与关闭能力，Raft服务不独占该实现。
 
-server调用bootstrap的预检与assemble出口，消费返回的真实地址/身份/资源；bootstrap不引用server工具或类型。身份I/O属于bootstrap/identity，拓扑发现与严格校验属于bootstrap/topology，资源与启动计划属于bootstrap/node；启动/取消/停止流程唯一owner为Server。
+server直接按配置bind，再调用bootstrap的assemble出口取得身份、当前Store和资源；bootstrap不引用server工具或类型。共享资源准备属于bootstrap/node，拓扑发现与严格校验属于bootstrap/topology，本地持久化实现由SharedStorage拥有；启动/取消/停止流程唯一owner为Server。
 
-Client消费command领域值并拥有全部通信机制。Node/Peer只通过中立channel交接领域观察和revision请求，网络等待不阻塞本地健康检查；具体流、ACK及取消关联的执行顺序见[请求生命周期](request-flow.md)。
+Client消费command领域值并拥有全部控制面通信。Node/Peer/raft经中立端口交接领域观察、revision和地址请求；具体流、ACK、缓存失效及取消顺序见[请求生命周期](request-flow.md)。
 
 Router及其供node调用的方法使用`pub(super)`，不从node根导出。Router内部唯一`PeerState{peer,ready}`：stage核对静态描述/本地身份/Store归属后发布ready=false复制视图；register核对实际完整membership后发布业务ready。复制查找忽略ready，业务txn/range要求ready且epoch严格相等；重复stage/register与未stage register均fail-fast，不覆盖旧Peer。Router另提供全部Peer快照供停止、健康检查与心跳汇集。
 
-Raft模块拥有SnapshotManager与per-Region SnapStore；NodeStorage在单Store生命周期持有一个SnapshotManager，并向各RaftGroup注入对应Region的SnapStore。StateMachine使用SnapStore恢复/持久化current，并拥有MVCC、Raft applied state与完整AppliedView发布。RaftGroup的Raft/reader同源且私有，生产代码只经metrics/client_write_ff/复制RPC/shutdown/core_stop_reason窄能力取用；测试raw能力仅经`cfg(test)`的`raft_for_test`链取得。
+Raft模块拥有SnapshotManager与per-Region SnapStore，装配后向Node交接同一个SnapshotManager；扫描得到的SnapStore只交付一个RaftGroup。StateMachine使用SnapStore恢复/持久化current，并拥有MVCC、Raft applied state与完整AppliedView发布。RaftGroup的Raft/reader同源且私有；对外窄能力包含初始化事实、metrics、写提案、复制RPC与停止，测试raw能力仅经`cfg(test)`的`raft_for_test`链取得。
 
-Peer构造、start返回与register三阶段复核身份；`PeerStartMode`只作为start参数，不写入Peer或NodeContext。NodeStorage.start在自身调用帧创建RaftGroup与Peer、先全部stage后逐组start/register；失败后已创建资源由Router持有并纳入NodeStorage.stop。Peer.close与接纳/admission/重入共用门禁，Peer.stop只停本组。
+Peer构造、start返回与register三阶段复核身份；单组首次成形或恢复等待由Peer根据真实Raft状态决定。已创建资源由Router持有并纳入NodeStorage.stop。Peer.close与接纳/admission/重入共用门禁，Peer.stop只停本组。
 
-- `SharedStorage`定义于raft的内部`log_store`子模块，经raft根导出供bootstrap准备与node持有；各Region的LogStore复用同一数据库，`region_has_state`汇总vote、committed、purged与日志事实并保留来源。底层引擎是共享机制crate的`kubemeta_rocksdb::Db`；共享crate拥有打开、全部CF禁用压缩、同步批量写、pinned点查与迭代机制，是workspace内唯一直接依赖`rust-rocksdb`的package，业务CF名称、key布局与编码分别留在server/scheduler，不能下沉到共享crate。OpenRaft调用顺序在async边界保持，真实DB操作经受控阻塞执行段，panic继续fail-fast。
+- `SharedStorage`定义于raft的内部`log_store`子模块，经raft根导出供bootstrap准备与node持有；本地元数据及各Region的LogStore共用同一数据库，装配层只消费库存、同步提交和分组存储窄出口。底层引擎是共享机制crate的`kubemeta_rocksdb::Db`；共享crate拥有打开、全部CF禁用压缩、同步批量写、pinned点查与迭代机制，是workspace内唯一直接依赖`rust-rocksdb`的package，业务CF名称、key布局与编码留在server/scheduler。真实DB操作经受控阻塞执行段，panic继续fail-fast。
 
 MVCC 根出口包含候选恢复所需的 RestoreError，持有纯领域 revision 与诊断，不携带 Raft/Region 概念。Raft 在快照边界消费恢复结果，持有 metadata、水位与持久提交/发布责任。tracing 是两个 Rust crate 的事件依赖，tracing-subscriber 只在可执行入口安装，不创建日志机制 crate。
 

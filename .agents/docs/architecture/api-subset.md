@@ -1,6 +1,6 @@
 # API 子集：Kubernetes v1.35.5 实际使用的 etcd v3.6.5 调用面
 
-**最后核实**：2026-10-24
+**最后核实**：2026-10-31
 
 ## 目标范围与当前状态
 
@@ -25,13 +25,17 @@ KV 顶层 Put/DeleteRange 不在 Kubernetes 实际调用子集；Put/单点 Dele
 - 业务错误放在`ResponseHeader.error`，不携带execution/result。取号后、Raft admission前的本地非leader检查对应`NotLeader`，携带可得的leader身份且确定未提交；写回执的`ForwardToLeader`对应`OutcomeUnknown`，cause=`FORWARD_TO_LEADER`并携带可得leader身份，禁止按确定失败重放。表示性拒绝使用独立空消息`UnrepresentableRange`，Error.kind编号16，结构错误仍为InvalidRequest。确定性与重试行动见[错误合同](../conventions/error-handling.md)，诊断文本不参与分类。
 - 验证顺序：header 存在且 CID 匹配 → context/epoch 存在 → wire 必需字段与 oneof、数值可表示（失败 → `InvalidRequest`）→ Region 精确匹配（未注册/0 → `RegionNotFound`）→ epoch 严格相等 → Peer 范围门禁。
 - Peer在admission前要求请求完整落入已描述的有限Region；越界不裁剪、不转发、不产生写入副作用。服务端内部围栏拒绝不外显，换号和完成流程由[请求生命周期](request-flow.md)维护。
-- 快照为运行中复制与副本追赶提供状态基线；Store冷启动与旧目录处理遵循[部署前提](invariants.md#受信部署前提)。对外Maintenance API范围仍按下表约束。
+- 快照为运行中复制与副本追赶提供状态基线；Store首次启动与当前实现重启遵循[部署前提](invariants.md#受信部署前提)。对外Maintenance API范围仍按下表约束。
 
 ## 内部 Raft 协议
 
 peer端点按信封的cluster、Region与目标peer识别请求；错投/解码错误由gRPC拒绝，未知Region可重试且不隐式创建副本。已路由请求的Raft结果放在payload：vote/append保留实际可发生的Fatal，install_snapshot保留包含SnapshotMismatch的完整错误。该端点服务于Raft复制，Kubernetes客户端通过业务Kv端点访问数据。
 
 消息大小采用 tonic 默认 gRPC 上限，不额外配置或预检；单条负载的受信前提见[系统不变量](invariants.md)。默认SnapshotTransport处理offset/done/snapshot_id分块与重传，安装失败不把半份业务状态暴露给客户端。
+
+## Scheduler 发现
+
+Scheduler的GetStore返回当前运行登记，已claim但未登记时返回既有StoreNotFound；GetAllStores只列当前登记，不返回空地址占位。PutStore允许同一持久身份重登记本次地址，地址冲突保持原登记不变。
 
 ## KV 约束要点
 

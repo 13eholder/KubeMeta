@@ -2,7 +2,7 @@
 
 ## 适用范围与证据身份
 
-- **最后核实**：2026-10-21
+- **最后核实**：2026-10-31
 - **依赖基线**：本仓库 `Cargo.toml` 固定 `openraft = "=0.9.25"`，启用 `storage-v2`、`serde`；当前 `TypeConfig` 使用 `TokioRuntime` 与宏默认的 `OneshotResponder`。更换 runtime/responder 时不能直接沿用取消与回执结论。
 - **发布包 SHA-256**：`a97014fb78acb77be3a40ac2da305f6dd3a6b243f3a908ace87d29b3972eaafd`，与 `Cargo.lock` 一致。
 - **上游源码 commit**：`8815cdba2826f74e848acef361ad03f93bb1c3f8`，来自发布包 `.cargo_vcs_info.json`，仓库内路径为 `openraft/`。
@@ -23,6 +23,8 @@
 | 单 voter 就绪、关闭与状态机退出 | K10、K11 |
 | metrics 借用与异步等待的死锁边界 | K13 |
 | 多节点快照传输与文件资源退出 | K10、K14 |
+| Node 属性、地址解析与连接复用 | K15 |
+| 初始化判定与成员变更中间态 | K16 |
 
 只读本次任务对应章节及其证据；不要求每次全量阅读本文或重新通读依赖源码。
 
@@ -185,6 +187,37 @@ RPCOption 的 hard_ttl 通过方法读取，超时会使进行中的 RPC future 
 
 **证据**：S1 `install_snapshot`（485–523）、`shutdown`（890–908）；S2 `RaftInner::snapshot`；S24 `receive_snapshot`、`Streaming`（297–390）；S26 `stream_snapshot`、`send_snapshot`（725–812）。[Tokio 任务结束边界](tokio-task-lifecycle.md)另行记录取消与阻塞工作事实。
 
+## K15：Node 属于成员数据，NetworkFactory 创建可惰性连接的客户端
+
+**核实基线**：OpenRaft 0.9.25，固定 commit `8815cdba2826f74e848acef361ad03f93bb1c3f8`，启用 `serde`；2026-10-31 只读核对固定发布包源码。
+
+**已核实事实**：
+
+- `NodeEssential` 要求 `Eq`、`PartialEq`、`Debug`、`Clone`、`Default`、线程与生命周期约束；启用 `serde` 时 `Node` 还要求序列化与反序列化。节点属性可以只包含身份，地址不是 trait 必需字段。
+- `Membership` 保存 `BTreeMap<NodeId, Node>` 并随 serde 序列化，写入 membership 的 Node 属性会进入使用该成员值的日志与快照编码；运行地址若放在 Node 中，就会随成员数据传播。
+- `RaftNetworkFactory::new_client` 没有 `RPCOption`，契约要求创建客户端而不是建立连接；真实连接可在发送 RPC 时惰性取得。
+- core 在线性读 heartbeat、replication、snapshot 和 vote 路径分别调用 `new_client`，同一 target 的 Network 实例会重复创建。只在单个 Network 内保存连接，不能保证这些路径共享一次地址解析或一个 Channel。
+- core 的 heartbeat/vote 与 replication 的 append 在 Network RPC future 外再包一层 runtime timeout；外层超时可以先丢弃适配器 future，适配器的内层 Timeout 分支及正常返回后的收尾不保证执行。连接 attempt 的应用侧失效若必须发生，应具备取消安全的同步收尾；future 被丢弃也不证明远端动作撤销。
+
+**适用条件与边界**：连接共享、地址刷新和过期连接失效属于应用网络适配器的责任。成功创建 Network 不表示地址可用；应用应在实际 RPC 的期限内完成地址解析和发送。使用不同库版本或 runtime 时重新核对工厂调用点。
+
+**证据**：S27 `NodeEssential/Node`（60–83）；S30 `Membership`（22–37）；S9 `RaftNetworkFactory::new_client`（23–32）；S3 heartbeat（330–365）、replication/snapshot（811–821）、vote（1063–1100）；S26 `send_log_entries` 外层 timeout（455–469）。
+
+## K16：已初始化不等于目标 membership 已形成
+
+**核实基线**：OpenRaft 0.9.25，固定 commit 与 feature 同上；2026-10-31 只读核对初始化与成员变更源码，未运行中断实验。
+
+**已核实事实**：
+
+- `RaftState::is_initialized` 在存在任意日志或非默认 vote 时返回 true。它不检查目标 voter 集合、成员属性或 membership 是否已经 apply；仅有 vote 也会阻止再次 `initialize`。
+- `change_membership` 先提交 joint 配置，若结果仍是 joint，再发起提交 uniform 配置的第二次调用。第一次提交完成而第二次尚未完成是可表示的成员中间态。
+- `ChangeHandler::ensure_committed` 在 effective 与 committed membership 的 LogId 不一致时返回类型化 `InProgress`。当前成员变更尚未提交，不能被解释为目标配置已经完成。
+- `add_learner` 对已经是 voter 或 learner 的节点仍会再次添加。恢复成形流程若重复添加所有成员，会制造额外成员操作。
+
+**适用条件与边界**：启动方需要分别判断 pristine、已有 Raft 状态及目标成员已应用。部分成形的继续执行仍受当前 leader、日志提交、法定人数与真实复制进度约束；不能清除 vote 或日志来重新初始化，也不能以捕获 `NotAllowed/InProgress` 作为启动成功。具体目标拓扑与启动行动由项目架构合同裁定。
+
+**证据**：S28 `RaftState::is_initialized`（221–234）；S22 `change_membership`（49–105）、`add_learner` 文档（108–123）；S29 `ChangeHandler::apply/ensure_committed`（36–63）；S30 `Membership::next_coherent/change`（279–329）。
+
 ## 固定版本源码证据
 
 下列路径均相对发布包根目录；链接固定到上述 commit，不依赖当前主分支或易漂移的行号。章节中的行号只作辅助，核实时以符号为准。
@@ -217,6 +250,10 @@ RPCOption 的 hard_ttl 通过方法读取，超时会使进行中的 RPC future 
 | S24 | [src/network/snapshot_transport.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/network/snapshot_transport.rs) |
 | S25 | [src/network/rpc_option.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/network/rpc_option.rs) |
 | S26 | [src/replication/mod.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/replication/mod.rs) |
+| S27 | [src/node.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/node.rs) |
+| S28 | [src/raft_state/mod.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/raft_state/mod.rs) |
+| S29 | [src/raft_state/membership_state/change_handler.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/raft_state/membership_state/change_handler.rs) |
+| S30 | [src/membership/membership.rs](https://github.com/databendlabs/openraft/blob/8815cdba2826f74e848acef361ad03f93bb1c3f8/openraft/src/membership/membership.rs) |
 
 ## 项目对照与重新核实条件
 

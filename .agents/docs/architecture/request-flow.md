@@ -1,40 +1,41 @@
 # 请求生命周期：从 gRPC 到 MVCC
 
-**最后核实**：2026-10-30
+**最后核实**：2026-10-31
 
 ## 启动装配顺序
 
-配置只解析一次；Server唯一拥有启动与停止监督，bootstrap负责本地身份/地址预检、控制面发现和资源/计划构造，NodeStorage唯一负责Peer集合启动。
+配置只解析一次；Server唯一拥有双bind、启动与停止监督，bootstrap负责共享存储扫描、控制面发现和资源装配，NodeStorage唯一负责Peer集合启动。
 
 ```mermaid
 flowchart TD
-    Config["解析共享配置"] --> Bind["只读身份 / 校验原实际地址 / 双socket先bind"]
+    Config["解析共享配置"] --> Bind["按本次配置双socket先bind / 取得实际通告地址"]
     Bind --> Run["Server::run从入口监督shutdown"]
-    Run --> Discover["GetMembers / 核验原身份或分配新身份 / 持久Allocated / PutStore"]
-    Discover --> Role{"身份与部署角色"}
-    Role -->|Bound恢复| Restore["严格核对完整既有拓扑"]
-    Role -->|Allocated或首次bootstrap| Stores["有界等待Store / Bootstrap或核对后采纳已有记录"]
-    Role -->|join| Lookup["原期限查询Region与完整成员映射"]
-    Restore --> Resources["持久Bound / 冻结上下文 / 准备共享存储与NodeStorage"]
-    Stores --> Resources
-    Lookup --> Resources
-    Resources --> Plan["读取region_has_state / 构造BTreeMap启动计划"]
-    Plan --> PeerListen["peer listen并启动受监督入站服务"]
-    PeerListen --> Stage["构造全部RaftGroup与Peer / Router.stage发布ready=false复制视图"]
-    Stage --> Start["按Region顺序Peer.start(mode, deadline) / 每组独立绝对期限"]
-    Start --> Register["实际完整membership核对 / Router.register发布业务ready"]
-    Register --> Heartbeats["监督Node领域观察与Client通信driver"]
-    Heartbeats --> Gate["readiness身份与最新Active集合一致"]
+    Run --> Load["打开SharedStorage / 扫描本地元数据、Raft及快照库存"]
+    Load --> Discover["GetMembers / 复用或分配并同步提交身份 / 登记本次地址"]
+    Discover --> Role{"本地是否已有Region记录"}
+    Role -->|已有| Restore["复用持久Region描述"]
+    Role -->|缺失| Lookup["按部署角色发现 / 首次Bootstrap或匹配采纳既有记录"]
+    Lookup --> Persist["新增Region同步提交"]
+    Restore --> Resources["冻结上下文 / 复用资源构造NodeStorage"]
+    Persist --> Resources
+    Resources --> Driver["运行受监督Client driver及Node观察"]
+    Driver --> PeerListen["peer listen并启动受监督入站服务"]
+    PeerListen --> Stage["构造全部RaftGroup与Peer / stage复制视图"]
+    Stage --> Start["依据真实初始化事实首次成形或恢复等待"]
+    Start --> Register["完整成员与应用进度通过 / register业务ready"]
+    Register --> Gate["readiness身份与最新Active集合一致"]
     Gate --> Client["无await间隙后client listen"]
 ```
 
-Router是唯一Peer注册表：stage后的Peer可经NodeStorage复制入口处理vote/append/install_snapshot，业务txn/range要求ready且请求epoch与不可变描述严格相等；未知入站Region不会创建新组。目录、DB、NodeStorage与启动计划先于peer listen准备，peer listener先于组启动。
+Router是唯一Peer注册表：stage后的Peer可经NodeStorage复制入口处理vote/append/install_snapshot，业务txn/range要求ready且请求epoch与不可变描述严格相等；未知入站Region不会创建新组。共享资源和NodeStorage先于peer listen准备，peer listener先于组启动。
 
-控制面unary和启动查询共享原绝对期限，重试/退避不续期。首次分配身份后先持久Allocated，再向Scheduler注册真实地址；拓扑确认后持久Bound，之后才创建Raft。Bound重启先核对cluster、完整Region/Store/peer/地址映射，再同ID同地址幂等注册；原配置port0复用原实际端口。身份文件完整写入、sync文件、rename、sync目录后才报告成功，新父目录项同样同步；错误保留来源。已有业务目录缺身份、格式损坏、端口占用或映射冲突均具名失败，不补身份、不覆盖旧拓扑。启动计划依据bootstrap配置与region_has_state产生，真实查询失败传播。
+控制面unary和启动查询共享原绝对期限，重试/退避不续期。双socket按本次配置bind，实际地址用于本次Store注册。资源准备一次读取当前本地元数据、Raft组ID和快照库存，后续阶段复用读取结果及资源句柄。
 
-NodeStorage.start消费计划、revision sender与stop；sender只在当前装配调用帧透传给Peer执行层，Node不长期保存。先核验计划覆盖、构造并stage全部组，再逐组start/register；每组使用独立绝对启动期限。创建工作取得真实完成凭证并交给资源owner后才响应取消，部分资源留在Router供统一清理，元数据提交与初始化不回滚。
+已有身份和Region描述直接复用，cluster身份与当前Scheduler核对；缺Region时按部署角色发现。提交先序和缺身份处理由[系统不变量](invariants.md#持久元数据与启动)维护。元数据存在不代表Raft已经初始化：pristine且有bootstrap权限才执行现有首次成形；已初始化的组恢复快照和日志后等待正常进展。未齐成员、learner/joint或无quorum保留当前状态，沿原期限等待或失败。
 
-所有失败和正常停止走同一顺序：Node.begin_stop并发起client接纳/已接受IO停止 → 停止并join本地观察与Client driver，关闭revision receiver并结清reply → Node.stop先等数据TaskSet稳定归零再停Raft → 等待client transport服务及连接资源真实结束 → 关闭并等待peer listener → finish_stop清登记。begin_stop幂等且不能使stop早退；不能先无限等client graceful drain阻塞数据收尾。各资源完成等待与错误消费相互独立，错误及日志职责见[错误处理约定](../conventions/error-handling.md)。连接停止复用既有IO取消能力并等待服务完成，完成Handle不重复消费；库侧凭证语义见[tonic连接生命周期](../domain/tonic-server-lifecycle.md)。
+NodeStorage.start从不可变描述枚举组，在当前调用帧透传中立revision/地址端口；先构造并stage全部组，再逐组start/register，每组使用独立绝对期限。地址driver先行运行，Pending查询与登记独立于Active。创建工作完成并交给资源owner后才响应取消，部分资源留在Router供统一清理，真实提交和初始化不回滚。
+
+所有失败和正常停止走同一顺序：Node.begin_stop并停止业务接纳与已接受IO → 停止并join本地观察及Client driver，关闭revision/地址receiver、取消在途交换并结清reply → Node.stop先等数据TaskSet归零再停Raft → 等待client transport服务及连接结束 → 关闭并等待peer listener → finish_stop清登记。地址worker主动结束，不等待Raft sender析构；停止期间保持创建future的资源交接和完成Handle单次消费。错误及日志职责见[错误处理约定](../conventions/error-handling.md)，连接完成语义见[tonic连接生命周期](../domain/tonic-server-lifecycle.md)。
 
 项目直接拥有的任务与阻塞工作保持真实完成凭证。固定OpenRaft在new初始读取失败、尚无Raft句柄时，仅由库内部Drop取消tick，公共API不提供该失败路径join凭证；启动错误如实传播，不报告库内tick已退出。成功返回的Raft仍显式shutdown，并按[固定库事实](../domain/openraft.md)核对可观察资源释放；该库边界不能免除项目driver、创建future或TaskSet的结束义务。
 
@@ -44,11 +45,13 @@ NodeStorage.start消费计划、revision sender与stop；sender只在当前装�
 
 Peer从真实Raft metrics、完整AppliedView和静态Region描述产生command领域心跳，Node汇集为完整Pending/Active watch最新值。Active包含全部已登记Region，follower及unknown状态也发布；本地健康检查独立于网络等待，不以日志index替代业务水位F。
 
-Client完整拥有Store/Region心跳和TSO通信worker、建流/重连/退避/ACK，每流最多一个在途交换。每个Region有独立心跳worker与连续失败计数，单Region建流或ACK等待不阻塞其他Region。角色/term/成员身份变化推进观察代际、取消旧交换并丢流；普通F/index/progress更新只替换后续输入，不重建期限或饿死ACK。身份改变不计网络失败，原报告周期与失败边界保持。
+Client完整拥有Store/Region心跳、TSO与地址发现worker。Store worker在Pending按周期登记本次Store，Active遇到StoreNotFound在同一交换预算内重登；Region心跳按持久身份校验，不等待全部地址重登。Region通信每流最多一个在途交换，各Region独立计数失败；角色/term/成员身份变化推进观察代际并取消旧交换，普通进度更新只替换后续输入。原报告周期、ACK预算和失败边界保持。
 
 ACK关联Region、本地peer、观察代际和流代际，codec核对响应cluster/Region。readiness携带已消费的观察身份；Server在start完成后核对其与最新Active集合一致，确认当前leader ACK或Active follower才listen。Pending、发送成功、旧ACK和陈旧readiness均不开门；核对到listen无await，保留一次性开门。
 
 revision使用独立有界mpsc/oneshot，不与心跳共FIFO。入队、排队、RPC、重试及reply等待共享原deadline；worker同时观察reply.closed、deadline和stop，取消未完成交换丢整条流，迟到响应不能配给下一请求。receiver关闭结清全部reply，不回退本地号、不重放未知写。
+
+地址查询使用独立有界端口，经Client执行GetStore。Factory内的Network共享成功连接，发现、连接与发送共用原绝对期限；不可达或外层取消只失效实际使用的实例，有效RemoteError保留连接。迟到查询不能覆盖新缓存，迟到失败不能清除新实例；后续Raft尝试重新发现，Network内部不循环重放RPC。
 
 Server监督client、Node观察、Client driver、peer服务与数据TaskSet。真实通信失败与非预期任务退出进入统一停止，不变量panic保持fail-fast；TaskSet完成流只有一个消费者，停止监督消费后才交归零等待。库worker生命周期边界见[固定库结论](../domain/openraft.md#k10shutdown-不等于全任务排空或状态机-worker-join)。
 
@@ -71,6 +74,8 @@ scheduler main：Config::load → start(config)
 
 请求路径：unary 入口先 `ensure_serving`（poisoned → `tonic::Status::unavailable`）；GetMembers 只豁免 header/cluster 校验，不豁免 fatal 门禁。decode（含 cluster_id 比对与字段校验，bootstrap 拓扑规则由 topology 层统一裁定）后经 Metadata/Allocator 执行；业务错误一律编码进 `ResponseHeader.error` 信封、gRPC OK。RegionHeartbeat 每条流一个任务、mpsc 容量 1、逐输入同序响应；终止信号（正常关闭或 fatal）、输入关闭/错误、输出关闭均终止流且无永久任务。Tso 双向流同样逐请求同序响应：peek 要求 count=0、分配要求非零 count、min_revision 非负，模式非法走 InvalidRequest 信封不改状态、流继续；发号计算溢出 panic 经流任务监督上报 fatal；流任务的 panic 由独立监督任务经 `Metadata::report_tso_task_failure` 上报，不依赖等待方存活。硬状态写入（含 TSO 上界扩窗）先同步落盘（共享 Db `meta` CF）再在 published 写锁内一次发布；软状态重启清空。Bootstrap 提交后 GetRegion/ScanRegions 即可返回该 Region 的路由，但 leader 要等 Store 首次 RegionHeartbeat 上报并校验通过后才出现；此前返回的路由无 leader，Go Client 在预算内等待。
 
+Scheduler重开恢复硬身份、拓扑、allocator和TSO，运行登记与路由leader观察重新建立。Store首次claim先提交再发布，重登或改址只修改运行登记；首次Bootstrap要求参与者已登记，既有Bootstrap匹配采纳按硬记录处理。发现RPC返回面见[API子集](api-subset.md)。
+
 ## Go Client 发现与请求路径
 
 客户端以Endpoints作为Scheduler引导地址，有界发现并绑定集群身份；失败关闭部分连接。普通请求先正规化业务参数，再发现完整覆盖目标范围的Region，最后绑定真实身份发往Store。
@@ -81,7 +86,9 @@ scheduler main：Config::load → start(config)
 
 失败RPC收到NotLeader时，已知Store hint直接用于下一次路由；无hint时重新发现。两条路径都只在该RPC使用的cache实例仍为当前项时修改，hint更新轮换实例但不占用metadata刷新序号，使已在途的新metadata仍能覆盖旧结果。旧RPC迟到的hint或失效动作不能清掉新route。
 
-刷新与重试共用原调用/关闭context、次数和退避预算。已发出的未知写不会因重路由重放；确定性与行动由[错误合同](../conventions/error-handling.md)裁定。响应集群身份不匹配使该Client永久失败，不能透明绑定新会话；Close取消在途等待并释放连接。
+Store地址缓存按实际target/连接实例条件失效，删除地址时保留刷新水位；较旧查询不能回填，旧失败不能关闭同地址的新连接。新发现发布不同地址时退休旧实例，其他当前target仍在使用的连接继续保留；同地址重发现保持实际连接归属。发现侧StoreNotFound可按原预算等待；NotLeader仍提示本次使用的Store时刷新地址，避免对陈旧但可达端点自重试。已发送写出现transport或未知结果时保持当前调用不重放，只让后续独立调用重新发现。
+
+刷新与重试共用原调用/关闭context、次数和退避预算。调用方主动context.Canceled只结束本次调用，不据此失效共享连接；deadline与真实地址故障沿原恢复路径。已发出的未知写不会因重路由重放；确定性与行动由[错误合同](../conventions/error-handling.md)裁定。响应集群身份不匹配使该Client永久失败，不能透明绑定新会话；Close取消在途等待并释放连接。
 
 ## 请求头与路由前提
 
@@ -169,4 +176,4 @@ current元数据与打开的读取句柄必须属于同一版本，旧路径清�
 
 ## 关键配置
 
-Config在进程入口解析一次并直接产生SocketAddrV4、非零容量与有效时间间隔；共享上下文不重复解析地址。client/peer分别绑定IPv4端点，装配消费绑定后的实际地址作为通告值；schema保持严格未知字段。client/peer连接IO共享中立实现，Raft服务只拥有复制RPC。部署与原地址恢复前提由[系统不变量](invariants.md)维护。
+Config在进程入口解析一次并直接产生SocketAddrV4、非零容量与有效时间间隔；共享上下文不重复解析地址。client/peer分别绑定IPv4端点，装配消费绑定后的实际地址作为通告值；schema保持严格未知字段。client/peer连接IO共享中立实现，Raft服务只拥有复制RPC。部署与身份恢复前提由[系统不变量](invariants.md)维护。

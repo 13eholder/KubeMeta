@@ -1,6 +1,6 @@
 # 架构总览：分层与依赖方向
 
-**最后核实**：2026-10-30
+**最后核实**：2026-10-31
 
 ## 定位
 
@@ -16,9 +16,9 @@
 ```text
 service        tonic入口：获取真实上下文，调用command codec，经node执行并封装传输响应
   │
-context        节点静态上下文：NodeContext、StoreMeta、RegionMeta、PeerNode 与描述校验；发布后不可变
+context        节点静态上下文：NodeContext、StoreMeta 与描述校验；复用 command 的领域值，发布后不可变
   │
-node           节点资源与生命周期：持有共享存储、TaskSet 与 Router；start(plan) 创建并成形全部 Peer，stop 收束资源并报告真实运行失败
+node           节点资源与生命周期：持有共享存储、TaskSet 与 Router；按描述创建全部 Peer，stop 收束资源并报告真实运行失败
   │
 node::router   唯一 Peer 注册表：stage 发布复制视图，register 发布业务 ready，精确匹配 region_id
   │
@@ -33,7 +33,7 @@ mvcc           确定性内存状态机：MvccStateMachine（唯一 writer）/ M
 command        贯穿各层的领域模型、执行错误与纯协议codec；领域类型保持协议无关
 ```
 
-`config`、`server`与`bootstrap`为横向职责：config解析一次；server拥有启动与停止监督，bootstrap拥有本地身份/地址预检、控制面发现、资源和计划构造；具体顺序由[请求生命周期](request-flow.md)维护。peer数据面与client业务面是独立端点。
+`config`、`server`与`bootstrap`为横向职责：config解析一次；server拥有双bind与启动、停止监督，bootstrap负责共享资源准备、控制面发现和装配；具体顺序由[请求生命周期](request-flow.md)维护。peer数据面与client业务面是独立端点。
 
 server内`scheduler::Client`封装与独立Scheduler服务的全部通信；独立scheduler crate拥有元数据和TSO。数据层通过command定义的中立channel交接领域值，不共享独立服务内部状态。
 
@@ -54,15 +54,15 @@ server内`scheduler::Client`封装与独立Scheduler服务的全部通信；独�
 - 采用 `模块名.rs + 模块名/`，不使用 `mod.rs`。
 - `lib.rs`声明顶层模块并集中最小公共入口/错误出口；跨模块能力经所属模块根导出，Rust可见性与架构权限分开。
 - context保存静态上下文；tasks保存通用数据TaskSet与固定worker收尾；node保存资源与观察/生命周期，内部router保存唯一注册表和派发；server/io保存client/peer共享连接IO。
-- bootstrap/node负责资源与启动计划；bootstrap身份模块负责本地身份的真实I/O，恢复/启动流程由[请求生命周期](request-flow.md)维护。
+- bootstrap/node负责共享资源准备，本地元数据能力经raft根出口消费；恢复与启动流程由[请求生命周期](request-flow.md)维护。
 - scheduler模块保存Client及通信worker；command保存领域模型与纯codec。独立Scheduler服务的持久化协调与客户端职责分离。
 - 单元测试文件不在 src，位于 `server/tests/unit/` 并镜像 src 相对路径；规则见[测试规范](../conventions/testing.md)。
 
 ## 运行形态
 
 - 同一Region由多个Store副本承载。节点内共享DB与不可变上下文，各Raft组独立拥有MVCC writer、发布视图与admission；全局revision由Scheduler TSO发号，Region水位与版本视图按组维护。
-- 冷启动通过Scheduler形成完整成员映射，同一Store重启复用持久身份与原实际地址；启动与业务开门时序由[请求生命周期](request-flow.md)维护。
+- 冷启动通过Scheduler形成完整成员映射，同一Store重启复用持久身份；启动与业务开门时序由[请求生命周期](request-flow.md)维护。
 - 日志与Raft元数据位于RocksDB，MVCC保持单一PrefixBackend内存模型，快照与日志恢复完整业务视图；同步DB、目录和快照编解码经受控阻塞执行段，不在runtime worker执行；部署前提和错误边界见[系统不变量](invariants.md)。
 - 业务请求经service适配为协议无关Command；路由、范围与参数拒绝使用类型化结果，合同由[API子集](api-subset.md)维护。
-- Region边界与目标成员由冷启动确定；运行期没有在线扩缩容、分裂或Store重入入口。Watch/Lease/Compact等业务能力按API子集的当前支持面提供。
+- Region边界与目标成员由首次启动确定；运行期没有在线成员调度、扩缩容或分裂。Watch/Lease/Compact等业务能力按API子集的当前支持面提供。
 - Scheduler作为独立元数据进程维护集群身份、硬元数据与TSO上界，leader心跳维护路由运行态；其元数据恢复合同与Store业务状态冷启动分开。客户端经Scheduler发现后直接访问Store业务端点。
