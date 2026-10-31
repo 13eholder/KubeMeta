@@ -60,3 +60,18 @@
 - https://github.com/etcd-io/etcd/blob/v3.6.5/client/v3/kubernetes/client.go ：Client、New、Get、List、OptimisticPut、OptimisticDelete。
 - https://github.com/etcd-io/etcd/blob/v3.6.5/api/go.mod ：gogo/protobuf 依赖。
 - https://github.com/etcd-io/etcd/blob/v3.6.5/scripts/genproto.sh ：gofast 生成段；本次读取本地对应脚本，未逐字比对整个上游标签树。
+
+## grpc-go 共享连接的关闭边界
+
+**适用条件**：自研 Go Client 当前固定 grpc-go v1.65.0。2026-10-31 读取该标签源码，并核对本地 `client/go/go.mod`；下面区分库事实、实际观察与工程推论。
+
+**源码事实**：`ClientConn.Close` 将整个连接置为 Shutdown，关闭 resolver、picker、balancer，并 teardown 所有 addrConn。HTTP/2 transport 的 Close 取出全部 activeStreams，关闭底层连接，并以 Unavailable 结束这些流；Close 的作用域是共享连接，不是发起 Close 的单次调用。
+
+**实际观察**：针对真实三 Store 集群，主动取消一次已预热连接上的公开 Get，原客户端错误地关闭了共享 ClientConn；回归直接观察到 Shutdown。修正后，同一真实集群上的回归确认 Get/Txn 主动取消均保留原连接，随后独立 CAS/Range 成功，业务值的首次写入 version 为1；具体行为由[请求生命周期](../architecture/request-flow.md#go-client-发现与请求路径)维护。
+
+**工程推论**：不能把单个调用方的取消当作连接不可用证据，否则同连接上无关写的回执也可能中断。地址替换退休连接时同样要按实际实例核对引用，关闭操作放在缓存锁外。
+
+证据：
+
+- https://github.com/grpc/grpc-go/blob/v1.65.0/clientconn.go#L1115-L1168 ：`ClientConn.Close`。
+- https://github.com/grpc/grpc-go/blob/v1.65.0/internal/transport/http2_client.go#L985-L1031 ：HTTP/2 transport `Close`。

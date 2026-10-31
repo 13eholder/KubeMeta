@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -893,4 +894,183 @@ func TestRefreshRouteMetadataFencesStaleFailures(t *testing.T) {
 			t.Fatalf("lookup() = %+v, want the applied hint preserved", got)
 		}
 	})
+}
+
+func TestStoreTargetInvalidationKeepsDiscoveryWatermark(t *testing.T) {
+	client := &Client{stores: make(map[uint64]storeTarget)}
+	oldSeq := client.nextStoreSeq()
+	newSeq := client.nextStoreSeq()
+	current, err := client.putStoreTarget(7, "127.0.0.1:31002", newSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, err := client.putStoreTarget(7, "127.0.0.1:31001", oldSeq)
+	if err != nil || late != current {
+		t.Fatalf("late discovery = %+v, %v; want current %+v", late, err, current)
+	}
+	inflightSeq := client.nextStoreSeq()
+	client.invalidateStoreTarget(7, current)
+	if _, err := client.putStoreTarget(7, "127.0.0.1:31001", inflightSeq); !retryable(err) {
+		t.Fatalf("pre-invalidation discovery = %v, want retry without stale publication", err)
+	}
+	if cached, ok := client.storeTarget(7); ok {
+		t.Fatalf("invalidated target was restored by a late reply: %+v", cached)
+	}
+	replacement, err := client.putStoreTarget(7, "127.0.0.1:31003", client.nextStoreSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.invalidateStoreTarget(7, current)
+	if cached, ok := client.storeTarget(7); !ok || cached != replacement {
+		t.Fatalf("late failure removed replacement %+v; got %+v, %t", replacement, cached, ok)
+	}
+}
+
+func TestStoreTargetRetiresOnlyItsConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &Client{
+		ctx: ctx, cancel: cancel, log: zap.NewNop(),
+		stores: make(map[uint64]storeTarget), conns: make(map[string]*grpc.ClientConn),
+	}
+	defer client.Close()
+	first, err := client.putStoreTarget(7, "127.0.0.1:31001", client.nextStoreSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := client.storeConn(7, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.conn = previous
+	client.invalidateStoreTarget(7, first)
+	if previous.GetState() != connectivity.Shutdown {
+		t.Fatal("invalidated connection remained open")
+	}
+	next, err := client.putStoreTarget(7, first.address, client.nextStoreSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := client.storeConn(7, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.conn = current
+	if current == previous {
+		t.Fatal("refreshed target reused the retired connection")
+	}
+	client.invalidateStoreTarget(7, first)
+	if current.GetState() == connectivity.Shutdown {
+		t.Fatal("late failure closed the replacement connection")
+	}
+	if _, err := client.storeConn(7, first); !retryable(err) {
+		t.Fatalf("stale target connection = %v, want discovery retry before sending", err)
+	}
+}
+
+func TestStoreTargetLateFailureKeepsReusedAddressConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &Client{
+		ctx: ctx, cancel: cancel, log: zap.NewNop(),
+		stores: make(map[uint64]storeTarget), conns: make(map[string]*grpc.ClientConn),
+	}
+	defer client.Close()
+	first, err := client.putStoreTarget(7, "127.0.0.1:31001", client.nextStoreSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.conn, err = client.storeConn(7, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := client.putStoreTarget(8, first.address, client.nextStoreSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.conn, err = client.storeConn(8, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.invalidateStoreTarget(8, other)
+	current, err := client.storeConn(7, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current == first.conn {
+		t.Fatal("connection retirement did not create a replacement")
+	}
+	client.invalidateStoreTarget(7, first)
+	cached, ok := client.storeTarget(7)
+	if !ok || cached.conn != current || current.GetState() == connectivity.Shutdown {
+		t.Fatal("old connection failure affected the replacement at the same address")
+	}
+}
+
+func TestStoreTargetNewDiscoveryRetiresPreviousConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &Client{
+		ctx: ctx, cancel: cancel, log: zap.NewNop(),
+		stores: make(map[uint64]storeTarget), conns: make(map[string]*grpc.ClientConn),
+	}
+	defer client.Close()
+	firstSeq, sameAddressSeq, secondSeq := client.nextStoreSeq(), client.nextStoreSeq(), client.nextStoreSeq()
+	first, err := client.putStoreTarget(7, "127.0.0.1:31001", firstSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.conn, err = client.storeConn(7, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.putStoreTarget(7, first.address, sameAddressSeq); err != nil {
+		t.Fatal(err)
+	}
+	if first.conn.GetState() == connectivity.Shutdown {
+		t.Fatal("same-address discovery closed the current connection")
+	}
+	replacement, err := client.putStoreTarget(7, "127.0.0.1:31002", secondSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.conn.GetState() != connectivity.Shutdown {
+		t.Fatal("newer discovery left the previous endpoint connection open")
+	}
+	current, ok := client.storeTarget(7)
+	if !ok || current != replacement {
+		t.Fatalf("replacement target = %+v, %t; want %+v", current, ok, replacement)
+	}
+}
+
+func TestStoreTargetDiscoveryPreservesOtherCurrentConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &Client{
+		ctx: ctx, cancel: cancel, log: zap.NewNop(),
+		stores: make(map[uint64]storeTarget), conns: make(map[string]*grpc.ClientConn),
+	}
+	defer client.Close()
+	first, err := client.putStoreTarget(7, "127.0.0.1:31001", client.nextStoreSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.conn, err = client.storeConn(7, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := client.putStoreTarget(8, first.address, client.nextStoreSeq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.conn, err = client.storeConn(8, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.putStoreTarget(7, "127.0.0.1:31002", client.nextStoreSeq()); err != nil {
+		t.Fatal(err)
+	}
+	if other.conn.GetState() == connectivity.Shutdown {
+		t.Fatal("new discovery closed another current target's connection")
+	}
+	current, err := client.storeConn(8, other)
+	if err != nil || current != other.conn {
+		t.Fatalf("other current connection = %p, %v; want %p", current, err, other.conn)
+	}
 }

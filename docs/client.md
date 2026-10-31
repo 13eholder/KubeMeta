@@ -35,9 +35,11 @@ client/go/
 
 Config 支持矩阵：消费 `Endpoints`、`DialTimeout`、`Context`、`MaxUnaryRetries`、`BackoffWaitBetween`、`Logger`、`LogConfig`；其余字段（`AutoSyncInterval`、`DialKeepAliveTime`、`DialKeepAliveTimeout`、`MaxCallSendMsgSize`、`MaxCallRecvMsgSize`、`TLS`、`Username`、`Password`、`RejectOldCluster`、`DialOptions`、`PermitWithoutStream`、`BackoffJitterFraction`）非零/非空时 `New` 返回具名 unsupported 配置错误，不静默忽略；调用方不能经 `DialOptions` 的 interceptor 隐式重放写。
 
-`Get`/`Txn.Commit` 的执行顺序：compat 阶段一 → 按路由 key 查本地路由缓存，缺失或过期时经 Scheduler `GetRegion` 刷新，再用 `GetStore` 取 Store 的 `client_url`（连接按 URL 复用；并发刷新由序号判定，较旧的响应不覆盖较新的结果）→ leader 缺失在预算内重试等待 → compat 阶段二绑定真实 `RequestHeader{cluster_id}` 与 `RegionContext{region_id, epoch}` → 经该 Store 发起数据 RPC。不使用默认 Region/epoch；完整范围必须由同一 Region 覆盖，越出路由范围的请求在发出数据 RPC 之前拒绝。
+`Get`/`Txn.Commit` 的执行顺序：compat 阶段一 → 发现完整覆盖目标范围的Region及leader → 经GetStore取得并缓存当前Store业务地址 → compat阶段二绑定真实身份 → 发起数据RPC。地址缓存按实际target和连接实例失效，刷新保留序号水位，迟到查询或旧连接失败不能覆盖、删除或关闭新实例。Store重启换端点后，同一个Client可重新发现；发现侧StoreNotFound在原context、次数与退避预算内等待。不使用默认Region/epoch，越出路由范围在发送前拒绝。
 
 每次调用把原 context 与客户端关闭 context 合并。尝试上限为 1+`MaxUnaryRetries`（零值 3 次总尝试），默认退避 50ms，等待可取消：读的 transport 失败与暂时拒绝在预算内重试；写只重试确定未生效的拒绝（`NotAdmitted`、`RegionNotFound`/`RegionMismatch`/`EpochMismatch`/`KeyOutOfRegion`），已发出的 transport 失败与 `OutcomeUnknown` 保守返回、不重放——禁用 gRPC 默认重试，不装重试 interceptor。
+
+NotLeader提示仍指向本次使用的Store时刷新该地址，避免陈旧但可达端点造成自重试循环。已经发送的写发生transport或未知结果时，当前调用立即返回且不重放；地址失效仅帮助后续独立调用。调用方应按结果确定性处理启动、选主和重新登记期间的正常错误。
 
 响应 `cluster_id` 与绑定值不匹配时返回 canonical sentinel `rpctypes.ErrClusterIDMismatch`（经 compat 的身份不匹配路径与 `MapError`；服务端未给出结构化原因时是协议失败，不伪造 sentinel），客户端记 sticky 失败：后续调用直接返回同一 sentinel 且不再发起 RPC，不自动重新绑定，调用方须新建 `Client`。`Close` 幂等，先取消后台与在途等待，再释放 Scheduler 与 Store 的全部连接；`Ctx` 在 `Close` 后结束。各连接关闭异常由 Client 通过配置的 zap 记录为 `connection.close_failed`，继续关闭其余连接，`Close() error` 返回 nil；默认 Nop logger 保持，调用方拥有注入 logger 的 flush/关闭。
 

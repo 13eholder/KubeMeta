@@ -43,6 +43,7 @@ type regionRoute struct {
 type storeTarget struct {
 	address string
 	seq     uint64
+	conn    *grpc.ClientConn
 }
 
 type routeCache struct {
@@ -297,14 +298,11 @@ func (c *Client) schedulerClient() (native.SchedulerClient, error) {
 	return c.sched, nil
 }
 
-func (c *Client) storeTarget(storeID uint64) (string, bool) {
+func (c *Client) storeTarget(storeID uint64) (storeTarget, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	target, ok := c.stores[storeID]
-	if !ok {
-		return "", false
-	}
-	return target.address, true
+	return target, ok && target.address != ""
 }
 
 func (c *Client) nextStoreSeq() uint64 {
@@ -314,29 +312,90 @@ func (c *Client) nextStoreSeq() uint64 {
 	return c.storeSeq
 }
 
-func (c *Client) putStoreTarget(storeID uint64, address string, seq uint64) {
+func (c *Client) putStoreTarget(storeID uint64, address string, seq uint64) (storeTarget, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if current, ok := c.stores[storeID]; ok && seq <= current.seq {
-		return
+	if c.closed {
+		c.mu.Unlock()
+		return storeTarget{}, errClientClosed
 	}
-	c.stores[storeID] = storeTarget{address: address, seq: seq}
+	current, ok := c.stores[storeID]
+	if ok && seq <= current.seq {
+		c.mu.Unlock()
+		if current.address == "" {
+			return storeTarget{}, retryableFailure(status.Error(codes.Unavailable, "store address was invalidated during discovery"))
+		}
+		return current, nil
+	}
+	target := storeTarget{address: address, seq: seq}
+	if current.address == address {
+		target.conn = current.conn
+	}
+	c.stores[storeID] = target
+	var retired *grpc.ClientConn
+	if current.address != address && current.conn != nil && c.conns[current.address] == current.conn {
+		retired = current.conn
+		for _, other := range c.stores {
+			if other.conn == retired {
+				retired = nil
+				break
+			}
+		}
+		if retired != nil {
+			delete(c.conns, current.address)
+		}
+	}
+	c.mu.Unlock()
+	c.closeStoreConn(storeID, current.address, retired)
+	return target, nil
 }
 
-func (c *Client) storeConn(target string) (*grpc.ClientConn, error) {
+func (c *Client) invalidateStoreTarget(storeID uint64, used storeTarget) {
+	c.mu.Lock()
+	if c.closed || c.stores[storeID] != used {
+		c.mu.Unlock()
+		return
+	}
+	c.storeSeq++
+	c.stores[storeID] = storeTarget{seq: c.storeSeq}
+	conn := used.conn
+	if conn != nil && c.conns[used.address] == conn {
+		delete(c.conns, used.address)
+	} else {
+		conn = nil
+	}
+	c.mu.Unlock()
+	c.closeStoreConn(storeID, used.address, conn)
+}
+
+func (c *Client) closeStoreConn(storeID uint64, address string, conn *grpc.ClientConn) {
+	if conn != nil {
+		if err := conn.Close(); err != nil {
+			c.log.Warn("connection.close_failed", zap.String("phase", "store_refresh"), zap.Uint64("store_id", storeID), zap.String("endpoint", address), zap.Error(err))
+		}
+	}
+}
+
+func (c *Client) storeConn(storeID uint64, target storeTarget) (*grpc.ClientConn, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil, errClientClosed
 	}
-	if conn, ok := c.conns[target]; ok {
-		return conn, nil
+	current := c.stores[storeID]
+	if target.address == "" || current.seq != target.seq || current.address != target.address {
+		return nil, retryableFailure(status.Error(codes.Unavailable, "store address changed before connection"))
 	}
-	conn, err := grpc.NewClient(target, dialOptions()...)
-	if err != nil {
-		return nil, err
+	conn, ok := c.conns[target.address]
+	if !ok {
+		var err error
+		conn, err = grpc.NewClient(target.address, dialOptions()...)
+		if err != nil {
+			return nil, err
+		}
+		c.conns[target.address] = conn
 	}
-	c.conns[target] = conn
+	target.conn = conn
+	c.stores[storeID] = target
 	return conn, nil
 }
 
@@ -465,25 +524,34 @@ func (c *Client) refreshRouteMetadata(route *regionRoute, nativeErr *native.Erro
 	c.routes.invalidateIfCurrent(route)
 }
 
-func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClient, error) {
+func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClient, storeTarget, error) {
 	target, ok := c.storeTarget(storeID)
 	if !ok {
 		seq := c.nextStoreSeq()
 		scheduler, err := c.schedulerClient()
 		if err != nil {
-			return nil, err
+			return nil, storeTarget{}, err
 		}
 		resp, err := scheduler.GetStore(ctx, &native.GetStoreRequest{Header: c.requestHeader(), StoreId: storeID})
 		if err != nil {
-			return nil, retryableFailure(err)
+			return nil, storeTarget{}, retryableFailure(err)
 		}
 		header := resp.GetHeader()
 		if header == nil {
-			return nil, protocolFailure("get store response is missing its header")
+			return nil, storeTarget{}, protocolFailure("get store response is missing its header")
 		}
 		if nativeErr := header.GetError(); nativeErr != nil {
 			if resp.GetStore() != nil {
-				return nil, protocolFailure("store error response also carries a store")
+				return nil, storeTarget{}, protocolFailure("store error response also carries a store")
+			}
+			if missing := nativeErr.GetStoreNotFound(); missing != nil {
+				if err := c.checkCluster(header); err != nil {
+					return nil, storeTarget{}, err
+				}
+				if missing.GetStoreId() != storeID {
+					return nil, storeTarget{}, protocolFailure("store not found response refers to another store")
+				}
+				return nil, storeTarget{}, retryableFailure(status.Errorf(codes.Unavailable, "store %d has not registered its current address", storeID))
 			}
 			mapped := compat.MapError(nativeErr)
 			if mapped == rpctypes.ErrClusterIDMismatch {
@@ -491,26 +559,33 @@ func (c *Client) storeClient(ctx context.Context, storeID uint64) (native.KvClie
 			}
 			decision, classifyErr := compat.ClassifyError(compat.OperationRead, nativeErr)
 			if classifyErr != nil {
-				return nil, protocolFailure("malformed store error response: %v", classifyErr)
+				return nil, storeTarget{}, protocolFailure("malformed store error response: %v", classifyErr)
 			}
-			return nil, classifiedFailure(decision, mapped)
+			return nil, storeTarget{}, classifiedFailure(decision, mapped)
 		}
 		if err := c.checkCluster(header); err != nil {
-			return nil, err
+			return nil, storeTarget{}, err
+		}
+		if resp.GetStore().GetStoreId() != storeID {
+			return nil, storeTarget{}, protocolFailure("get store response carries another store")
 		}
 		address := resp.GetStore().GetClientAddress()
 		if address == "" {
-			return nil, protocolFailure("get store response is missing the store client address")
+			return nil, storeTarget{}, protocolFailure("get store response is missing the store client address")
 		}
-		target, err = dialTarget(address)
+		address, err = dialTarget(address)
 		if err != nil {
-			return nil, err
+			return nil, storeTarget{}, err
 		}
-		c.putStoreTarget(storeID, target, seq)
+		target, err = c.putStoreTarget(storeID, address, seq)
+		if err != nil {
+			return nil, storeTarget{}, err
+		}
 	}
-	conn, err := c.storeConn(target)
+	conn, err := c.storeConn(storeID, target)
 	if err != nil {
-		return nil, err
+		return nil, storeTarget{}, err
 	}
-	return native.NewKvClient(conn), nil
+	target.conn = conn
+	return native.NewKvClient(conn), target, nil
 }

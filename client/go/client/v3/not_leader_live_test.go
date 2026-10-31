@@ -26,30 +26,11 @@ func seedStaleFollowerRoute(t *testing.T, client *Client, route *native.RegionRo
 
 func liveFollowerClient(ctx context.Context, t *testing.T, client *Client, followerStore uint64) native.KvClient {
 	t.Helper()
-	scheduler, err := client.schedulerClient()
+	store, _, err := client.storeClient(ctx, followerStore)
 	if err != nil {
-		t.Fatalf("schedulerClient() error = %v", err)
+		t.Fatalf("storeClient(%d) error = %v", followerStore, err)
 	}
-	resp, err := scheduler.GetStore(ctx, &native.GetStoreRequest{Header: client.requestHeader(), StoreId: followerStore})
-	if err != nil {
-		t.Fatalf("live GetStore(%d) error = %v", followerStore, err)
-	}
-	header := resp.GetHeader()
-	if header == nil || header.GetError() != nil || header.GetClusterId() != client.cluster {
-		t.Fatalf("live GetStore(%d) header = %+v, want an error-free header for the bound cluster %d", followerStore, header, client.cluster)
-	}
-	if resp.GetStore().GetClientAddress() == "" {
-		t.Fatalf("live GetStore(%d) response carries no client address", followerStore)
-	}
-	target, err := dialTarget(resp.GetStore().GetClientAddress())
-	if err != nil {
-		t.Fatalf("dialTarget(%q) error = %v", resp.GetStore().GetClientAddress(), err)
-	}
-	conn, err := client.storeConn(target)
-	if err != nil {
-		t.Fatalf("storeConn(%q) error = %v", target, err)
-	}
-	return native.NewKvClient(conn)
+	return store
 }
 
 func liveRejectedFollowerWrite(ctx context.Context, t *testing.T, client *Client, route *native.RegionRoute, followerStore uint64, key string) {

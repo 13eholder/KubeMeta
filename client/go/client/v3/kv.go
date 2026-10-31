@@ -45,7 +45,7 @@ func (kv *kv) Get(ctx context.Context, key string, opts ...OpOption) (*GetRespon
 		if err != nil {
 			return nil, err
 		}
-		store, err := c.storeClient(callCtx, route.storeID)
+		store, target, err := c.storeClient(callCtx, route.storeID)
 		if err != nil {
 			lastErr = err
 			if !retryable(err) || callCtx.Err() != nil {
@@ -56,6 +56,9 @@ func (kv *kv) Get(ctx context.Context, key string, opts ...OpOption) (*GetRespon
 		}
 		resp, err := store.Range(callCtx, req)
 		if err != nil {
+			if callCtx.Err() != context.Canceled {
+				c.invalidateStoreTarget(route.storeID, target)
+			}
 			lastErr = err
 			if callCtx.Err() != nil {
 				break
@@ -66,6 +69,9 @@ func (kv *kv) Get(ctx context.Context, key string, opts ...OpOption) (*GetRespon
 		out, decision, decodeErr := compat.DecodeRangeResponse(resp, c.cluster)
 		if decodeErr == nil {
 			return (*GetResponse)(out), nil
+		}
+		if hint := compat.LeaderStoreHint(resp.GetHeader().GetError()); hint != 0 && hint == route.storeID {
+			c.invalidateStoreTarget(route.storeID, target)
 		}
 		lastErr = decodeErr
 		if decodeErr == rpctypes.ErrClusterIDMismatch {

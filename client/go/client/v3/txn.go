@@ -76,7 +76,7 @@ func (tx *txn) Commit() (*TxnResponse, error) {
 		if err != nil {
 			return nil, err
 		}
-		store, err := c.storeClient(callCtx, route.storeID)
+		store, target, err := c.storeClient(callCtx, route.storeID)
 		if err != nil {
 			lastErr = err
 			if !retryable(err) || callCtx.Err() != nil {
@@ -87,11 +87,17 @@ func (tx *txn) Commit() (*TxnResponse, error) {
 		}
 		resp, err := store.CompareAndMutate(callCtx, req)
 		if err != nil {
+			if callCtx.Err() != context.Canceled {
+				c.invalidateStoreTarget(route.storeID, target)
+			}
 			return nil, err
 		}
 		out, decision, decodeErr := compat.DecodeCasResponse(resp, c.cluster)
 		if decodeErr == nil {
 			return (*TxnResponse)(out), nil
+		}
+		if hint := compat.LeaderStoreHint(resp.GetHeader().GetError()); hint != 0 && hint == route.storeID {
+			c.invalidateStoreTarget(route.storeID, target)
 		}
 		if decodeErr == rpctypes.ErrClusterIDMismatch {
 			c.failSticky(decodeErr)
