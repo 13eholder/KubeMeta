@@ -266,8 +266,11 @@ async fn test_open_restores_hard_state_and_current_member() {
     );
     assert_eq!(metadata.member().address.to_string(), "127.0.0.1:2380");
     assert!(metadata.is_bootstrapped());
-    assert_eq!(metadata.get_store(store_id(2)).unwrap(), store);
-    assert_eq!(metadata.all_stores(), vec![store]);
+    assert!(matches!(
+        metadata.get_store(store_id(2)),
+        Err(RequestError::StoreNotFound(_))
+    ));
+    assert!(metadata.all_stores().is_empty());
     {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.bootstrap.as_ref(), Some(&bootstrap));
@@ -282,14 +285,7 @@ async fn test_open_restores_hard_state_and_current_member() {
         assert_eq!(published.claims.get(&meta(2)), Some(&IdKind::Store));
         assert_eq!(published.claims.get(&meta(3)), Some(&IdKind::Region));
         assert_eq!(published.claims.get(&meta(4)), Some(&IdKind::Peer));
-        assert_eq!(
-            published.stores.address_owner.get(&client(2)),
-            Some(&store_id(2))
-        );
-        assert_eq!(
-            published.stores.address_owner.get(&peer(2)),
-            Some(&store_id(2))
-        );
+        assert!(published.stores.address_owner.is_empty());
     }
     assert_eq!(
         metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap(),
@@ -364,8 +360,19 @@ async fn test_put_store_registers_and_is_idempotent() {
             issued_end: ISSUED_END
         }
     );
+    assert!(metadata.all_stores().is_empty());
+    assert!(matches!(
+        metadata.get_store(store_id(2)),
+        Err(RequestError::StoreNotFound(_))
+    ));
+    assert_eq!(
+        metadata
+            .put_store(issued(2), expected.client_address, expected.peer_address)
+            .await
+            .unwrap(),
+        expected
+    );
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), expected);
-    assert_eq!(metadata.all_stores(), vec![expected]);
 }
 
 #[tokio::test]
@@ -425,11 +432,12 @@ async fn test_put_store_relocates_same_id() {
     drop(metadata);
 
     let (metadata, _allocator) = reopen(dir.path()).await;
-    assert_eq!(metadata.all_stores(), vec![store_record(2)]);
-    assert_eq!(
-        metadata.get_store(store_id(2)).unwrap().client_address,
-        client(2)
-    );
+    assert!(metadata.all_stores().is_empty());
+    metadata
+        .put_store(issued(2), client(2), peer(2))
+        .await
+        .unwrap();
+    assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
 }
 
 #[tokio::test]
@@ -482,6 +490,15 @@ async fn test_put_store_reports_url_conflicts() {
     drop(metadata);
 
     let (metadata, _allocator) = reopen(dir.path()).await;
+    assert!(metadata.all_stores().is_empty());
+    metadata
+        .put_store(issued(2), client(2), peer(2))
+        .await
+        .unwrap();
+    metadata
+        .put_store(issued(3), client(3), peer(3))
+        .await
+        .unwrap();
     assert_eq!(
         metadata.all_stores(),
         vec![store_record(2), store_record(3)]
@@ -510,7 +527,10 @@ async fn test_put_store_rejects_id_claimed_by_region() {
     drop(metadata);
 
     let (metadata, _allocator) = reopen(dir.path()).await;
-    assert_eq!(metadata.all_stores(), vec![store_record(2)]);
+    assert_eq!(
+        metadata.published.read().unwrap().claims.get(&meta(2)),
+        Some(&IdKind::Store)
+    );
     assert!(metadata.is_bootstrapped());
 }
 
@@ -558,7 +578,10 @@ async fn test_put_store_concurrent_url_claim_has_single_winner() {
             issued_end: ISSUED_END
         }
     );
-    assert_eq!(metadata.all_stores(), vec![winner]);
+    assert_eq!(
+        store_claims(&metadata),
+        std::collections::BTreeSet::from([winner.id.meta_id()])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -585,7 +608,10 @@ async fn test_put_store_concurrent_same_record() {
     drop(metadata);
 
     let (metadata, _allocator) = reopen(dir.path()).await;
-    assert_eq!(metadata.all_stores(), vec![store_record(2)]);
+    assert_eq!(
+        store_claims(&metadata),
+        std::collections::BTreeSet::from([meta(2)])
+    );
 }
 
 #[tokio::test]
@@ -683,7 +709,11 @@ async fn test_bootstrap_n3_publishes_and_restores() {
 
     let (metadata, _allocator) = reopen(dir.path()).await;
     assert!(metadata.is_bootstrapped());
-    assert_eq!(metadata.all_stores().len(), 3);
+    assert!(metadata.all_stores().is_empty());
+    assert_eq!(
+        store_claims(&metadata),
+        std::collections::BTreeSet::from([meta(2), meta(3), meta(4)])
+    );
     let restored = metadata.get_region_by_id(region_id(5)).unwrap();
     assert_eq!(
         restored.region.peers,
@@ -730,9 +760,10 @@ async fn test_bootstrap_rejects_unregistered_stores() {
 
     let (metadata, _allocator) = reopen(dir.path()).await;
     assert!(!metadata.is_bootstrapped());
+    assert!(metadata.all_stores().is_empty());
     assert_eq!(
-        metadata.all_stores(),
-        vec![store_record(2), store_record(5)]
+        store_claims(&metadata),
+        std::collections::BTreeSet::from([meta(2), meta(5)])
     );
     assert_eq!(metadata.published.read().unwrap().claims.len(), 2);
 }
@@ -898,7 +929,10 @@ async fn test_put_store_survives_outer_cancellation() {
             issued_end: ISSUED_END
         }
     );
-    assert_eq!(metadata.all_stores(), vec![store_record(2)]);
+    assert_eq!(
+        store_claims(&metadata),
+        std::collections::BTreeSet::from([meta(2)])
+    );
 }
 
 #[tokio::test]
@@ -996,7 +1030,10 @@ async fn test_poison_stops_hard_writes_without_publishing() {
         }
     );
     assert_eq!(tso, TsoRecord { reserved_end: 1 });
-    assert_eq!(metadata.all_stores(), vec![store_record(2)]);
+    assert_eq!(
+        store_claims(&metadata),
+        std::collections::BTreeSet::from([meta(2)])
+    );
     assert!(!metadata.is_bootstrapped());
 }
 
@@ -1023,7 +1060,10 @@ async fn test_persist_allocator_serializes_with_put_store() {
 
     let (metadata, allocator) = reopen(dir.path()).await;
     assert_eq!(allocator, AllocatorRecord { issued_end: 9 });
-    assert_eq!(metadata.all_stores(), vec![record]);
+    assert_eq!(
+        store_claims(&metadata),
+        std::collections::BTreeSet::from([record.id.meta_id()])
+    );
 }
 
 fn epoch(version: u64, conf_ver: u64) -> RegionEpoch {
@@ -1126,7 +1166,18 @@ async fn test_store_heartbeat_updates_statistics_only() {
             issued_end: ISSUED_END
         }
     );
-    assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
+    assert!(matches!(
+        metadata.get_store(store_id(2)),
+        Err(RequestError::StoreNotFound(_))
+    ));
+    assert!(matches!(
+        metadata.store_heartbeat(store_id(2)),
+        Err(RequestError::StoreNotFound(_))
+    ));
+    metadata
+        .put_store(issued(2), client(2), peer(2))
+        .await
+        .unwrap();
     {
         let published = metadata.published.read().unwrap();
         let entry = published.stores.by_id.get(&store_id(2)).unwrap();
@@ -1560,10 +1611,13 @@ async fn test_soft_state_clears_on_reopen() {
 
     let (metadata, _allocator) = reopen(dir.path()).await;
     assert!(metadata.is_bootstrapped());
-    assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
+    assert!(matches!(
+        metadata.get_store(store_id(2)),
+        Err(RequestError::StoreNotFound(_))
+    ));
     {
         let published = metadata.published.read().unwrap();
-        assert!(published.stores.by_id.contains_key(&store_id(2)));
+        assert!(published.stores.by_id.is_empty());
         let entry = published.regions.by_id.get(&region_id(3)).unwrap();
         assert_eq!(entry.record, region_record(3, 4, 2));
         assert!(entry.runtime.is_none());
@@ -1571,4 +1625,27 @@ async fn test_soft_state_clears_on_reopen() {
     let route = metadata.get_region(b"/registry/a").unwrap();
     assert!(route.leader.is_none());
     assert!(route.leader_term.is_none());
+    assert_eq!(
+        metadata.region_heartbeat(heartbeat_input(3, 4, 2)).unwrap(),
+        HeartbeatOutcome::Applied
+    );
+    let route = metadata.get_region(b"/registry/a").unwrap();
+    assert_eq!(
+        route.leader,
+        Some(PeerRecord {
+            id: peer_id(4),
+            store_id: store_id(2)
+        })
+    );
+}
+
+fn store_claims(metadata: &Metadata) -> std::collections::BTreeSet<MetaId> {
+    metadata
+        .published
+        .read()
+        .unwrap()
+        .claims
+        .iter()
+        .filter_map(|(&id, kind)| (*kind == IdKind::Store).then_some(id))
+        .collect()
 }

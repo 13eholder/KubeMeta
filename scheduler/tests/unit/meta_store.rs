@@ -34,11 +34,7 @@ fn cluster_id(value: u64) -> ClusterId {
 }
 
 fn store_fixture(store_id: u64) -> PersistedStoreV1 {
-    PersistedStoreV1 {
-        store_id,
-        client_address: format!("10.0.0.{store_id}:2379"),
-        peer_address: format!("10.0.0.{store_id}:2380"),
-    }
+    PersistedStoreV1 { store_id }
 }
 
 fn bootstrap_fixture(store_id: u64, region_id: u64, peers: &[(u64, u64)]) -> PersistedBootstrapV2 {
@@ -101,13 +97,6 @@ fn store_entry(record: &PersistedStoreV1) -> (Vec<u8>, Vec<u8>) {
 
 fn bootstrap_entry(record: &PersistedBootstrapV2) -> (Vec<u8>, Vec<u8>) {
     (vec![BOOTSTRAP_V2_KEY], versioned(RECORD_VERSION, record))
-}
-
-fn bootstrap_legacy_entry() -> (Vec<u8>, Vec<u8>) {
-    (
-        vec![BOOTSTRAP_LEGACY_KEY],
-        versioned(RECORD_VERSION, &bootstrap_fixture(1, 2, &[(3, 1)])),
-    )
 }
 
 fn raw_write(path: &Path, entries: &[(Vec<u8>, Vec<u8>)]) {
@@ -411,7 +400,7 @@ async fn test_load_record_undecodable() {
         &[
             cluster_entry(7),
             allocator_entry(3),
-            (store_raw_key(2), vec![RECORD_VERSION, 0x02]),
+            (store_raw_key(2), vec![RECORD_VERSION, 0xfb]),
         ],
     );
     let error = open_error(dir.path(), cluster_id(7)).await;
@@ -442,11 +431,7 @@ async fn test_load_store_record_key_mismatch() {
 #[tokio::test]
 async fn test_load_store_id_zero() {
     let dir = TempDir::new("store-id-zero");
-    let record = PersistedStoreV1 {
-        store_id: 0,
-        client_address: "10.0.0.0:2379".to_string(),
-        peer_address: "10.0.0.0:2380".to_string(),
-    };
+    let record = PersistedStoreV1 { store_id: 0 };
     raw_write(
         dir.path(),
         &[
@@ -472,73 +457,6 @@ async fn test_load_store_above_issued_end() {
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
     assert!(detail.contains("issued_end"));
-}
-
-#[tokio::test]
-async fn test_load_store_address_without_explicit_port() {
-    let dir = TempDir::new("store-address-no-port");
-    let record = PersistedStoreV1 {
-        store_id: 2,
-        client_address: "10.0.0.2".to_string(),
-        peer_address: "10.0.0.2:2380".to_string(),
-    };
-    raw_write(
-        dir.path(),
-        &[cluster_entry(7), allocator_entry(3), store_entry(&record)],
-    );
-    let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
-    assert!(detail.contains("not a valid address"));
-}
-
-#[tokio::test]
-async fn test_load_store_address_not_canonical() {
-    let dir = TempDir::new("store-address-not-canonical");
-    let record = PersistedStoreV1 {
-        store_id: 2,
-        client_address: "127.0.0.1:02379".to_string(),
-        peer_address: "127.0.0.1:2380".to_string(),
-    };
-    raw_write(
-        dir.path(),
-        &[cluster_entry(7), allocator_entry(3), store_entry(&record)],
-    );
-    let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
-    assert!(detail.contains("canonical"));
-}
-
-#[tokio::test]
-async fn test_load_store_address_shared_between_roles() {
-    let dir = TempDir::new("store-address-one-role");
-    let record = PersistedStoreV1 {
-        store_id: 2,
-        client_address: "127.0.0.1:2379".to_string(),
-        peer_address: "127.0.0.1:2379".to_string(),
-    };
-    raw_write(
-        dir.path(),
-        &[cluster_entry(7), allocator_entry(3), store_entry(&record)],
-    );
-    let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
-    assert!(detail.contains("both roles"));
-}
-
-#[tokio::test]
-async fn test_load_store_address_claimed_by_other_store() {
-    let dir = TempDir::new("store-address-claimed");
-    let first = store_fixture(2);
-    let mut second = store_fixture(3);
-    second.client_address = first.peer_address.clone();
-    raw_write(
-        dir.path(),
-        &[
-            cluster_entry(7),
-            allocator_entry(4),
-            store_entry(&first),
-            store_entry(&second),
-        ],
-    );
-    let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
-    assert!(detail.contains("already claimed"));
 }
 
 #[tokio::test]
@@ -639,37 +557,6 @@ async fn test_load_bootstrap_epoch() {
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
     assert!(detail.contains("epoch"));
-}
-
-#[tokio::test]
-async fn test_load_rejects_bootstrap_v1() {
-    let dir = TempDir::new("bootstrap-v1");
-    raw_write(
-        dir.path(),
-        &[
-            cluster_entry(7),
-            allocator_entry(5),
-            store_entry(&store_fixture(2)),
-            bootstrap_legacy_entry(),
-        ],
-    );
-    let error = open_error(dir.path(), cluster_id(7)).await;
-    let detail = corrupt_detail(error);
-    assert!(detail.contains("legacy"));
-
-    let both = TempDir::new("bootstrap-v1-and-v2");
-    raw_write(
-        both.path(),
-        &[
-            cluster_entry(7),
-            allocator_entry(5),
-            store_entry(&store_fixture(2)),
-            bootstrap_legacy_entry(),
-            bootstrap_entry(&bootstrap_fixture(2, 3, &[(4, 2)])),
-        ],
-    );
-    let detail = corrupt_detail(open_error(both.path(), cluster_id(7)).await);
-    assert!(detail.contains("legacy"));
 }
 
 #[tokio::test]
@@ -797,8 +684,6 @@ async fn test_commit_store_reload() {
     assert_eq!(loaded.allocator, AllocatorRecord { issued_end: 3 });
     assert_eq!(loaded.stores.len(), 1);
     assert_eq!(loaded.stores[0].store_id, 2);
-    assert_eq!(loaded.stores[0].client_address, "10.0.0.2:2379");
-    assert_eq!(loaded.stores[0].peer_address, "10.0.0.2:2380");
     assert!(loaded.bootstrap.is_none());
 }
 

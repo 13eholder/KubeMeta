@@ -1208,7 +1208,16 @@ async fn test_restart_recovery() {
 
     let response = client.all_stores(header()).await;
     success(response.header);
-    assert_eq!(response.stores, vec![store_record(STORE)]);
+    assert!(response.stores.is_empty());
+    let response = client
+        .get_store(native::GetStoreRequest {
+            header: header(),
+            store_id: STORE,
+        })
+        .await;
+    assert!(
+        matches!(failure(response.header).kind, Some(ErrorKind::StoreNotFound(error)) if error.store_id == STORE)
+    );
 
     let response = client.is_bootstrapped(header()).await;
     success(response.header);
@@ -1232,6 +1241,21 @@ async fn test_restart_recovery() {
     let route = response.route.unwrap();
     assert_eq!(route.leader, Some(peer_record(PEER, STORE)));
     assert_eq!(route.leader_term, Some(1));
+    let response = client
+        .put_store(native::PutStoreRequest {
+            header: header(),
+            store: Some(store_record(STORE)),
+        })
+        .await;
+    success(response.header);
+    let response = client
+        .get_store(native::GetStoreRequest {
+            header: header(),
+            store_id: STORE,
+        })
+        .await;
+    success(response.header);
+    assert_eq!(response.store, Some(store_record(STORE)));
 
     running.stop().await.unwrap();
 }
@@ -1357,10 +1381,18 @@ async fn test_bootstrap_n3_and_restart_recovery() {
 
     let response = client.all_stores(header()).await;
     success(response.header);
-    assert_eq!(
-        response.stores,
-        vec![store_record(2), store_record(3), store_record(4)]
-    );
+    assert!(response.stores.is_empty());
+    for id in [2, 3, 4] {
+        let response = client
+            .get_store(native::GetStoreRequest {
+                header: header(),
+                store_id: id,
+            })
+            .await;
+        assert!(
+            matches!(failure(response.header).kind, Some(ErrorKind::StoreNotFound(error)) if error.store_id == id)
+        );
+    }
     let response = client.is_bootstrapped(header()).await;
     success(response.header);
     assert!(response.bootstrapped);
@@ -1384,6 +1416,21 @@ async fn test_bootstrap_n3_and_restart_recovery() {
     assert_eq!(
         response.route.unwrap().leader,
         Some(peer_record(N3_LEADER, 3))
+    );
+    for id in [2, 3, 4] {
+        let response = client
+            .put_store(native::PutStoreRequest {
+                header: header(),
+                store: Some(store_record(id)),
+            })
+            .await;
+        success(response.header);
+    }
+    let response = client.all_stores(header()).await;
+    success(response.header);
+    assert_eq!(
+        response.stores,
+        vec![store_record(2), store_record(3), store_record(4)]
     );
 
     running.stop().await.unwrap();

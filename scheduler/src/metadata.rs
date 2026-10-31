@@ -49,27 +49,6 @@ struct StoreEntry {
     record: StoreRecord,
 }
 
-impl StoreRegistry {
-    fn insert(&mut self, record: StoreRecord) -> Result<(), CorruptState> {
-        if self.by_id.contains_key(&record.id) {
-            return Err(CorruptState::new(format!(
-                "store {} is recorded twice",
-                record.id.get()
-            )));
-        }
-        for address in [&record.client_address, &record.peer_address] {
-            if self.address_owner.insert(*address, record.id).is_some() {
-                return Err(CorruptState::new(format!(
-                    "store {} address is claimed twice",
-                    record.id.get()
-                )));
-            }
-        }
-        self.by_id.insert(record.id, StoreEntry { record });
-        Ok(())
-    }
-}
-
 #[derive(Default)]
 struct RegionView {
     by_start: BTreeMap<Bytes, RegionId>,
@@ -119,6 +98,7 @@ impl RegionView {
 
 enum StorePlan {
     Unchanged(StoreRecord),
+    Register(StoreRecord),
     Commit(StoreRecord),
 }
 
@@ -269,7 +249,7 @@ impl Metadata {
     ) -> Result<HeartbeatOutcome, RequestError> {
         let mut published = self.published.write().unwrap();
         let leader_store = heartbeat.leader.store_id;
-        let registered = published.stores.by_id.contains_key(&leader_store);
+        let registered = published.claims.get(&leader_store.meta_id()) == Some(&IdKind::Store);
         let Some(entry) = published.regions.by_id.get_mut(&heartbeat.region.id) else {
             return Err(RequestError::RegionNotFound(Some(heartbeat.region.id)));
         };
@@ -423,18 +403,19 @@ impl Metadata {
             .map_err(OperationError::Request)?;
         let record = match plan {
             StorePlan::Unchanged(record) => return Ok(record),
-            StorePlan::Commit(record) => record,
+            StorePlan::Register(record) => record,
+            StorePlan::Commit(record) => {
+                let persisted = PersistedStoreV1 {
+                    store_id: record.id.get(),
+                };
+                if let Err(source) = self.store.commit_store(persisted).await {
+                    return Err(OperationError::Fatal(
+                        self.fatal.poison(HardStateOperation::PutStore, source),
+                    ));
+                }
+                record
+            }
         };
-        let persisted = PersistedStoreV1 {
-            store_id: record.id.get(),
-            client_address: record.client_address.to_string(),
-            peer_address: record.peer_address.to_string(),
-        };
-        if let Err(source) = self.store.commit_store(persisted).await {
-            return Err(OperationError::Fatal(
-                self.fatal.poison(HardStateOperation::PutStore, source),
-            ));
-        }
         self.publish_store(&record);
         Ok(record)
     }
@@ -463,15 +444,16 @@ impl Metadata {
                 Ok(StorePlan::Commit(record))
             }
             Some(IdKind::Store) => {
-                let entry =
-                    published.stores.by_id.get(&record.id).unwrap_or_else(|| {
-                        panic!("store claim is published without a store record")
-                    });
-                if entry.record == record {
+                if published
+                    .stores
+                    .by_id
+                    .get(&record.id)
+                    .is_some_and(|entry| entry.record == record)
+                {
                     return Ok(StorePlan::Unchanged(record));
                 }
                 check_address_availability(&published.stores, &record, Some(record.id))?;
-                Ok(StorePlan::Commit(record))
+                Ok(StorePlan::Register(record))
             }
             Some(_) => Err(RequestError::InvalidArgument {
                 field: "store_id",
@@ -483,20 +465,28 @@ impl Metadata {
     fn plan_bootstrap(&self, input: &BootstrapInput) -> Result<BootstrapPlan, RequestError> {
         let topology = BootstrapTopology::from_input(input);
         let published = self.published.read().unwrap();
-        if !published.stores.by_id.contains_key(&topology.store_id) {
-            return Err(RequestError::StoreNotFound(topology.store_id));
-        }
-        for peer in &topology.peers {
-            if !published.stores.by_id.contains_key(&peer.store_id) {
-                return Err(RequestError::StoreNotFound(peer.store_id));
-            }
-        }
         let store_id = topology.store_id;
         let region_id = topology.region_id;
         let record = BootstrapRecord {
             store_id,
             region: topology.into_region_record(),
         };
+        let bootstrapped = published.bootstrap.is_some();
+        let known_store = |id: StoreId| {
+            if bootstrapped {
+                published.claims.get(&id.meta_id()) == Some(&IdKind::Store)
+            } else {
+                published.stores.by_id.contains_key(&id)
+            }
+        };
+        if !known_store(record.store_id) {
+            return Err(RequestError::StoreNotFound(record.store_id));
+        }
+        for peer in &record.region.peers {
+            if !known_store(peer.store_id) {
+                return Err(RequestError::StoreNotFound(peer.store_id));
+            }
+        }
         if let Some(winner) = &published.bootstrap {
             if *winner == record {
                 return Ok(BootstrapPlan::Unchanged(winner.clone()));
@@ -641,21 +631,11 @@ fn intersects(record: &RegionRecord, query: &ScanQuery) -> bool {
 }
 
 fn restore(loaded: LoadedMetadata) -> Result<PublishedMetadata, CorruptState> {
-    let mut stores = StoreRegistry::default();
+    let stores = StoreRegistry::default();
     let mut claims = HashMap::with_capacity(loaded.stores.len() + 2);
     for store in loaded.stores {
         let meta_id = checked_meta_id(store.store_id, "store")?;
-        let record = StoreRecord {
-            id: StoreId::from(meta_id),
-            client_address: canonical_address(
-                &store.client_address,
-                store.store_id,
-                "client_address",
-            )?,
-            peer_address: canonical_address(&store.peer_address, store.store_id, "peer_address")?,
-        };
         claim(&mut claims, meta_id, IdKind::Store)?;
-        stores.insert(record)?;
     }
     let mut regions = RegionView::default();
     let bootstrap = match loaded.bootstrap {
@@ -698,15 +678,6 @@ fn restore(loaded: LoadedMetadata) -> Result<PublishedMetadata, CorruptState> {
 fn checked_meta_id(value: u64, kind: &str) -> Result<MetaId, CorruptState> {
     MetaId::try_from(value)
         .map_err(|_| CorruptState::new(format!("{kind} id {value} is not a valid metadata id")))
-}
-
-fn canonical_address(
-    raw: &str,
-    store_id: u64,
-    role: &str,
-) -> Result<CanonicalAddress, CorruptState> {
-    CanonicalAddress::parse(raw)
-        .map_err(|_| CorruptState::new(format!("store {store_id} {role} is not a valid address")))
 }
 
 fn claim(

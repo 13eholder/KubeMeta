@@ -9,7 +9,6 @@ use kubemeta_rocksdb::{Db, IteratorMode, ReadOptions, WriteBatch};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::config::CanonicalAddress;
 use crate::error::{CorruptState, MetaStoreError, StartupError};
 use crate::model::{ClusterId, MetaId, PeerId, PeerRecord, RegionEpoch, RegionId, StoreId};
 use crate::topology::{BootstrapTopology, validate};
@@ -18,7 +17,6 @@ const META_CF: &str = "meta";
 
 const CLUSTER_KEY: u8 = 0x01;
 const ALLOCATOR_KEY: u8 = 0x02;
-const BOOTSTRAP_LEGACY_KEY: u8 = 0x03;
 const STORE_KEY_PREFIX: u8 = 0x04;
 const TSO_KEY: u8 = 0x05;
 const BOOTSTRAP_V2_KEY: u8 = 0x06;
@@ -44,8 +42,6 @@ pub(crate) struct TsoRecord {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PersistedStoreV1 {
     pub(crate) store_id: u64,
-    pub(crate) client_address: String,
-    pub(crate) peer_address: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -229,7 +225,6 @@ fn decode_record<T: DeserializeOwned>(value: &[u8], kind: &str) -> Result<T, Sta
 enum EntryKey {
     Cluster,
     Allocator,
-    BootstrapV1,
     BootstrapV2,
     Tso,
     Store(u64),
@@ -243,7 +238,6 @@ fn classify_key(key: &[u8]) -> EntryKey {
     match prefix {
         CLUSTER_KEY if rest.is_empty() => EntryKey::Cluster,
         ALLOCATOR_KEY if rest.is_empty() => EntryKey::Allocator,
-        BOOTSTRAP_LEGACY_KEY if rest.is_empty() => EntryKey::BootstrapV1,
         BOOTSTRAP_V2_KEY if rest.is_empty() => EntryKey::BootstrapV2,
         TSO_KEY if rest.is_empty() => EntryKey::Tso,
         STORE_KEY_PREFIX => match <[u8; 8]>::try_from(rest) {
@@ -259,7 +253,6 @@ struct RawEntries {
     cluster: Option<Box<[u8]>>,
     allocator: Option<Box<[u8]>>,
     tso: Option<Box<[u8]>>,
-    bootstrap_legacy: Option<Box<[u8]>>,
     bootstrap: Option<Box<[u8]>>,
     stores: Vec<(u64, Box<[u8]>)>,
 }
@@ -273,7 +266,6 @@ fn read_entries(db: &Db) -> Result<RawEntries, MetaStoreError> {
             EntryKey::Cluster => entries.cluster = Some(value),
             EntryKey::Tso => entries.tso = Some(value),
             EntryKey::Allocator => entries.allocator = Some(value),
-            EntryKey::BootstrapV1 => entries.bootstrap_legacy = Some(value),
             EntryKey::BootstrapV2 => entries.bootstrap = Some(value),
             EntryKey::Store(store_id) => entries.stores.push((store_id, value)),
             EntryKey::Unrecognized => {}
@@ -295,12 +287,6 @@ fn load_metadata(
         return Err(
             CorruptState::new("cluster record differs from the configured cluster id").into(),
         );
-    }
-    if entries.bootstrap_legacy.is_some() {
-        return Err(CorruptState::new(
-            "legacy single-peer bootstrap record is not compatible with this scheduler build",
-        )
-        .into());
     }
     let Some(allocator) = entries.allocator.as_deref() else {
         return Err(CorruptState::new("allocator record is missing").into());
@@ -341,7 +327,6 @@ fn initialize(
     if entries.allocator.is_some()
         || entries.tso.is_some()
         || entries.bootstrap.is_some()
-        || entries.bootstrap_legacy.is_some()
         || !entries.stores.is_empty()
     {
         return Err(
@@ -387,25 +372,8 @@ fn verify_hard_state(
         ));
     }
     let mut store_ids = HashSet::with_capacity(stores.len());
-    let mut addresses = HashSet::with_capacity(stores.len() * 2);
     for store in stores {
         check_id("store", store.store_id, allocator.issued_end)?;
-        if store.client_address == store.peer_address {
-            return Err(CorruptState::new(format!(
-                "store {} uses one address for both roles",
-                store.store_id
-            )));
-        }
-        check_address(&store.client_address, store.store_id, "client_address")?;
-        check_address(&store.peer_address, store.store_id, "peer_address")?;
-        if !addresses.insert(store.client_address.as_str())
-            || !addresses.insert(store.peer_address.as_str())
-        {
-            return Err(CorruptState::new(format!(
-                "store {} address is already claimed",
-                store.store_id
-            )));
-        }
         store_ids.insert(store.store_id);
     }
     if let Some(bootstrap) = bootstrap {
@@ -462,18 +430,6 @@ fn check_id(kind: &str, id: u64, issued_end: u64) -> Result<(), CorruptState> {
     if id >= issued_end {
         return Err(CorruptState::new(format!(
             "{kind} id {id} is not below issued_end"
-        )));
-    }
-    Ok(())
-}
-
-fn check_address(address: &str, store_id: u64, role: &str) -> Result<(), CorruptState> {
-    let canonical = CanonicalAddress::parse(address).map_err(|_| {
-        CorruptState::new(format!("store {store_id} {role} is not a valid address"))
-    })?;
-    if canonical.to_string() != address {
-        return Err(CorruptState::new(format!(
-            "store {store_id} {role} is not a canonical address"
         )));
     }
     Ok(())
