@@ -88,15 +88,6 @@ async fn test_snapshot_file_recovers_after_reopen() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "snapshot store for region 7 already exists")]
-async fn test_manager_duplicate_create_panics() {
-    let root = unique_dir("snap");
-    let manager = SnapshotManager::new(root);
-    manager.create_store(7).await.unwrap();
-    manager.create_store(7).await.unwrap();
-}
-
-#[tokio::test]
 async fn test_snapshot_store_rejects_corrupt_file() {
     let root = unique_dir("snap");
     let region = root.join("7");
@@ -341,4 +332,42 @@ async fn test_restart_keeps_only_newest_snapshot() {
         .collect();
     names.sort();
     assert_eq!(names, vec![format!("{}.snap", newer.snapshot_id)]);
+}
+
+#[tokio::test]
+async fn test_inventory_requires_identity_and_hands_off_once() {
+    let (store, root) = store_in("snapshot-inventory").await;
+    let mut meta = meta_at(9);
+    meta.snapshot_id = store.snapshot_id(meta.last_log_id);
+    let (mut file, _) = build_empty(&store, meta).await;
+    file.set_keep();
+    drop(file);
+    drop(store);
+    let missing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        SnapshotManager::open(root.clone(), None)
+    }));
+    assert!(missing.is_err());
+
+    let mut described = crate::context::StoreMeta::new(71, 5);
+    described.add_region(crate::command::Region {
+        region_id: 7,
+        range: crate::command::Interval {
+            start_key: bytes::Bytes::from_static(b"/registry/"),
+            end_key: bytes::Bytes::from_static(b"/registry0"),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: 11,
+            store_id: 5,
+        }],
+    });
+    let manager = SnapshotManager::open(root, Some(described.regions())).unwrap();
+    let recovered = manager.create_store(7).await.unwrap();
+    let (meta, _) = recovered.open_current().await.unwrap().unwrap();
+    assert_eq!(meta.last_log_id, meta_at(9).last_log_id);
+    let duplicate = tokio::spawn(async move { manager.create_store(7).await });
+    match duplicate.await {
+        Err(error) => assert!(error.is_panic()),
+        Ok(_) => panic!("snapshot inventory was handed to two owners"),
+    }
 }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log_store::RaftLogStore;
-pub(crate) use log_store::{RaftStateError, SharedStorage};
+pub(crate) use log_store::{LogStoreError, SharedStorage};
 pub(crate) use net::NetworkFactory;
 use openraft::ChangeMembers;
 use openraft::metrics::RaftMetrics;
@@ -24,8 +24,7 @@ use state_machine::StateMachine;
 pub(crate) use state_machine::ViewReader;
 use tokio::time::Instant;
 
-use crate::command::{RaftCommand, RaftOutcome};
-use crate::context::PeerNode;
+use crate::command::{Peer, PeerAddressRequest, RaftCommand, RaftOutcome};
 use crate::raft::state_machine::AppliedView;
 
 openraft::declare_raft_types!(
@@ -33,7 +32,7 @@ pub(crate) TypeConfig:
     D = RaftCommand,
     R = RaftOutcome,
     NodeId = u64,
-    Node = PeerNode,
+    Node = Peer,
     Entry = openraft::Entry<TypeConfig>,
     SnapshotData = snapshot::SnapshotFile,
     AsyncRuntime = openraft::TokioRuntime,
@@ -61,8 +60,12 @@ impl RaftGroup {
         self.view_reader.load()
     }
 
-    pub(crate) fn metrics(&self) -> RaftMetrics<u64, PeerNode> {
+    pub(crate) fn metrics(&self) -> RaftMetrics<u64, Peer> {
         self.raft.metrics().borrow().clone()
+    }
+
+    pub(crate) async fn is_initialized(&self) -> Result<bool, openraft::error::Fatal<u64>> {
+        self.raft.is_initialized().await
     }
 
     pub(crate) async fn client_write_ff(
@@ -119,24 +122,24 @@ pub enum RaftStartError {
     New(#[from] openraft::error::Fatal<u64>),
     #[error(transparent)]
     Initialize(
-        #[from] openraft::error::RaftError<u64, openraft::error::InitializeError<u64, PeerNode>>,
+        #[from] openraft::error::RaftError<u64, openraft::error::InitializeError<u64, Peer>>,
     ),
     #[error(transparent)]
     LeaderWait(#[from] openraft::metrics::WaitError),
     #[error(transparent)]
     Linearizable(
-        #[from] openraft::error::RaftError<u64, openraft::error::CheckIsLeaderError<u64, PeerNode>>,
+        #[from] openraft::error::RaftError<u64, openraft::error::CheckIsLeaderError<u64, Peer>>,
     ),
     #[error("add learner {peer_id}")]
     AddLearner {
         peer_id: u64,
         #[source]
-        source: openraft::error::RaftError<u64, openraft::error::ClientWriteError<u64, PeerNode>>,
+        source: openraft::error::RaftError<u64, openraft::error::ClientWriteError<u64, Peer>>,
     },
     #[error("change membership")]
     ChangeMembership {
         #[source]
-        source: openraft::error::RaftError<u64, openraft::error::ClientWriteError<u64, PeerNode>>,
+        source: openraft::error::RaftError<u64, openraft::error::ClientWriteError<u64, Peer>>,
     },
     #[error("wait for learner {peer_id} to catch up")]
     CatchUp {
@@ -169,6 +172,7 @@ pub(crate) async fn create_raft(
     snapshot_manager: &SnapshotManager,
     raft_config: &crate::config::RaftConfig,
     storage: &SharedStorage,
+    address_tx: tokio::sync::mpsc::Sender<PeerAddressRequest>,
 ) -> Result<RaftGroup, RaftStartError> {
     let log_store: RaftLogStore = storage.log_store(region_id);
     let snapshot_store = snapshot_manager
@@ -186,7 +190,7 @@ pub(crate) async fn create_raft(
         ..openraft::Config::default()
     }
     .validate()?;
-    let network = NetworkFactory::new(cluster_id, region_id, peer_id);
+    let network = NetworkFactory::new(cluster_id, region_id, peer_id, address_tx);
     let raft =
         openraft::Raft::new(peer_id, Arc::new(config), network, log_store, state_machine).await?;
     Ok(RaftGroup { raft, view_reader })
@@ -196,10 +200,7 @@ fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-fn membership_complete(
-    metrics: &RaftMetrics<u64, PeerNode>,
-    expected: &BTreeMap<u64, PeerNode>,
-) -> bool {
+fn membership_complete(metrics: &RaftMetrics<u64, Peer>, expected: &BTreeMap<u64, Peer>) -> bool {
     let membership = metrics.membership_config.membership();
     membership.get_joint_config().len() == 1
         && membership.get_joint_config()[0].iter().eq(expected.keys())
@@ -208,8 +209,8 @@ fn membership_complete(
 
 fn membership_applied(
     group: &RaftGroup,
-    metrics: &RaftMetrics<u64, PeerNode>,
-    expected: &BTreeMap<u64, PeerNode>,
+    metrics: &RaftMetrics<u64, Peer>,
+    expected: &BTreeMap<u64, Peer>,
 ) -> bool {
     let target = *metrics.membership_config.log_id();
     membership_complete(metrics, expected)
@@ -225,7 +226,7 @@ fn startup_timeout(peer_id: u64) -> RaftStartError {
 pub(crate) async fn start_bootstrap(
     group: &RaftGroup,
     self_id: u64,
-    peers: &BTreeMap<u64, PeerNode>,
+    peers: &BTreeMap<u64, Peer>,
     deadline: Instant,
 ) -> Result<(), RaftStartError> {
     if Instant::now() >= deadline {
@@ -296,7 +297,7 @@ pub(crate) async fn start_bootstrap(
 pub(crate) async fn start_join(
     group: &RaftGroup,
     self_id: u64,
-    expected_peers: &BTreeMap<u64, PeerNode>,
+    expected_peers: &BTreeMap<u64, Peer>,
     deadline: Instant,
 ) -> Result<(), RaftStartError> {
     if Instant::now() >= deadline {

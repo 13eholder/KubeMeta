@@ -54,7 +54,7 @@ impl Kv for KvStore {
                 let current_range = store_meta
                     .regions()
                     .get(&region_id)
-                    .map(|region| &region.key_range);
+                    .map(|region| &region.range);
                 let error = execution_error(error, region_id, requested_range, current_range);
                 Ok(Response::new(range_error(cluster_id, error)))
             }
@@ -91,7 +91,7 @@ impl Kv for KvStore {
                 let current_range = store_meta
                     .regions()
                     .get(&region_id)
-                    .map(|region| &region.key_range);
+                    .map(|region| &region.range);
                 let error = execution_error(
                     error,
                     region_id,

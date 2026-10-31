@@ -6,8 +6,7 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use tonic::Request;
 
 use super::*;
-use crate::bootstrap::node::bootstrap_node;
-use crate::context::{RegionMeta, StoreMeta};
+use crate::context::{NodeContext, StoreMeta};
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
 const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
@@ -194,21 +193,34 @@ impl StoreFixture {
 async fn store() -> (KvStore, StoreFixture) {
     let config = crate::node::test_support::configs();
     let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
-    store_meta.add_region(
-        1,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/pods/"),
-            Bytes::from_static(b"/registry/pods0"),
-            1,
-        ),
-    );
+    store_meta.add_region(crate::command::Region {
+        region_id: 1,
+        range: crate::command::Interval {
+            start_key: Bytes::from_static(b"/registry/pods/"),
+            end_key: Bytes::from_static(b"/registry/pods0"),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: 1,
+            store_id: store_meta.store_id,
+        }],
+    });
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let (node, plan) = bootstrap_node(config, store_meta, fixture.heartbeats())
-        .await
-        .unwrap();
-    node.start(plan, fixture.client(), fixture.stop_receiver())
-        .await
-        .unwrap();
+    let storage = crate::raft::SharedStorage::open(&config.storage.data_dir).unwrap();
+    let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
+    let node = Arc::new(NodeStorage::new(
+        Arc::new(NodeContext { config, store_meta }),
+        storage,
+        snapshots,
+        fixture.heartbeats(),
+    ));
+    node.start(
+        fixture.client(),
+        fixture.addresses(),
+        fixture.stop_receiver(),
+    )
+    .await
+    .unwrap();
     (
         KvStore::new(node.clone()),
         StoreFixture { tso: fixture, node },
@@ -588,29 +600,46 @@ async fn test_multiple_regions_response_identity() {
 
     let config = crate::node::test_support::configs();
     let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
-    store_meta.add_region(
-        1,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/pods/"),
-            Bytes::from_static(b"/registry/pods0"),
-            1,
-        ),
-    );
-    store_meta.add_region(
-        2,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/services/"),
-            Bytes::from_static(b"/registry/services0"),
-            2,
-        ),
-    );
+    store_meta.add_region(crate::command::Region {
+        region_id: 1,
+        range: crate::command::Interval {
+            start_key: Bytes::from_static(b"/registry/pods/"),
+            end_key: Bytes::from_static(b"/registry/pods0"),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: 1,
+            store_id: store_meta.store_id,
+        }],
+    });
+    store_meta.add_region(crate::command::Region {
+        region_id: 2,
+        range: crate::command::Interval {
+            start_key: Bytes::from_static(b"/registry/services/"),
+            end_key: Bytes::from_static(b"/registry/services0"),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: 2,
+            store_id: store_meta.store_id,
+        }],
+    });
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let (node, plan) = bootstrap_node(config, store_meta, fixture.heartbeats())
-        .await
-        .unwrap();
-    node.start(plan, fixture.client(), fixture.stop_receiver())
-        .await
-        .unwrap();
+    let storage = crate::raft::SharedStorage::open(&config.storage.data_dir).unwrap();
+    let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
+    let node = Arc::new(NodeStorage::new(
+        Arc::new(NodeContext { config, store_meta }),
+        storage,
+        snapshots,
+        fixture.heartbeats(),
+    ));
+    node.start(
+        fixture.client(),
+        fixture.addresses(),
+        fixture.stop_receiver(),
+    )
+    .await
+    .unwrap();
     let fixture = StoreFixture {
         tso: fixture,
         node: node.clone(),

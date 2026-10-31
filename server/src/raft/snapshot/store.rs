@@ -9,6 +9,7 @@ use openraft::{LogId, SnapshotMeta};
 use super::file::{SnapshotFile, TempPath};
 use super::format::{SnapshotDataMeta, encode_payload, read_meta};
 use super::{Node, NodeId, SnapshotStoreError};
+use crate::command::Region;
 use crate::mvcc::MvccView;
 use crate::tasks::join_error;
 
@@ -26,7 +27,7 @@ pub(in crate::raft) enum PublishOutcome {
 #[derive(Clone)]
 pub(crate) struct SnapshotManager {
     dir: PathBuf,
-    stores: Arc<Mutex<BTreeMap<u64, SnapshotStore>>>,
+    stores: Arc<Mutex<BTreeMap<u64, (SnapshotStore, bool)>>>,
 }
 
 #[derive(Clone)]
@@ -42,12 +43,13 @@ struct StoreInner {
 }
 
 impl SnapshotStore {
-    fn new(snap_dir: PathBuf, region_id: u64) -> Result<Self, SnapshotStoreError> {
+    fn open(snap_dir: PathBuf, region_id: u64) -> Result<(Self, bool), SnapshotStoreError> {
         let dir = snap_dir.join(region_id.to_string());
         fs_err::create_dir_all(&dir)?;
 
         let mut snapshots = BTreeMap::new();
         let mut snap_id = 1;
+        let mut has_state = false;
 
         for entry in fs_err::read_dir(&dir)? {
             let entry = entry?;
@@ -56,6 +58,7 @@ impl SnapshotStore {
             if !is_snapshot_file(&path) {
                 continue;
             }
+            has_state = true;
 
             // 删除残留的临时快照文件。
             if is_incoming_snapshot_file(&path) {
@@ -81,14 +84,17 @@ impl SnapshotStore {
             remove_files(stale);
         }
 
-        Ok(Self {
-            inner: Arc::new(StoreInner {
-                region_id,
-                dir,
-                snap_id: AtomicU64::new(snap_id),
-                current: Mutex::new(current),
-            }),
-        })
+        Ok((
+            Self {
+                inner: Arc::new(StoreInner {
+                    region_id,
+                    dir,
+                    snap_id: AtomicU64::new(snap_id),
+                    current: Mutex::new(current),
+                }),
+            },
+            has_state,
+        ))
     }
 
     fn recover(
@@ -156,6 +162,39 @@ impl SnapshotManager {
         }
     }
 
+    pub(crate) fn open(
+        snap_dir: PathBuf,
+        regions: Option<&BTreeMap<u64, Region>>,
+    ) -> Result<Self, SnapshotStoreError> {
+        fs_err::create_dir_all(&snap_dir)?;
+        let manager = Self::new(snap_dir);
+        {
+            let mut stores = manager.stores.lock().unwrap();
+            for entry in fs_err::read_dir(&manager.dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Some(region_id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let (store, has_state) = SnapshotStore::open(manager.dir.clone(), region_id)?;
+                if has_state {
+                    assert!(
+                        regions.is_some_and(|regions| regions.contains_key(&region_id)),
+                        "snapshot region {region_id} requires persisted store and region identity"
+                    );
+                }
+                stores.insert(region_id, (store, false));
+            }
+        }
+        Ok(manager)
+    }
+
     pub(crate) async fn create_store(
         &self,
         region_id: u64,
@@ -163,12 +202,16 @@ impl SnapshotManager {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
             let mut stores = manager.stores.lock().unwrap();
-            assert!(
-                !stores.contains_key(&region_id),
-                "snapshot store for region {region_id} already exists"
-            );
-            let store = SnapshotStore::new(manager.dir.clone(), region_id)?;
-            stores.insert(region_id, store.clone());
+            if let Some((store, claimed)) = stores.get_mut(&region_id) {
+                assert!(
+                    !*claimed,
+                    "snapshot store for region {region_id} already exists"
+                );
+                *claimed = true;
+                return Ok(store.clone());
+            }
+            let (store, _) = SnapshotStore::open(manager.dir.clone(), region_id)?;
+            stores.insert(region_id, (store.clone(), true));
             Ok(store)
         })
         .await

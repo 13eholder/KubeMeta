@@ -1,6 +1,4 @@
-use bytes::Bytes;
-
-use crate::command::{Peer, RegionEpoch};
+use crate::command::Region;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PeerProgress {
@@ -17,11 +15,7 @@ pub(crate) struct IdRange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BootstrapInput {
     pub(crate) store_id: u64,
-    pub(crate) region_id: u64,
-    pub(crate) peers: Vec<Peer>,
-    pub(crate) start_key: Bytes,
-    pub(crate) end_key: Bytes,
-    pub(crate) epoch: RegionEpoch,
+    pub(crate) region: Region,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -42,6 +36,7 @@ pub(crate) struct RemoteRejection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoteRejectionKind {
     RegionNotFound,
+    StoreNotFound,
     AlreadyBootstrapped { region_id: u64 },
     Other,
 }
@@ -53,6 +48,10 @@ impl RemoteRejection {
 
     pub(crate) fn is_region_not_found(&self) -> bool {
         self.kind == RemoteRejectionKind::RegionNotFound
+    }
+
+    pub(crate) fn is_store_not_found(&self) -> bool {
+        self.kind == RemoteRejectionKind::StoreNotFound
     }
 
     pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {

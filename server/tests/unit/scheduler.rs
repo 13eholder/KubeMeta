@@ -158,25 +158,6 @@ fn test_already_bootstrapped_is_recognized() {
 }
 
 #[tokio::test]
-async fn test_region_heartbeat_stream_rejects_a_foreign_region_input() {
-    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
-    scheduler.serve().await;
-    let mut client = Client::connect(&scheduler.endpoint(), rpc_deadline())
-        .await
-        .unwrap();
-    let mut stream = client.region_heartbeat(REGION).await.unwrap();
-    let foreign = RegionHeartbeat {
-        region_id: REGION + 1,
-        ..region_input(Some(PEER))
-    };
-    assert!(matches!(
-        stream.exchange(&foreign).await,
-        Err(Error::Decode(ControlDecodeError::Protocol(_)))
-    ));
-    scheduler.stop().await;
-}
-
-#[tokio::test]
 async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
@@ -209,13 +190,17 @@ async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
         .bootstrap(
             &BootstrapInput {
                 store_id: stores[0],
-                region_id,
-                peers: peers.clone(),
-                start_key: Bytes::from_static(b"/registry/"),
-                end_key: Bytes::from_static(b"/registry0"),
-                epoch: RegionEpoch {
-                    version: 1,
-                    conf_ver: 1,
+                region: crate::command::Region {
+                    region_id,
+                    peers: peers.clone(),
+                    range: crate::command::Interval {
+                        start_key: Bytes::from_static(b"/registry/"),
+                        end_key: Bytes::from_static(b"/registry0"),
+                    },
+                    epoch: RegionEpoch {
+                        version: 1,
+                        conf_ver: 1,
+                    },
                 },
             },
             deadline,
@@ -312,13 +297,17 @@ async fn test_bootstrap_multi_peer_roundtrip() {
         .bootstrap(
             &BootstrapInput {
                 store_id: stores[0],
-                region_id,
-                peers: shuffled,
-                start_key: Bytes::from_static(b"/registry/"),
-                end_key: Bytes::from_static(b"/registry0"),
-                epoch: RegionEpoch {
-                    version: 1,
-                    conf_ver: 1,
+                region: crate::command::Region {
+                    region_id,
+                    peers: shuffled,
+                    range: crate::command::Interval {
+                        start_key: Bytes::from_static(b"/registry/"),
+                        end_key: Bytes::from_static(b"/registry0"),
+                    },
+                    epoch: RegionEpoch {
+                        version: 1,
+                        conf_ver: 1,
+                    },
                 },
             },
             deadline,

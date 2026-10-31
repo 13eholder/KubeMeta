@@ -166,3 +166,16 @@ pub(crate) async fn scheduler_view(address: SocketAddr, cluster_id: u64) -> Sche
         routes,
     }
 }
+
+pub(crate) async fn run_ports(
+    client: super::Client,
+    revisions: tokio::sync::mpsc::Receiver<crate::command::RevisionRequest>,
+    addresses: tokio::sync::mpsc::Receiver<crate::command::PeerAddressRequest>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), super::ClientRunError> {
+    tokio::try_join!(
+        super::tso::run(client.clone(), revisions, stop.clone()),
+        super::discovery::run(client, addresses, stop),
+    )
+    .map(|_| ())
+}

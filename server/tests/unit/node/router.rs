@@ -13,22 +13,26 @@ use crate::command::{
     ExecutionError, PutCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand,
     TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
-use crate::context::{NodeContext, RegionMeta, StoreMeta};
+use crate::context::{NodeContext, StoreMeta};
 use crate::node::test_support::{configs, raft_group};
-use crate::peer::{Peer, PeerStartMode};
+use crate::peer::Peer;
 use crate::tasks::TaskSet;
 
 fn ctx() -> Arc<NodeContext> {
     let config = configs();
     let mut store_meta = StoreMeta::new(1, 1);
-    store_meta.add_region(
-        1,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/"),
-            Bytes::from_static(b"/registry0"),
-            1,
-        ),
-    );
+    store_meta.add_region(crate::command::Region {
+        region_id: 1,
+        range: crate::command::Interval {
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: 1,
+            store_id: store_meta.store_id,
+        }],
+    });
     Arc::new(NodeContext { config, store_meta })
 }
 
@@ -127,9 +131,7 @@ async fn test_register_releases_business_view_and_rejections_fail_fast() {
     let duplicated = std::panic::AssertUnwindSafe(|| router.stage(peer.clone()));
     assert!(std::panic::catch_unwind(duplicated).is_err());
 
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
+    peer.start(far_deadline()).await.unwrap();
     router.register(peer.clone());
     let ready_twice = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
     assert!(std::panic::catch_unwind(ready_twice).is_err());
@@ -156,9 +158,7 @@ async fn test_router_epoch_mismatch_rejected() {
     let (peer, tasks, fixture) = staged_peer(&ctx).await;
     let router = Router::new(Arc::clone(&ctx));
     router.stage(peer.clone());
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
+    peer.start(far_deadline()).await.unwrap();
     router.register(peer.clone());
 
     for (version, conf_ver) in [(2, 1), (1, 2), (0, 0)] {

@@ -22,8 +22,8 @@ pub(crate) struct Interval {
     pub(crate) end_key: Bytes,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Peer {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
     pub(crate) peer_id: u64,
     pub(crate) store_id: u64,
 }

@@ -7,11 +7,12 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::{Client, ClientRunError, ControlPlaneReadiness, Error, HeartbeatConfig};
-use crate::command::{HeartbeatState, ObservationIdentity, RegionObservation};
+use crate::command::{HeartbeatState, ObservationIdentity, RegionObservation, Store};
 use crate::tasks::drain_workers;
 
 pub(super) async fn run_store(
     mut client: Client,
+    store: Store,
     mut observations: watch::Receiver<Arc<HeartbeatState>>,
     config: HeartbeatConfig,
     mut stop: watch::Receiver<bool>,
@@ -26,15 +27,8 @@ pub(super) async fn run_store(
             return Ok(());
         }
         let input = match state.as_ref() {
-            HeartbeatState::Pending => {
-                match wait_event(&mut observations, &mut stop, None).await? {
-                    WaitEvent::StateChanged => state = observations.borrow_and_update().clone(),
-                    WaitEvent::Due => unreachable!(),
-                    WaitEvent::Stopped => return Ok(()),
-                }
-                continue;
-            }
-            HeartbeatState::Active { store, .. } => store.clone(),
+            HeartbeatState::Pending => None,
+            HeartbeatState::Active { store, .. } => Some(store.clone()),
         };
         if Instant::now() < due {
             match wait_event(&mut observations, &mut stop, Some(due)).await? {
@@ -47,7 +41,18 @@ pub(super) async fn run_store(
         }
 
         let deadline = Instant::now() + config.ack_deadline;
-        let operation = client.store_heartbeat(&input, deadline);
+        let operation = async {
+            if let Some(input) = &input {
+                match client.store_heartbeat(input, deadline).await {
+                    Err(error) if error.is_store_not_found() => {
+                        client.put_store(&store, deadline).await
+                    }
+                    result => result,
+                }
+            } else {
+                client.put_store(&store, deadline).await
+            }
+        };
         tokio::pin!(operation);
         let result = loop {
             tokio::select! {
@@ -79,7 +84,7 @@ pub(super) async fn run_store(
                         event = "control_plane.recovered",
                         phase = "store_heartbeat",
                         cluster_id,
-                        store_id = input.store_id
+                        store_id = store.store_id
                     );
                 }
                 failures = 0;
@@ -87,12 +92,12 @@ pub(super) async fn run_store(
             }
             Err(source) => {
                 if failures == 0 {
-                    tracing::warn!(event = "control_plane.degraded", phase = "store_heartbeat", cluster_id, store_id = input.store_id, error = ?source);
+                    tracing::warn!(event = "control_plane.degraded", phase = "store_heartbeat", cluster_id, store_id = store.store_id, error = ?source);
                 }
                 failures += 1;
                 if failures >= config.max_consecutive_failures {
                     return Err(ClientRunError::StoreHeartbeat {
-                        store_id: input.store_id,
+                        store_id: store.store_id,
                         consecutive_failures: failures,
                         source,
                     });

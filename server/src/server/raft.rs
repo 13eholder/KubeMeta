@@ -40,19 +40,18 @@ impl RaftService {
                 envelope.region_id
             )));
         }
-        let region = self
+        let local_peer_id = self
             .node
             .store_meta()
-            .regions()
-            .get(&envelope.region_id)
-            .expect("registered raft instances must have a described region");
-        if envelope.to_peer_id != region.peer_id {
+            .local_peer(envelope.region_id)
+            .peer_id;
+        if envelope.to_peer_id != local_peer_id {
             return Err(Status::invalid_argument(format!(
                 "raft envelope addresses peer {}, but region {} is served by peer {}",
-                envelope.to_peer_id, envelope.region_id, region.peer_id
+                envelope.to_peer_id, envelope.region_id, local_peer_id
             )));
         }
-        Ok((envelope.region_id, region.peer_id, envelope.from_peer_id))
+        Ok((envelope.region_id, local_peer_id, envelope.from_peer_id))
     }
 }
 

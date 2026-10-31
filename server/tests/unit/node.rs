@@ -10,7 +10,7 @@ use crate::command::{
     ExecutionError, HeartbeatState, Peer as CommandPeer, PeerProgress, PutCommand, RangeOption,
     RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
-use crate::context::{NodeContext, RegionMeta, StoreMeta};
+use crate::context::{NodeContext, StoreMeta};
 
 fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -27,14 +27,18 @@ fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<NodeContext> {
     let config = test_support::configs();
     let mut store_meta = StoreMeta::new(1, 1);
     for &(region_id, start, end) in regions {
-        store_meta.add_region(
-            region_id,
-            RegionMeta::interval(
-                Bytes::copy_from_slice(start),
-                Bytes::copy_from_slice(end),
-                region_id,
-            ),
-        );
+        store_meta.add_region(crate::command::Region {
+            region_id: region_id,
+            range: crate::command::Interval {
+                start_key: Bytes::copy_from_slice(start),
+                end_key: Bytes::copy_from_slice(end),
+            },
+            epoch: crate::command::RegionEpoch::default(),
+            peers: vec![crate::command::Peer {
+                peer_id: region_id,
+                store_id: store_meta.store_id,
+            }],
+        });
     }
     Arc::new(NodeContext { config, store_meta })
 }
@@ -44,7 +48,8 @@ fn node_with_context(
     heartbeats: tokio::sync::watch::Sender<Arc<HeartbeatState>>,
 ) -> Arc<NodeStorage> {
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    Arc::new(NodeStorage::new(ctx, storage, heartbeats))
+    let snapshots = SnapshotManager::new(ctx.config.storage.snap_dir.clone());
+    Arc::new(NodeStorage::new(ctx, storage, snapshots, heartbeats))
 }
 
 fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
@@ -59,34 +64,6 @@ fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
     }
 }
 
-fn initialize_all(ctx: &Arc<NodeContext>) -> BTreeMap<u64, PeerStartMode> {
-    ctx.store_meta
-        .regions()
-        .keys()
-        .map(|&region_id| (region_id, PeerStartMode::Initialize))
-        .collect()
-}
-
-#[tokio::test]
-async fn test_start_plan_mismatch() {
-    let ctx = context_with_regions(&[(1, b"a", b"m")]);
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
-
-    for plan in [
-        BTreeMap::new(),
-        BTreeMap::from([(1, PeerStartMode::Initialize), (2, PeerStartMode::Join)]),
-    ] {
-        let node = Arc::clone(&node);
-        let client = fixture.client();
-        let stop = fixture.stop_receiver();
-        let attempt = tokio::spawn(async move { node.start(plan, client, stop).await });
-        assert!(attempt.await.unwrap_err().is_panic());
-    }
-    assert!(node.registered_raft_group_for_test(1).is_none());
-    fixture.close().await;
-}
-
 /// 部分启动失败（真实不可达成员）返回 Region 错误且组留驻 stage；stop
 /// 收尾后业务查找不可用、finish_stop 后按未登记处理，外部生产者保持关闭。
 #[tokio::test]
@@ -94,38 +71,41 @@ async fn test_begin_stop_then_stop_after_start_failure() {
     let mut config = test_support::configs();
     config.raft.region_start_timeout_ms = 300;
     let mut store_meta = StoreMeta::new(1, 1);
-    store_meta.add_region(
-        1,
-        RegionMeta::with_peers(
-            Bytes::from_static(b"/registry/"),
-            Bytes::from_static(b"/registry0"),
-            1,
-            BTreeMap::from([
-                (
-                    1,
-                    crate::context::PeerNode {
-                        store_id: 1,
-                        peer_address: String::from("127.0.0.1:1"),
-                    },
-                ),
-                (
-                    2,
-                    crate::context::PeerNode {
-                        store_id: 2,
-                        peer_address: String::from("127.0.0.1:1"),
-                    },
-                ),
-            ]),
-        ),
-    );
+    store_meta.add_region(crate::command::Region {
+        region_id: 1,
+        range: crate::command::Interval {
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: (BTreeMap::from([
+            (
+                1,
+                crate::node::test_support::store(1, String::from("127.0.0.1:1")),
+            ),
+            (
+                2,
+                crate::node::test_support::store(2, String::from("127.0.0.1:1")),
+            ),
+        ]))
+        .iter()
+        .map(|(&peer_id, store)| crate::command::Peer {
+            peer_id,
+            store_id: store.store_id,
+        })
+        .collect(),
+    });
     let ctx = Arc::new(NodeContext { config, store_meta });
     let fixture = crate::node::test_support::tso_fixture(1).await;
+    fixture
+        .register(&test_support::store(2, String::from("127.0.0.1:1")))
+        .await;
     let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
 
     let error = node
         .start(
-            BTreeMap::from([(1, PeerStartMode::Initialize)]),
             fixture.client(),
+            fixture.addresses(),
             fixture.stop_receiver(),
         )
         .await
@@ -185,7 +165,7 @@ async fn test_start_cancel_keeps_created_groups_for_stop() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
     let (stop, stop_rx) = watch::channel(false);
-    let start = node.start(initialize_all(&ctx), fixture.client(), stop_rx);
+    let start = node.start(fixture.client(), fixture.addresses(), stop_rx);
     tokio::pin!(start);
     tokio::select! {
         biased;
@@ -221,30 +201,40 @@ async fn test_peer_registration_visibility() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut config = test_support::configs();
     config.raft.region_start_timeout_ms = 1;
+    config.cluster.bootstrap = false;
     let staged_ctx = Arc::new(NodeContext {
         config,
         store_meta: {
             let mut store_meta = StoreMeta::new(1, 1);
-            store_meta.add_region(
-                1,
-                RegionMeta::interval(
-                    Bytes::from_static(b"/registry/"),
-                    Bytes::from_static(b"/registry0"),
-                    1,
-                ),
-            );
+            store_meta.add_region(crate::command::Region {
+                region_id: 1,
+                range: crate::command::Interval {
+                    start_key: Bytes::from_static(b"/registry/"),
+                    end_key: Bytes::from_static(b"/registry0"),
+                },
+                epoch: crate::command::RegionEpoch::default(),
+                peers: vec![crate::command::Peer {
+                    peer_id: 1,
+                    store_id: store_meta.store_id,
+                }],
+            });
             store_meta
         },
     });
     let storage = SharedStorage::open(&staged_ctx.config.storage.data_dir).unwrap();
-    let staged_node = NodeStorage::new(Arc::clone(&staged_ctx), storage, fixture.heartbeats());
+    let staged_node = NodeStorage::new(
+        Arc::clone(&staged_ctx),
+        storage,
+        crate::raft::SnapshotManager::new(staged_ctx.config.storage.snap_dir.clone()),
+        fixture.heartbeats(),
+    );
 
     // Join 无 leader 达到启动期限：失败不收尾，组留驻 stage。
     assert!(matches!(
         staged_node
             .start(
-                BTreeMap::from([(1, PeerStartMode::Join)]),
                 fixture.client(),
+                fixture.addresses(),
                 fixture.stop_receiver(),
             )
             .await,
@@ -265,8 +255,8 @@ async fn test_peer_registration_visibility() {
     // 完整 start：逐组启动并发布 ready，业务路径真实写读。
     let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
     node.start(
-        initialize_all(&ctx),
         fixture.client(),
+        fixture.addresses(),
         fixture.stop_receiver(),
     )
     .await
@@ -302,8 +292,8 @@ async fn test_multiple_regions_isolated() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
     node.start(
-        initialize_all(&ctx),
         fixture.client(),
+        fixture.addresses(),
         fixture.stop_receiver(),
     )
     .await
@@ -473,9 +463,7 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert!(before.peers.is_empty());
     assert!(before.progress.is_empty());
 
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
+    peer.start(far_deadline()).await.unwrap();
     node.router.register(peer.clone());
     let first = node
         .txn(route(1), put_txn(Bytes::copy_from_slice(b"b"), b"v"))
@@ -529,14 +517,18 @@ async fn test_heartbeat_snapshot_unregistered_region() {
 #[tokio::test]
 async fn test_peer_construction_rejects_identity_mismatch() {
     let mut described = StoreMeta::new(1, 1);
-    described.add_region(
-        1,
-        RegionMeta::interval(
-            Bytes::from_static(b"/registry/"),
-            Bytes::from_static(b"/registry0"),
-            1,
-        ),
-    );
+    described.add_region(crate::command::Region {
+        region_id: 1,
+        range: crate::command::Interval {
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: 1,
+            store_id: described.store_id,
+        }],
+    });
     let ctx = Arc::new(NodeContext {
         config: test_support::configs(),
         store_meta: described,
@@ -613,7 +605,12 @@ async fn test_observe_publishes_pending_and_full_active_state() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
     let (heartbeat_tx, mut heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
-    let node = Arc::new(NodeStorage::new(Arc::clone(&ctx), storage, heartbeat_tx));
+    let node = Arc::new(NodeStorage::new(
+        Arc::clone(&ctx),
+        storage,
+        crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone()),
+        heartbeat_tx,
+    ));
     assert!(matches!(
         heartbeat_rx.borrow_and_update().as_ref(),
         HeartbeatState::Pending
@@ -623,8 +620,8 @@ async fn test_observe_publishes_pending_and_full_active_state() {
     let observer =
         tokio::spawn(Arc::clone(&node).observe(Duration::from_millis(10), observe_stop_rx));
     node.start(
-        initialize_all(&ctx),
         fixture.client(),
+        fixture.addresses(),
         fixture.stop_receiver(),
     )
     .await

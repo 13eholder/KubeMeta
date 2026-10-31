@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -6,20 +7,14 @@ use tokio::time::Instant;
 
 use crate::command::{
     ExecutionError, KeyInterval, KeyRange, Peer as CommandPeer, PeerProgress, RangeCommand,
-    RangeOutcome, RegionContext, RegionHeartbeat, RevisionRequest, TxnCommand, TxnOutcome,
+    RangeOutcome, Region, RegionContext, RegionHeartbeat, RevisionRequest, TxnCommand, TxnOutcome,
 };
-use crate::context::{NodeContext, RegionMeta, StoreMeta};
+use crate::context::{NodeContext, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
 use crate::tasks::TaskSet;
 
 mod execution;
 use execution::PeerExecution;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PeerStartMode {
-    Initialize,
-    Join,
-}
 
 #[derive(Clone)]
 pub(crate) struct Peer {
@@ -63,19 +58,22 @@ impl Peer {
         peer
     }
 
-    pub(crate) async fn start(
-        &self,
-        mode: PeerStartMode,
-        deadline: Instant,
-    ) -> Result<(), RaftStartError> {
-        let peers = &self.region_meta().peers;
-        match mode {
-            PeerStartMode::Initialize => {
-                start_bootstrap(&self.raft_group, self.peer_id, peers, deadline).await?
-            }
-            PeerStartMode::Join => {
-                start_join(&self.raft_group, self.peer_id, peers, deadline).await?
-            }
+    pub(crate) async fn start(&self, deadline: Instant) -> Result<(), RaftStartError> {
+        let peers = self
+            .region_meta()
+            .peers
+            .iter()
+            .map(|peer| (peer.peer_id, *peer))
+            .collect::<BTreeMap<_, _>>();
+        let initialized = tokio::time::timeout_at(deadline, self.raft_group.is_initialized())
+            .await
+            .map_err(|_| RaftStartError::Deadline {
+                peer_id: self.peer_id,
+            })??;
+        if self.ctx.config.cluster.bootstrap && !initialized {
+            start_bootstrap(&self.raft_group, self.peer_id, &peers, deadline).await?;
+        } else {
+            start_join(&self.raft_group, self.peer_id, &peers, deadline).await?;
         }
         self.assert_identity(&self.ctx.store_meta);
         Ok(())
@@ -102,7 +100,15 @@ impl Peer {
         let view = self.raft_group.view();
         let membership = view.membership().membership();
         assert!(
-            membership.get_joint_config().len() == 1 && membership.nodes().eq(expected.iter()),
+            membership.get_joint_config().len() == 1
+                && membership.get_joint_config()[0]
+                    .iter()
+                    .copied()
+                    .eq(expected.iter().map(|peer| peer.peer_id))
+                && membership
+                    .nodes()
+                    .map(|(&id, node)| (id, *node))
+                    .eq(expected.iter().map(|peer| (peer.peer_id, *peer))),
             "region {} formed membership {:?} does not match the described peers {:?}",
             self.region_id,
             membership,
@@ -145,17 +151,31 @@ impl Peer {
     }
 
     pub(crate) fn assert_identity(&self, store_meta: &StoreMeta) {
-        let described_peer_id = store_meta
-            .regions()
-            .get(&self.region_id)
-            .expect("asserted store meta must describe the peer region")
-            .peer_id;
-        let raft_node_id = self.raft_node_id();
+        let described_peer_id = store_meta.local_peer(self.region_id).peer_id;
+        let metrics = self.raft_group.metrics();
+        let raft_node_id = metrics.id;
         assert!(
             described_peer_id == self.peer_id && self.peer_id == raft_node_id,
             "peer identity mismatch for region {}: described peer {described_peer_id}, peer {}, raft {raft_node_id}",
             self.region_id,
             self.peer_id,
+        );
+        let membership = metrics.membership_config.membership();
+        let peers = &store_meta.regions()[&self.region_id].peers;
+        for (&peer_id, node) in membership.nodes() {
+            let index = peers
+                .binary_search_by_key(&peer_id, |peer| peer.peer_id)
+                .expect("raft member must have a persisted peer description");
+            assert_eq!(
+                *node, peers[index],
+                "raft member must preserve its peer/store identity"
+            );
+        }
+        assert!(
+            membership
+                .voter_ids()
+                .all(|id| membership.get_node(&id).is_some()),
+            "raft voters require peer/store identities"
         );
     }
 
@@ -165,9 +185,12 @@ impl Peer {
         let peers: Vec<CommandPeer> = view
             .membership()
             .nodes()
-            .map(|(&peer_id, node)| CommandPeer {
-                peer_id,
-                store_id: node.store_id,
+            .map(|(&peer_id, node)| {
+                assert_eq!(
+                    peer_id, node.peer_id,
+                    "raft membership key must match its peer identity"
+                );
+                *node
             })
             .collect();
         let leader_store_id = metrics.current_leader.and_then(|leader| {
@@ -209,11 +232,7 @@ impl Peer {
         }
     }
 
-    fn raft_node_id(&self) -> u64 {
-        self.raft_group.metrics().id
-    }
-
-    fn region_meta(&self) -> &RegionMeta {
+    fn region_meta(&self) -> &Region {
         self.ctx
             .store_meta
             .regions()
@@ -225,14 +244,7 @@ impl Peer {
     /// 共享后元数据不可变。
     fn region_bounds(&self) -> (&Bytes, &Bytes) {
         let region = self.region_meta();
-        let KeyRange::Interval(KeyInterval {
-            start_key: start,
-            end_key: Some(end),
-        }) = &region.key_range
-        else {
-            unreachable!("region descriptor must be a bounded interval")
-        };
-        (start, end)
+        (&region.range.start_key, &region.range.end_key)
     }
 
     /// 范围门禁（点）：start <= key < end；检查先于 admission。

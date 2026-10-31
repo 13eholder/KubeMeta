@@ -561,6 +561,7 @@ async fn verify_identity_restart(
     scheduler: TestScheduler,
     config: Config,
     dirs: ServerDirs,
+    fixed_addresses: bool,
 ) {
     let first = start_public_server(config.clone()).await;
     let address = first.address;
@@ -578,9 +579,24 @@ async fn verify_identity_restart(
         .expect("route carries a region")
         .clone();
     stop_public_server(first).await;
+    let _blockers = if fixed_addresses {
+        Vec::new()
+    } else {
+        vec![
+            tokio::net::TcpListener::bind(address).await.unwrap(),
+            tokio::net::TcpListener::bind(&original_store.peer_address)
+                .await
+                .unwrap(),
+        ]
+    };
 
     let resumed = start_public_server(config).await;
-    assert_eq!(resumed.address, address);
+    if fixed_addresses {
+        assert_eq!(resumed.address, address);
+    } else {
+        assert_ne!(resumed.address, address);
+    }
+    let mut kv = KvClient::new(connect_channel(resumed.address).await);
     let restored_identity = wait_until_route(&scheduler, cluster_id).await;
     assert_eq!(restored_identity.cluster_id, identity.cluster_id);
     assert_eq!(restored_identity.region_id, identity.region_id);
@@ -592,9 +608,13 @@ async fn verify_identity_restart(
     assert_eq!(restored_stores[0].store_id, original_store.store_id);
     assert_eq!(
         restored_stores[0].client_address,
-        original_store.client_address
+        resumed.address.to_string()
     );
-    assert_eq!(restored_stores[0].peer_address, original_store.peer_address);
+    if fixed_addresses {
+        assert_eq!(restored_stores[0].peer_address, original_store.peer_address);
+    } else {
+        assert_ne!(restored_stores[0].peer_address, original_store.peer_address);
+    }
     let after_route = scan_route(&scheduler, cluster_id).await;
     let restored_region = after_route.region.as_ref().expect("route remains present");
     assert_eq!(restored_region.region_id, original_region.region_id);
@@ -602,7 +622,6 @@ async fn verify_identity_restart(
     assert_eq!(restored_region.epoch, original_region.epoch);
     assert_eq!(restored_region.peers, original_region.peers);
 
-    let mut kv = KvClient::new(connect_channel(address).await);
     let historical = range_call(&mut kv, range(identity, point(KEY), original_revision)).await;
     assert_eq!(range_result(&historical).kvs[0].value.as_ref(), b"v1");
     assert_eq!(
@@ -636,7 +655,7 @@ async fn test_server_restart_identity_fixed() {
     )
     .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
     .unwrap();
-    verify_identity_restart(cluster_id, scheduler, config, dirs).await;
+    verify_identity_restart(cluster_id, scheduler, config, dirs, true).await;
 }
 
 #[tokio::test]
@@ -653,7 +672,7 @@ async fn test_server_restart_identity_port_zero() {
     )
     .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
     .unwrap();
-    verify_identity_restart(cluster_id, scheduler, config, dirs).await;
+    verify_identity_restart(cluster_id, scheduler, config, dirs, false).await;
 }
 
 #[tokio::test]

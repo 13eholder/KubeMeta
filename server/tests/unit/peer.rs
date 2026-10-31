@@ -12,7 +12,7 @@ use crate::command::{
     Peer as CommandPeer, PutCommand, RangeCommand, RangeOption, RegionEpoch, RevisionRequest,
     TxnFailure, TxnOption, TxnResult, TxnSuccess, allocate_revision,
 };
-use crate::context::{NodeContext, RegionMeta, StoreMeta};
+use crate::context::{NodeContext, StoreMeta};
 use crate::node::test_support::{TsoFixture, configs, raft_group, tso_fixture, unique_dir};
 use crate::raft::{SharedStorage, SnapshotManager, create_raft};
 
@@ -58,17 +58,22 @@ fn bounded_range(start: &[u8], end: &[u8]) -> RangeCommand {
 }
 
 /// 经公开添加 API 建立的单 Region 共享上下文；Region 范围由调用方给定。
-fn ctx_with_region(peer_id: u64, start: &[u8], end: &[u8]) -> Arc<NodeContext> {
-    let config = configs();
+fn ctx_with_region(peer_id: u64, start: &[u8], end: &[u8], bootstrap: bool) -> Arc<NodeContext> {
+    let mut config = configs();
+    config.cluster.bootstrap = bootstrap;
     let mut store_meta = StoreMeta::new(1, 1);
-    store_meta.add_region(
-        1,
-        RegionMeta::interval(
-            Bytes::copy_from_slice(start),
-            Bytes::copy_from_slice(end),
-            peer_id,
-        ),
-    );
+    store_meta.add_region(crate::command::Region {
+        region_id: 1,
+        range: crate::command::Interval {
+            start_key: Bytes::copy_from_slice(start),
+            end_key: Bytes::copy_from_slice(end),
+        },
+        epoch: crate::command::RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: peer_id,
+            store_id: store_meta.store_id,
+        }],
+    });
     Arc::new(NodeContext { config, store_meta })
 }
 
@@ -85,31 +90,37 @@ async fn peer_over(
         revision_tx,
         Arc::clone(&tasks),
     );
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
+    peer.start(far_deadline()).await.unwrap();
     (peer, tasks)
 }
 
 async fn peer() -> (Peer, Arc<TaskSet>, TsoFixture) {
     let fixture = tso_fixture(1).await;
     let (peer, tasks) = peer_over(
-        ctx_with_region(1, b"/registry/", b"/registry0"),
+        ctx_with_region(1, b"/registry/", b"/registry0", true),
         fixture.client(),
     )
     .await;
     (peer, tasks, fixture)
 }
 
-async fn peer_with_identity(peer_id: u64) -> (Peer, Arc<TaskSet>, TsoFixture) {
+async fn peer_with_identity(peer_id: u64, bootstrap: bool) -> (Peer, Arc<TaskSet>, TsoFixture) {
     let fixture = tso_fixture(1).await;
-    let ctx = ctx_with_region(peer_id, b"/registry/", b"/registry0");
+    let ctx = ctx_with_region(peer_id, b"/registry/", b"/registry0", bootstrap);
     let config = configs();
     let storage = SharedStorage::open(&unique_dir("raft")).unwrap();
     let snapshot_manager = SnapshotManager::new(config.storage.snap_dir.clone());
-    let raft_group = create_raft(peer_id, 1, 1, &snapshot_manager, &config.raft, &storage)
-        .await
-        .unwrap();
+    let raft_group = create_raft(
+        peer_id,
+        1,
+        1,
+        &snapshot_manager,
+        &config.raft,
+        &storage,
+        fixture.addresses(),
+    )
+    .await
+    .unwrap();
     let tasks = Arc::new(TaskSet::new());
     (
         Peer::new(
@@ -159,7 +170,12 @@ async fn test_peer_mismatched_region() {
 async fn test_region_bounds() {
     let fixture = tso_fixture(1).await;
     let (peer, tasks) = peer_over(
-        ctx_with_region(1, b"/registry/pods/default/a", b"/registry/pods/default/m"),
+        ctx_with_region(
+            1,
+            b"/registry/pods/default/a",
+            b"/registry/pods/default/m",
+            true,
+        ),
         fixture.client(),
     )
     .await;
@@ -411,7 +427,7 @@ async fn test_peer_empty_latest_range_advances_watermark_and_negative_is_empty()
     .await
     .unwrap();
     let (peer, tasks) = peer_over(
-        ctx_with_region(1, b"/registry/", b"/registry0"),
+        ctx_with_region(1, b"/registry/", b"/registry0", true),
         fixture.client(),
     )
     .await;
@@ -555,7 +571,7 @@ async fn test_peer_expired_write_does_not_consume_revision() {
 
 #[tokio::test]
 async fn test_peer_new_rejects_identity_mismatch() {
-    let ctx = ctx_with_region(1, b"/registry/", b"/registry0");
+    let ctx = ctx_with_region(1, b"/registry/", b"/registry0", true);
     let group = raft_group().await;
     let cleanup_group = group.clone();
     let (revision_tx, _revision_rx) = tokio::sync::mpsc::channel(1);
@@ -568,10 +584,8 @@ async fn test_peer_new_rejects_identity_mismatch() {
 
 #[tokio::test]
 async fn test_peer_start_initializes_voter_with_peer_id() {
-    let (peer, tasks, fixture) = peer_with_identity(42).await;
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
+    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    peer.start(far_deadline()).await.unwrap();
     {
         let metrics = peer.raft_group.raft_for_test().metrics();
         let metrics = metrics.borrow();
@@ -590,10 +604,8 @@ async fn test_peer_start_initializes_voter_with_peer_id() {
 
 #[tokio::test]
 async fn test_peer_heartbeat_snapshot_matches_raft_state() {
-    let (peer, tasks, fixture) = peer_with_identity(42).await;
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
+    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    peer.start(far_deadline()).await.unwrap();
     let write = peer
         .txn(
             meta(1),
@@ -634,7 +646,7 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
 
 #[tokio::test]
 async fn test_peer_without_leader_rejects_write_and_read_barrier() {
-    let (peer, tasks, fixture) = peer_with_identity(42).await;
+    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
     let expected = ExecutionError::NotLeader {
         leader_peer_id: None,
         leader_store_id: None,
@@ -715,33 +727,18 @@ async fn test_follower_not_leader_preserves_rejection_and_leader_execution() {
     cluster.stop().await;
 }
 
-/// start 按 mode 参数分流：Initialize 成形单 voter，重复 start 返回原生
-/// NotAllowed；Join 在无 leader 时按参数走 join 路径直至期限。
 #[tokio::test]
-async fn test_peer_start_modes_select_bootstrap_and_join() {
-    let (peer, tasks, fixture) = peer_with_identity(42).await;
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
-    let error = peer
-        .start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap_err();
-    let RaftStartError::Initialize(initialize) = error else {
-        panic!("expected native initialize error, got {error:?}");
-    };
-    assert!(matches!(
-        initialize.api_error(),
-        Some(openraft::error::InitializeError::NotAllowed(_))
-    ));
+async fn test_peer_start_uses_initialization_state() {
+    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    peer.start(far_deadline()).await.unwrap();
+    let membership = peer.raft_group.view().membership().clone();
+    peer.start(far_deadline()).await.unwrap();
+    assert_eq!(peer.raft_group.view().membership(), &membership);
     stop_peer(&peer, &tasks, fixture).await;
 
-    let (joining, join_tasks, join_fixture) = peer_with_identity(7).await;
+    let (joining, join_tasks, join_fixture) = peer_with_identity(7, false).await;
     let error = joining
-        .start(
-            PeerStartMode::Join,
-            Instant::now() + Duration::from_millis(80),
-        )
+        .start(Instant::now() + Duration::from_millis(80))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -764,10 +761,8 @@ async fn test_peer_start_modes_select_bootstrap_and_join() {
 /// stop 停止本组并核对可观察停止原因：预期 Fatal::Stopped 豁免为 Ok。
 #[tokio::test]
 async fn test_peer_stop_reports_expected_stop() {
-    let (peer, tasks, fixture) = peer_with_identity(42).await;
-    peer.start(PeerStartMode::Initialize, far_deadline())
-        .await
-        .unwrap();
+    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    peer.start(far_deadline()).await.unwrap();
     peer.stop().await.unwrap();
     assert_eq!(
         peer.core_stop_reason().await,
@@ -811,7 +806,7 @@ async fn test_close_rejects_new_admissions() {
 /// 已接纳工作按真实结果结清（NotLeader），close 后新请求确定拒绝。
 #[tokio::test]
 async fn test_close_rejects_queued_work_before_admission() {
-    let (peer, tasks, fixture) = peer_with_identity(42).await;
+    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
     let key = b"/registry/pods/default/queued";
     let mut pending = Vec::new();
     for _ in 0..4 {
@@ -940,4 +935,45 @@ fn test_admission_gate_blocks_revision_reject_reentry_after_close() {
     let (blocked_stage, blocked_rx) = watch::channel(WriteStage::InFlight);
     assert!(!gate.reenter_waiting(&blocked_stage));
     assert_eq!(*blocked_rx.borrow(), WriteStage::InFlight);
+}
+
+#[tokio::test]
+async fn test_persisted_member_store_mismatch() {
+    let ctx = ctx_with_region(1, b"/registry/", b"/registry0", true);
+    let group = raft_group().await;
+    group
+        .raft_for_test()
+        .initialize(std::collections::BTreeMap::from([(
+            1,
+            CommandPeer {
+                peer_id: 1,
+                store_id: 2,
+            },
+        )]))
+        .await
+        .unwrap();
+    group
+        .raft_for_test()
+        .wait(Some(Duration::from_secs(5)))
+        .metrics(
+            |metrics| {
+                metrics
+                    .membership_config
+                    .membership()
+                    .get_node(&1)
+                    .is_some_and(|peer| peer.store_id == 2)
+            },
+            "membership published",
+        )
+        .await
+        .unwrap();
+    let (revision_tx, _revision_rx) = tokio::sync::mpsc::channel(1);
+    let tasks = Arc::new(TaskSet::new());
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Peer::new(1, 1, ctx, group.clone(), revision_tx, Arc::clone(&tasks))
+    }));
+    assert!(rejected.is_err());
+    tasks.close_external_producers();
+    group.shutdown().await;
+    tasks.wait().await.unwrap();
 }

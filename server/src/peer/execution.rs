@@ -1068,7 +1068,7 @@ fn ensure_write_leader(raft: &RaftGroup) -> Result<(), ExecutionError> {
     })
 }
 
-fn write_client_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> ExecutionError {
+fn write_client_error(error: ClientWriteError<u64, crate::command::Peer>) -> ExecutionError {
     match error {
         ClientWriteError::ForwardToLeader(forward) => ExecutionError::OutcomeUnknown {
             cause: OutcomeUnknownCause::ForwardToLeader,
@@ -1079,7 +1079,7 @@ fn write_client_error(error: ClientWriteError<u64, crate::context::PeerNode>) ->
     }
 }
 
-fn read_client_error(error: ClientWriteError<u64, crate::context::PeerNode>) -> ExecutionError {
+fn read_client_error(error: ClientWriteError<u64, crate::command::Peer>) -> ExecutionError {
     match error {
         ClientWriteError::ForwardToLeader(forward) => ExecutionError::NotLeader {
             leader_peer_id: forward.leader_id,

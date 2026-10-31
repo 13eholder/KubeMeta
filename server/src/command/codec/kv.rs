@@ -5,9 +5,9 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use kubemeta_proto::kubemeta::{self as native, outcome_unknown};
 
 use crate::command::{
-    DeleteCommand, ExecutionError, KeyInterval, KeyRange, KeyValue, OutcomeUnknownCause,
-    PutCommand, RangeCommand, RangeOption, RangeOutcome, RegionContext, RegionEpoch, TxnCommand,
-    TxnFailure, TxnOption, TxnOutcome, TxnResult, TxnSuccess,
+    DeleteCommand, ExecutionError, KeyValue, OutcomeUnknownCause, PutCommand, RangeCommand,
+    RangeOption, RangeOutcome, RegionContext, RegionEpoch, TxnCommand, TxnFailure, TxnOption,
+    TxnOutcome, TxnResult, TxnSuccess,
 };
 
 impl TryFrom<native::RangeRequest> for RangeCommand {
@@ -204,7 +204,7 @@ pub(crate) fn execution_error(
     error: ExecutionError,
     region_id: u64,
     requested_range: Option<native::KeyRange>,
-    current_range: Option<&KeyRange>,
+    current_range: Option<&crate::command::Interval>,
 ) -> native::Error {
     let message = error.to_string();
     let kind = match error {
@@ -274,7 +274,7 @@ pub(crate) fn execution_error(
             native::error::Kind::KeyOutOfRegion(native::KeyOutOfRegion {
                 region_id,
                 requested_range,
-                current_range: current_range.and_then(native_interval),
+                current_range: current_range.map(native_interval),
             })
         }
         ExecutionError::NotLeader {
@@ -293,18 +293,11 @@ pub(crate) fn execution_error(
 }
 
 /// Region 描述的真实有限区间；描述缺失时返回 None，不伪造 actual 范围。
-fn native_interval(range: &KeyRange) -> Option<native::Interval> {
-    let KeyRange::Interval(KeyInterval {
-        start_key: start,
-        end_key: Some(end),
-    }) = range
-    else {
-        return None;
-    };
-    Some(native::Interval {
-        start_key: start.clone(),
-        end_key: end.clone(),
-    })
+fn native_interval(range: &crate::command::Interval) -> native::Interval {
+    native::Interval {
+        start_key: range.start_key.clone(),
+        end_key: range.end_key.clone(),
+    }
 }
 /// 错误 Range 响应：header 携带 typed error，不带 execution/result。
 pub(crate) fn range_error(cluster_id: u64, error: native::Error) -> native::RangeResponse {

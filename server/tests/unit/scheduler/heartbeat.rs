@@ -246,11 +246,66 @@ async fn test_heartbeat_input_close_is_typed() {
 
     let result = super::run_store(
         client,
+        crate::node::test_support::store(1, String::from("127.0.0.1:2381")),
         state_rx,
         HeartbeatConfig::new(Duration::from_secs(1), Duration::from_secs(1)),
         stop_rx,
     )
     .await;
     assert!(matches!(result, Err(ClientRunError::HeartbeatStateClosed)));
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_pending_registers_current_store_before_active() {
+    let mut scheduler = SchedulerHarness::reserve(41).await;
+    scheduler.serve().await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut client = Client::connect(&scheduler.endpoint(), deadline)
+        .await
+        .unwrap();
+    let store_id = client.alloc_id(1, deadline).await.unwrap().first_id;
+    assert!(
+        client
+            .get_store(store_id, deadline)
+            .await
+            .unwrap_err()
+            .is_store_not_found()
+    );
+    let client_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = crate::command::Store {
+        store_id,
+        client_address: client_socket.local_addr().unwrap().to_string(),
+        peer_address: peer_socket.local_addr().unwrap().to_string(),
+    };
+    let (observations, state_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
+    let (stop, stop_rx) = watch::channel(false);
+    let mut query = client.clone();
+    let task = tokio::spawn(super::run_store(
+        client,
+        store.clone(),
+        state_rx,
+        HeartbeatConfig::new(Duration::from_millis(20), Duration::from_millis(20)),
+        stop_rx,
+    ));
+    loop {
+        match query.get_store(store_id, deadline).await {
+            Ok(current) => {
+                assert_eq!(current, store);
+                break;
+            }
+            Err(error) if error.is_store_not_found() && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("Pending registration did not become discoverable: {error:?}"),
+        }
+    }
+    assert!(matches!(
+        observations.borrow().as_ref(),
+        HeartbeatState::Pending
+    ));
+    stop.send_replace(true);
+    task.await.unwrap().unwrap();
     scheduler.stop().await;
 }

@@ -2,7 +2,7 @@ use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 
 use super::*;
-use crate::command::{BootstrapInput, ControlDecodeError, Peer, RegionEpoch, Store};
+use crate::command::{ControlDecodeError, Peer, RegionEpoch, Store};
 
 const CLUSTER: u64 = 41;
 
@@ -166,56 +166,6 @@ fn test_control_decode() {
         ),
         Err(ControlDecodeError::Protocol(_))
     ));
-
-    let bootstrap = encode_bootstrap(
-        CLUSTER,
-        &BootstrapInput {
-            store_id: 10,
-            region_id: 7,
-            peers: vec![
-                Peer {
-                    peer_id: 2,
-                    store_id: 20,
-                },
-                Peer {
-                    peer_id: 1,
-                    store_id: 10,
-                },
-            ],
-            start_key: Bytes::from_static(b"/registry/"),
-            end_key: Bytes::from_static(b"/registry0"),
-            epoch: RegionEpoch {
-                version: 1,
-                conf_ver: 2,
-            },
-        },
-    );
-    assert_eq!(bootstrap.header.unwrap().cluster_id, CLUSTER);
-    assert_eq!(
-        bootstrap.region.unwrap().peers,
-        vec![
-            native::Peer {
-                peer_id: 1,
-                store_id: 10,
-            },
-            native::Peer {
-                peer_id: 2,
-                store_id: 20,
-            },
-        ]
-    );
-    assert!(
-        decode_bootstrap(
-            native::BootstrapResponse {
-                header: Some(native::ResponseHeader {
-                    cluster_id: CLUSTER,
-                    error: None,
-                }),
-            },
-            CLUSTER,
-        )
-        .is_ok()
-    );
 
     let get_region = encode_get_region(CLUSTER, Bytes::from_static(b"/registry/pods"));
     assert_eq!(get_region.header.unwrap().cluster_id, CLUSTER);

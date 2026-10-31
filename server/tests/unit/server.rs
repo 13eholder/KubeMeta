@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,11 +18,8 @@ use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
 use super::{BindErrorSource, RunError, RunFailure, finalize_stop, readiness_matches};
+use crate::bootstrap::BootstrapError;
 use crate::bootstrap::test_support::server_config;
-use crate::bootstrap::{
-    AllocatedIdentity, BootstrapError, BoundIdentity, IdentityError, IdentityPeer, StoreIdentity,
-    load_identity, persist_identity,
-};
 use crate::command::{
     HeartbeatState, ObservationIdentity, Peer, RegionEpoch, RegionHeartbeat, RegionObservation,
     StoreHeartbeat,
@@ -274,7 +270,6 @@ async fn test_scheduler_failure_returns_typed_run_error() {
         "the original Scheduler RPC error must remain available"
     );
     let rebound = crate::Server::bind(rebound_config).unwrap();
-    assert_eq!(rebound.client_addr(), client_address);
     drop(rebound);
 }
 
@@ -541,9 +536,11 @@ async fn test_finalize_stop_skips_consumed_peer_task() {
     });
     let storage =
         crate::raft::SharedStorage::open(&ctx.config.storage.data_dir).expect("storage must open");
+    let snapshots = crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone());
     let node = Arc::new(crate::node::NodeStorage::new(
         ctx,
         storage,
+        snapshots,
         fixture.heartbeats(),
     ));
 
@@ -652,14 +649,26 @@ async fn test_server_restart_identity_n3() {
         .position(|store| store.store_id == target_store.store_id)
         .unwrap();
     let target_address = target_store.client_addr;
-    let mut retained_client = kv_client(target_address).await;
-    let existing_response = retained_client
-        .range(rpc_range(region_id, b"/registry/identity", 0))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(existing_response.header.is_some());
     servings.remove(target_index).stop().await;
+    let SocketAddr::V4(old_client_address) = target_address else {
+        unreachable!()
+    };
+    let old_peer_address = before
+        .stores
+        .iter()
+        .find(|store| store.store_id == target_store.store_id)
+        .unwrap()
+        .peer_address
+        .parse()
+        .unwrap();
+    let _client_blocker = super::bind_socket(old_client_address)
+        .unwrap()
+        .listen(16)
+        .unwrap();
+    let _peer_blocker = super::bind_socket(old_peer_address)
+        .unwrap()
+        .listen(16)
+        .unwrap();
 
     let directory = &directories[target_index];
     let mut target_config = Config::new_cluster(
@@ -679,13 +688,14 @@ async fn test_server_restart_identity_n3() {
     target_config.scheduler.store_heartbeat_interval_ms = 20;
     target_config.scheduler.region_heartbeat_interval_ms = 20;
     let resumed = crate::Server::bind(target_config).unwrap();
-    assert_eq!(resumed.client_addr(), target_address);
+    let resumed_address = resumed.client_addr();
+    assert_ne!(resumed_address, target_address);
     let (shutdown, receiver) = oneshot::channel();
     let task = tokio::spawn(resumed.run(async move {
         let _ = receiver.await;
     }));
     let resumed = RunningServer { shutdown, task };
-    wait_until_listening(target_address, Duration::from_secs(20)).await;
+    wait_until_listening(resumed_address, Duration::from_secs(20)).await;
     let (current_leader, _) = wait_for_route_leader(scheduler.address(), None).await;
     let after = scheduler_view(scheduler.address(), CLUSTER).await;
     assert_eq!(after.stores.len(), before.stores.len());
@@ -695,8 +705,12 @@ async fn test_server_restart_identity_n3() {
             .iter()
             .find(|store| store.store_id == expected.store_id)
             .expect("store identity is retained");
-        assert_eq!(actual.client_address, expected.client_address);
-        assert_eq!(actual.peer_address, expected.peer_address);
+        if actual.store_id == target_store.store_id {
+            assert_eq!(actual.client_address, resumed_address.to_string());
+            assert_ne!(actual.peer_address, expected.peer_address);
+        } else {
+            assert_eq!(actual, expected);
+        }
     }
     let restored = after.routes[0]
         .region
@@ -707,15 +721,20 @@ async fn test_server_restart_identity_n3() {
     assert_eq!(restored.range, region.range);
     assert_eq!(restored.epoch, region.epoch);
 
-    let retained_response = tokio::time::timeout(
-        Duration::from_secs(5),
-        retained_client.range(rpc_range(region_id, b"/registry/identity", 0)),
-    )
-    .await
-    .expect("retained client reconnects after restart")
-    .unwrap()
-    .into_inner();
-    assert!(retained_response.header.is_some());
+    let other_index = stores
+        .iter()
+        .position(|store| {
+            store.store_id != target_store.store_id && store.store_id != current_leader.store_id
+        })
+        .unwrap();
+    servings
+        .remove(if other_index > target_index {
+            other_index - 1
+        } else {
+            other_index
+        })
+        .stop()
+        .await;
     let current_store = after
         .stores
         .iter()
@@ -770,98 +789,6 @@ async fn test_server_restart_identity_n3() {
 }
 
 #[tokio::test]
-async fn test_restart_address_conflict() {
-    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
-    scheduler.serve().await;
-    let dir = TempDir::new("server-identity-conflict");
-    let config = server_config(
-        scheduler.endpoint(),
-        "127.0.0.1:0",
-        "127.0.0.1:0",
-        dir.path().join("data"),
-        dir.path().join("snap"),
-    )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
-    .unwrap();
-    let mut server = start_running_server(config.clone()).await;
-    let before = tokio::select! {
-        result = &mut server.task => panic!("Server ended before route readiness: {result:?}"),
-        view = wait_for_single_route(scheduler.address()) => view,
-    };
-    let original_store = before.stores[0].clone();
-    let region = before.routes[0]
-        .region
-        .as_ref()
-        .expect("route carries a region");
-    let region_id = region.region_id;
-    let peers = region.peers.clone();
-    let identity_path = config.storage.data_dir.join("store-identity.bin");
-    let identity_bytes = std::fs::read(&identity_path).unwrap();
-    stop_running_server(server).await.unwrap();
-
-    let client_address: SocketAddr = original_store.client_address.parse().unwrap();
-    let client_blocker = tokio::net::TcpListener::bind(client_address).await.unwrap();
-    match crate::Server::bind(config.clone()).unwrap_err().source {
-        BindErrorSource::Client { address, source } => {
-            assert_eq!(address, client_address);
-            assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
-        }
-        other => panic!("expected restored client port conflict, got {other:?}"),
-    }
-    assert_eq!(std::fs::read(&identity_path).unwrap(), identity_bytes);
-    drop(client_blocker);
-
-    let peer_address: SocketAddr = original_store.peer_address.parse().unwrap();
-    let peer_blocker = tokio::net::TcpListener::bind(peer_address).await.unwrap();
-    match crate::Server::bind(config.clone()).unwrap_err().source {
-        BindErrorSource::Peer { address, source } => {
-            assert_eq!(address, peer_address);
-            assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
-        }
-        other => panic!("expected restored peer port conflict, got {other:?}"),
-    }
-    assert_eq!(std::fs::read(&identity_path).unwrap(), identity_bytes);
-    drop(peer_blocker);
-
-    let mut changed_ip = config.clone();
-    changed_ip.network.client_address = "127.0.0.2:0".parse().unwrap();
-    match crate::Server::bind(changed_ip).unwrap_err().source {
-        BindErrorSource::Identity(IdentityError::AddressConflict) => {}
-        other => panic!("expected typed address conflict, got {other:?}"),
-    }
-    let changed_port = if client_address.port() == u16::MAX {
-        1
-    } else {
-        client_address.port() + 1
-    };
-    let mut changed_port_config = config.clone();
-    changed_port_config.network.client_address =
-        format!("127.0.0.1:{changed_port}").parse().unwrap();
-    match crate::Server::bind(changed_port_config).unwrap_err().source {
-        BindErrorSource::Identity(IdentityError::AddressConflict) => {}
-        other => panic!("expected typed address conflict, got {other:?}"),
-    }
-    assert_eq!(std::fs::read(&identity_path).unwrap(), identity_bytes);
-
-    std::fs::write(&identity_path, b"KMIDENT1").unwrap();
-    match crate::Server::bind(config.clone()).unwrap_err().source {
-        BindErrorSource::Identity(IdentityError::Format { .. }) => {}
-        other => panic!("expected typed identity format error, got {other:?}"),
-    }
-    assert_eq!(std::fs::read(&identity_path).unwrap(), b"KMIDENT1");
-    let after = scheduler_view(scheduler.address(), CLUSTER).await;
-    assert_eq!(after.stores.len(), 1);
-    assert_eq!(after.stores[0], original_store);
-    let restored = after.routes[0]
-        .region
-        .as_ref()
-        .expect("route remains present");
-    assert_eq!(restored.region_id, region_id);
-    assert_eq!(restored.peers, peers);
-    scheduler.stop().await;
-}
-
-#[tokio::test]
 async fn test_restart_address_cluster_conflict() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
@@ -890,7 +817,7 @@ async fn test_restart_address_cluster_conflict() {
         .unwrap_err();
     assert!(matches!(
         bootstrap_error(&error),
-        BootstrapError::Identity(IdentityError::IdentityConflict)
+        BootstrapError::Topology { .. }
     ));
     let remote = scheduler_view(other_scheduler.address(), CLUSTER + 1).await;
     assert!(remote.stores.is_empty());
@@ -910,171 +837,6 @@ async fn test_restart_address_cluster_conflict() {
             .peers
     );
     other_scheduler.stop().await;
-    scheduler.stop().await;
-}
-
-#[tokio::test]
-async fn test_restart_address_mapping_conflict() {
-    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
-    scheduler.serve().await;
-    let dir = TempDir::new("server-identity-mapping-conflict");
-    let data_dir = dir.path().join("data");
-    let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let SocketAddr::V4(client_address) = client_listener.local_addr().unwrap() else {
-        unreachable!("IPv4 listener returned an IPv6 address");
-    };
-    let SocketAddr::V4(peer_address) = peer_listener.local_addr().unwrap() else {
-        unreachable!("IPv4 listener returned an IPv6 address");
-    };
-    drop((client_listener, peer_listener));
-    let mut client = scheduler_client(scheduler.address());
-    let allocated_stores = client
-        .alloc_id(native::AllocIdRequest {
-            header: Some(header(CLUSTER)),
-            count: 3,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let store_ids: Vec<u64> = (0..3)
-        .map(|offset| allocated_stores.first_id + offset)
-        .collect();
-    let stores: Vec<native::Store> = store_ids
-        .iter()
-        .enumerate()
-        .map(|(offset, store_id)| native::Store {
-            store_id: *store_id,
-            client_address: if offset == 0 {
-                String::from("127.0.0.2:23998")
-            } else {
-                format!("127.0.0.2:{}", 24_000 + offset as u16 * 2)
-            },
-            peer_address: if offset == 0 {
-                peer_address.to_string()
-            } else {
-                format!("127.0.0.2:{}", 24_001 + offset as u16 * 2)
-            },
-        })
-        .collect();
-    for store in &stores {
-        client
-            .put_store(native::PutStoreRequest {
-                header: Some(header(CLUSTER)),
-                store: Some(store.clone()),
-            })
-            .await
-            .unwrap();
-    }
-    let allocated_region = client
-        .alloc_id(native::AllocIdRequest {
-            header: Some(header(CLUSTER)),
-            count: 4,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let region_id = allocated_region.first_id;
-    let expected_peers: BTreeMap<u64, IdentityPeer> = store_ids
-        .iter()
-        .enumerate()
-        .map(|(offset, store_id)| {
-            (
-                region_id + 1 + offset as u64,
-                IdentityPeer {
-                    store_id: *store_id,
-                    peer_address: stores[offset].peer_address.clone(),
-                },
-            )
-        })
-        .collect();
-    let conflicting_peers: Vec<_> = (0..store_ids.len())
-        .map(|offset| native::Peer {
-            peer_id: region_id + 1 + offset as u64,
-            store_id: store_ids[(offset + 1) % store_ids.len()],
-        })
-        .collect();
-    client
-        .bootstrap(native::BootstrapRequest {
-            header: Some(header(CLUSTER)),
-            region: Some(native::Region {
-                region_id,
-                range: Some(native::Interval {
-                    start_key: Bytes::from_static(b"/registry/"),
-                    end_key: Bytes::from_static(b"/registry0"),
-                }),
-                epoch: Some(native::RegionEpoch {
-                    version: 1,
-                    conf_ver: 1,
-                }),
-                peers: conflicting_peers.clone(),
-            }),
-            store_id: store_ids[0],
-        })
-        .await
-        .unwrap();
-    let before = scheduler_view(scheduler.address(), CLUSTER).await;
-    let original_store = before
-        .stores
-        .iter()
-        .find(|store| store.store_id == store_ids[0])
-        .expect("local store remains registered")
-        .clone();
-    assert_ne!(original_store.client_address, client_address.to_string());
-    persist_identity(
-        &data_dir,
-        &StoreIdentity::Bound(BoundIdentity {
-            allocated: AllocatedIdentity {
-                cluster_id: CLUSTER,
-                store_id: store_ids[0],
-                client_address,
-                peer_address,
-            },
-            region_id,
-            local_peer_id: region_id + 1,
-            start_key: Bytes::from_static(b"/registry/"),
-            end_key: Bytes::from_static(b"/registry0"),
-            epoch: RegionEpoch {
-                version: 1,
-                conf_ver: 1,
-            },
-            peers: expected_peers,
-        }),
-    )
-    .unwrap();
-    let config = server_config(
-        scheduler.endpoint(),
-        &client_address.to_string(),
-        &peer_address.to_string(),
-        data_dir,
-        dir.path().join("snap"),
-    );
-    let server = crate::Server::bind(config).unwrap();
-    assert_eq!(server.client_addr(), SocketAddr::V4(client_address));
-    let error = server.run(std::future::pending::<()>()).await.unwrap_err();
-    assert!(matches!(
-        bootstrap_error(&error),
-        BootstrapError::Identity(IdentityError::IdentityConflict)
-    ));
-    let after = scheduler_view(scheduler.address(), CLUSTER).await;
-    assert_eq!(after.stores, before.stores);
-    assert_eq!(
-        after.routes[0]
-            .region
-            .as_ref()
-            .expect("conflicting route remains present")
-            .peers,
-        conflicting_peers
-    );
-    assert_eq!(
-        after
-            .stores
-            .iter()
-            .find(|store| store.store_id == store_ids[0])
-            .unwrap()
-            .client_address,
-        original_store.client_address
-    );
     scheduler.stop().await;
 }
 
@@ -1113,16 +875,10 @@ async fn test_restart_address_allocated_identity() {
         .unwrap()
         .into_inner()
         .first_id;
-    persist_identity(
-        &data_dir,
-        &StoreIdentity::Allocated(AllocatedIdentity {
-            cluster_id: CLUSTER,
-            store_id,
-            client_address,
-            peer_address,
-        }),
-    )
-    .unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let storage = crate::raft::SharedStorage::open(&data_dir).unwrap();
+    storage.persist_identity(CLUSTER, store_id).unwrap();
+    drop(storage);
 
     let server = start_running_server(config.clone()).await;
     let view = wait_for_single_route(scheduler.address()).await;
@@ -1130,22 +886,12 @@ async fn test_restart_address_allocated_identity() {
     assert_eq!(view.stores[0].store_id, store_id);
     assert_eq!(view.stores[0].client_address, client_address.to_string());
     assert_eq!(view.stores[0].peer_address, peer_address.to_string());
-    let StoreIdentity::Bound(bound) = load_identity(&data_dir)
-        .unwrap()
-        .expect("bound identity is persisted")
-    else {
-        panic!("the registered store must have a bound identity");
-    };
-    assert_eq!(bound.allocated.store_id, store_id);
-    assert_eq!(
-        bound.region_id,
-        view.routes[0]
-            .region
-            .as_ref()
-            .expect("route carries a region")
-            .region_id
-    );
     stop_running_server(server).await.unwrap();
+    let storage = crate::raft::SharedStorage::open(&data_dir).unwrap();
+    let meta = storage.load_meta().unwrap().unwrap();
+    assert_eq!(meta.store_id, store_id);
+    let region_id = view.routes[0].region.as_ref().unwrap().region_id;
+    assert!(meta.regions().contains_key(&region_id));
     scheduler.stop().await;
 }
 
@@ -1216,16 +962,10 @@ async fn test_restart_address_allocated_adopts_existing_region() {
         })
         .await
         .unwrap();
-    persist_identity(
-        &data_dir,
-        &StoreIdentity::Allocated(AllocatedIdentity {
-            cluster_id: CLUSTER,
-            store_id,
-            client_address,
-            peer_address,
-        }),
-    )
-    .unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let storage = crate::raft::SharedStorage::open(&data_dir).unwrap();
+    storage.persist_identity(CLUSTER, store_id).unwrap();
+    drop(storage);
     drop(client);
 
     let config = server_config(
@@ -1247,47 +987,9 @@ async fn test_restart_address_allocated_adopts_existing_region() {
         .expect("existing route is adopted");
     assert_eq!(region.region_id, region_id);
     assert_eq!(region.peers, [native::Peer { peer_id, store_id }]);
-    assert!(matches!(
-        load_identity(&data_dir).unwrap(),
-        Some(StoreIdentity::Bound(bound)) if bound.region_id == region_id
-            && bound.local_peer_id == peer_id
-    ));
     stop_running_server(server).await.unwrap();
-    scheduler.stop().await;
-}
-
-#[tokio::test]
-async fn test_restart_address_missing_identity() {
-    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
-    scheduler.serve().await;
-    let dir = TempDir::new("server-missing-identity");
-    let data_dir = dir.path().join("data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let old_state = data_dir.join("legacy-state");
-    std::fs::write(&old_state, b"existing business state").unwrap();
-    let config = server_config(
-        scheduler.endpoint(),
-        "127.0.0.1:0",
-        "127.0.0.1:0",
-        data_dir.clone(),
-        dir.path().join("snap"),
-    );
-    let error = crate::Server::bind(config)
-        .unwrap()
-        .run(std::future::pending::<()>())
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        bootstrap_error(&error),
-        BootstrapError::Identity(IdentityError::IdentityConflict)
-    ));
-    assert_eq!(
-        std::fs::read(old_state).unwrap(),
-        b"existing business state"
-    );
-    assert!(!data_dir.join("store-identity.bin").exists());
-    let view = scheduler_view(scheduler.address(), CLUSTER).await;
-    assert!(view.stores.is_empty());
-    assert!(view.routes.is_empty());
+    let storage = crate::raft::SharedStorage::open(&data_dir).unwrap();
+    let meta = storage.load_meta().unwrap().unwrap();
+    assert_eq!(meta.local_peer(region_id).peer_id, peer_id);
     scheduler.stop().await;
 }

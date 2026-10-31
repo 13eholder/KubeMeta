@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -9,7 +8,6 @@ use kubemeta_proto::kubemeta as native;
 use tokio::sync::{oneshot, watch};
 
 use super::BootstrapError;
-use super::node::bootstrap_node;
 use super::test_support::server_config;
 use super::topology::{bootstrap_topology, join_topology};
 use crate::command::{
@@ -17,8 +15,8 @@ use crate::command::{
     TxnOption, TxnResult, TxnSuccess,
 };
 use crate::config::{ClusterConfig, Config};
-use crate::context::{PeerNode, RegionMeta, StoreMeta};
-use crate::peer::PeerStartMode;
+use crate::context::{NodeContext, StoreMeta};
+use crate::node::NodeStorage;
 use crate::scheduler::test_support::{SchedulerHarness, TempDir, scheduler_client, scheduler_view};
 use crate::scheduler::{Client, ClientPolicy};
 
@@ -309,22 +307,12 @@ async fn test_join_discovers_the_bootstrap_record() {
         .region
         .as_ref()
         .expect("route carries the region");
-    let addresses: BTreeMap<u64, String> = view
-        .stores
-        .iter()
-        .map(|store| (store.store_id, store.peer_address.clone()))
-        .collect();
-    let expected: BTreeMap<u64, PeerNode> = region
+    let expected: Vec<_> = region
         .peers
         .iter()
-        .map(|peer| {
-            (
-                peer.peer_id,
-                PeerNode {
-                    store_id: peer.store_id,
-                    peer_address: addresses[&peer.store_id].clone(),
-                },
-            )
+        .map(|peer| crate::command::Peer {
+            peer_id: peer.peer_id,
+            store_id: peer.store_id,
         })
         .collect();
     let joiner = view
@@ -342,24 +330,31 @@ async fn test_join_discovers_the_bootstrap_record() {
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    let discovered = join_topology(&mut client, joiner, deadline, &mut stop)
+    let discovered = join_topology(&mut client, joiner, 3, deadline, &mut stop)
         .await
         .unwrap();
     assert_eq!(discovered.region_id, region.region_id);
     assert_eq!(discovered.peers, expected);
-    assert_eq!(discovered.local_peer_id, local.peer_id);
+    assert_eq!(
+        discovered
+            .peers
+            .iter()
+            .find(|peer| peer.store_id == joiner)
+            .unwrap()
+            .peer_id,
+        local.peer_id
+    );
 
     let outsider = register_store(&scheduler, CLUSTER, 3).await;
-    match join_topology(&mut client, outsider, deadline, &mut stop).await {
+    match join_topology(&mut client, outsider, 3, deadline, &mut stop).await {
         Ok(_) => panic!("a store outside the record must not join"),
         Err(BootstrapError::Topology { .. }) => {}
         Err(other) => panic!("expected a topology error, got {other}"),
     }
-    match join_topology(&mut client, joiner, deadline, &mut stop).await {
-        Ok(_) => panic!("a cluster store set larger than the record must not join"),
-        Err(BootstrapError::Topology { .. }) => {}
-        Err(other) => panic!("expected a topology error, got {other}"),
-    }
+    let restored = join_topology(&mut client, joiner, 3, deadline, &mut stop)
+        .await
+        .unwrap();
+    assert_eq!(restored.peers, expected);
     stop_three_stores(stores).await;
     scheduler.stop().await;
 }
@@ -390,22 +385,19 @@ async fn test_join_single_replica() {
     let discovered = join_topology(
         &mut client,
         view.stores[0].store_id,
+        1,
         tokio::time::Instant::now() + std::time::Duration::from_secs(10),
         &mut stop,
     )
     .await
     .unwrap();
     assert_eq!(discovered.region_id, region.region_id);
-    assert_eq!(discovered.local_peer_id, region.peers[0].peer_id);
     assert_eq!(
         discovered.peers,
-        BTreeMap::from([(
-            region.peers[0].peer_id,
-            PeerNode {
-                store_id: view.stores[0].store_id,
-                peer_address: view.stores[0].peer_address.clone(),
-            }
-        )])
+        vec![crate::command::Peer {
+            peer_id: region.peers[0].peer_id,
+            store_id: view.stores[0].store_id,
+        }]
     );
     stop_store(store).await;
     scheduler.stop().await;
@@ -439,22 +431,12 @@ async fn test_already_bootstrapped_matching_record_is_adopted() {
         .expect("route carries the region");
     assert_eq!(region.region_id, prewritten);
     assert_eq!(region.peers.len(), 2);
-    let addresses: BTreeMap<u64, String> = view
-        .stores
-        .iter()
-        .map(|store| (store.store_id, store.peer_address.clone()))
-        .collect();
-    let expected: BTreeMap<u64, PeerNode> = region
+    let expected: Vec<_> = region
         .peers
         .iter()
-        .map(|peer| {
-            (
-                peer.peer_id,
-                PeerNode {
-                    store_id: peer.store_id,
-                    peer_address: addresses[&peer.store_id].clone(),
-                },
-            )
+        .map(|peer| crate::command::Peer {
+            peer_id: peer.peer_id,
+            store_id: peer.store_id,
         })
         .collect();
     assert_eq!(discovered.peers, expected);
@@ -463,7 +445,15 @@ async fn test_already_bootstrapped_matching_record_is_adopted() {
         .iter()
         .find(|peer| peer.store_id == second)
         .expect("the caller store carries a peer");
-    assert_eq!(discovered.local_peer_id, local.peer_id);
+    assert_eq!(
+        discovered
+            .peers
+            .iter()
+            .find(|peer| peer.store_id == second)
+            .unwrap()
+            .peer_id,
+        local.peer_id
+    );
     scheduler.stop().await;
 }
 
@@ -582,23 +572,20 @@ fn restart_config(data_dir: PathBuf, snap_dir: PathBuf, peer_address: String) ->
     )
 }
 
-fn restart_store_meta(peer_address: String) -> StoreMeta {
+fn restart_store_meta() -> StoreMeta {
     let mut store_meta = StoreMeta::new(CLUSTER, RESTART_STORE);
-    store_meta.add_region(
-        RESTART_REGION,
-        RegionMeta::with_peers(
-            Bytes::from_static(REGISTRY_START),
-            Bytes::from_static(REGISTRY_END),
-            RESTART_PEER,
-            BTreeMap::from([(
-                RESTART_PEER,
-                PeerNode {
-                    store_id: RESTART_STORE,
-                    peer_address,
-                },
-            )]),
-        ),
-    );
+    store_meta.add_region(crate::command::Region {
+        region_id: RESTART_REGION,
+        range: crate::command::Interval {
+            start_key: Bytes::from_static(REGISTRY_START),
+            end_key: Bytes::from_static(REGISTRY_END),
+        },
+        epoch: RegionEpoch::default(),
+        peers: vec![crate::command::Peer {
+            peer_id: RESTART_PEER,
+            store_id: RESTART_STORE,
+        }],
+    });
     store_meta
 }
 
@@ -644,20 +631,21 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     let peer_local = socket.local_addr().unwrap();
     let peer_address = peer_local.to_string();
 
-    let (node, plan) = bootstrap_node(
-        restart_config(data_dir.clone(), snap_dir.clone(), peer_address.clone()),
-        restart_store_meta(peer_address.clone()),
+    let config = restart_config(data_dir.clone(), snap_dir.clone(), peer_address.clone());
+    let (storage, snapshots, empty) = super::node::prepare(&config).await.unwrap();
+    assert!(empty.is_none());
+    let store_meta = restart_store_meta();
+    storage.persist_identity(CLUSTER, RESTART_STORE).unwrap();
+    storage.persist_regions(store_meta.regions()).unwrap();
+    let node = Arc::new(NodeStorage::new(
+        Arc::new(NodeContext { config, store_meta }),
+        storage,
+        snapshots,
         tso.heartbeats(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        plan,
-        BTreeMap::from([(RESTART_REGION, PeerStartMode::Initialize)])
-    );
+    ));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
-    node.start(plan, tso.client(), tso.stop_receiver())
+    node.start(tso.client(), tso.addresses(), tso.stop_receiver())
         .await
         .unwrap();
 
@@ -694,20 +682,19 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     rebound.set_reuseaddr(true).unwrap();
     rebound.bind(peer_local).unwrap();
 
-    let (node, plan) = bootstrap_node(
-        restart_config(data_dir, snap_dir, peer_address),
-        restart_store_meta(peer_local.to_string()),
+    let config = restart_config(data_dir, snap_dir, peer_address);
+    let (storage, snapshots, restored) = super::node::prepare(&config).await.unwrap();
+    let store_meta = restored.expect("current store metadata must recover");
+    assert_eq!(store_meta.local_peer(RESTART_REGION).peer_id, RESTART_PEER);
+    let node = Arc::new(NodeStorage::new(
+        Arc::new(NodeContext { config, store_meta }),
+        storage,
+        snapshots,
         tso.heartbeats(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        plan,
-        BTreeMap::from([(RESTART_REGION, PeerStartMode::Join)])
-    );
+    ));
     let listener = rebound.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
-    node.start(plan, tso.client(), tso.stop_receiver())
+    node.start(tso.client(), tso.addresses(), tso.stop_receiver())
         .await
         .unwrap();
 

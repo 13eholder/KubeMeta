@@ -1,55 +1,73 @@
-//! 节点装配：目录与共享存储准备、Node 构造与启动计划。
-
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-
-use tokio::sync::watch;
 
 use super::BootstrapError;
-use crate::command::HeartbeatState;
 use crate::config::Config;
-use crate::context::{NodeContext, StoreMeta};
-use crate::node::NodeStorage;
-use crate::peer::PeerStartMode;
-use crate::raft::SharedStorage;
+use crate::context::StoreMeta;
+use crate::raft::{SharedStorage, SnapshotManager};
 
-pub(crate) async fn bootstrap_node(
-    config: Config,
-    store_meta: StoreMeta,
-    heartbeats: watch::Sender<Arc<HeartbeatState>>,
-) -> Result<(Arc<NodeStorage>, BTreeMap<u64, PeerStartMode>), BootstrapError> {
-    let (config, store_meta, storage, plan) = super::blocking(move || {
-        prepare_directory(&config.storage.data_dir)?;
-        prepare_directory(&config.storage.snap_dir)?;
-        let bootstrap = config.cluster.bootstrap;
-        let storage =
-            SharedStorage::open(&config.storage.data_dir).map_err(BootstrapError::RocksDb)?;
-        let mut plan = BTreeMap::new();
-        for region_id in store_meta.regions().keys().copied() {
-            let has_state = storage
-                .region_has_state(region_id)
-                .map_err(|source| BootstrapError::RaftState { source })?;
-            let mode = if bootstrap && !has_state {
-                PeerStartMode::Initialize
-            } else {
-                PeerStartMode::Join
-            };
-            plan.insert(region_id, mode);
-        }
-        Ok((config, store_meta, storage, plan))
+pub(super) async fn prepare(
+    config: &Config,
+) -> Result<(SharedStorage, SnapshotManager, Option<StoreMeta>), BootstrapError> {
+    let data_dir = config.storage.data_dir.clone();
+    let snap_dir = config.storage.snap_dir.clone();
+    super::blocking(move || {
+        prepare_directory(&data_dir)?;
+        prepare_directory(&snap_dir)?;
+        let storage = SharedStorage::open(&data_dir).map_err(BootstrapError::RocksDb)?;
+        let meta = storage.load_meta().map_err(BootstrapError::Metadata)?;
+        let snapshots = SnapshotManager::open(snap_dir, meta.as_ref().map(StoreMeta::regions))
+            .map_err(BootstrapError::Snapshots)?;
+        Ok((storage, snapshots, meta))
     })
-    .await?;
-    let ctx = Arc::new(NodeContext { config, store_meta });
-    let node = Arc::new(NodeStorage::new(ctx, storage, heartbeats));
-    Ok((node, plan))
+    .await
 }
 
 /// 创建单个目录；失败保留精确路径与原始 I/O 来源。
 #[allow(clippy::result_large_err)]
 fn prepare_directory(path: &Path) -> Result<(), BootstrapError> {
-    fs_err::create_dir_all(path).map_err(|source| BootstrapError::PrepareDirectory {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match fs_err::metadata(current) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => {
+                return Err(directory_error(
+                    current,
+                    std::io::ErrorKind::NotADirectory.into(),
+                ));
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.to_path_buf())
+            }
+            Err(source) => return Err(directory_error(current, source)),
+        }
+        current = parent_directory(current);
+    }
+    for directory in missing.iter().rev() {
+        fs_err::create_dir_all(directory).map_err(|source| directory_error(directory, source))?;
+    }
+    for directory in missing.iter().rev() {
+        let parent = parent_directory(directory);
+        fs_err::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| directory_error(parent, source))?;
+    }
+    Ok(())
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn directory_error(path: &Path, source: std::io::Error) -> BootstrapError {
+    BootstrapError::PrepareDirectory {
         path: path.to_path_buf(),
         source,
-    })
+    }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/bootstrap/node.rs"]
+mod tests;

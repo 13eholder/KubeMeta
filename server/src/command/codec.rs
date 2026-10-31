@@ -5,9 +5,9 @@ mod revision;
 
 pub(crate) use control::{
     decode_alloc_id, decode_bootstrap, decode_get_all_stores, decode_get_members,
-    decode_get_region, decode_get_region_by_id, decode_put_store, encode_alloc_id,
-    encode_bootstrap, encode_get_all_stores, encode_get_members, encode_get_region,
-    encode_get_region_by_id, encode_put_store,
+    decode_get_region, decode_get_region_by_id, decode_get_store, decode_put_store,
+    encode_alloc_id, encode_bootstrap, encode_get_all_stores, encode_get_members,
+    encode_get_region, encode_get_region_by_id, encode_get_store, encode_put_store,
 };
 pub(crate) use heartbeat::{
     decode_region_heartbeat, decode_store_heartbeat, encode_region_heartbeat,
@@ -26,6 +26,9 @@ fn remote_rejection(error: kubemeta_proto::kubemeta::Error) -> ControlDecodeErro
     let kind = match error.kind {
         Some(kubemeta_proto::kubemeta::error::Kind::RegionNotFound(_)) => {
             RemoteRejectionKind::RegionNotFound
+        }
+        Some(kubemeta_proto::kubemeta::error::Kind::StoreNotFound(_)) => {
+            RemoteRejectionKind::StoreNotFound
         }
         Some(kubemeta_proto::kubemeta::error::Kind::AlreadyBootstrapped(error)) => {
             RemoteRejectionKind::AlreadyBootstrapped {

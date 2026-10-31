@@ -101,22 +101,22 @@ pub(crate) fn encode_bootstrap(
     cluster_id: u64,
     input: &BootstrapInput,
 ) -> native::BootstrapRequest {
-    let mut peers: Vec<Peer> = input.peers.clone();
-    peers.sort_by_key(|peer| peer.peer_id);
     native::BootstrapRequest {
         header: Some(native::RequestHeader { cluster_id }),
         region: Some(native::Region {
-            region_id: input.region_id,
+            region_id: input.region.region_id,
             range: Some(native::Interval {
-                start_key: input.start_key.clone(),
-                end_key: input.end_key.clone(),
+                start_key: input.region.range.start_key.clone(),
+                end_key: input.region.range.end_key.clone(),
             }),
             epoch: Some(native::RegionEpoch {
-                version: input.epoch.version,
-                conf_ver: input.epoch.conf_ver,
+                version: input.region.epoch.version,
+                conf_ver: input.region.epoch.conf_ver,
             }),
-            peers: peers
-                .into_iter()
+            peers: input
+                .region
+                .peers
+                .iter()
                 .map(|peer| native::Peer {
                     peer_id: peer.peer_id,
                     store_id: peer.store_id,
@@ -214,6 +214,41 @@ pub(crate) fn decode_get_all_stores(
         records.push(record);
     }
     Ok(records)
+}
+
+pub(crate) fn encode_get_store(cluster_id: u64, store_id: u64) -> native::GetStoreRequest {
+    native::GetStoreRequest {
+        header: Some(native::RequestHeader { cluster_id }),
+        store_id,
+    }
+}
+
+pub(crate) fn decode_get_store(
+    response: native::GetStoreResponse,
+    cluster_id: u64,
+    store_id: u64,
+) -> Result<Store, ControlDecodeError> {
+    envelope(response.header, cluster_id)?;
+    let store = response.store.ok_or(ControlDecodeError::Protocol(
+        "get store response is missing the store",
+    ))?;
+    let store = decode_store(store)?;
+    if store.store_id != store_id {
+        return Err(ControlDecodeError::Protocol(
+            "get store response carries another store",
+        ));
+    }
+    if store
+        .peer_address
+        .parse::<std::net::SocketAddrV4>()
+        .ok()
+        .is_none_or(|address| address.port() == 0)
+    {
+        return Err(ControlDecodeError::Protocol(
+            "get store response carries an invalid peer address",
+        ));
+    }
+    Ok(store)
 }
 
 fn decode_store(store: native::Store) -> Result<Store, ControlDecodeError> {

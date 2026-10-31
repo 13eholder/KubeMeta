@@ -18,7 +18,7 @@ use tonic::codegen::tokio_stream::StreamExt;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
-use crate::bootstrap::{self, AssembledNode, BootstrapError, IdentityError, StoreIdentity};
+use crate::bootstrap::{self, AssembledNode, BootstrapError};
 use crate::command::{HeartbeatState, ObservationIdentity};
 use crate::config::Config;
 use crate::node::{NodeRuntimeError, NodeStartError, NodeStorage};
@@ -35,8 +35,6 @@ pub struct BindError {
 
 #[derive(Debug, thiserror::Error)]
 enum BindErrorSource {
-    #[error("prepare store identity for bind")]
-    Identity(#[source] IdentityError),
     #[error("bind client endpoint {address}")]
     Client {
         address: SocketAddr,
@@ -167,19 +165,12 @@ pub struct Server {
     client_local_addr: SocketAddrV4,
     peer_socket: TcpSocket,
     peer_local_addr: SocketAddrV4,
-    identity: Option<StoreIdentity>,
 }
 
 impl Server {
     pub fn bind(config: Config) -> Result<Server, BindError> {
-        let prepared = bootstrap::prepare_bind(&config).map_err(|source| BindError {
-            source: BindErrorSource::Identity(source),
-        })?;
-        let bootstrap::PreparedBind {
-            client_address,
-            peer_address,
-            identity,
-        } = prepared;
+        let client_address = config.network.client_address;
+        let peer_address = config.network.peer_address;
         let client_socket = bind_socket(client_address).map_err(|source| BindError {
             source: BindErrorSource::Client {
                 address: SocketAddr::V4(client_address),
@@ -216,7 +207,6 @@ impl Server {
             client_local_addr,
             peer_socket,
             peer_local_addr,
-            identity,
         })
     }
 
@@ -234,7 +224,6 @@ impl Server {
             client_local_addr,
             peer_socket,
             peer_local_addr,
-            identity,
         } = self;
         let mut shutdown = pin!(shutdown);
         if poll_shutdown_once(&mut shutdown).await {
@@ -242,13 +231,8 @@ impl Server {
         }
 
         let (stop, stop_rx) = watch::channel(false);
-        let assembly = bootstrap::assemble(
-            config,
-            client_local_addr,
-            peer_local_addr,
-            identity,
-            stop_rx.clone(),
-        );
+        let assembly =
+            bootstrap::assemble(config, client_local_addr, peer_local_addr, stop_rx.clone());
         tokio::pin!(assembly);
         let (assembled, canceled_during_assembly) = tokio::select! {
             biased;
@@ -269,11 +253,13 @@ impl Server {
         };
         let AssembledNode {
             node,
-            plan,
+            store,
             client,
             mut heartbeat_rx,
             revision_tx,
             revision_rx,
+            address_tx,
+            address_rx,
             heartbeats,
             observation_interval,
         } = assembled;
@@ -301,6 +287,37 @@ impl Server {
                 finalize_stop(&node, &stop, &mut workers, None, None, None, "requested").await,
             );
         }
+        let (ready_tx, mut ready_rx) = watch::channel(ControlPlaneReadiness::Pending);
+        let observer = Arc::clone(&node);
+        let observer_stop = stop_rx.clone();
+        workers.spawn(async move {
+            (
+                "Node observer",
+                observer
+                    .observe(observation_interval, observer_stop)
+                    .await
+                    .map_err(RunFailure::Node),
+            )
+        });
+        let client_heartbeat_rx = heartbeat_rx.clone();
+        let client_stop = stop_rx.clone();
+        workers.spawn(async move {
+            (
+                "control-plane client",
+                client
+                    .run(
+                        store,
+                        client_heartbeat_rx,
+                        revision_rx,
+                        address_rx,
+                        ready_tx,
+                        heartbeats,
+                        client_stop,
+                    )
+                    .await
+                    .map_err(RunFailure::ClientRun),
+            )
+        });
 
         let listener = match peer_socket.listen(LISTEN_BACKLOG) {
             Ok(listener) => listener,
@@ -322,63 +339,57 @@ impl Server {
         };
         let peer_server = PeerServer::serve(listener, Arc::clone(&node));
         let (peer_shutdown, mut peer_task) = peer_server.into_parts();
-        let start = node.start(plan, revision_tx, stop_rx.clone());
+        let start = node.start(revision_tx, address_tx, stop_rx.clone());
         tokio::pin!(start);
-        let (started, canceled_during_start) = tokio::select! {
+        let mut peer_consumed = false;
+        let (started, mut gate_event) = tokio::select! {
             biased;
             _ = &mut shutdown => {
                 stop.send_replace(true);
-                ((&mut start).await, true)
+                ((&mut start).await, Some(ExitEvent::Shutdown))
             }
-            result = &mut start => (result, false),
+            joined = workers.join_next() => {
+                let event = background_exit(joined);
+                stop.send_replace(true);
+                ((&mut start).await, Some(event))
+            }
+            result = &mut peer_task => {
+                peer_consumed = true;
+                let event = peer_exit(result);
+                stop.send_replace(true);
+                ((&mut start).await, Some(event))
+            }
+            result = &mut start => (result, None),
         };
-        match started {
-            Err(NodeStartError::Canceled) if canceled_during_start || *stop_rx.borrow() => {
-                return finish_run(
-                    None,
-                    finalize_stop(
-                        &node,
-                        &stop,
-                        &mut workers,
-                        None,
-                        peer_shutdown,
-                        Some(peer_task),
-                        "startup_cancelled",
-                    )
-                    .await,
-                );
+        if let Err(source) = started {
+            if !matches!(source, NodeStartError::Canceled) || gate_event.is_none() {
+                let failure = RunFailure::Start(source);
+                if matches!(gate_event, None | Some(ExitEvent::Shutdown)) {
+                    gate_event = Some(ExitEvent::Failure(Box::new(failure)));
+                } else {
+                    tracing::error!(event = "worker.failed", phase = "node_start", error = ?failure);
+                }
             }
-            Err(source) => {
-                return finish_run(
-                    Some(RunFailure::Start(source)),
-                    finalize_stop(
-                        &node,
-                        &stop,
-                        &mut workers,
-                        None,
-                        peer_shutdown,
-                        Some(peer_task),
-                        "region_start_failed",
-                    )
-                    .await,
-                );
-            }
-            Ok(()) if canceled_during_start || *stop_rx.borrow() => {
-                return finish_run(
-                    None,
-                    finalize_stop(
-                        &node,
-                        &stop,
-                        &mut workers,
-                        None,
-                        peer_shutdown,
-                        Some(peer_task),
-                        "startup_cancelled",
-                    )
-                    .await,
-                );
-            }
-            Ok(()) => {}
+        }
+        if let Some(event) = gate_event.take() {
+            let cleanup = finalize_stop(
+                &node,
+                &stop,
+                &mut workers,
+                None,
+                peer_shutdown,
+                (!peer_consumed).then_some(peer_task),
+                event.reason(),
+            )
+            .await;
+            return match event {
+                ExitEvent::Shutdown => finish_run(None, cleanup),
+                ExitEvent::Failure(primary) => finish_run(Some(*primary), cleanup),
+                ExitEvent::Panic(payload) => {
+                    let _ = cleanup;
+                    std::panic::resume_unwind(payload)
+                }
+            };
         }
         if poll_shutdown_once(&mut shutdown).await {
             stop.send_replace(true);
@@ -397,38 +408,7 @@ impl Server {
             );
         }
 
-        let (ready_tx, mut ready_rx) = watch::channel(ControlPlaneReadiness::Pending);
-        let observer = Arc::clone(&node);
-        let observer_stop = stop_rx.clone();
-        workers.spawn(async move {
-            (
-                "Node observer",
-                observer
-                    .observe(observation_interval, observer_stop)
-                    .await
-                    .map_err(RunFailure::Node),
-            )
-        });
-        let client_heartbeat_rx = heartbeat_rx.clone();
-        let client_stop = stop_rx.clone();
-        workers.spawn(async move {
-            (
-                "control-plane client",
-                client
-                    .run(
-                        client_heartbeat_rx,
-                        revision_rx,
-                        ready_tx,
-                        heartbeats,
-                        client_stop,
-                    )
-                    .await
-                    .map_err(RunFailure::ClientRun),
-            )
-        });
         let node_tasks = node.tasks();
-        let mut peer_consumed = false;
-        let mut gate_event = None;
         loop {
             if poll_shutdown_once(&mut shutdown).await {
                 gate_event = Some(ExitEvent::Shutdown);
@@ -586,7 +566,13 @@ async fn finalize_stop(
     reason: &'static str,
 ) -> StopOutcome {
     let store = node.store_meta();
-    tracing::info!(event = "shutdown.started", phase = "server", cluster_id = store.cluster_id, store_id = store.store_id, reason);
+    tracing::info!(
+        event = "shutdown.started",
+        phase = "server",
+        cluster_id = store.cluster_id,
+        store_id = store.store_id,
+        reason
+    );
     node.begin_stop();
     stop.send_replace(true);
     let mut panic = None;
@@ -651,7 +637,12 @@ async fn finalize_stop(
         }
     }
     node.finish_stop();
-    tracing::info!(event = "shutdown.completed", phase = "server", cluster_id = store.cluster_id, store_id = store.store_id);
+    tracing::info!(
+        event = "shutdown.completed",
+        phase = "server",
+        cluster_id = store.cluster_id,
+        store_id = store.store_id
+    );
     StopOutcome {
         runtime_failure,
         panic,

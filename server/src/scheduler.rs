@@ -15,14 +15,15 @@ use tonic::{Code, Status, Streaming};
 
 use crate::command::{
     BootstrapInput, ControlDecodeError, HeartbeatState, IdRange, ObservationIdentity,
-    RegionHeartbeat, RegionRoute, RevisionRequest, Store, StoreHeartbeat, decode_alloc_id,
-    decode_bootstrap, decode_get_all_stores, decode_get_members, decode_get_region,
-    decode_get_region_by_id, decode_put_store, decode_region_heartbeat, decode_store_heartbeat,
-    encode_alloc_id, encode_bootstrap, encode_get_all_stores, encode_get_members,
-    encode_get_region, encode_get_region_by_id, encode_put_store, encode_region_heartbeat,
-    encode_store_heartbeat,
+    PeerAddressRequest, RegionHeartbeat, RegionRoute, RevisionRequest, Store, StoreHeartbeat,
+    decode_alloc_id, decode_bootstrap, decode_get_all_stores, decode_get_members,
+    decode_get_region, decode_get_region_by_id, decode_get_store, decode_put_store,
+    decode_region_heartbeat, decode_store_heartbeat, encode_alloc_id, encode_bootstrap,
+    encode_get_all_stores, encode_get_members, encode_get_region, encode_get_region_by_id,
+    encode_get_store, encode_put_store, encode_region_heartbeat, encode_store_heartbeat,
 };
 
+mod discovery;
 mod heartbeat;
 mod tso;
 
@@ -134,6 +135,9 @@ impl Error {
         )
     }
 
+    pub(crate) fn is_store_not_found(&self) -> bool {
+        matches!(self, Self::Decode(ControlDecodeError::Remote(remote)) if remote.is_store_not_found())
+    }
     pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {
         match self {
             Self::Decode(ControlDecodeError::Remote(remote)) => {
@@ -148,6 +152,8 @@ impl Error {
 pub(crate) enum ClientRunError {
     #[error("revision request receiver closed before stop")]
     RevisionRequestsClosed,
+    #[error("peer address request receiver closed before stop")]
+    AddressRequestsClosed,
     #[error("heartbeat state receiver closed")]
     HeartbeatStateClosed,
     #[error("control-plane readiness receiver closed")]
@@ -259,8 +265,10 @@ impl Client {
 
     pub(crate) async fn run(
         self,
+        store: Store,
         heartbeat_rx: watch::Receiver<Arc<HeartbeatState>>,
         revision_rx: mpsc::Receiver<RevisionRequest>,
+        address_rx: mpsc::Receiver<PeerAddressRequest>,
         ready_tx: watch::Sender<ControlPlaneReadiness>,
         config: HeartbeatConfig,
         mut stop: watch::Receiver<bool>,
@@ -273,13 +281,21 @@ impl Client {
         let tso_client = self.clone();
         let tso_stop = worker_stop_rx.clone();
         workers.spawn(async move { ("tso", tso::run(tso_client, revision_rx, tso_stop).await) });
+        let address_client = self.clone();
+        let address_stop = worker_stop_rx.clone();
+        workers.spawn(async move {
+            (
+                "peer address",
+                discovery::run(address_client, address_rx, address_stop).await,
+            )
+        });
         let store_client = self.clone();
         let store_rx = heartbeat_rx.clone();
         let store_stop = worker_stop_rx.clone();
         workers.spawn(async move {
             (
                 "store heartbeat",
-                heartbeat::run_store(store_client, store_rx, config, store_stop).await,
+                heartbeat::run_store(store_client, store, store_rx, config, store_stop).await,
             )
         });
         let region_stop = worker_stop_rx;
@@ -421,6 +437,21 @@ impl Client {
             u32::MAX,
             get_region_by_id,
             |response| decode_get_region_by_id(response, self.cluster_id, region_id)
+        )
+    }
+
+    pub(crate) async fn get_store(
+        &mut self,
+        store_id: u64,
+        deadline: Instant,
+    ) -> Result<Store, Error> {
+        retry_unary!(
+            self,
+            encode_get_store(self.cluster_id, store_id),
+            deadline,
+            u32::MAX,
+            get_store,
+            |response| decode_get_store(response, self.cluster_id, store_id)
         )
     }
 

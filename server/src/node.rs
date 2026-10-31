@@ -16,11 +16,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
-    ExecutionError, HeartbeatState, Peer as CommandPeer, RangeCommand, RangeOutcome, RegionContext,
-    RegionHeartbeat, RegionObservation, RevisionRequest, StoreHeartbeat, TxnCommand, TxnOutcome,
+    ExecutionError, HeartbeatState, Peer as CommandPeer, PeerAddressRequest, RangeCommand,
+    RangeOutcome, RegionContext, RegionHeartbeat, RegionObservation, RevisionRequest,
+    StoreHeartbeat, TxnCommand, TxnOutcome,
 };
 use crate::context::{NodeContext, StoreMeta};
-use crate::peer::{Peer, PeerStartMode};
+use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
 use crate::tasks::{TaskSet, TaskSetError};
 
@@ -64,9 +65,9 @@ impl NodeStorage {
     pub(crate) fn new(
         ctx: Arc<NodeContext>,
         storage: SharedStorage,
+        snapshot_manager: SnapshotManager,
         heartbeats: watch::Sender<Arc<HeartbeatState>>,
     ) -> Self {
-        let snapshot_manager = SnapshotManager::new(ctx.config.storage.snap_dir.clone());
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
         heartbeats.send_replace(Arc::new(HeartbeatState::Pending));
         Self {
@@ -84,42 +85,54 @@ impl NodeStorage {
 
     pub(crate) async fn start(
         &self,
-        plan: BTreeMap<u64, PeerStartMode>,
         revision_tx: mpsc::Sender<RevisionRequest>,
+        address_tx: mpsc::Sender<PeerAddressRequest>,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), NodeStartError> {
         let regions = self.ctx.store_meta.regions();
-        assert!(
-            regions.keys().eq(plan.keys()),
-            "start plan must match described regions"
-        );
         if *stop.borrow_and_update() {
             return Err(NodeStartError::Canceled);
         }
-        let mut staged = Vec::with_capacity(plan.len());
-        for (&region_id, mode) in &plan {
+        let mut staged = Vec::with_capacity(regions.len());
+        for &region_id in regions.keys() {
             if *stop.borrow_and_update() {
                 return Err(NodeStartError::Canceled);
             }
             let peer = self
-                .assemble_peer(region_id, revision_tx.clone())
+                .assemble_peer(region_id, revision_tx.clone(), address_tx.clone())
                 .await
                 .map_err(|source| NodeStartError::Region { region_id, source })?;
             self.router.stage(peer.clone());
-            staged.push((region_id, peer, *mode));
+            staged.push((region_id, peer));
             if *stop.borrow_and_update() {
                 return Err(NodeStartError::Canceled);
             }
         }
-        for (region_id, peer, mode) in staged {
+        for (region_id, peer) in staged {
             if *stop.borrow_and_update() {
                 return Err(NodeStartError::Canceled);
             }
             let deadline = Instant::now()
                 + Duration::from_millis(self.ctx.config.raft.region_start_timeout_ms);
-            peer.start(mode, deadline)
-                .await
-                .map_err(|source| NodeStartError::Region { region_id, source })?;
+            {
+                let operation = peer.start(deadline);
+                tokio::pin!(operation);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = stop.changed() => {
+                            changed.expect("node stop sender must outlive start");
+                            if *stop.borrow_and_update() {
+                                return Err(NodeStartError::Canceled);
+                            }
+                        }
+                        result = &mut operation => {
+                            result.map_err(|source| NodeStartError::Region { region_id, source })?;
+                            break;
+                        }
+                    }
+                }
+            }
             self.router.register(peer);
             if *stop.borrow_and_update() {
                 return Err(NodeStartError::Canceled);
@@ -322,11 +335,9 @@ impl NodeStorage {
         &self,
         region_id: u64,
         revision_tx: mpsc::Sender<RevisionRequest>,
+        address_tx: mpsc::Sender<PeerAddressRequest>,
     ) -> Result<Peer, RaftStartError> {
-        let Some(region) = self.ctx.store_meta.regions().get(&region_id) else {
-            panic!("region {region_id} is not described in shared store meta");
-        };
-        let peer_id = region.peer_id;
+        let peer_id = self.ctx.store_meta.local_peer(region_id).peer_id;
         let raft_group = create_raft(
             peer_id,
             region_id,
@@ -334,6 +345,7 @@ impl NodeStorage {
             &self.snapshot_manager,
             &self.ctx.config.raft,
             &self.storage,
+            address_tx,
         )
         .await?;
         Ok(Peer::new(
@@ -431,9 +443,9 @@ pub(crate) mod test_support {
 
     use tokio::sync::{mpsc, oneshot, watch};
 
-    use crate::command::{HeartbeatState, RevisionRequest};
+    use crate::command::{HeartbeatState, PeerAddressRequest, RevisionRequest, Store};
     use crate::config::Config;
-    use crate::scheduler::{ClientRunError, ControlPlaneReadiness, HeartbeatConfig};
+    use crate::scheduler::ClientRunError;
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
     /// 每次调用返回唯一的临时目录路径；目录由打开该路径的存储创建。
@@ -457,9 +469,17 @@ pub(crate) mod test_support {
         let config = configs();
         let storage = crate::raft::SharedStorage::open(&unique_dir("raft")).unwrap();
         let snapshot_manager = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
-        super::create_raft(1, 1, 1, &snapshot_manager, &config.raft, &storage)
-            .await
-            .unwrap()
+        super::create_raft(
+            1,
+            1,
+            1,
+            &snapshot_manager,
+            &config.raft,
+            &storage,
+            mpsc::channel(1).0,
+        )
+        .await
+        .unwrap()
     }
 
     pub(crate) async fn snapshot_store(region_id: u64) -> crate::raft::SnapshotStore {
@@ -469,11 +489,20 @@ pub(crate) mod test_support {
             .unwrap()
     }
 
+    pub(crate) fn store(store_id: u64, peer_address: String) -> Store {
+        Store {
+            store_id,
+            client_address: format!("127.0.0.1:{}", 10_000 + store_id),
+            peer_address,
+        }
+    }
+
     pub(crate) struct TsoFixture {
         revision_tx: mpsc::Sender<RevisionRequest>,
+        address_tx: mpsc::Sender<PeerAddressRequest>,
+        control: crate::scheduler::Client,
         heartbeats: watch::Sender<Arc<HeartbeatState>>,
         stop: watch::Sender<bool>,
-        _ready: watch::Receiver<ControlPlaneReadiness>,
         client_task: Option<tokio::task::JoinHandle<Result<(), ClientRunError>>>,
         shutdown: Option<oneshot::Sender<()>>,
         task: Option<tokio::task::JoinHandle<Result<(), ::scheduler::ServeError>>>,
@@ -482,6 +511,18 @@ pub(crate) mod test_support {
     impl TsoFixture {
         pub(crate) fn client(&self) -> mpsc::Sender<RevisionRequest> {
             self.revision_tx.clone()
+        }
+
+        pub(crate) fn addresses(&self) -> mpsc::Sender<PeerAddressRequest> {
+            self.address_tx.clone()
+        }
+
+        pub(crate) async fn register(&self, store: &Store) {
+            self.control
+                .clone()
+                .put_store(store, tokio::time::Instant::now() + Duration::from_secs(10))
+                .await
+                .unwrap();
         }
 
         pub(crate) fn heartbeats(&self) -> watch::Sender<Arc<HeartbeatState>> {
@@ -549,32 +590,33 @@ pub(crate) mod test_support {
             result
         });
 
-        let client = crate::scheduler::Client::connect_with(
+        let mut client = crate::scheduler::Client::connect_with(
             &format!("{address}"),
             crate::scheduler::ClientPolicy::default(),
         )
         .await
         .expect("scheduler discovery must succeed");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        client.alloc_id(10_000, deadline).await.unwrap();
+        let control = client.clone();
         let permit_capacity = configs().node.admission_permits.get() * 3;
         let (revision_tx, revision_rx) = mpsc::channel(permit_capacity);
+        let (address_tx, address_rx) = mpsc::channel(permit_capacity);
         let (stop, stop_rx) = watch::channel(false);
-        let (ready_tx, ready_rx) = watch::channel(ControlPlaneReadiness::Pending);
-        let (heartbeats, heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
-        let heartbeat_config =
-            HeartbeatConfig::new(Duration::from_secs(60), Duration::from_secs(60));
-        let client_task = tokio::spawn(client.run(
-            heartbeat_rx,
+        let (heartbeats, _heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
+        let client_task = tokio::spawn(crate::scheduler::test_support::run_ports(
+            client,
             revision_rx,
-            ready_tx,
-            heartbeat_config,
+            address_rx,
             stop_rx,
         ));
 
         TsoFixture {
             revision_tx,
+            address_tx,
+            control,
             heartbeats,
             stop,
-            _ready: ready_rx,
             client_task: Some(client_task),
             shutdown: Some(shutdown),
             task: Some(task),

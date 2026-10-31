@@ -6,6 +6,7 @@
 //! 元数据存储格式: namespace | region_id | meta_type | meta_value
 //! Entry存储格式: namespace | region_id | log_index(big endian bytes) | log_entry
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
@@ -19,6 +20,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::TypeConfig;
+use crate::command::Region;
+use crate::context::StoreMeta;
 use crate::tasks::join_error;
 
 const META_CF: &str = "meta";
@@ -28,6 +31,8 @@ const RAFT_NS: u8 = 0x01;
 const META_VOTE: u8 = 0x02;
 const META_COMMITTED: u8 = 0x03;
 const META_LAST_PURGED: u8 = 0x04;
+const IDENTITY_KEY: [u8; 2] = [0x02, 0x01];
+const REGION_META_PREFIX: [u8; 2] = [0x02, 0x02];
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
@@ -89,28 +94,124 @@ impl SharedStorage {
         })
     }
 
-    pub(super) fn log_store(&self, region_id: u64) -> RaftLogStore {
-        RaftLogStore::new(region_id, Arc::clone(&self.db))
+    pub(crate) fn load_meta(&self) -> Result<Option<StoreMeta>, LogStoreError> {
+        let mut identity: Option<(u64, u64)> = None;
+        let mut regions = Vec::new();
+        let mut raft_ids = BTreeSet::new();
+        for item in self.db.iterator_cf(
+            self.db.column_family(META_CF),
+            ReadOptions::default(),
+            IteratorMode::Start,
+        ) {
+            let (key, value) = item?;
+            if key.starts_with(&REGION_META_PREFIX) {
+                let id = <[u8; 8]>::try_from(&key[2..]).map_err(|_| LogStoreError::InvalidKey)?;
+                let region: Region = decode_value(&value)?;
+                assert_eq!(
+                    region.region_id,
+                    u64::from_be_bytes(id),
+                    "region metadata key must match its identity"
+                );
+                regions.push(region);
+            } else if key.first() == Some(&RAFT_NS) {
+                if key.len() != 10 {
+                    return Err(LogStoreError::InvalidKey);
+                }
+                match key[9] {
+                    META_VOTE => {
+                        decode_value::<Vote<NodeId>>(&value)?;
+                    }
+                    META_COMMITTED | META_LAST_PURGED => {
+                        decode_value::<LogId<NodeId>>(&value)?;
+                    }
+                    _ => return Err(LogStoreError::InvalidKey),
+                }
+                raft_ids.insert(u64::from_be_bytes(key[1..9].try_into().unwrap()));
+            } else if key.as_ref() == IDENTITY_KEY {
+                identity = Some(decode_value(&value)?);
+            }
+        }
+        let mut seek = region_prefix(0);
+        loop {
+            let mut read = ReadOptions::default();
+            read.set_iterate_upper_bound([RAFT_NS + 1]);
+            let entry = self
+                .db
+                .iterator_cf(
+                    self.db.column_family(LOG_CF),
+                    read,
+                    IteratorMode::From(&seek, Direction::Forward),
+                )
+                .next()
+                .transpose()?;
+            let Some((key, _)) = entry else { break };
+            if key.len() != 17 || key[0] != RAFT_NS {
+                return Err(LogStoreError::InvalidKey);
+            }
+            let region_id = u64::from_be_bytes(key[1..9].try_into().unwrap());
+            assert!(
+                region_id != 0 && region_id != u64::MAX,
+                "raft region identity must be valid"
+            );
+            raft_ids.insert(region_id);
+            seek = region_prefix(region_id + 1);
+        }
+        let Some((cluster_id, store_id)) = identity else {
+            assert!(
+                regions.is_empty() && raft_ids.is_empty(),
+                "persisted region or raft state requires store identity"
+            );
+            return Ok(None);
+        };
+        assert!(
+            cluster_id != 0 && store_id != 0 && store_id != u64::MAX,
+            "persisted store identity must be valid"
+        );
+        let mut meta = StoreMeta::new(cluster_id, store_id);
+        for region in regions {
+            meta.add_region(region);
+        }
+        for region_id in raft_ids {
+            assert!(
+                meta.regions().contains_key(&region_id),
+                "raft region {region_id} requires a persisted description"
+            );
+        }
+        Ok(Some(meta))
     }
 
-    pub(crate) fn region_has_state(&self, region_id: u64) -> Result<bool, RaftStateError> {
-        let store = self.log_store(region_id);
-        let last_purged: Option<LogId<NodeId>> = store
-            .read_meta(META_LAST_PURGED)
-            .map_err(|source| RaftStateError::Read { region_id, source })?;
-        let vote: Option<Vote<NodeId>> = store
-            .read_meta(META_VOTE)
-            .map_err(|source| RaftStateError::Read { region_id, source })?;
-        let committed: Option<LogId<NodeId>> = store
-            .read_meta(META_COMMITTED)
-            .map_err(|source| RaftStateError::Read { region_id, source })?;
-        if last_purged.is_some() || vote.is_some() || committed.is_some() {
-            return Ok(true);
+    pub(crate) fn persist_identity(
+        &self,
+        cluster_id: u64,
+        store_id: u64,
+    ) -> Result<(), LogStoreError> {
+        let mut batch = WriteBatch::default();
+        batch.put_cf(
+            self.db.column_family(META_CF),
+            IDENTITY_KEY,
+            encode_value(&(cluster_id, store_id))?,
+        );
+        self.db.write_sync(batch)?;
+        Ok(())
+    }
+
+    pub(crate) fn persist_regions(
+        &self,
+        regions: &BTreeMap<u64, Region>,
+    ) -> Result<(), LogStoreError> {
+        let mut batch = WriteBatch::default();
+        for (&region_id, region) in regions {
+            let mut key = [0u8; 10];
+            key[..2].copy_from_slice(&REGION_META_PREFIX);
+            key[2..].copy_from_slice(&region_id.to_be_bytes());
+            batch.put_cf(self.db.column_family(META_CF), key, encode_value(region)?);
         }
-        Ok(store
-            .last_entry()
-            .map_err(|source| RaftStateError::Read { region_id, source })?
-            .is_some())
+        self.db.write_sync(batch)?;
+        Ok(())
+    }
+
+    pub(super) fn log_store(&self, region_id: u64) -> RaftLogStore {
+        RaftLogStore::new(region_id, Arc::clone(&self.db))
     }
 }
 
@@ -384,16 +485,8 @@ pub(crate) enum LogStoreError {
     TrailingBytes,
     #[error("blocking raft storage task failed")]
     Join(#[source] tokio::task::JoinError),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum RaftStateError {
-    #[error("read persisted raft state for region {region_id}")]
-    Read {
-        region_id: u64,
-        #[source]
-        source: LogStoreError,
-    },
+    #[error("persisted storage key has an invalid shape")]
+    InvalidKey,
 }
 
 fn read_vote_ctx(error: LogStoreError) -> StorageError<NodeId> {

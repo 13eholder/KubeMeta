@@ -9,10 +9,9 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 use crate::config::{ClusterConfig, Config};
-use crate::context::{NodeContext, PeerNode, RegionMeta, StoreMeta};
+use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
 use crate::node::test_support::{TsoFixture, configs, tso_fixture, unique_dir};
-use crate::peer::PeerStartMode;
 use crate::scheduler::test_support::{TempDir, scheduler_view};
 
 const CLUSTER: u64 = 73;
@@ -184,21 +183,24 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
             .unwrap();
         sockets.push(socket);
     }
-    let peers: BTreeMap<u64, PeerNode> = sockets
+    let peers: BTreeMap<u64, crate::command::Store> = sockets
         .iter()
         .enumerate()
         .map(|(index, socket)| {
             let peer_id = index as u64 + 1;
             (
                 peer_id,
-                PeerNode {
-                    store_id: peer_id * 10,
-                    peer_address: socket.local_addr().unwrap().to_string(),
-                },
+                crate::node::test_support::store(
+                    peer_id * 10,
+                    socket.local_addr().unwrap().to_string(),
+                ),
             )
         })
         .collect();
     let tso = tso_fixture(CLUSTER).await;
+    for store in peers.values() {
+        tso.register(store).await;
+    }
     let mut nodes = Vec::new();
     for (index, socket) in sockets.into_iter().enumerate() {
         let peer_id = index as u64 + 1;
@@ -208,18 +210,25 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
             bootstrap: peer_id == 1,
         };
         let mut store_meta = StoreMeta::new(CLUSTER, peer_id * 10);
-        store_meta.add_region(
-            1,
-            RegionMeta::with_peers(
-                Bytes::from_static(b"/registry/"),
-                Bytes::from_static(b"/registry0"),
-                peer_id,
-                peers.clone(),
-            ),
-        );
+        store_meta.add_region(crate::command::Region {
+            region_id: 1,
+            range: crate::command::Interval {
+                start_key: Bytes::from_static(b"/registry/"),
+                end_key: Bytes::from_static(b"/registry0"),
+            },
+            epoch: crate::command::RegionEpoch::default(),
+            peers: peers
+                .iter()
+                .map(|(&peer_id, store)| crate::command::Peer {
+                    peer_id,
+                    store_id: store.store_id,
+                })
+                .collect(),
+        });
         let ctx = Arc::new(NodeContext { config, store_meta });
         let storage = crate::raft::SharedStorage::open(&unique_dir("node-cluster")).unwrap();
-        let node = Arc::new(NodeStorage::new(ctx, storage, tso.heartbeats()));
+        let snapshots = crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone());
+        let node = Arc::new(NodeStorage::new(ctx, storage, snapshots, tso.heartbeats()));
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
         nodes.push(NodeFixture { node, peer_server });
@@ -228,23 +237,13 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
     for fixture in nodes.iter().skip(1) {
         let node = Arc::clone(&fixture.node);
         let revision_tx = tso.client();
+        let address_tx = tso.addresses();
         let stop = tso.stop_receiver();
-        joins.spawn(async move {
-            node.start(
-                BTreeMap::from([(1, PeerStartMode::Join)]),
-                revision_tx,
-                stop,
-            )
-            .await
-        });
+        joins.spawn(async move { node.start(revision_tx, address_tx, stop).await });
     }
     nodes[0]
         .node
-        .start(
-            BTreeMap::from([(1, PeerStartMode::Initialize)]),
-            tso.client(),
-            tso.stop_receiver(),
-        )
+        .start(tso.client(), tso.addresses(), tso.stop_receiver())
         .await
         .unwrap();
     while let Some(joined) = joins.join_next().await {

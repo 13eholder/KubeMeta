@@ -14,7 +14,7 @@ const KEY: &[u8] = b"/registry/pods/default/history";
 
 struct Chunk {
     envelope: native::RaftEnvelope,
-    meta: SnapshotMeta<u64, PeerNode>,
+    meta: SnapshotMeta<u64, Member>,
     offset: u64,
     bytes: usize,
     done: bool,
@@ -71,7 +71,7 @@ struct Replica {
 impl Replica {
     async fn open(
         id: u64,
-        peers: &BTreeMap<u64, PeerNode>,
+        peers: &BTreeMap<u64, Store>,
         socket: TcpSocket,
         chunks: Option<Arc<Mutex<Vec<Chunk>>>>,
     ) -> Self {
@@ -80,6 +80,7 @@ impl Replica {
             socket.local_addr().unwrap().to_string()
         );
         let mut config = configs();
+        config.cluster.bootstrap = false;
         config.raft.snapshot_logs = 100_000;
         config.raft.snapshot_chunk_bytes = CHUNK_BYTES;
         config.raft.install_snapshot_timeout_ms = INSTALL_TIMEOUT_MS;
@@ -87,19 +88,29 @@ impl Replica {
         let data_dir = config.storage.data_dir.clone();
         let snap_dir = config.storage.snap_dir.clone();
         let mut store_meta = StoreMeta::new(CLUSTER, id);
-        store_meta.add_region(
-            1,
-            RegionMeta::with_peers(
-                Bytes::from_static(b"/registry/"),
-                Bytes::from_static(b"/registry0"),
-                id,
-                peers.clone(),
-            ),
-        );
+        store_meta.add_region(crate::command::Region {
+            region_id: 1,
+            range: crate::command::Interval {
+                start_key: Bytes::from_static(b"/registry/"),
+                end_key: Bytes::from_static(b"/registry0"),
+            },
+            epoch: crate::command::RegionEpoch::default(),
+            peers: peers
+                .iter()
+                .map(|(&peer_id, store)| crate::command::Peer {
+                    peer_id,
+                    store_id: store.store_id,
+                })
+                .collect(),
+        });
         let ctx = Arc::new(NodeContext { config, store_meta });
         let storage = SharedStorage::open(&data_dir).unwrap();
         let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
-        let node = Arc::new(NodeStorage::new(ctx, storage, tso.heartbeats()));
+        for store in peers.values() {
+            tso.register(store).await;
+        }
+        let snapshots = crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone());
+        let node = Arc::new(NodeStorage::new(ctx, storage, snapshots, tso.heartbeats()));
         let peer_addr = socket.local_addr().unwrap();
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let (peer_shutdown, peer_task) = if let Some(chunks) = chunks {
@@ -120,11 +131,7 @@ impl Replica {
             PeerServer::serve(listener, node.clone()).into_parts()
         };
         let _ = node
-            .start(
-                BTreeMap::from([(1, crate::peer::PeerStartMode::Join)]),
-                tso.client(),
-                tso.stop_receiver(),
-            )
+            .start(tso.client(), tso.addresses(), tso.stop_receiver())
             .await;
         Self {
             node,
@@ -203,7 +210,7 @@ impl Replica {
     }
 }
 
-fn sockets() -> (BTreeMap<u64, PeerNode>, Vec<TcpSocket>) {
+fn sockets() -> (BTreeMap<u64, Store>, Vec<TcpSocket>) {
     let sockets: Vec<_> = (0..2)
         .map(|_| {
             let socket = TcpSocket::new_v4().unwrap();
@@ -218,21 +225,24 @@ fn sockets() -> (BTreeMap<u64, PeerNode>, Vec<TcpSocket>) {
             let id = index as u64 + 1;
             (
                 id,
-                PeerNode {
-                    store_id: id,
-                    peer_address: socket.local_addr().unwrap().to_string(),
-                },
+                crate::node::test_support::store(id, socket.local_addr().unwrap().to_string()),
             )
         })
         .collect();
     (peers, sockets)
 }
 
-async fn bootstrap(replica: &Replica, peers: &BTreeMap<u64, PeerNode>) {
+async fn bootstrap(replica: &Replica, peers: &BTreeMap<u64, Store>) {
     crate::raft::start_bootstrap(
         &replica.group(),
         1,
-        &BTreeMap::from([(1, peers[&1].clone())]),
+        &BTreeMap::from([(
+            1,
+            Member {
+                peer_id: 1,
+                store_id: peers[&1].store_id,
+            },
+        )]),
         Instant::now() + WAIT,
     )
     .await
@@ -351,11 +361,11 @@ async fn snapshot(group: &RaftGroup) -> openraft::Snapshot<TypeConfig> {
     snapshot
 }
 
-fn membership(group: &RaftGroup) -> StoredMembership<u64, PeerNode> {
+fn membership(group: &RaftGroup) -> StoredMembership<u64, Member> {
     (*group.raft_for_test().metrics().borrow().membership_config).clone()
 }
 
-async fn payload(group: &RaftGroup) -> (SnapshotMeta<u64, PeerNode>, Vec<u8>) {
+async fn payload(group: &RaftGroup) -> (SnapshotMeta<u64, Member>, Vec<u8>) {
     let mut snapshot = snapshot(group).await;
     let mut bytes = Vec::new();
     snapshot.snapshot.read_to_end(&mut bytes).await.unwrap();
@@ -375,7 +385,7 @@ fn incoming(root: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-async fn installed(group: &RaftGroup, meta: &SnapshotMeta<u64, PeerNode>) {
+async fn installed(group: &RaftGroup, meta: &SnapshotMeta<u64, Member>) {
     group
         .raft_for_test()
         .wait(Some(WAIT))
@@ -393,14 +403,12 @@ async fn installed(group: &RaftGroup, meta: &SnapshotMeta<u64, PeerNode>) {
 async fn send(
     network: &mut Outbound,
     source: &RaftGroup,
-    meta: &SnapshotMeta<u64, PeerNode>,
+    meta: &SnapshotMeta<u64, Member>,
     offset: usize,
     bytes: &[u8],
     done: bool,
-) -> Result<
-    InstallSnapshotResponse<u64>,
-    RPCError<u64, PeerNode, RaftError<u64, InstallSnapshotError>>,
-> {
+) -> Result<InstallSnapshotResponse<u64>, RPCError<u64, Member, RaftError<u64, InstallSnapshotError>>>
+{
     let vote = source.raft_for_test().metrics().borrow().vote;
     network
         .install_snapshot(
@@ -472,9 +480,14 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
     assert!(target.view().last_applied().is_none());
     tokio::time::timeout(
         WAIT,
-        source
-            .raft_for_test()
-            .add_learner(2, peers[&2].clone(), true),
+        source.raft_for_test().add_learner(
+            2,
+            Member {
+                peer_id: 2,
+                store_id: peers[&2].store_id,
+            },
+            true,
+        ),
     )
     .await
     .unwrap()
@@ -496,7 +509,11 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
     assert_eq!(target.view().watermark(), 35);
     assert_eq!(target.view().last_applied(), expected.last_applied());
     assert_eq!(membership(&target), membership(&source));
-    assert!(membership(&target).nodes().eq(peers.iter()));
+    assert!(membership(&target).nodes().all(|(&id, peer)| *peer
+        == Member {
+            peer_id: id,
+            store_id: peers[&id].store_id
+        }));
     assert_history(&target);
     for key in [
         b"/registry/pods/default/large".as_slice(),
@@ -571,7 +588,7 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
     history(&source).await;
     let (second, second_bytes) = payload(&source).await;
     assert_ne!(first.snapshot_id, second.snapshot_id);
-    let mut network = outbound(CLUSTER, 1, 2, &peers[&2].peer_address).await;
+    let (mut network, _addresses) = outbound(CLUSTER, 1, 2, &peers[&2].peer_address).await;
     let split = first_bytes.len() / 2;
     send(
         &mut network,
@@ -599,7 +616,13 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
         panic!("mismatch must remain a remote API error");
     };
     assert_eq!(remote.target, 2);
-    assert_eq!(remote.target_node, Some(peers[&2].clone()));
+    assert_eq!(
+        remote.target_node,
+        Some(Member {
+            peer_id: 2,
+            store_id: peers[&2].store_id
+        })
+    );
     let RaftError::APIError(InstallSnapshotError::SnapshotMismatch(mismatch)) = remote.source
     else {
         panic!("new snapshot with nonzero initial offset must request a reset");
@@ -687,7 +710,7 @@ async fn test_snapshot_premature_done_preserves_published_state() {
     let target = learner.group();
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;
     let (first, bytes) = payload(&source).await;
-    let mut network = outbound(CLUSTER, 1, 2, &peers[&2].peer_address).await;
+    let (mut network, _addresses) = outbound(CLUSTER, 1, 2, &peers[&2].peer_address).await;
     send(&mut network, &source, &first, 0, &bytes, true)
         .await
         .unwrap();
