@@ -10,9 +10,9 @@ use super::{
     IdentityOutcome, RetryOutcome, observation_identity, readiness_for, wait_for_identity,
     wait_for_retry,
 };
-use crate::command::{
-    HeartbeatState, ObservationIdentity, Peer, PeerProgress, RegionEpoch, RegionHeartbeat,
-    RegionObservation, StoreHeartbeat,
+use crate::command::{Peer, RegionEpoch};
+use crate::scheduler::{
+    HeartbeatState, ObservationIdentity, RegionHeartbeat, RegionObservation, StoreHeartbeat,
 };
 use crate::scheduler::test_support::SchedulerHarness;
 use crate::scheduler::{Client, ClientRunError, ControlPlaneReadiness, Error, HeartbeatConfig};
@@ -41,8 +41,6 @@ fn observation(
             leader_store_id: leader_id.map(|_| 10),
             leader_term: 4,
             watermark,
-            leader_last_log_index: Some(watermark as u64),
-            progress: Vec::<PeerProgress>::new(),
         },
     }
 }
@@ -51,8 +49,6 @@ fn active(regions: BTreeMap<u64, RegionObservation>) -> HeartbeatState {
     HeartbeatState::Active {
         store: StoreHeartbeat {
             store_id: 10,
-            capacity_bytes: 100,
-            available_bytes: 40,
             replica_count: regions.len() as u32,
         },
         regions,

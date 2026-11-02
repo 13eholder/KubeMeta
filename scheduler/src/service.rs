@@ -1,7 +1,6 @@
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kubemeta_proto::kubemeta::scheduler_server::Scheduler as SchedulerService;
 use kubemeta_proto::kubemeta::{self as native};
@@ -240,7 +239,6 @@ impl SchedulerService for Scheduler {
         match self.metadata.store_heartbeat(store_id) {
             Ok(()) => Ok(Response::new(native::StoreHeartbeatResponse {
                 header: Some(response_header(cluster_id, None)),
-                scheduler_time_unix_ms: scheduler_time_unix_ms()?,
                 store_state: native::StoreState::Up as i32,
             })),
             Err(error) => Ok(Response::new(store_heartbeat_error(cluster_id, error))),
@@ -745,7 +743,6 @@ fn store_heartbeat_error(
 ) -> native::StoreHeartbeatResponse {
     native::StoreHeartbeatResponse {
         header: Some(error_header(cluster_id, error)),
-        scheduler_time_unix_ms: 0,
         store_state: native::StoreState::Unspecified as i32,
     }
 }
@@ -978,16 +975,6 @@ fn decode_scan_bounds(request: native::ScanRegionsRequest) -> Result<ScanQuery, 
         end: request.end_key,
         limit,
     })
-}
-
-fn scheduler_time_unix_ms() -> Result<i64, Status> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| {
-            Status::internal(format!("system clock is before the unix epoch: {error}"))
-        })?;
-    i64::try_from(elapsed.as_millis())
-        .map_err(|error| Status::internal(format!("unix milli timestamp is out of range: {error}")))
 }
 
 fn encode_store(record: StoreRecord) -> native::Store {

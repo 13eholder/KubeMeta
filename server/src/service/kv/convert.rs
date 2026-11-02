@@ -397,5 +397,9 @@ fn native_key_value(value: KeyValue) -> native::KeyValue {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/command/codec/kv.rs"]
+#[path = "../../../tests/unit/service/kv/convert.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/kv/error.rs"]
+mod error_tests;

@@ -628,7 +628,6 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
         assert_eq!(snapshot.leader_id, metrics.current_leader);
         assert_eq!(snapshot.leader_term, metrics.current_term);
         assert_eq!(snapshot.leader_term, write.raft_term);
-        assert_eq!(snapshot.leader_last_log_index, metrics.last_log_index);
         assert_eq!(
             snapshot.peers,
             vec![CommandPeer {
@@ -637,7 +636,6 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
             }]
         );
         assert_eq!(snapshot.leader_store_id, Some(snapshot.peers[0].store_id));
-        assert!(snapshot.progress.is_empty());
     }
     assert_eq!(snapshot.watermark, write.revision);
     assert_eq!(snapshot.watermark, peer.raft_group.view().watermark());

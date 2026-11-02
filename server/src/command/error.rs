@@ -70,7 +70,3 @@ pub(crate) enum ExecutionError {
         leader_store_id: Option<u64>,
     },
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/command/error.rs"]
-mod tests;

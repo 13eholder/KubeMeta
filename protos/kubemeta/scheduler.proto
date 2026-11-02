@@ -101,21 +101,13 @@ message GetAllStoresResponse {
 message StoreHeartbeatRequest {
   RequestHeader header = 1;
   uint64 store_id = 2;
-  uint64 capacity_bytes = 3;
-  uint64 available_bytes = 4;
-  uint32 replica_count = 5;
+  uint32 replica_count = 3;
 }
 
 // store_state 是注册生命周期状态，不是心跳软存活标记；本轮成功状态仅 UP。
 message StoreHeartbeatResponse {
   ResponseHeader header = 1;
-  int64 scheduler_time_unix_ms = 2;
-  StoreState store_state = 3;
-}
-
-message PeerProgress {
-  uint64 peer_id = 1;
-  optional uint64 matched_index = 2;
+  StoreState store_state = 2;
 }
 
 message RegionHeartbeatRequest {
@@ -125,8 +117,6 @@ message RegionHeartbeatRequest {
   uint64 leader_term = 4;
   int64 watermark = 5;
   int64 compact_revision = 6;
-  optional uint64 leader_last_log_index = 7;
-  repeated PeerProgress progress = 8;
 }
 
 message RegionHeartbeatResponse {

@@ -228,11 +228,6 @@ fn heartbeat_request(
         leader_term: term,
         watermark: 0,
         compact_revision: 0,
-        leader_last_log_index: Some(term),
-        progress: vec![native::PeerProgress {
-            peer_id: peer,
-            matched_index: Some(term),
-        }],
     }
 }
 
@@ -625,8 +620,6 @@ fn test_decode_store_heartbeat() {
     let store = decode_store_heartbeat(native::StoreHeartbeatRequest {
         header: request_header(CLUSTER),
         store_id: 2,
-        capacity_bytes: 100,
-        available_bytes: 40,
         replica_count: 3,
     })
     .unwrap();
@@ -635,8 +628,6 @@ fn test_decode_store_heartbeat() {
     let error = decode_store_heartbeat(native::StoreHeartbeatRequest {
         header: request_header(CLUSTER),
         store_id: 0,
-        capacity_bytes: 0,
-        available_bytes: 0,
         replica_count: 0,
     })
     .unwrap_err();
@@ -993,15 +984,12 @@ async fn test_unary_rpcs_missing_header() {
         .store_heartbeat(Request::new(native::StoreHeartbeatRequest {
             header: None,
             store_id: 2,
-            capacity_bytes: 1,
-            available_bytes: 1,
             replica_count: 0,
         }))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(argument_field(&response_error(response.header)), "header");
-    assert_eq!(response.scheduler_time_unix_ms, 0);
     assert_eq!(response.store_state, native::StoreState::Unspecified as i32);
 
     let response = scheduler
@@ -1131,8 +1119,6 @@ async fn test_unary_rpcs_cluster_mismatch() {
         .store_heartbeat(Request::new(native::StoreHeartbeatRequest {
             header: other,
             store_id: 2,
-            capacity_bytes: 1,
-            available_bytes: 1,
             replica_count: 0,
         }))
         .await
@@ -1258,8 +1244,6 @@ async fn test_unary_rpcs_poisoned() {
         .store_heartbeat(Request::new(native::StoreHeartbeatRequest {
             header: request_header(CLUSTER),
             store_id: 2,
-            capacity_bytes: 1,
-            available_bytes: 1,
             replica_count: 0,
         }))
         .await
@@ -1838,17 +1822,6 @@ async fn test_region_heartbeat_n3_rpc() {
         leader_term: 1,
         watermark: 4,
         compact_revision: 0,
-        leader_last_log_index: Some(4),
-        progress: vec![
-            native::PeerProgress {
-                peer_id: 8,
-                matched_index: Some(3),
-            },
-            native::PeerProgress {
-                peer_id: 6,
-                matched_index: Some(2),
-            },
-        ],
     };
     let response = region_heartbeat_response(&fixture.metadata, request.clone());
     success_header(response.header);
@@ -1880,10 +1853,6 @@ async fn test_region_heartbeat_n3_rpc() {
         peer_id: 6,
         store_id: 2,
     });
-    request.progress = vec![native::PeerProgress {
-        peer_id: 9,
-        matched_index: Some(1),
-    }];
     let response = region_heartbeat_response(&fixture.metadata, request);
     success_header(response.header);
     let route = fixture.metadata.get_region_by_id(region_id(5)).unwrap();
@@ -1910,8 +1879,6 @@ async fn test_store_heartbeat_rpc() {
         .store_heartbeat(Request::new(native::StoreHeartbeatRequest {
             header: request_header(CLUSTER),
             store_id: 2,
-            capacity_bytes: 100,
-            available_bytes: 40,
             replica_count: 3,
         }))
         .await
@@ -1919,14 +1886,11 @@ async fn test_store_heartbeat_rpc() {
         .into_inner();
     success_header(response.header);
     assert_eq!(response.store_state, native::StoreState::Up as i32);
-    assert!(response.scheduler_time_unix_ms > 0);
 
     let response = scheduler
         .store_heartbeat(Request::new(native::StoreHeartbeatRequest {
             header: request_header(CLUSTER),
             store_id: 9,
-            capacity_bytes: 100,
-            available_bytes: 40,
             replica_count: 3,
         }))
         .await
@@ -1939,8 +1903,6 @@ async fn test_store_heartbeat_rpc() {
         .store_heartbeat(Request::new(native::StoreHeartbeatRequest {
             header: request_header(CLUSTER),
             store_id: 0,
-            capacity_bytes: 100,
-            available_bytes: 40,
             replica_count: 3,
         }))
         .await

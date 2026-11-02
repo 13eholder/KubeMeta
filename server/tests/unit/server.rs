@@ -20,9 +20,9 @@ use tonic::transport::{Channel, Endpoint};
 use super::{BindErrorSource, RunError, RunFailure, finalize_stop, readiness_matches};
 use crate::bootstrap::BootstrapError;
 use crate::bootstrap::test_support::server_config;
-use crate::command::{
-    HeartbeatState, ObservationIdentity, Peer, RegionEpoch, RegionHeartbeat, RegionObservation,
-    StoreHeartbeat,
+use crate::command::{Peer, RegionEpoch};
+use crate::scheduler::{
+    HeartbeatState, ObservationIdentity, RegionHeartbeat, RegionObservation, StoreHeartbeat,
 };
 use crate::config::{ClusterConfig, Config};
 use crate::scheduler::test_support::{
@@ -125,8 +125,6 @@ fn test_listener_readiness_requires_the_latest_observation() {
     let state = HeartbeatState::Active {
         store: StoreHeartbeat {
             store_id: 10,
-            capacity_bytes: 0,
-            available_bytes: 0,
             replica_count: 1,
         },
         regions: std::collections::BTreeMap::from([(
@@ -151,8 +149,6 @@ fn test_listener_readiness_requires_the_latest_observation() {
                     leader_store_id: Some(10),
                     leader_term: 4,
                     watermark: 0,
-                    leader_last_log_index: None,
-                    progress: Vec::new(),
                 },
             },
         )]),

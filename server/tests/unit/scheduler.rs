@@ -8,9 +8,8 @@ use tonic::Status;
 
 use super::test_support::SchedulerHarness;
 use super::{Client, ClientPolicy, Error};
-use crate::command::{
-    BootstrapInput, ControlDecodeError, Peer, PeerProgress, RegionEpoch, RegionHeartbeat, Store,
-};
+use crate::command::{Peer, RegionEpoch, Store};
+use crate::scheduler::{BootstrapInput, RegionHeartbeat};
 
 const CLUSTER: u64 = 41;
 const STORE: u64 = 6;
@@ -42,44 +41,8 @@ fn already_bootstrapped() -> native::Error {
     }
 }
 fn remote_rejection(error: native::Error) -> Error {
-    Error::Decode(
-        crate::command::decode_bootstrap(
-            native::BootstrapResponse {
-                header: Some(native::ResponseHeader {
-                    cluster_id: CLUSTER,
-                    error: Some(error),
-                }),
-            },
-            CLUSTER,
-        )
-        .unwrap_err(),
-    )
+    Error::Rejected(super::convert::RemoteRejection::from(error))
 }
-
-fn region_input(leader_id: Option<u64>) -> RegionHeartbeat {
-    RegionHeartbeat {
-        region_id: REGION,
-        store_id: STORE,
-        start_key: Bytes::from_static(b"/registry/"),
-        end_key: Bytes::from_static(b"/registry0"),
-        peer_id: PEER,
-        epoch: RegionEpoch {
-            version: 1,
-            conf_ver: 1,
-        },
-        peers: vec![Peer {
-            peer_id: PEER,
-            store_id: STORE,
-        }],
-        leader_id,
-        leader_store_id: leader_id.map(|_| STORE),
-        leader_term: 3,
-        watermark: 17,
-        leader_last_log_index: Some(42),
-        progress: Vec::new(),
-    }
-}
-
 #[tokio::test]
 async fn test_client_connect_retries_until_scheduler_listens() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
@@ -140,7 +103,7 @@ async fn test_retry_classification() {
     assert!(Error::Transport(Status::unknown("connection refused")).is_retryable());
     assert!(!Error::Transport(Status::invalid_argument("bad request")).is_retryable());
     assert!(!remote_rejection(invalid_request()).is_retryable());
-    assert!(!Error::Decode(ControlDecodeError::Protocol("invalid response")).is_retryable());
+    assert!(!Error::ClusterMismatch.is_retryable());
 
     let endpoint = match Client::connect("127.0.0.1:2379 x", rpc_deadline()).await {
         Ok(_) => panic!("an invalid endpoint must not build a client"),
@@ -226,17 +189,6 @@ async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
             leader_store_id: Some(leader.store_id),
             leader_term: 4,
             watermark: 29,
-            leader_last_log_index: Some(35),
-            progress: vec![
-                PeerProgress {
-                    peer_id: peers[0].peer_id,
-                    matched_index: Some(33),
-                },
-                PeerProgress {
-                    peer_id: peers[2].peer_id,
-                    matched_index: None,
-                },
-            ],
         })
         .await
         .unwrap();

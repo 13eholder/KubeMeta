@@ -6,9 +6,10 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::command::{
-    ExecutionError, KeyInterval, KeyRange, Peer as CommandPeer, PeerProgress, RangeCommand,
-    RangeOutcome, Region, RegionContext, RegionHeartbeat, RevisionRequest, TxnCommand, TxnOutcome,
+    ExecutionError, KeyInterval, KeyRange, Peer as CommandPeer, RangeCommand,
+    RangeOutcome, Region, RegionContext, RevisionRequest, TxnCommand, TxnOutcome,
 };
+use crate::scheduler::RegionHeartbeat;
 use crate::context::{NodeContext, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
 use crate::tasks::TaskSet;
@@ -204,16 +205,6 @@ impl Peer {
             "leader peer {} must map to a store in the formed membership",
             self.peer_id
         );
-        let progress = metrics.replication.as_ref().map_or(Vec::new(), |targets| {
-            targets
-                .iter()
-                .map(|(&peer_id, matched)| PeerProgress {
-                    peer_id,
-                    matched_index: matched.map(|log| log.index),
-                })
-                .filter(|progress| progress.peer_id != self.peer_id)
-                .collect()
-        });
         let (start_key, end_key) = self.region_bounds();
         RegionHeartbeat {
             region_id: self.region_id,
@@ -227,8 +218,6 @@ impl Peer {
             leader_id: metrics.current_leader,
             leader_store_id,
             leader_term: metrics.current_term,
-            leader_last_log_index: metrics.last_log_index,
-            progress,
         }
     }
 

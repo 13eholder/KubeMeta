@@ -2,7 +2,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout_at;
 
 use super::{Client, ClientRunError, Error};
-use crate::command::{ControlDecodeError, PeerAddressFailure, PeerAddressRequest};
+use crate::command::{PeerAddressFailure, PeerAddressRequest};
 
 pub(super) async fn run(
     mut client: Client,
@@ -60,12 +60,11 @@ pub(super) async fn run(
 fn failure(error: Error) -> PeerAddressFailure {
     match error {
         Error::DeadlineExceeded => PeerAddressFailure::DeadlineExceeded,
-        Error::Decode(ControlDecodeError::Remote(remote)) if remote.is_store_not_found() => {
-            PeerAddressFailure::StoreNotFound
-        }
-        error @ Error::Decode(_) | error @ Error::Endpoint(_) => {
-            PeerAddressFailure::InvalidResponse(error.to_string().into())
-        }
+        Error::Rejected(remote) if remote.is_store_not_found() => PeerAddressFailure::StoreNotFound,
+        error @ Error::Rejected(_)
+        | error @ Error::ClusterMismatch
+        | error @ Error::StoreNotUp
+        | error @ Error::Endpoint(_) => PeerAddressFailure::InvalidResponse(error.to_string().into()),
         error => PeerAddressFailure::Unavailable(error.to_string().into()),
     }
 }

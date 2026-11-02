@@ -6,8 +6,11 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use super::{Client, ClientRunError, ControlPlaneReadiness, Error, HeartbeatConfig};
-use crate::command::{HeartbeatState, ObservationIdentity, RegionObservation, Store};
+use super::{
+    Client, ClientRunError, ControlPlaneReadiness, Error, HeartbeatConfig, HeartbeatState,
+    ObservationIdentity, RegionObservation,
+};
+use crate::command::Store;
 use crate::tasks::drain_workers;
 
 pub(super) async fn run_store(

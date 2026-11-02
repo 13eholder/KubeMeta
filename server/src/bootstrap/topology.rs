@@ -6,7 +6,8 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
 use super::{BootstrapError, check_cancelled};
-use crate::command::{BootstrapInput, Interval, Peer, Region, RegionEpoch, RegionRoute, Store};
+use crate::command::{Interval, Peer, Region, RegionEpoch, RegionRoute, Store};
+use crate::scheduler::BootstrapInput;
 use crate::scheduler::{Client, ControlPlaneOperation};
 
 pub(super) const REGION_START: &[u8] = b"/registry/";

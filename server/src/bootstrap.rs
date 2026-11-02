@@ -11,11 +11,13 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use topology::{REGION_START, bootstrap_topology, discover_route, join_topology};
 
-use crate::command::{HeartbeatState, PeerAddressRequest, RevisionRequest, Store};
+use crate::command::{PeerAddressRequest, RevisionRequest, Store};
 use crate::config::Config;
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
-use crate::scheduler::{Client, ControlPlaneOperation, Error as SchedulerError, HeartbeatConfig};
+use crate::scheduler::{
+    Client, ControlPlaneOperation, Error as SchedulerError, HeartbeatConfig, HeartbeatState,
+};
 use crate::tasks::join_error;
 
 const STORE_ID_COUNT: u32 = 1;

@@ -4,11 +4,12 @@ use kubemeta_proto::kubemeta::kv_server::Kv;
 use kubemeta_proto::kubemeta::{self as native};
 use tonic::{Request, Response, Status};
 
-use crate::command::{
-    RangeCommand, TxnCommand, cas_error, cas_response, command_meta, execution_error, range_error,
-    range_response,
-};
+use crate::command::{RangeCommand, TxnCommand};
 use crate::node::NodeStorage;
+
+mod convert;
+
+use convert::{cas_error, cas_response, command_meta, execution_error, range_error, range_response};
 
 pub struct KvStore {
     node: Arc<NodeStorage>,

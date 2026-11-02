@@ -7,9 +7,10 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::command::{
-    ExecutionError, HeartbeatState, Peer as CommandPeer, PeerProgress, PutCommand, RangeOption,
-    RegionEpoch, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+    ExecutionError, Peer as CommandPeer, PutCommand, RangeOption, RegionEpoch, TxnFailure,
+    TxnOption, TxnResult, TxnSuccess,
 };
+use crate::scheduler::{HeartbeatState, RegionHeartbeat};
 use crate::context::{NodeContext, StoreMeta};
 
 fn far_deadline() -> Instant {
@@ -459,9 +460,7 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert_eq!(before.leader_store_id, None);
     assert_eq!(before.leader_term, 0);
     assert_eq!(before.watermark, 0);
-    assert_eq!(before.leader_last_log_index, None);
     assert!(before.peers.is_empty());
-    assert!(before.progress.is_empty());
 
     peer.start(far_deadline()).await.unwrap();
     node.router.register(peer.clone());
@@ -488,7 +487,6 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
         }]
     );
     assert_eq!(after.leader_store_id, Some(after.peers[0].store_id));
-    assert!(after.progress.is_empty());
 
     let second = node
         .txn(route(1), put_txn(Bytes::copy_from_slice(b"c"), b"v"))
@@ -498,7 +496,6 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert_eq!(progressed.leader_term, second.raft_term);
     assert_eq!(progressed.watermark, second.revision);
     assert!(progressed.watermark > after.watermark);
-    assert!(progressed.leader_last_log_index > after.leader_last_log_index);
     node.begin_stop();
     fixture.close().await;
     node.stop().await.unwrap();
@@ -556,7 +553,7 @@ fn test_observation_generation_tracks_only_identity() {
         },
     ];
     let heartbeat = |leader_id, leader_store_id, leader_term, peers, watermark| {
-        crate::command::RegionHeartbeat {
+        RegionHeartbeat {
             region_id: 1,
             store_id: 10,
             start_key: Bytes::from_static(b"/registry/"),
@@ -568,11 +565,6 @@ fn test_observation_generation_tracks_only_identity() {
             leader_store_id,
             leader_term,
             watermark,
-            leader_last_log_index: Some(watermark as u64),
-            progress: vec![PeerProgress {
-                peer_id: 2,
-                matched_index: Some(watermark as u64),
-            }],
         }
     };
 

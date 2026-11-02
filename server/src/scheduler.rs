@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::resume_unwind;
 use std::sync::Arc;
@@ -13,21 +14,38 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status, Streaming};
 
-use crate::command::{
-    BootstrapInput, ControlDecodeError, HeartbeatState, IdRange, ObservationIdentity,
-    PeerAddressRequest, RegionHeartbeat, RegionRoute, RevisionRequest, Store, StoreHeartbeat,
-    decode_alloc_id, decode_bootstrap, decode_get_all_stores, decode_get_members,
-    decode_get_region, decode_get_region_by_id, decode_get_store, decode_put_store,
-    decode_region_heartbeat, decode_store_heartbeat, encode_alloc_id, encode_bootstrap,
-    encode_get_all_stores, encode_get_members, encode_get_region, encode_get_region_by_id,
-    encode_get_store, encode_put_store, encode_region_heartbeat, encode_store_heartbeat,
-};
+use crate::command::{PeerAddressRequest, RegionRoute, RevisionRequest, Store};
+use crate::tasks::drain_workers;
 
+mod convert;
 mod discovery;
 mod heartbeat;
 mod tso;
 
-use crate::tasks::drain_workers;
+pub(crate) use self::convert::{BootstrapInput, IdRange, RegionHeartbeat, StoreHeartbeat};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HeartbeatState {
+    #[default]
+    Pending,
+    Active {
+        store: StoreHeartbeat,
+        regions: BTreeMap<u64, RegionObservation>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegionObservation {
+    pub(crate) generation: u64,
+    pub(crate) heartbeat: RegionHeartbeat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObservationIdentity {
+    pub(crate) region_id: u64,
+    pub(crate) local_peer_id: u64,
+    pub(crate) generation: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ControlPlaneReadiness {
@@ -100,8 +118,12 @@ pub enum Error {
     Transport(#[source] tonic::Status),
     #[error("scheduler response timed out")]
     DeadlineExceeded,
-    #[error("scheduler response decode failed: {0}")]
-    Decode(#[source] ControlDecodeError),
+    #[error("scheduler rejected the request: {0}")]
+    Rejected(#[source] convert::RemoteRejection),
+    #[error("scheduler response belongs to another cluster")]
+    ClusterMismatch,
+    #[error("store heartbeat reported a non-up store")]
+    StoreNotUp,
 }
 
 impl Error {
@@ -116,33 +138,30 @@ impl Error {
                     | Code::Unknown
             ),
             Self::DeadlineExceeded => true,
-            Self::Endpoint(_) | Self::Decode(_) => false,
+            Self::Endpoint(_)
+            | Self::Rejected(_)
+            | Self::ClusterMismatch
+            | Self::StoreNotUp => false,
         }
     }
 
     pub(crate) fn is_already_bootstrapped(&self) -> bool {
         matches!(
             self,
-            Self::Decode(ControlDecodeError::Remote(remote))
-                if remote.already_bootstrapped_region_id().is_some()
+            Self::Rejected(remote) if remote.already_bootstrapped_region_id().is_some()
         )
     }
 
     pub(crate) fn is_region_not_found(&self) -> bool {
-        matches!(
-            self,
-            Self::Decode(ControlDecodeError::Remote(remote)) if remote.is_region_not_found()
-        )
+        matches!(self, Self::Rejected(remote) if remote.is_region_not_found())
     }
 
     pub(crate) fn is_store_not_found(&self) -> bool {
-        matches!(self, Self::Decode(ControlDecodeError::Remote(remote)) if remote.is_store_not_found())
+        matches!(self, Self::Rejected(remote) if remote.is_store_not_found())
     }
     pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {
         match self {
-            Self::Decode(ControlDecodeError::Remote(remote)) => {
-                remote.already_bootstrapped_region_id()
-            }
+            Self::Rejected(remote) => remote.already_bootstrapped_region_id(),
             _ => None,
         }
     }
@@ -208,7 +227,7 @@ macro_rules! retry_unary {
             let attempt_deadline = $client.attempt_deadline($deadline)?;
             let call = $client.inner.$method(request.clone());
             match timed(call, attempt_deadline).await {
-                Ok(response) => return ($decode)(response).map_err(Error::Decode),
+                Ok(response) => return ($decode)(response),
                 Err(error) => {
                     $client
                         .backoff(error, $deadline, attempt, $attempts)
@@ -347,36 +366,48 @@ impl Client {
         primary.map_or(Ok(()), Err)
     }
 
+    fn header(&self) -> Option<native::RequestHeader> {
+        Some(native::RequestHeader {
+            cluster_id: self.cluster_id,
+        })
+    }
+
     async fn discover_cluster(&mut self, deadline: Instant) -> Result<u64, Error> {
         retry_unary!(
             self,
-            encode_get_members(),
+            native::GetMembersRequest {},
             deadline,
             u32::MAX,
             get_members,
-            decode_get_members
+            |response: native::GetMembersResponse| -> Result<u64, Error> {
+                convert::validate_discovery(response.header.as_ref())
+            }
         )
     }
-}
 
-impl Client {
     pub(crate) async fn alloc_id(
         &mut self,
         count: u32,
         deadline: Instant,
     ) -> Result<IdRange, Error> {
-        if count == 0 {
-            return Err(Error::Decode(ControlDecodeError::Protocol(
-                "allocated id count must be positive",
-            )));
-        }
+        assert_ne!(count, 0, "allocated id count must be positive");
         retry_unary!(
             self,
-            encode_alloc_id(self.cluster_id, count),
+            native::AllocIdRequest {
+                header: self.header(),
+                count,
+            },
             deadline,
             u32::MAX,
             alloc_id,
-            |response| decode_alloc_id(response, self.cluster_id, count)
+            |response: native::AllocIdResponse| -> Result<IdRange, Error> {
+                convert::validate(self.cluster_id, response.header.as_ref())?;
+                assert_eq!(
+                    response.count, count,
+                    "allocated id count must match the request"
+                );
+                Ok(IdRange::from(&response))
+            }
         )
     }
 
@@ -387,11 +418,17 @@ impl Client {
     ) -> Result<(), Error> {
         retry_unary!(
             self,
-            encode_put_store(self.cluster_id, store),
+            native::PutStoreRequest {
+                header: self.header(),
+                store: Some(store.into()),
+            },
             deadline,
             u32::MAX,
             put_store,
-            |response| decode_put_store(response, self.cluster_id, store.store_id)
+            |response: native::PutStoreResponse| -> Result<(), Error> {
+                convert::validate(self.cluster_id, response.header.as_ref())?;
+                Ok(())
+            }
         )
     }
 
@@ -402,11 +439,18 @@ impl Client {
     ) -> Result<(), Error> {
         retry_unary!(
             self,
-            encode_bootstrap(self.cluster_id, input),
+            native::BootstrapRequest {
+                header: self.header(),
+                region: Some((&input.region).into()),
+                store_id: input.store_id,
+            },
             deadline,
             BOOTSTRAP_ATTEMPTS,
             bootstrap,
-            |response| decode_bootstrap(response, self.cluster_id)
+            |response: native::BootstrapResponse| -> Result<(), Error> {
+                convert::validate(self.cluster_id, response.header.as_ref())?;
+                Ok(())
+            }
         )
     }
 
@@ -417,11 +461,21 @@ impl Client {
     ) -> Result<RegionRoute, Error> {
         retry_unary!(
             self,
-            encode_get_region(self.cluster_id, key.clone()),
+            native::GetRegionRequest {
+                header: self.header(),
+                key: key.clone(),
+            },
             deadline,
             u32::MAX,
             get_region,
-            |response| decode_get_region(response, self.cluster_id, &key)
+            |response: native::GetRegionResponse| -> Result<RegionRoute, Error> {
+                convert::validate(self.cluster_id, response.header.as_ref())?;
+                let route = response
+                    .route
+                    .as_ref()
+                    .expect("get region response must carry a route");
+                Ok(RegionRoute::from(route))
+            }
         )
     }
 
@@ -432,11 +486,21 @@ impl Client {
     ) -> Result<RegionRoute, Error> {
         retry_unary!(
             self,
-            encode_get_region_by_id(self.cluster_id, region_id),
+            native::GetRegionByIdRequest {
+                header: self.header(),
+                region_id,
+            },
             deadline,
             u32::MAX,
             get_region_by_id,
-            |response| decode_get_region_by_id(response, self.cluster_id, region_id)
+            |response: native::GetRegionByIdResponse| -> Result<RegionRoute, Error> {
+                convert::validate(self.cluster_id, response.header.as_ref())?;
+                let route = response
+                    .route
+                    .as_ref()
+                    .expect("get region by id response must carry a route");
+                Ok(RegionRoute::from(route))
+            }
         )
     }
 
@@ -447,22 +511,37 @@ impl Client {
     ) -> Result<Store, Error> {
         retry_unary!(
             self,
-            encode_get_store(self.cluster_id, store_id),
+            native::GetStoreRequest {
+                header: self.header(),
+                store_id,
+            },
             deadline,
             u32::MAX,
             get_store,
-            |response| decode_get_store(response, self.cluster_id, store_id)
+            |response: native::GetStoreResponse| -> Result<Store, Error> {
+                convert::validate(self.cluster_id, response.header.as_ref())?;
+                let store = response
+                    .store
+                    .as_ref()
+                    .expect("get store response must carry the store");
+                Ok(Store::from(store))
+            }
         )
     }
 
     pub(crate) async fn get_all_stores(&mut self, deadline: Instant) -> Result<Vec<Store>, Error> {
         retry_unary!(
             self,
-            encode_get_all_stores(self.cluster_id),
+            native::GetAllStoresRequest {
+                header: self.header(),
+            },
             deadline,
             u32::MAX,
             get_all_stores,
-            |response| decode_get_all_stores(response, self.cluster_id)
+            |response: native::GetAllStoresResponse| -> Result<Vec<Store>, Error> {
+                convert::validate(self.cluster_id, response.header.as_ref())?;
+                Ok(response.stores.iter().map(Store::from).collect())
+            }
         )
     }
 
@@ -471,10 +550,15 @@ impl Client {
         input: &StoreHeartbeat,
         deadline: Instant,
     ) -> Result<(), Error> {
-        let request = encode_store_heartbeat(self.cluster_id, input);
+        let request = native::StoreHeartbeatRequest {
+            header: self.header(),
+            store_id: input.store_id,
+            replica_count: input.replica_count,
+        };
         let attempt_deadline = self.attempt_deadline(deadline)?;
         let response = timed(self.inner.store_heartbeat(request), attempt_deadline).await?;
-        decode_store_heartbeat(response, self.cluster_id).map_err(Error::Decode)
+        convert::validate(self.cluster_id, response.header.as_ref())?;
+        convert::store_heartbeat_ack(&response)
     }
 
     async fn region_heartbeat(&mut self, region_id: u64) -> Result<RegionHeartbeatStream, Error> {
@@ -533,7 +617,7 @@ impl RegionHeartbeatStream {
             input.region_id, self.region_id,
             "heartbeat input must match its stream region"
         );
-        let request = encode_region_heartbeat(self.cluster_id, input);
+        let request = convert::region_heartbeat_request(self.cluster_id, input);
         self.requests.send(request).await.map_err(|_| {
             Error::Transport(Status::unavailable(
                 "region heartbeat request stream is closed",
@@ -545,7 +629,7 @@ impl RegionHeartbeatStream {
                 "region heartbeat stream ended before a response",
             )));
         };
-        decode_region_heartbeat(response, self.cluster_id, self.region_id).map_err(Error::Decode)
+        convert::validate(self.cluster_id, response.header.as_ref())
     }
 }
 

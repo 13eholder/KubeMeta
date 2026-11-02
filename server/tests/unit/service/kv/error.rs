@@ -3,8 +3,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use kubemeta_proto::kubemeta::{self as native};
 
-use super::{ExecutionError, OutcomeUnknownCause};
-use crate::command::{Interval, RegionEpoch, execution_error};
+use super::*;
+use crate::command::{ExecutionError, Interval, OutcomeUnknownCause, RegionEpoch};
 
 fn error_kind(error: native::Error) -> native::error::Kind {
     error.kind.expect("business errors must carry a typed kind")

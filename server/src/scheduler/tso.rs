@@ -8,11 +8,9 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::{Status, Streaming};
 
+use super::convert::{tso_allocate_request, tso_peek_request, validate};
 use super::{Client, ClientRunError, Error};
-use crate::command::{
-    ControlDecodeError, RevisionFailure, RevisionRequest, decode_tso_allocation, decode_tso_peek,
-    encode_tso_allocate, encode_tso_peek,
-};
+use crate::command::{RevisionFailure, RevisionRequest};
 
 const TSO_STREAM_BUFFER: usize = 1;
 
@@ -101,11 +99,18 @@ async fn process_request(
             process_operation(
                 client,
                 stream,
-                encode_tso_allocate(client.cluster_id, count, min_revision),
+                tso_allocate_request(client.cluster_id, count, min_revision),
                 deadline,
                 reply,
                 stop,
-                |response| decode_tso_allocation(response, client.cluster_id, count, min_revision),
+                |response| {
+                    validate(client.cluster_id, response.header.as_ref())?;
+                    Ok(super::convert::checked_tso_allocation(
+                        &response,
+                        count,
+                        min_revision,
+                    ))
+                },
             )
             .await
         }
@@ -117,11 +122,14 @@ async fn process_request(
             process_operation(
                 client,
                 stream,
-                encode_tso_peek(client.cluster_id, min_revision),
+                tso_peek_request(client.cluster_id, min_revision),
                 deadline,
                 reply,
                 stop,
-                |response| decode_tso_peek(response, client.cluster_id, min_revision),
+                |response| {
+                    validate(client.cluster_id, response.header.as_ref())?;
+                    Ok(super::convert::checked_tso_peek(&response, min_revision))
+                },
             )
             .await
         }
@@ -138,13 +146,11 @@ async fn process_operation<T, D>(
     decode: D,
 ) -> RequestOutcome
 where
-    D: FnOnce(native::TsoResponse) -> Result<T, ControlDecodeError>,
+    D: FnOnce(native::TsoResponse) -> Result<T, Error>,
 {
     let result =
         match exchange_until_reply(client, stream, request, deadline, &mut reply, stop).await {
-            ExchangeOutcome::Response(response) => {
-                decode(response).map_err(|source| revision_failure(Error::Decode(source)))
-            }
+            ExchangeOutcome::Response(response) => decode(response).map_err(revision_failure),
             ExchangeOutcome::Error(error) => Err(revision_failure(error)),
             ExchangeOutcome::Canceled => return RequestOutcome::Complete,
             ExchangeOutcome::Stopped => {

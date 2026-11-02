@@ -16,10 +16,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
-    ExecutionError, HeartbeatState, Peer as CommandPeer, PeerAddressRequest, RangeCommand,
-    RangeOutcome, RegionContext, RegionHeartbeat, RegionObservation, RevisionRequest,
-    StoreHeartbeat, TxnCommand, TxnOutcome,
+    ExecutionError, Peer as CommandPeer, PeerAddressRequest, RangeCommand, RangeOutcome,
+    RegionContext, RevisionRequest, TxnCommand, TxnOutcome,
 };
+use crate::scheduler::{HeartbeatState, RegionHeartbeat, RegionObservation, StoreHeartbeat};
 use crate::context::{NodeContext, StoreMeta};
 use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
@@ -255,8 +255,6 @@ impl NodeStorage {
                     HeartbeatState::Active {
                         store: StoreHeartbeat {
                             store_id: self.ctx.store_meta.store_id,
-                            capacity_bytes: 0,
-                            available_bytes: 0,
                             replica_count: regions.len() as u32,
                         },
                         regions,
@@ -443,7 +441,8 @@ pub(crate) mod test_support {
 
     use tokio::sync::{mpsc, oneshot, watch};
 
-    use crate::command::{HeartbeatState, PeerAddressRequest, RevisionRequest, Store};
+    use crate::command::{PeerAddressRequest, RevisionRequest, Store};
+    use crate::scheduler::HeartbeatState;
     use crate::config::Config;
     use crate::scheduler::ClientRunError;
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);

@@ -19,10 +19,9 @@ use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
 use crate::bootstrap::{self, AssembledNode, BootstrapError};
-use crate::command::{HeartbeatState, ObservationIdentity};
 use crate::config::Config;
 use crate::node::{NodeRuntimeError, NodeStartError, NodeStorage};
-use crate::scheduler::{ClientRunError, ControlPlaneReadiness};
+use crate::scheduler::{ClientRunError, ControlPlaneReadiness, HeartbeatState, ObservationIdentity};
 use crate::service::KvStore;
 use crate::tasks::{TaskSetError, drain_workers};
 pub(crate) const LISTEN_BACKLOG: u32 = 1024;
@@ -168,6 +167,9 @@ pub struct Server {
 }
 
 impl Server {
+    // pub fn new(config: Config) -> Self {}
+    // pub async fn start() -> Result<(), BindError> {}
+
     pub fn bind(config: Config) -> Result<Server, BindError> {
         let client_address = config.network.client_address;
         let peer_address = config.network.peer_address;
@@ -225,6 +227,7 @@ impl Server {
             peer_socket,
             peer_local_addr,
         } = self;
+
         let mut shutdown = pin!(shutdown);
         if poll_shutdown_once(&mut shutdown).await {
             return Ok(());

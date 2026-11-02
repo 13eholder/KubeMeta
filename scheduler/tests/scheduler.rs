@@ -321,17 +321,10 @@ fn get_store_request(store_id: u64) -> native::GetStoreRequest {
     }
 }
 
-fn store_heartbeat_request(
-    store_id: u64,
-    capacity_bytes: u64,
-    available_bytes: u64,
-    replica_count: u32,
-) -> native::StoreHeartbeatRequest {
+fn store_heartbeat_request(store_id: u64, replica_count: u32) -> native::StoreHeartbeatRequest {
     native::StoreHeartbeatRequest {
         header: header(),
         store_id,
-        capacity_bytes,
-        available_bytes,
         replica_count,
     }
 }
@@ -379,11 +372,6 @@ fn heartbeat_request(leader_term: u64) -> native::RegionHeartbeatRequest {
         leader_term,
         watermark: 0,
         compact_revision: 0,
-        leader_last_log_index: Some(leader_term),
-        progress: vec![native::PeerProgress {
-            peer_id: PEER,
-            matched_index: Some(leader_term),
-        }],
     }
 }
 
@@ -770,9 +758,7 @@ async fn test_store_heartbeat() {
     let running = launch(config(dir.path())).await;
     let mut client = Client::connect(running.address).await;
 
-    let response = client
-        .store_heartbeat(store_heartbeat_request(3, 100, 40, 2))
-        .await;
+    let response = client.store_heartbeat(store_heartbeat_request(3, 2)).await;
     assert_eq!(store_not_found(&failure(response.header)), 3);
 
     let response = client.alloc_id(alloc_request(3)).await;
@@ -780,28 +766,14 @@ async fn test_store_heartbeat() {
     let response = client.put_store(put_store_request(store_record(3))).await;
     success(response.header);
 
-    let response = client
-        .store_heartbeat(store_heartbeat_request(3, 100, 40, 2))
-        .await;
+    let response = client.store_heartbeat(store_heartbeat_request(3, 2)).await;
     success(response.header);
     assert_eq!(response.store_state, native::StoreState::Up as i32);
-    assert!(response.scheduler_time_unix_ms > 0);
 
-    let response = client
-        .store_heartbeat(store_heartbeat_request(3, 100, 200, 2))
-        .await;
-    success(response.header);
-    assert_eq!(response.store_state, native::StoreState::Up as i32);
-    assert!(response.scheduler_time_unix_ms > 0);
-
-    let response = client
-        .store_heartbeat(store_heartbeat_request(0, 100, 40, 2))
-        .await;
+    let response = client.store_heartbeat(store_heartbeat_request(0, 2)).await;
     assert_eq!(argument_field(&failure(response.header)), "store_id");
 
-    let response = client
-        .store_heartbeat(store_heartbeat_request(9, 100, 40, 2))
-        .await;
+    let response = client.store_heartbeat(store_heartbeat_request(9, 2)).await;
     assert_eq!(store_not_found(&failure(response.header)), 9);
 
     let response = client.all_stores(header()).await;
@@ -1004,8 +976,6 @@ async fn test_region_heartbeat_order_and_monotonicity() {
             leader_term: 1,
             watermark: 0,
             compact_revision: 0,
-            leader_last_log_index: None,
-            progress: Vec::new(),
         })
         .await
         .unwrap();
@@ -1185,9 +1155,7 @@ async fn test_restart_recovery() {
     let running = launch(config(dir.path())).await;
     let mut client = Client::connect(running.address).await;
     bootstrapped(&mut client).await;
-    let response = client
-        .store_heartbeat(store_heartbeat_request(STORE, 100, 40, 3))
-        .await;
+    let response = client.store_heartbeat(store_heartbeat_request(STORE, 3)).await;
     success(response.header);
     let response = client.heartbeat(heartbeat_request(5)).await;
     success(response.header);
@@ -1302,17 +1270,6 @@ fn n3_heartbeat_request(term: u64) -> native::RegionHeartbeatRequest {
         leader_term: term,
         watermark: i64::try_from(term).unwrap(),
         compact_revision: 0,
-        leader_last_log_index: Some(term),
-        progress: vec![
-            native::PeerProgress {
-                peer_id: 6,
-                matched_index: Some(term.saturating_sub(1)),
-            },
-            native::PeerProgress {
-                peer_id: 8,
-                matched_index: Some(term.saturating_sub(1)),
-            },
-        ],
     }
 }
 
