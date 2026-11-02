@@ -208,19 +208,28 @@ async fn store() -> (KvStore, StoreFixture) {
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
     let storage = crate::raft::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
-        Arc::new(NodeContext { config, store_meta }),
+        Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler,
+        }),
         storage,
         snapshots,
         fixture.heartbeats(),
+        fixture.scheduler(),
+        crate::command::Store {
+            store_id: 1,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
-    node.start(
-        fixture.client(),
-        fixture.addresses(),
-        fixture.stop_receiver(),
-    )
-    .await
-    .unwrap();
+    node.start(fixture.stop_receiver()).await.unwrap();
     (
         KvStore::new(node.clone()),
         StoreFixture { tso: fixture, node },
@@ -627,19 +636,28 @@ async fn test_multiple_regions_response_identity() {
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
     let storage = crate::raft::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
-        Arc::new(NodeContext { config, store_meta }),
+        Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler,
+        }),
         storage,
         snapshots,
         fixture.heartbeats(),
+        fixture.scheduler(),
+        crate::command::Store {
+            store_id: 1,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
-    node.start(
-        fixture.client(),
-        fixture.addresses(),
-        fixture.stop_receiver(),
-    )
-    .await
-    .unwrap();
+    node.start(fixture.stop_receiver()).await.unwrap();
     let fixture = StoreFixture {
         tso: fixture,
         node: node.clone(),

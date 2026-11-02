@@ -1,7 +1,6 @@
 use std::net::SocketAddrV4;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -45,18 +44,6 @@ pub(crate) struct NetworkConfig {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SchedulerConfig {
     pub(crate) endpoint: SocketAddrV4,
-    #[serde(default = "default_store_heartbeat_interval_ms")]
-    pub(crate) store_heartbeat_interval_ms: u64,
-    #[serde(default = "default_region_heartbeat_interval_ms")]
-    pub(crate) region_heartbeat_interval_ms: u64,
-}
-
-fn default_store_heartbeat_interval_ms() -> u64 {
-    10_000
-}
-
-fn default_region_heartbeat_interval_ms() -> u64 {
-    60_000
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -227,8 +214,6 @@ impl Config {
             network,
             scheduler: SchedulerConfig {
                 endpoint: scheduler_endpoint,
-                store_heartbeat_interval_ms: default_store_heartbeat_interval_ms(),
-                region_heartbeat_interval_ms: default_region_heartbeat_interval_ms(),
             },
             node: NodeConfig {
                 command_timeout_ms: default_command_timeout_ms(),
@@ -240,18 +225,6 @@ impl Config {
         }
     }
 
-    pub fn with_heartbeat_intervals(
-        mut self,
-        store: Duration,
-        region: Duration,
-    ) -> Result<Self, ConfigLoadError> {
-        self.scheduler.store_heartbeat_interval_ms =
-            heartbeat_millis(store, "scheduler.store_heartbeat_interval_ms")?;
-        self.scheduler.region_heartbeat_interval_ms =
-            heartbeat_millis(region, "scheduler.region_heartbeat_interval_ms")?;
-        Ok(self)
-    }
-
     /// 解析 TOML 内容；语法与 schema 错误按原生解析错误返回。
     fn from_toml(contents: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(contents)
@@ -259,14 +232,6 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigLoadError> {
         for (field, value) in [
-            (
-                "scheduler.store_heartbeat_interval_ms",
-                self.scheduler.store_heartbeat_interval_ms,
-            ),
-            (
-                "scheduler.region_heartbeat_interval_ms",
-                self.scheduler.region_heartbeat_interval_ms,
-            ),
             ("node.command_timeout_ms", self.node.command_timeout_ms),
             (
                 "raft.snapshot_chunk_bytes",
@@ -294,17 +259,6 @@ impl Config {
         }
         Ok(())
     }
-}
-
-fn heartbeat_millis(value: Duration, field: &'static str) -> Result<u64, ConfigLoadError> {
-    let millis = value.as_millis();
-    if millis == 0 || millis > u128::from(u64::MAX) {
-        return Err(ConfigLoadError::Invalid {
-            field,
-            reason: "duration must be between 1ms and u64::MAX ms",
-        });
-    }
-    Ok(millis as u64)
 }
 
 #[cfg(test)]

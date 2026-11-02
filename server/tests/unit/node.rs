@@ -3,15 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::*;
 use crate::command::{
-    ExecutionError, Peer as CommandPeer, PutCommand, RangeOption, RegionEpoch, TxnFailure,
-    TxnOption, TxnResult, TxnSuccess,
+    ExecutionError, Peer as CommandPeer, PeerAddressRequest, PutCommand, RangeOption, RegionEpoch,
+    RevisionRequest, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
-use crate::scheduler::{HeartbeatState, RegionHeartbeat};
 use crate::context::{NodeContext, StoreMeta};
+use crate::scheduler::HeartbeatState;
 
 fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -24,7 +24,13 @@ fn route(region_id: u64) -> RegionContext {
     }
 }
 
-fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<NodeContext> {
+fn context_with_regions(
+    regions: &[(u64, &[u8], &[u8])],
+) -> (
+    Arc<NodeContext>,
+    mpsc::Receiver<RevisionRequest>,
+    mpsc::Receiver<PeerAddressRequest>,
+) {
     let config = test_support::configs();
     let mut store_meta = StoreMeta::new(1, 1);
     for &(region_id, start, end) in regions {
@@ -41,16 +47,44 @@ fn context_with_regions(regions: &[(u64, &[u8], &[u8])]) -> Arc<NodeContext> {
             }],
         });
     }
-    Arc::new(NodeContext { config, store_meta })
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
+    (
+        Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler,
+        }),
+        revision_rx,
+        address_rx,
+    )
 }
 
 fn node_with_context(
     ctx: Arc<NodeContext>,
+    client: Client,
+    revision_rx: mpsc::Receiver<RevisionRequest>,
+    address_rx: mpsc::Receiver<PeerAddressRequest>,
     heartbeats: tokio::sync::watch::Sender<Arc<HeartbeatState>>,
 ) -> Arc<NodeStorage> {
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
     let snapshots = SnapshotManager::new(ctx.config.storage.snap_dir.clone());
-    Arc::new(NodeStorage::new(ctx, storage, snapshots, heartbeats))
+    let store = crate::command::Store {
+        store_id: ctx.store_meta.store_id,
+        client_address: String::from("127.0.0.1:0"),
+        peer_address: String::from("127.0.0.1:0"),
+    };
+    Arc::new(NodeStorage::new(
+        ctx,
+        storage,
+        snapshots,
+        heartbeats,
+        client,
+        store,
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
+    ))
 }
 
 fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
@@ -96,21 +130,25 @@ async fn test_begin_stop_then_stop_after_start_failure() {
         })
         .collect(),
     });
-    let ctx = Arc::new(NodeContext { config, store_meta });
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
+    let ctx = Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler,
+    });
     let fixture = crate::node::test_support::tso_fixture(1).await;
     fixture
         .register(&test_support::store(2, String::from("127.0.0.1:1")))
         .await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
+    let node = node_with_context(
+        Arc::clone(&ctx),
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
 
-    let error = node
-        .start(
-            fixture.client(),
-            fixture.addresses(),
-            fixture.stop_receiver(),
-        )
-        .await
-        .unwrap_err();
+    let error = node.start(fixture.stop_receiver()).await.unwrap_err();
     let NodeStartError::Region { region_id, source } = error else {
         panic!("expected a region start error, got {error:?}");
     };
@@ -162,11 +200,18 @@ async fn test_begin_stop_then_stop_after_start_failure() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_start_cancel_keeps_created_groups_for_stop() {
-    let ctx = context_with_regions(&[(1, b"a", b"m"), (2, b"m", b"z"), (3, b"z", b"{")]);
+    let (ctx, revision_rx, address_rx) =
+        context_with_regions(&[(1, b"a", b"m"), (2, b"m", b"z"), (3, b"z", b"{")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
+    let node = node_with_context(
+        Arc::clone(&ctx),
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
     let (stop, stop_rx) = watch::channel(false);
-    let start = node.start(fixture.client(), fixture.addresses(), stop_rx);
+    let start = node.start(stop_rx);
     tokio::pin!(start);
     tokio::select! {
         biased;
@@ -198,11 +243,13 @@ async fn test_start_cancel_keeps_created_groups_for_stop() {
 /// stage 后复制视图可用而业务查找不可用；完整 start 后业务真实写读。
 #[tokio::test]
 async fn test_peer_registration_visibility() {
-    let ctx = context_with_regions(&[(1, b"/registry/", b"/registry0")]);
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[(1, b"/registry/", b"/registry0")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut config = test_support::configs();
     config.raft.region_start_timeout_ms = 1;
     config.cluster.bootstrap = false;
+    let (staged_scheduler, staged_revision_rx, staged_address_rx) =
+        crate::context::test_scheduler_ports();
     let staged_ctx = Arc::new(NodeContext {
         config,
         store_meta: {
@@ -221,6 +268,7 @@ async fn test_peer_registration_visibility() {
             });
             store_meta
         },
+        scheduler: staged_scheduler,
     });
     let storage = SharedStorage::open(&staged_ctx.config.storage.data_dir).unwrap();
     let staged_node = NodeStorage::new(
@@ -228,17 +276,21 @@ async fn test_peer_registration_visibility() {
         storage,
         crate::raft::SnapshotManager::new(staged_ctx.config.storage.snap_dir.clone()),
         fixture.heartbeats(),
+        fixture.scheduler(),
+        crate::command::Store {
+            store_id: 1,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: staged_revision_rx,
+            addresses: staged_address_rx,
+        },
     );
 
     // Join 无 leader 达到启动期限：失败不收尾，组留驻 stage。
     assert!(matches!(
-        staged_node
-            .start(
-                fixture.client(),
-                fixture.addresses(),
-                fixture.stop_receiver(),
-            )
-            .await,
+        staged_node.start(fixture.stop_receiver()).await,
         Err(NodeStartError::Region { region_id: 1, .. })
     ));
     assert!(staged_node.registered_raft_group_for_test(1).is_some());
@@ -254,14 +306,14 @@ async fn test_peer_registration_visibility() {
     staged_node.finish_stop();
 
     // 完整 start：逐组启动并发布 ready，业务路径真实写读。
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
-    node.start(
-        fixture.client(),
-        fixture.addresses(),
-        fixture.stop_receiver(),
-    )
-    .await
-    .unwrap();
+    let node = node_with_context(
+        Arc::clone(&ctx),
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
+    node.start(fixture.stop_receiver()).await.unwrap();
     let write = node.txn(route(1), command).await.unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
     let read = node
@@ -286,19 +338,19 @@ async fn test_peer_registration_visibility() {
 
 #[tokio::test]
 async fn test_multiple_regions_isolated() {
-    let ctx = context_with_regions(&[
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[
         (1, b"/registry/pods/", b"/registry/pods0"),
         (2, b"/registry/services/", b"/registry/services0"),
     ]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
-    node.start(
-        fixture.client(),
-        fixture.addresses(),
-        fixture.stop_receiver(),
-    )
-    .await
-    .unwrap();
+    let node = node_with_context(
+        Arc::clone(&ctx),
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
+    node.start(fixture.stop_receiver()).await.unwrap();
 
     let a1 = node
         .txn(
@@ -437,15 +489,21 @@ async fn test_multiple_regions_isolated() {
 /// leader、水位与描述成员。
 #[tokio::test]
 async fn test_heartbeat_snapshot_reflects_registered_peer() {
-    let ctx = context_with_regions(&[(1, b"a", b"m")]);
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[(1, b"a", b"m")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
+    let node = node_with_context(
+        Arc::clone(&ctx),
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
+    node.spawn_scheduler_workers().await;
     let peer = Peer::new(
         1,
         1,
         Arc::clone(&ctx),
         test_support::raft_group().await,
-        fixture.client(),
         Arc::new(TaskSet::new()),
     );
     node.router.stage(peer.clone());
@@ -498,16 +556,121 @@ async fn test_heartbeat_snapshot_reflects_registered_peer() {
     assert!(progressed.watermark > after.watermark);
     node.begin_stop();
     fixture.close().await;
+    node.stop_scheduler_workers().await;
     node.stop().await.unwrap();
     node.finish_stop();
 }
 
 #[tokio::test]
+async fn test_next_scheduler_exit_reports_worker_failure() {
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[(1, b"a", b"m")]);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(
+        ctx,
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
+    node.spawn_scheduler_workers().await;
+    node.scheduler_workers.lock().await.spawn(async {
+        (
+            "test worker",
+            Err(ClientRunError::WorkerExited {
+                worker: "test worker",
+            }),
+        )
+    });
+    let exit = node.next_scheduler_exit().await;
+    assert!(matches!(
+        exit,
+        SchedulerExit::Failed(ClientRunError::WorkerExited {
+            worker: "test worker"
+        })
+    ));
+    let stop = node.stop_scheduler_workers().await;
+    assert!(stop.failure.is_none());
+    assert!(stop.panic.is_none());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn test_next_scheduler_exit_reports_panic_without_unwinding() {
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[(1, b"a", b"m")]);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(
+        ctx,
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
+    node.spawn_scheduler_workers().await;
+    node.scheduler_workers.lock().await.spawn(async {
+        panic!("scheduler worker panic");
+    });
+    assert!(matches!(
+        node.next_scheduler_exit().await,
+        SchedulerExit::Panicked(_)
+    ));
+    let stop = node.stop_scheduler_workers().await;
+    assert!(stop.failure.is_none());
+    assert!(stop.panic.is_none());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn test_stop_scheduler_workers_drains_failure_and_panic() {
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[(1, b"a", b"m")]);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(
+        ctx,
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        fixture.heartbeats(),
+    );
+    node.spawn_scheduler_workers().await;
+    {
+        let mut guard = node.scheduler_workers.lock().await;
+        let workers: &mut tokio::task::JoinSet<(&'static str, Result<(), ClientRunError>)> =
+            &mut guard;
+        workers.spawn(async {
+            (
+                "failing worker",
+                Err(ClientRunError::WorkerExited {
+                    worker: "failing worker",
+                }),
+            )
+        });
+        workers.spawn(async {
+            panic!("scheduler worker panic");
+        });
+    }
+    let stop = node.stop_scheduler_workers().await;
+    assert!(matches!(
+        stop.failure,
+        Some(ClientRunError::WorkerExited {
+            worker: "failing worker"
+        })
+    ));
+    assert!(stop.panic.is_some());
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[should_panic(expected = "region 1 is not registered")]
 async fn test_heartbeat_snapshot_unregistered_region() {
-    let ctx = context_with_regions(&[(1, b"a", b"m")]);
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[(1, b"a", b"m")]);
     let (heartbeats, _receiver) = watch::channel(Arc::new(HeartbeatState::Pending));
-    let node = node_with_context(ctx, heartbeats);
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let node = node_with_context(
+        ctx,
+        fixture.scheduler(),
+        revision_rx,
+        address_rx,
+        heartbeats,
+    );
     let _ = node.heartbeat_snapshot(1);
 }
 
@@ -529,71 +692,19 @@ async fn test_peer_construction_rejects_identity_mismatch() {
     let ctx = Arc::new(NodeContext {
         config: test_support::configs(),
         store_meta: described,
+        scheduler: crate::context::test_scheduler_handle(),
     });
     let group = test_support::raft_group().await;
     let cleanup_group = group.clone();
-    let (revision_tx, _revision_rx) = tokio::sync::mpsc::channel(1);
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Peer::new(7, 1, ctx, group, revision_tx, Arc::new(TaskSet::new()))
+        Peer::new(7, 1, ctx, group, Arc::new(TaskSet::new()))
     }));
     assert!(attempt.is_err());
     cleanup_group.shutdown().await;
 }
-#[test]
-fn test_observation_generation_tracks_only_identity() {
-    let mut generations = BTreeMap::new();
-    let peers = vec![
-        CommandPeer {
-            peer_id: 1,
-            store_id: 10,
-        },
-        CommandPeer {
-            peer_id: 2,
-            store_id: 20,
-        },
-    ];
-    let heartbeat = |leader_id, leader_store_id, leader_term, peers, watermark| {
-        RegionHeartbeat {
-            region_id: 1,
-            store_id: 10,
-            start_key: Bytes::from_static(b"/registry/"),
-            end_key: Bytes::from_static(b"/registry0"),
-            peer_id: 1,
-            epoch: RegionEpoch::default(),
-            peers,
-            leader_id,
-            leader_store_id,
-            leader_term,
-            watermark,
-        }
-    };
-
-    let first = heartbeat(Some(1), Some(10), 4, peers.clone(), 1);
-    assert_eq!(observe_generation(&mut generations, 1, &first), 1);
-    let progressed = heartbeat(Some(1), Some(10), 4, peers.clone(), 2);
-    assert_eq!(observe_generation(&mut generations, 1, &progressed), 1);
-    let new_term = heartbeat(Some(1), Some(10), 5, peers.clone(), 2);
-    assert_eq!(observe_generation(&mut generations, 1, &new_term), 2);
-    let follower = heartbeat(Some(2), Some(20), 5, peers.clone(), 2);
-    assert_eq!(observe_generation(&mut generations, 1, &follower), 3);
-    let members = vec![
-        peers[0],
-        peers[1],
-        CommandPeer {
-            peer_id: 3,
-            store_id: 30,
-        },
-    ];
-    let changed_membership = heartbeat(Some(2), Some(20), 5, members, 2);
-    assert_eq!(
-        observe_generation(&mut generations, 1, &changed_membership),
-        4
-    );
-}
-
 #[tokio::test]
 async fn test_observe_publishes_pending_and_full_active_state() {
-    let ctx = context_with_regions(&[(1, b"a", b"m"), (2, b"m", b"z")]);
+    let (ctx, revision_rx, address_rx) = context_with_regions(&[(1, b"a", b"m"), (2, b"m", b"z")]);
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
     let (heartbeat_tx, mut heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
@@ -602,6 +713,16 @@ async fn test_observe_publishes_pending_and_full_active_state() {
         storage,
         crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone()),
         heartbeat_tx,
+        fixture.scheduler(),
+        crate::command::Store {
+            store_id: 1,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
     assert!(matches!(
         heartbeat_rx.borrow_and_update().as_ref(),
@@ -611,13 +732,7 @@ async fn test_observe_publishes_pending_and_full_active_state() {
     let (observe_stop, observe_stop_rx) = watch::channel(false);
     let observer =
         tokio::spawn(Arc::clone(&node).observe(Duration::from_millis(10), observe_stop_rx));
-    node.start(
-        fixture.client(),
-        fixture.addresses(),
-        fixture.stop_receiver(),
-    )
-    .await
-    .unwrap();
+    node.start(fixture.stop_receiver()).await.unwrap();
     let initial = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let state = heartbeat_rx.borrow_and_update().clone();
@@ -638,7 +753,6 @@ async fn test_observe_publishes_pending_and_full_active_state() {
     assert_eq!(store.store_id, 1);
     assert_eq!(store.replica_count, 2);
     assert_eq!(regions.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
-    let generation = regions[&1].generation;
 
     let write = node
         .txn(route(1), put_txn(Bytes::from_static(b"b"), b"value"))
@@ -648,7 +762,7 @@ async fn test_observe_publishes_pending_and_full_active_state() {
         loop {
             let state = heartbeat_rx.borrow_and_update().clone();
             if let HeartbeatState::Active { regions, .. } = state.as_ref()
-                && regions[&1].heartbeat.watermark >= write.revision
+                && regions[&1].watermark >= write.revision
             {
                 break state;
             }
@@ -663,8 +777,7 @@ async fn test_observe_publishes_pending_and_full_active_state() {
     let HeartbeatState::Active { regions, .. } = progressed.as_ref() else {
         panic!("Node observer must retain Active");
     };
-    assert_eq!(regions[&1].generation, generation);
-    assert_eq!(regions[&1].heartbeat.watermark, write.revision);
+    assert_eq!(regions[&1].watermark, write.revision);
 
     node.begin_stop();
     observe_stop.send_replace(true);

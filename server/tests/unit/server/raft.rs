@@ -83,7 +83,12 @@ async fn inbound_node(initialize: bool) -> Inbound {
         })
         .collect(),
     });
-    let ctx = Arc::new(NodeContext { config, store_meta });
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
+    let ctx = Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler,
+    });
     let storage = SharedStorage::open(&unique_dir("inbound-raft")).unwrap();
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
     tso.register(&crate::node::test_support::store(1, peer_address))
@@ -93,12 +98,20 @@ async fn inbound_node(initialize: bool) -> Inbound {
         storage,
         crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone()),
         tso.heartbeats(),
+        tso.scheduler(),
+        crate::command::Store {
+            store_id: ctx.store_meta.store_id,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = PeerServer::serve(listener, Arc::clone(&node));
-    let _ = node
-        .start(tso.client(), tso.addresses(), tso.stop_receiver())
-        .await;
+    let _ = node.start(tso.stop_receiver()).await;
     Inbound {
         peer_server,
         address,
@@ -389,7 +402,12 @@ async fn formation_node(
             })
             .collect(),
     });
-    let ctx = Arc::new(NodeContext { config, store_meta });
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
+    let ctx = Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler,
+    });
     let storage = SharedStorage::open(&unique_dir("formation")).unwrap();
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
     for store in peers.values() {
@@ -400,6 +418,16 @@ async fn formation_node(
         storage,
         crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone()),
         tso.heartbeats(),
+        tso.scheduler(),
+        crate::command::Store {
+            store_id: ctx.store_meta.store_id,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
     (node, socket, tso)
 }
@@ -439,25 +467,17 @@ async fn test_formation_bootstrap_and_join() {
 
     let join_second = {
         let node = formed[1].0.clone();
-        let revision_tx = formed[1].2.client();
-        let address_tx = formed[1].2.addresses();
         let stop = formed[1].2.stop_receiver();
-        tokio::spawn(async move { node.start(revision_tx, address_tx, stop).await })
+        tokio::spawn(async move { node.start(stop).await })
     };
     let join_third = {
         let node = formed[2].0.clone();
-        let revision_tx = formed[2].2.client();
-        let address_tx = formed[2].2.addresses();
         let stop = formed[2].2.stop_receiver();
-        tokio::spawn(async move { node.start(revision_tx, address_tx, stop).await })
+        tokio::spawn(async move { node.start(stop).await })
     };
     formed[0]
         .0
-        .start(
-            formed[0].2.client(),
-            formed[0].2.addresses(),
-            formed[0].2.stop_receiver(),
-        )
+        .start(formed[0].2.stop_receiver())
         .await
         .unwrap();
     join_second.await.unwrap().unwrap();
@@ -794,20 +814,8 @@ async fn test_nondefault_payload_entries_real_replication() {
                 },
             ),
     );
-    let _ = leader
-        .start(
-            leader_tso.client(),
-            leader_tso.addresses(),
-            leader_tso.stop_receiver(),
-        )
-        .await;
-    let _ = follower
-        .start(
-            follower_tso.client(),
-            follower_tso.addresses(),
-            follower_tso.stop_receiver(),
-        )
-        .await;
+    let _ = leader.start(leader_tso.stop_receiver()).await;
+    let _ = follower.start(follower_tso.stop_receiver()).await;
     let group = leader.registered_raft_group_for_test(1).unwrap();
     crate::raft::start_bootstrap(
         &group,
@@ -1007,11 +1015,27 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
     let storage = SharedStorage::open(&unique_dir("peer-supervision")).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
+    let ctx = Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler,
+    });
     let node = Arc::new(NodeStorage::new(
-        Arc::new(NodeContext { config, store_meta }),
+        ctx,
         storage,
         snapshots,
         tso.heartbeats(),
+        tso.scheduler(),
+        crate::command::Store {
+            store_id: 1,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
     let peer_server = PeerServer::serve(
         socket.listen(crate::server::LISTEN_BACKLOG).unwrap(),
@@ -1027,10 +1051,7 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
     })
     .await
     .unwrap();
-    let error = node
-        .start(tso.client(), tso.addresses(), tso.stop_receiver())
-        .await
-        .unwrap_err();
+    let error = node.start(tso.stop_receiver()).await.unwrap_err();
     assert!(matches!(
         error,
         crate::node::NodeStartError::Region {

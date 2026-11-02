@@ -10,27 +10,17 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use topology::{REGION_START, bootstrap_topology, discover_route, join_topology};
 
-use crate::command::{PeerAddressRequest, RevisionRequest, Store};
+use crate::command::Store;
 use crate::config::Config;
-use crate::context::{NodeContext, StoreMeta};
+use crate::context::{NodeContext, SchedulerHandle, StoreMeta};
 use crate::node::NodeStorage;
-use crate::scheduler::{
-    Client, ControlPlaneOperation, HeartbeatConfig, HeartbeatState, RemoteRejection,
-};
+use crate::scheduler::{Client, ControlPlaneOperation, HeartbeatState, SchedulerError};
 use crate::tasks::join_error;
 
 const STORE_ID_COUNT: u32 = 1;
 
 pub(crate) struct AssembledNode {
     pub(crate) node: Arc<NodeStorage>,
-    pub(crate) client: Client,
-    pub(crate) store: Store,
-    pub(crate) heartbeat_rx: watch::Receiver<Arc<HeartbeatState>>,
-    pub(crate) revision_tx: mpsc::Sender<RevisionRequest>,
-    pub(crate) revision_rx: mpsc::Receiver<RevisionRequest>,
-    pub(crate) address_tx: mpsc::Sender<PeerAddressRequest>,
-    pub(crate) address_rx: mpsc::Receiver<PeerAddressRequest>,
-    pub(crate) heartbeats: HeartbeatConfig,
     pub(crate) observation_interval: Duration,
 }
 
@@ -135,12 +125,7 @@ pub(crate) async fn assemble(
         .await?;
         check_cancelled(&mut stop)?;
     }
-    let store_interval = Duration::from_millis(config.scheduler.store_heartbeat_interval_ms);
-    let region_interval = Duration::from_millis(config.scheduler.region_heartbeat_interval_ms);
-    let heartbeats = HeartbeatConfig::new(store_interval, region_interval);
-    let observation_interval = Duration::from_secs(1)
-        .min(store_interval)
-        .min(region_interval);
+    let observation_interval = Duration::from_secs(1);
     let capacity = store_meta
         .regions()
         .len()
@@ -148,19 +133,29 @@ pub(crate) async fn assemble(
         .expect("request channel capacity overflowed");
     let (revision_tx, revision_rx) = mpsc::channel(capacity);
     let (address_tx, address_rx) = mpsc::channel(capacity);
-    let (heartbeat_tx, heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
-    let ctx = Arc::new(NodeContext { config, store_meta });
-    let node = Arc::new(NodeStorage::new(ctx, storage, snapshots, heartbeat_tx));
-    Ok(AssembledNode {
-        node,
+    let (heartbeat_tx, _) = watch::channel(Arc::new(HeartbeatState::Pending));
+    let ctx = Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler: SchedulerHandle {
+            revisions: revision_tx,
+            addresses: address_tx,
+        },
+    });
+    let node = Arc::new(NodeStorage::new(
+        ctx,
+        storage,
+        snapshots,
+        heartbeat_tx,
         client,
         store,
-        heartbeat_rx,
-        revision_tx,
-        revision_rx,
-        address_tx,
-        address_rx,
-        heartbeats,
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
+    ));
+    Ok(AssembledNode {
+        node,
         observation_interval,
     })
 }
@@ -184,7 +179,7 @@ pub enum BootstrapError {
     Scheduler {
         operation: ControlPlaneOperation,
         #[source]
-        source: RemoteRejection,
+        source: SchedulerError,
     },
     #[error("node bootstrap was canceled")]
     Canceled,

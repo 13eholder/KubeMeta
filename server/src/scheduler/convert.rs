@@ -41,35 +41,35 @@ pub(crate) struct RegionHeartbeat {
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 #[error("{message}")]
-pub(crate) struct RemoteRejection {
-    kind: RemoteRejectionKind,
+pub(crate) struct SchedulerError {
+    kind: SchedulerErrorKind,
     message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RemoteRejectionKind {
+enum SchedulerErrorKind {
     RegionNotFound,
     StoreNotFound,
     AlreadyBootstrapped { region_id: u64 },
     Other,
 }
 
-impl RemoteRejection {
-    fn new(kind: RemoteRejectionKind, message: String) -> Self {
+impl SchedulerError {
+    fn new(kind: SchedulerErrorKind, message: String) -> Self {
         Self { kind, message }
     }
 
     pub(crate) fn is_region_not_found(&self) -> bool {
-        self.kind == RemoteRejectionKind::RegionNotFound
+        self.kind == SchedulerErrorKind::RegionNotFound
     }
 
     pub(crate) fn is_store_not_found(&self) -> bool {
-        self.kind == RemoteRejectionKind::StoreNotFound
+        self.kind == SchedulerErrorKind::StoreNotFound
     }
 
     pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {
         match self.kind {
-            RemoteRejectionKind::AlreadyBootstrapped { region_id } => Some(region_id),
+            SchedulerErrorKind::AlreadyBootstrapped { region_id } => Some(region_id),
             _ => None,
         }
     }
@@ -79,45 +79,43 @@ impl RemoteRejection {
     }
 }
 
-impl From<native::Error> for RemoteRejection {
+impl From<native::Error> for SchedulerError {
     fn from(error: native::Error) -> Self {
         let kind = match error.kind {
-            Some(native::error::Kind::RegionNotFound(_)) => RemoteRejectionKind::RegionNotFound,
-            Some(native::error::Kind::StoreNotFound(_)) => RemoteRejectionKind::StoreNotFound,
+            Some(native::error::Kind::RegionNotFound(_)) => SchedulerErrorKind::RegionNotFound,
+            Some(native::error::Kind::StoreNotFound(_)) => SchedulerErrorKind::StoreNotFound,
             Some(native::error::Kind::AlreadyBootstrapped(error)) => {
-                RemoteRejectionKind::AlreadyBootstrapped {
+                SchedulerErrorKind::AlreadyBootstrapped {
                     region_id: error.region_id,
                 }
             }
-            _ => RemoteRejectionKind::Other,
+            _ => SchedulerErrorKind::Other,
         };
         Self::new(kind, error.message)
     }
 }
 
-pub(super) enum Envelope {
-    Accepted,
-    Rejected(RemoteRejection),
-    ForeignCluster,
-}
-
-pub(super) fn validate(cluster_id: u64, header: Option<&native::ResponseHeader>) -> Envelope {
+pub(super) fn validate(
+    cluster_id: u64,
+    header: Option<&native::ResponseHeader>,
+) -> Result<(), SchedulerError> {
     let header = header.expect("scheduler response must carry a header");
-    if header.cluster_id != cluster_id {
-        return Envelope::ForeignCluster;
-    }
+    assert_eq!(
+        header.cluster_id, cluster_id,
+        "scheduler response cluster id mismatch"
+    );
     match header.error.clone() {
-        Some(error) => Envelope::Rejected(RemoteRejection::from(error)),
-        None => Envelope::Accepted,
+        Some(error) => Err(SchedulerError::from(error)),
+        None => Ok(()),
     }
 }
 
 pub(super) fn validate_discovery(
     header: Option<&native::ResponseHeader>,
-) -> Result<u64, RemoteRejection> {
+) -> Result<u64, SchedulerError> {
     let header = header.expect("scheduler discovery response must carry a header");
     if let Some(error) = header.error.clone() {
-        return Err(RemoteRejection::from(error));
+        return Err(SchedulerError::from(error));
     }
     assert_ne!(header.cluster_id, 0, "scheduler reported a zero cluster id");
     Ok(header.cluster_id)

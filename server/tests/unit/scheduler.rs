@@ -2,7 +2,7 @@ use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 
 use super::test_support::SchedulerHarness;
-use super::{Client, RemoteRejection};
+use super::{Client, RegionHeartbeatEvent, SchedulerError};
 use crate::command::{Peer, RegionEpoch, Store};
 use crate::scheduler::{BootstrapInput, RegionHeartbeat};
 
@@ -32,8 +32,8 @@ fn already_bootstrapped() -> native::Error {
         )),
     }
 }
-fn remote_rejection(error: native::Error) -> RemoteRejection {
-    RemoteRejection::from(error)
+fn remote_rejection(error: native::Error) -> SchedulerError {
+    SchedulerError::from(error)
 }
 #[test]
 fn test_already_bootstrapped_is_recognized() {
@@ -45,9 +45,7 @@ fn test_already_bootstrapped_is_recognized() {
 async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
-    let mut client = Client::connect(scheduler.endpoint())
-        .await
-        .unwrap();
+    let mut client = Client::connect(scheduler.endpoint()).await.unwrap();
 
     let mut stores = Vec::new();
     for index in 0..3u64 {
@@ -70,47 +68,46 @@ async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
         })
         .collect();
     client
-        .bootstrap(
-            &BootstrapInput {
-                store_id: stores[0],
-                region: crate::command::Region {
-                    region_id,
-                    peers: peers.clone(),
-                    range: crate::command::Interval {
-                        start_key: Bytes::from_static(b"/registry/"),
-                        end_key: Bytes::from_static(b"/registry0"),
-                    },
-                    epoch: RegionEpoch {
-                        version: 1,
-                        conf_ver: 1,
-                    },
+        .bootstrap(&BootstrapInput {
+            store_id: stores[0],
+            region: crate::command::Region {
+                region_id,
+                peers: peers.clone(),
+                range: crate::command::Interval {
+                    start_key: Bytes::from_static(b"/registry/"),
+                    end_key: Bytes::from_static(b"/registry0"),
+                },
+                epoch: RegionEpoch {
+                    version: 1,
+                    conf_ver: 1,
                 },
             },
-        )
-        .await
-        .unwrap();
-
-    let mut stream = client.region_heartbeat(region_id).await;
-    let leader = peers[1];
-    stream
-        .exchange(RegionHeartbeat {
-            region_id,
-            store_id: leader.store_id,
-            start_key: Bytes::from_static(b"/registry/"),
-            end_key: Bytes::from_static(b"/registry0"),
-            peer_id: leader.peer_id,
-            epoch: RegionEpoch {
-                version: 1,
-                conf_ver: 1,
-            },
-            peers: peers.clone(),
-            leader_id: Some(leader.peer_id),
-            leader_store_id: Some(leader.store_id),
-            leader_term: 4,
-            watermark: 29,
         })
         .await
         .unwrap();
+
+    let leader = peers[1];
+    let mut session = client.open_region_heartbeat().await;
+    assert!(session.try_send(RegionHeartbeat {
+        region_id,
+        store_id: leader.store_id,
+        start_key: Bytes::from_static(b"/registry/"),
+        end_key: Bytes::from_static(b"/registry0"),
+        peer_id: leader.peer_id,
+        epoch: RegionEpoch {
+            version: 1,
+            conf_ver: 1,
+        },
+        peers: peers.clone(),
+        leader_id: Some(leader.peer_id),
+        leader_store_id: Some(leader.store_id),
+        leader_term: 4,
+        watermark: 29,
+    }));
+    assert!(matches!(
+        session.next_event().await,
+        RegionHeartbeatEvent::Accepted { region_id: accepted } if accepted == region_id
+    ));
     let route = client
         .get_region(Bytes::from_static(b"/registry/pods"))
         .await
@@ -124,9 +121,7 @@ async fn test_region_heartbeat_full_state_is_accepted_and_recorded() {
 async fn test_bootstrap_multi_peer_roundtrip() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
-    let mut client = Client::connect(scheduler.endpoint())
-        .await
-        .unwrap();
+    let mut client = Client::connect(scheduler.endpoint()).await.unwrap();
 
     let mut stores = Vec::new();
     for index in 0..3u64 {
@@ -164,23 +159,21 @@ async fn test_bootstrap_multi_peer_roundtrip() {
     let mut shuffled = peers.clone();
     shuffled.reverse();
     client
-        .bootstrap(
-            &BootstrapInput {
-                store_id: stores[0],
-                region: crate::command::Region {
-                    region_id,
-                    peers: shuffled,
-                    range: crate::command::Interval {
-                        start_key: Bytes::from_static(b"/registry/"),
-                        end_key: Bytes::from_static(b"/registry0"),
-                    },
-                    epoch: RegionEpoch {
-                        version: 1,
-                        conf_ver: 1,
-                    },
+        .bootstrap(&BootstrapInput {
+            store_id: stores[0],
+            region: crate::command::Region {
+                region_id,
+                peers: shuffled,
+                range: crate::command::Interval {
+                    start_key: Bytes::from_static(b"/registry/"),
+                    end_key: Bytes::from_static(b"/registry0"),
+                },
+                epoch: RegionEpoch {
+                    version: 1,
+                    conf_ver: 1,
                 },
             },
-        )
+        })
         .await
         .unwrap();
 
@@ -207,10 +200,7 @@ async fn test_bootstrap_multi_peer_roundtrip() {
     assert_eq!(route.region.peers, peers);
     assert_eq!(route.leader, None);
     assert_eq!(route.leader_term, None);
-    assert_eq!(
-        client.get_region_by_id(region_id).await.unwrap(),
-        route
-    );
+    assert_eq!(client.get_region_by_id(region_id).await.unwrap(), route);
     scheduler.stop().await;
 }
 
@@ -218,9 +208,7 @@ async fn test_bootstrap_multi_peer_roundtrip() {
 async fn test_get_stores_return_registered_addresses() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
-    let mut client = Client::connect(scheduler.endpoint())
-        .await
-        .unwrap();
+    let mut client = Client::connect(scheduler.endpoint()).await.unwrap();
     let mut expected = Vec::new();
     for index in 0..2u64 {
         let store_id = client.alloc_id(1).await.unwrap().first_id;
@@ -242,9 +230,7 @@ async fn test_get_stores_return_registered_addresses() {
 async fn test_get_region_without_bootstrap_record_is_region_not_found() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
-    let mut client = Client::connect(scheduler.endpoint())
-        .await
-        .unwrap();
+    let mut client = Client::connect(scheduler.endpoint()).await.unwrap();
     let error = client
         .get_region(Bytes::from_static(b"/registry/"))
         .await

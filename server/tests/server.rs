@@ -652,9 +652,7 @@ async fn test_server_restart_identity_fixed() {
         scheduler.endpoint().parse().unwrap(),
         dirs.data.clone(),
         dirs.snap.clone(),
-    )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
-    .unwrap();
+    );
     verify_identity_restart(cluster_id, scheduler, config, dirs, true).await;
 }
 
@@ -669,9 +667,7 @@ async fn test_server_restart_identity_port_zero() {
         scheduler.endpoint().parse().unwrap(),
         dirs.data.clone(),
         dirs.snap.clone(),
-    )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
-    .unwrap();
+    );
     verify_identity_restart(cluster_id, scheduler, config, dirs, false).await;
 }
 

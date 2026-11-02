@@ -2,16 +2,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::command::{
-    ExecutionError, KeyInterval, KeyRange, Peer as CommandPeer, RangeCommand,
-    RangeOutcome, Region, RegionContext, RevisionRequest, TxnCommand, TxnOutcome,
+    ExecutionError, KeyInterval, KeyRange, Peer as CommandPeer, RangeCommand, RangeOutcome, Region,
+    RegionContext, TxnCommand, TxnOutcome,
 };
-use crate::scheduler::RegionHeartbeat;
 use crate::context::{NodeContext, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
+use crate::scheduler::RegionHeartbeat;
 use crate::tasks::TaskSet;
 
 mod execution;
@@ -34,12 +33,11 @@ impl Peer {
         region_id: u64,
         ctx: Arc<NodeContext>,
         raft_group: RaftGroup,
-        revision_tx: mpsc::Sender<RevisionRequest>,
         tasks: Arc<TaskSet>,
     ) -> Self {
         let execution = Arc::new(PeerExecution::new(
             ctx.config.node.admission_permits.get(),
-            revision_tx,
+            &ctx,
             tasks,
         ));
         let peer = Self {

@@ -9,8 +9,8 @@ use tokio::sync::watch;
 use super::execution::{AdmissionGate, WriteStage};
 use super::*;
 use crate::command::{
-    Peer as CommandPeer, PutCommand, RangeCommand, RangeOption, RegionEpoch, RevisionRequest,
-    TxnFailure, TxnOption, TxnResult, TxnSuccess, allocate_revision,
+    Peer as CommandPeer, PutCommand, RangeCommand, RangeOption, RegionEpoch, TxnFailure, TxnOption,
+    TxnResult, TxnSuccess, allocate_revision,
 };
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::test_support::{TsoFixture, configs, raft_group, tso_fixture, unique_dir};
@@ -58,7 +58,13 @@ fn bounded_range(start: &[u8], end: &[u8]) -> RangeCommand {
 }
 
 /// 经公开添加 API 建立的单 Region 共享上下文；Region 范围由调用方给定。
-fn ctx_with_region(peer_id: u64, start: &[u8], end: &[u8], bootstrap: bool) -> Arc<NodeContext> {
+fn ctx_with_region(
+    peer_id: u64,
+    start: &[u8],
+    end: &[u8],
+    bootstrap: bool,
+    scheduler: crate::context::SchedulerHandle,
+) -> Arc<NodeContext> {
     let mut config = configs();
     config.cluster.bootstrap = bootstrap;
     let mut store_meta = StoreMeta::new(1, 1);
@@ -74,39 +80,42 @@ fn ctx_with_region(peer_id: u64, start: &[u8], end: &[u8], bootstrap: bool) -> A
             store_id: store_meta.store_id,
         }],
     });
-    Arc::new(NodeContext { config, store_meta })
+    Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler,
+    })
 }
 
-async fn peer_over(
-    ctx: Arc<NodeContext>,
-    revision_tx: tokio::sync::mpsc::Sender<RevisionRequest>,
-) -> (Peer, Arc<TaskSet>) {
+async fn peer_over(ctx: Arc<NodeContext>) -> (Peer, Arc<TaskSet>) {
     let tasks = Arc::new(TaskSet::new());
-    let peer = Peer::new(
-        1,
-        1,
-        ctx,
-        raft_group().await,
-        revision_tx,
-        Arc::clone(&tasks),
-    );
+    let peer = Peer::new(1, 1, ctx, raft_group().await, Arc::clone(&tasks));
     peer.start(far_deadline()).await.unwrap();
     (peer, tasks)
 }
 
 async fn peer() -> (Peer, Arc<TaskSet>, TsoFixture) {
     let fixture = tso_fixture(1).await;
-    let (peer, tasks) = peer_over(
-        ctx_with_region(1, b"/registry/", b"/registry0", true),
-        fixture.client(),
-    )
+    let (peer, tasks) = peer_over(ctx_with_region(
+        1,
+        b"/registry/",
+        b"/registry0",
+        true,
+        fixture.scheduler_handle(),
+    ))
     .await;
     (peer, tasks, fixture)
 }
 
 async fn peer_with_identity(peer_id: u64, bootstrap: bool) -> (Peer, Arc<TaskSet>, TsoFixture) {
     let fixture = tso_fixture(1).await;
-    let ctx = ctx_with_region(peer_id, b"/registry/", b"/registry0", bootstrap);
+    let ctx = ctx_with_region(
+        peer_id,
+        b"/registry/",
+        b"/registry0",
+        bootstrap,
+        fixture.scheduler_handle(),
+    );
     let config = configs();
     let storage = SharedStorage::open(&unique_dir("raft")).unwrap();
     let snapshot_manager = SnapshotManager::new(config.storage.snap_dir.clone());
@@ -117,20 +126,13 @@ async fn peer_with_identity(peer_id: u64, bootstrap: bool) -> (Peer, Arc<TaskSet
         &snapshot_manager,
         &config.raft,
         &storage,
-        fixture.addresses(),
+        &ctx.scheduler,
     )
     .await
     .unwrap();
     let tasks = Arc::new(TaskSet::new());
     (
-        Peer::new(
-            peer_id,
-            1,
-            ctx,
-            raft_group,
-            fixture.client(),
-            Arc::clone(&tasks),
-        ),
+        Peer::new(peer_id, 1, ctx, raft_group, Arc::clone(&tasks)),
         tasks,
         fixture,
     )
@@ -169,15 +171,13 @@ async fn test_peer_mismatched_region() {
 #[tokio::test]
 async fn test_region_bounds() {
     let fixture = tso_fixture(1).await;
-    let (peer, tasks) = peer_over(
-        ctx_with_region(
-            1,
-            b"/registry/pods/default/a",
-            b"/registry/pods/default/m",
-            true,
-        ),
-        fixture.client(),
-    )
+    let (peer, tasks) = peer_over(ctx_with_region(
+        1,
+        b"/registry/pods/default/a",
+        b"/registry/pods/default/m",
+        true,
+        fixture.scheduler_handle(),
+    ))
     .await;
 
     // 左边界接受：key == start。
@@ -426,10 +426,13 @@ async fn test_peer_empty_latest_range_advances_watermark_and_negative_is_empty()
     )
     .await
     .unwrap();
-    let (peer, tasks) = peer_over(
-        ctx_with_region(1, b"/registry/", b"/registry0", true),
-        fixture.client(),
-    )
+    let (peer, tasks) = peer_over(ctx_with_region(
+        1,
+        b"/registry/",
+        b"/registry0",
+        true,
+        fixture.scheduler_handle(),
+    ))
     .await;
     let latest = peer
         .range(
@@ -571,12 +574,17 @@ async fn test_peer_expired_write_does_not_consume_revision() {
 
 #[tokio::test]
 async fn test_peer_new_rejects_identity_mismatch() {
-    let ctx = ctx_with_region(1, b"/registry/", b"/registry0", true);
+    let ctx = ctx_with_region(
+        1,
+        b"/registry/",
+        b"/registry0",
+        true,
+        crate::context::test_scheduler_handle(),
+    );
     let group = raft_group().await;
     let cleanup_group = group.clone();
-    let (revision_tx, _revision_rx) = tokio::sync::mpsc::channel(1);
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Peer::new(7, 1, ctx, group, revision_tx, Arc::new(TaskSet::new()))
+        Peer::new(7, 1, ctx, group, Arc::new(TaskSet::new()))
     }));
     assert!(attempt.is_err());
     cleanup_group.shutdown().await;
@@ -937,7 +945,13 @@ fn test_admission_gate_blocks_revision_reject_reentry_after_close() {
 
 #[tokio::test]
 async fn test_persisted_member_store_mismatch() {
-    let ctx = ctx_with_region(1, b"/registry/", b"/registry0", true);
+    let ctx = ctx_with_region(
+        1,
+        b"/registry/",
+        b"/registry0",
+        true,
+        crate::context::test_scheduler_handle(),
+    );
     let group = raft_group().await;
     group
         .raft_for_test()
@@ -965,10 +979,9 @@ async fn test_persisted_member_store_mismatch() {
         )
         .await
         .unwrap();
-    let (revision_tx, _revision_rx) = tokio::sync::mpsc::channel(1);
     let tasks = Arc::new(TaskSet::new());
     let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Peer::new(1, 1, ctx, group.clone(), revision_tx, Arc::clone(&tasks))
+        Peer::new(1, 1, ctx, group.clone(), Arc::clone(&tasks))
     }));
     assert!(rejected.is_err());
     tasks.close_external_producers();

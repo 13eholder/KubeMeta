@@ -4,9 +4,7 @@ use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 
 use super::*;
-use crate::command::{
-    Interval, Peer, Region, RegionEpoch, RegionRoute, Store, TsoRange,
-};
+use crate::command::{Interval, Peer, Region, RegionEpoch, RegionRoute, Store, TsoRange};
 
 const CLUSTER: u64 = 41;
 
@@ -123,16 +121,9 @@ fn test_route_and_entity_conversions() {
 
 #[test]
 fn test_envelope_validation() {
-    assert!(matches!(
-        validate(CLUSTER, Some(&acknowledged())),
-        Envelope::Accepted
-    ));
-    assert!(matches!(
-        validate(CLUSTER + 1, Some(&acknowledged())),
-        Envelope::ForeignCluster
-    ));
+    validate(CLUSTER, Some(&acknowledged())).unwrap();
 
-    let Envelope::Rejected(remote) = validate(
+    let remote = validate(
         CLUSTER,
         Some(&native::ResponseHeader {
             cluster_id: CLUSTER,
@@ -143,12 +134,11 @@ fn test_envelope_validation() {
                 )),
             }),
         }),
-    ) else {
-        panic!("remote business error must remain typed");
-    };
+    )
+    .unwrap_err();
     assert!(remote.is_region_not_found());
 
-    let Envelope::Rejected(remote) = validate(
+    let remote = validate(
         CLUSTER,
         Some(&native::ResponseHeader {
             cluster_id: CLUSTER,
@@ -163,10 +153,15 @@ fn test_envelope_validation() {
                 )),
             }),
         }),
-    ) else {
-        panic!("remote bootstrap error must remain typed");
-    };
+    )
+    .unwrap_err();
     assert_eq!(remote.already_bootstrapped_region_id(), Some(7));
+}
+
+#[test]
+#[should_panic(expected = "scheduler response cluster id mismatch")]
+fn test_foreign_cluster_response_is_fatal() {
+    let _ = validate(CLUSTER + 1, Some(&acknowledged()));
 }
 
 #[test]
@@ -183,9 +178,9 @@ fn test_discovery_validation() {
         cluster_id: CLUSTER,
         error: Some(native::Error {
             message: String::from("store 10 is not registered"),
-            kind: Some(native::error::Kind::StoreNotFound(
-                native::StoreNotFound { store_id: 10 },
-            )),
+            kind: Some(native::error::Kind::StoreNotFound(native::StoreNotFound {
+                store_id: 10,
+            })),
         }),
     }))
     .unwrap_err();

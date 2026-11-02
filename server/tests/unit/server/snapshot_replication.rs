@@ -103,14 +103,34 @@ impl Replica {
                 })
                 .collect(),
         });
-        let ctx = Arc::new(NodeContext { config, store_meta });
+        let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
+        let ctx = Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler,
+        });
         let storage = SharedStorage::open(&data_dir).unwrap();
         let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
         for store in peers.values() {
             tso.register(store).await;
         }
         let snapshots = crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone());
-        let node = Arc::new(NodeStorage::new(ctx, storage, snapshots, tso.heartbeats()));
+        let node = Arc::new(NodeStorage::new(
+            ctx,
+            storage,
+            snapshots,
+            tso.heartbeats(),
+            tso.scheduler(),
+            crate::command::Store {
+                store_id: 1,
+                client_address: String::from("127.0.0.1:0"),
+                peer_address: String::from("127.0.0.1:0"),
+            },
+            crate::node::SchedulerPorts {
+                revisions: revision_rx,
+                addresses: address_rx,
+            },
+        ));
         let peer_addr = socket.local_addr().unwrap();
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let (peer_shutdown, peer_task) = if let Some(chunks) = chunks {
@@ -130,9 +150,7 @@ impl Replica {
         } else {
             PeerServer::serve(listener, node.clone()).into_parts()
         };
-        let _ = node
-            .start(tso.client(), tso.addresses(), tso.stop_receiver())
-            .await;
+        let _ = node.start(tso.stop_receiver()).await;
         Self {
             node,
             peer_shutdown,

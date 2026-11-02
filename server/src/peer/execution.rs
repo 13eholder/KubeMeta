@@ -130,12 +130,12 @@ pub(super) struct PeerExecution {
 impl PeerExecution {
     pub(super) fn new(
         permit_capacity: usize,
-        tso: mpsc::Sender<RevisionRequest>,
+        ctx: &crate::context::NodeContext,
         tasks: Arc<TaskSet>,
     ) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(permit_capacity)),
-            tso,
+            tso: ctx.scheduler.revisions.clone(),
             tasks,
             writes: Arc::new(WriteCoordinator::new()),
             reads: Arc::new(ReadCoordinator::new()),

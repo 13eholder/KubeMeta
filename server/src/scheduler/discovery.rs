@@ -1,73 +1,99 @@
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout_at;
 
-use super::{Client, ClientRunError, RemoteRejection};
+use super::{Client, ClientRunError, SchedulerError};
 use crate::command::{PeerAddressFailure, PeerAddressRequest};
 
-pub(super) async fn run(
-    mut client: Client,
-    mut receiver: mpsc::Receiver<PeerAddressRequest>,
-    mut stop: watch::Receiver<bool>,
-) -> Result<(), ClientRunError> {
-    loop {
-        if *stop.borrow_and_update() {
-            close(&mut receiver);
-            return Ok(());
+pub(crate) struct AddressWorker {
+    client: Client,
+    requests: mpsc::Receiver<PeerAddressRequest>,
+    stop: watch::Receiver<bool>,
+}
+
+impl AddressWorker {
+    pub(crate) fn new(
+        client: Client,
+        requests: mpsc::Receiver<PeerAddressRequest>,
+        stop: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            client,
+            requests,
+            stop,
         }
-        let mut request = tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                changed.expect("client stop sender must outlive address discovery");
-                continue;
+    }
+
+    pub(crate) async fn run(mut self) -> Result<(), ClientRunError> {
+        loop {
+            if *self.stop.borrow_and_update() {
+                self.stop().await;
+                return Ok(());
             }
-            request = receiver.recv() => match request {
-                Some(request) => request,
-                None => return Err(ClientRunError::AddressRequestsClosed),
-            }
-        };
+            let request = tokio::select! {
+                biased;
+                changed = self.stop.changed() => {
+                    changed.expect("client stop sender must outlive address discovery");
+                    if *self.stop.borrow_and_update() {
+                        self.stop().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                request = self.requests.recv() => match request {
+                    Some(request) => request,
+                    None => return Err(ClientRunError::AddressRequestsClosed),
+                }
+            };
+            self.handle(request).await;
+        }
+    }
+
+    async fn handle(&mut self, mut request: PeerAddressRequest) {
         if request.reply.is_closed() {
-            continue;
+            return;
         }
-        let operation = client.get_store(request.store_id);
+        let mut stop = self.stop.clone();
+        let operation = self.client.get_store(request.store_id);
         tokio::pin!(operation);
         let result = loop {
             tokio::select! {
                 biased;
-                _ = request.reply.closed() => break None,
+                _ = request.reply.closed() => return,
                 changed = stop.changed() => {
                     changed.expect("client stop sender must outlive address discovery");
                     if *stop.borrow_and_update() {
                         let _ = request.reply.send(Err(PeerAddressFailure::Closed));
-                        close(&mut receiver);
-                        return Ok(());
+                        return;
                     }
                 }
                 result = timeout_at(request.deadline, &mut operation) => {
-                    break Some(match result {
+                    break match result {
                         Ok(Ok(store)) => Ok(store.peer_address),
-                        Ok(Err(error)) => Err(failure(error)),
+                        Ok(Err(source)) => Err(failure(source)),
                         Err(_) => Err(PeerAddressFailure::DeadlineExceeded),
-                    });
+                    };
                 }
             }
         };
-        if let Some(result) = result {
-            let _ = request.reply.send(result);
+        let _ = request.reply.send(result);
+    }
+
+    async fn stop(&mut self) {
+        self.requests.close();
+        while let Ok(request) = self.requests.try_recv() {
+            let _ = request.reply.send(Err(PeerAddressFailure::Closed));
         }
     }
 }
 
-fn failure(error: RemoteRejection) -> PeerAddressFailure {
-    if error.is_store_not_found() {
+fn failure(source: SchedulerError) -> PeerAddressFailure {
+    if source.is_store_not_found() {
         PeerAddressFailure::StoreNotFound
     } else {
-        PeerAddressFailure::InvalidResponse(error.to_string().into())
+        PeerAddressFailure::InvalidResponse(source.to_string().into())
     }
 }
 
-fn close(receiver: &mut mpsc::Receiver<PeerAddressRequest>) {
-    receiver.close();
-    while let Ok(request) = receiver.try_recv() {
-        let _ = request.reply.send(Err(PeerAddressFailure::Closed));
-    }
-}
+#[cfg(test)]
+#[path = "../../tests/unit/scheduler/discovery.rs"]
+mod tests;

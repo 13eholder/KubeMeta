@@ -89,12 +89,13 @@ async fn test_region_descriptors_invalid() {
 
     // 经历失败的同一 StoreMeta 直接共享并装配真实组：
     // log_store 与 Peer 使用同一 Region ID，key 落在该 Region 描述范围内。
+    let fixture = crate::node::test_support::tso_fixture(1).await;
     let ctx = Arc::new(NodeContext {
         config: test_support::configs(),
         store_meta: meta,
+        scheduler: fixture.scheduler_handle(),
     });
     let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
-    let fixture = crate::node::test_support::tso_fixture(1).await;
     let config = test_support::configs();
     let snapshot_manager = SnapshotManager::new(config.storage.snap_dir.clone());
     let raft_group = create_raft(
@@ -104,19 +105,12 @@ async fn test_region_descriptors_invalid() {
         &snapshot_manager,
         &config.raft,
         &storage,
-        fixture.addresses(),
+        &ctx.scheduler,
     )
     .await
     .unwrap();
     let tasks = Arc::new(TaskSet::new());
-    let peer = Peer::new(
-        7,
-        7,
-        Arc::clone(&ctx),
-        raft_group,
-        fixture.client(),
-        Arc::clone(&tasks),
-    );
+    let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group, Arc::clone(&tasks));
     peer.start(far_deadline()).await.unwrap();
 
     let write = peer

@@ -17,8 +17,8 @@ use crate::command::{
 use crate::config::{ClusterConfig, Config};
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
-use crate::scheduler::test_support::{SchedulerHarness, TempDir, scheduler_client, scheduler_view};
 use crate::scheduler::Client;
+use crate::scheduler::test_support::{SchedulerHarness, TempDir, scheduler_client, scheduler_view};
 
 const CLUSTER: u64 = 71;
 const REGISTRY_START: &[u8] = b"/registry/";
@@ -382,8 +382,8 @@ async fn test_join_single_replica() {
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
     let discovered = join_topology(&mut client, view.stores[0].store_id, 1, &mut stop)
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     assert_eq!(discovered.region_id, region.region_id);
     assert_eq!(
         discovered.peers,
@@ -407,8 +407,8 @@ async fn test_already_bootstrapped_matching_record_is_adopted() {
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
     let discovered = bootstrap_topology(&mut client, second, 2, &mut stop)
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     assert_eq!(discovered.region_id, prewritten);
 
     let view = scheduler_view(scheduler.address(), CLUSTER).await;
@@ -455,9 +455,7 @@ async fn test_already_bootstrapped_mismatching_record_is_rejected() {
 
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
-    match bootstrap_topology(&mut client, first, 3, &mut stop)
-    .await
-    {
+    match bootstrap_topology(&mut client, first, 3, &mut stop).await {
         Ok(_) => panic!("a mismatching record must not be adopted"),
         Err(BootstrapError::Topology { .. }) => {}
         Err(other) => panic!("expected a topology error, got {other}"),
@@ -618,17 +616,30 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     let store_meta = restart_store_meta();
     storage.persist_identity(CLUSTER, RESTART_STORE).unwrap();
     storage.persist_regions(store_meta.regions()).unwrap();
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
-        Arc::new(NodeContext { config, store_meta }),
+        Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler,
+        }),
         storage,
         snapshots,
         tso.heartbeats(),
+        tso.scheduler(),
+        crate::command::Store {
+            store_id: RESTART_STORE,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
-    node.start(tso.client(), tso.addresses(), tso.stop_receiver())
-        .await
-        .unwrap();
+    node.start(tso.stop_receiver()).await.unwrap();
 
     let write = node
         .txn(
@@ -667,17 +678,30 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     let (storage, snapshots, restored) = super::node::prepare(&config).await.unwrap();
     let store_meta = restored.expect("current store metadata must recover");
     assert_eq!(store_meta.local_peer(RESTART_REGION).peer_id, RESTART_PEER);
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
-        Arc::new(NodeContext { config, store_meta }),
+        Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler,
+        }),
         storage,
         snapshots,
         tso.heartbeats(),
+        tso.scheduler(),
+        crate::command::Store {
+            store_id: RESTART_STORE,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
     let listener = rebound.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
-    node.start(tso.client(), tso.addresses(), tso.stop_receiver())
-        .await
-        .unwrap();
+    node.start(tso.stop_receiver()).await.unwrap();
 
     assert_eq!(
         node.heartbeat_snapshot(RESTART_REGION).watermark,

@@ -2,12 +2,43 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::command::{Peer, Region};
+use tokio::sync::mpsc;
+
+use crate::command::{Peer, PeerAddressRequest, Region, RevisionRequest};
 use crate::config::Config;
 
 pub(crate) struct NodeContext {
     pub(crate) config: Config,
     pub(crate) store_meta: StoreMeta,
+    pub(crate) scheduler: SchedulerHandle,
+}
+
+pub(crate) struct SchedulerHandle {
+    pub(crate) revisions: mpsc::Sender<RevisionRequest>,
+    pub(crate) addresses: mpsc::Sender<PeerAddressRequest>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_scheduler_handle() -> SchedulerHandle {
+    test_scheduler_ports().0
+}
+
+#[cfg(test)]
+pub(crate) fn test_scheduler_ports() -> (
+    SchedulerHandle,
+    mpsc::Receiver<RevisionRequest>,
+    mpsc::Receiver<PeerAddressRequest>,
+) {
+    let (revisions, revision_rx) = mpsc::channel(64);
+    let (addresses, address_rx) = mpsc::channel(64);
+    (
+        SchedulerHandle {
+            revisions,
+            addresses,
+        },
+        revision_rx,
+        address_rx,
+    )
 }
 
 pub(crate) struct StoreMeta {

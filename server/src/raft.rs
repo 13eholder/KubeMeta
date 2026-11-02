@@ -24,7 +24,7 @@ use state_machine::StateMachine;
 pub(crate) use state_machine::ViewReader;
 use tokio::time::Instant;
 
-use crate::command::{Peer, PeerAddressRequest, RaftCommand, RaftOutcome};
+use crate::command::{Peer, RaftCommand, RaftOutcome};
 use crate::raft::state_machine::AppliedView;
 
 openraft::declare_raft_types!(
@@ -172,7 +172,7 @@ pub(crate) async fn create_raft(
     snapshot_manager: &SnapshotManager,
     raft_config: &crate::config::RaftConfig,
     storage: &SharedStorage,
-    address_tx: tokio::sync::mpsc::Sender<PeerAddressRequest>,
+    scheduler: &crate::context::SchedulerHandle,
 ) -> Result<RaftGroup, RaftStartError> {
     let log_store: RaftLogStore = storage.log_store(region_id);
     let snapshot_store = snapshot_manager
@@ -190,7 +190,7 @@ pub(crate) async fn create_raft(
         ..openraft::Config::default()
     }
     .validate()?;
-    let network = NetworkFactory::new(cluster_id, region_id, peer_id, address_tx);
+    let network = NetworkFactory::new(cluster_id, region_id, peer_id, scheduler.addresses.clone());
     let raft =
         openraft::Raft::new(peer_id, Arc::new(config), network, log_store, state_machine).await?;
     Ok(RaftGroup { raft, view_reader })

@@ -1,6 +1,5 @@
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use super::*;
 
@@ -104,13 +103,6 @@ fn test_config_removed_identity_fields_rejected() {
 }
 
 #[test]
-fn test_scheduler_heartbeat_intervals_default() {
-    let config = Config::from_toml(VALID_TOML).unwrap();
-    assert_eq!(config.scheduler.store_heartbeat_interval_ms, 10_000);
-    assert_eq!(config.scheduler.region_heartbeat_interval_ms, 60_000);
-}
-
-#[test]
 fn test_node_absent_fields_default() {
     let config = Config::from_toml(VALID_TOML).unwrap();
     assert_eq!(config.node.command_timeout_ms, 3000);
@@ -123,8 +115,6 @@ fn test_config_new_fields() {
     assert_eq!(config.network.client_address, addr("127.0.0.1:2379"));
     assert_eq!(config.network.peer_address, addr("127.0.0.1:2381"));
     assert_eq!(config.scheduler.endpoint, addr("127.0.0.1:2380"));
-    assert_eq!(config.scheduler.store_heartbeat_interval_ms, 10_000);
-    assert_eq!(config.scheduler.region_heartbeat_interval_ms, 60_000);
     assert_eq!(config.node.command_timeout_ms, 3000);
     assert_eq!(config.node.admission_permits.get(), 128);
     assert_eq!(
@@ -135,29 +125,6 @@ fn test_config_new_fields() {
         config.storage.snap_dir,
         PathBuf::from("/tmp/kube-meta/snapshots")
     );
-}
-
-#[test]
-fn test_config_heartbeat_intervals_override() {
-    let config = new_config()
-        .with_heartbeat_intervals(Duration::from_millis(1500), Duration::from_secs(5))
-        .unwrap();
-    assert_eq!(config.scheduler.store_heartbeat_interval_ms, 1500);
-    assert_eq!(config.scheduler.region_heartbeat_interval_ms, 5000);
-}
-
-#[test]
-fn test_config_zero_heartbeat_interval_rejected() {
-    let error = new_config()
-        .with_heartbeat_intervals(Duration::ZERO, Duration::from_secs(5))
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        ConfigLoadError::Invalid {
-            field: "scheduler.store_heartbeat_interval_ms",
-            ..
-        }
-    ));
 }
 
 #[test]

@@ -18,7 +18,7 @@ use crate::node::test_support::{configs, raft_group};
 use crate::peer::Peer;
 use crate::tasks::TaskSet;
 
-fn ctx() -> Arc<NodeContext> {
+fn ctx(scheduler: crate::context::SchedulerHandle) -> Arc<NodeContext> {
     let config = configs();
     let mut store_meta = StoreMeta::new(1, 1);
     store_meta.add_region(crate::command::Region {
@@ -33,7 +33,11 @@ fn ctx() -> Arc<NodeContext> {
             store_id: store_meta.store_id,
         }],
     });
-    Arc::new(NodeContext { config, store_meta })
+    Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler,
+    })
 }
 
 fn route(region_id: u64) -> RegionContext {
@@ -66,15 +70,14 @@ fn point_range(key: &[u8]) -> RangeCommand {
 
 async fn staged_peer(
     ctx: &Arc<NodeContext>,
+    fixture: crate::node::test_support::TsoFixture,
 ) -> (Peer, Arc<TaskSet>, crate::node::test_support::TsoFixture) {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
     let tasks = Arc::new(TaskSet::new());
     let peer = Peer::new(
         1,
         1,
         Arc::clone(ctx),
         raft_group().await,
-        fixture.client(),
         Arc::clone(&tasks),
     );
     (peer, tasks, fixture)
@@ -91,8 +94,9 @@ async fn stop_peer(peer: &Peer, tasks: &TaskSet, fixture: crate::node::test_supp
 /// stage 只发布复制视图：复制查找命中，业务查找在 register 前确定拒绝。
 #[tokio::test]
 async fn test_stage_publishes_replication_view_only() {
-    let ctx = ctx();
-    let (peer, tasks, fixture) = staged_peer(&ctx).await;
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let ctx = ctx(fixture.scheduler_handle());
+    let (peer, tasks, fixture) = staged_peer(&ctx, fixture).await;
     let router = Router::new(Arc::clone(&ctx));
     router.stage(peer.clone());
 
@@ -120,8 +124,9 @@ async fn test_stage_publishes_replication_view_only() {
 /// register 均 fail-fast 且不覆盖已登记实例，原实例保持真实读写。
 #[tokio::test]
 async fn test_register_releases_business_view_and_rejections_fail_fast() {
-    let ctx = ctx();
-    let (peer, tasks, fixture) = staged_peer(&ctx).await;
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let ctx = ctx(fixture.scheduler_handle());
+    let (peer, tasks, fixture) = staged_peer(&ctx, fixture).await;
     let router = Router::new(Arc::clone(&ctx));
 
     let unstaged = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
@@ -154,8 +159,9 @@ async fn test_register_releases_business_view_and_rejections_fail_fast() {
 /// 描述也不占 permit；命中后照常真实读写。
 #[tokio::test]
 async fn test_router_epoch_mismatch_rejected() {
-    let ctx = ctx();
-    let (peer, tasks, fixture) = staged_peer(&ctx).await;
+    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let ctx = ctx(fixture.scheduler_handle());
+    let (peer, tasks, fixture) = staged_peer(&ctx, fixture).await;
     let router = Router::new(Arc::clone(&ctx));
     router.stage(peer.clone());
     peer.start(far_deadline()).await.unwrap();

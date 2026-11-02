@@ -54,7 +54,6 @@ async fn start_store(config: Config) -> (StoreHandle, Serving) {
 pub(crate) async fn serve_three_stores(
     scheduler_endpoint: SocketAddr,
     scheduler_address: SocketAddr,
-    region_interval: Duration,
 ) -> (Vec<StoreHandle>, Vec<TempDir>, Vec<Serving>) {
     let directories: Vec<_> = (0..3).map(|_| TempDir::new("server-n3")).collect();
     let mut starting = Vec::new();
@@ -73,9 +72,6 @@ pub(crate) async fn serve_three_stores(
             directory.path().join("snap"),
         );
         config.raft.region_start_timeout_ms = 10_000;
-        config.scheduler.store_heartbeat_interval_ms = 20;
-        config.scheduler.region_heartbeat_interval_ms =
-            u64::try_from(region_interval.as_millis()).unwrap();
         starting.push(tokio::spawn(start_store(config)));
     }
     let mut stores = Vec::new();
@@ -225,10 +221,30 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
                 })
                 .collect(),
         });
-        let ctx = Arc::new(NodeContext { config, store_meta });
+        let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
+        let ctx = Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler,
+        });
         let storage = crate::raft::SharedStorage::open(&unique_dir("node-cluster")).unwrap();
         let snapshots = crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone());
-        let node = Arc::new(NodeStorage::new(ctx, storage, snapshots, tso.heartbeats()));
+        let node = Arc::new(NodeStorage::new(
+            ctx,
+            storage,
+            snapshots,
+            tso.heartbeats(),
+            tso.scheduler(),
+            crate::command::Store {
+                store_id: peer_id * 10,
+                client_address: String::from("127.0.0.1:0"),
+                peer_address: String::from("127.0.0.1:0"),
+            },
+            crate::node::SchedulerPorts {
+                revisions: revision_rx,
+                addresses: address_rx,
+            },
+        ));
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
         nodes.push(NodeFixture { node, peer_server });
@@ -236,16 +252,10 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
     let mut joins = tokio::task::JoinSet::new();
     for fixture in nodes.iter().skip(1) {
         let node = Arc::clone(&fixture.node);
-        let revision_tx = tso.client();
-        let address_tx = tso.addresses();
         let stop = tso.stop_receiver();
-        joins.spawn(async move { node.start(revision_tx, address_tx, stop).await });
+        joins.spawn(async move { node.start(stop).await });
     }
-    nodes[0]
-        .node
-        .start(tso.client(), tso.addresses(), tso.stop_receiver())
-        .await
-        .unwrap();
+    nodes[0].node.start(tso.stop_receiver()).await.unwrap();
     while let Some(joined) = joins.join_next().await {
         joined.unwrap().unwrap();
     }

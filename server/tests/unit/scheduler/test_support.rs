@@ -174,11 +174,41 @@ pub(crate) async fn run_ports(
     client: super::Client,
     revisions: tokio::sync::mpsc::Receiver<crate::command::RevisionRequest>,
     addresses: tokio::sync::mpsc::Receiver<crate::command::PeerAddressRequest>,
-    stop: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), super::ClientRunError> {
-    tokio::try_join!(
-        super::tso::run(client.clone(), revisions, stop.clone()),
-        super::discovery::run(client, addresses, stop),
-    )
-    .map(|_| ())
+    let mut workers = tokio::task::JoinSet::new();
+    let tso = super::TsoWorker::new(client.clone(), revisions, stop.clone());
+    workers.spawn(async move { ("tso", tso.run().await) });
+    let address = super::AddressWorker::new(client, addresses, stop.clone());
+    workers.spawn(async move { ("peer address", address.run().await) });
+    loop {
+        if *stop.borrow_and_update() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                changed.expect("fixture stop sender must outlive the ports");
+            }
+            joined = workers.join_next() => {
+                return match joined {
+                    Some(Ok((worker, Ok(())))) => {
+                        Err(super::ClientRunError::WorkerExited { worker })
+                    }
+                    Some(Ok((_, Err(error)))) => Err(error),
+                    Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Some(Err(error)) => Err(super::ClientRunError::WorkerJoin(error)),
+                    None => Err(super::ClientRunError::WorkerExited { worker: "all" }),
+                };
+            }
+        }
+    }
+    let mut panic = None;
+    let failure =
+        crate::tasks::drain_workers(&mut workers, super::ClientRunError::WorkerJoin, &mut panic)
+            .await;
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
+    failure.map_or(Ok(()), Err)
 }

@@ -17,18 +17,13 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
-use super::{BindErrorSource, RunError, RunFailure, finalize_stop, readiness_matches};
+use super::{BindErrorSource, RunError, RunFailure, finalize_stop};
 use crate::bootstrap::BootstrapError;
 use crate::bootstrap::test_support::server_config;
-use crate::command::{Peer, RegionEpoch};
-use crate::scheduler::{
-    HeartbeatState, ObservationIdentity, RegionHeartbeat, RegionObservation, StoreHeartbeat,
-};
 use crate::config::{ClusterConfig, Config};
 use crate::scheduler::test_support::{
     SchedulerHarness, SchedulerView, TempDir, scheduler_client, scheduler_view,
 };
-use crate::scheduler::ControlPlaneReadiness;
 use crate::server::test_support::{serve_three_stores, stop_three_stores, wait_for_route_leader};
 
 const CLUSTER: u64 = 73;
@@ -97,6 +92,7 @@ async fn test_serve_serves_dynamic_identity_and_exits() {
     assert_eq!(region.peers.len(), 1);
     assert_eq!(region.peers[0].store_id, store.store_id);
 
+    let (leader, _) = wait_for_route_leader(scheduler.address(), None).await;
     let served = scheduler_view(scheduler.address(), CLUSTER).await;
     let route = &served.routes[0];
     let store = &served.stores[0];
@@ -113,68 +109,12 @@ async fn test_serve_serves_dynamic_identity_and_exits() {
         }),
         "the leader-only region heartbeat must record the leader in the scheduler"
     );
+    assert_eq!(leader.peer_id, peer.peer_id);
     assert!(route.leader_term.unwrap() >= 1);
     let _ = shutdown.send(());
     serving.await.unwrap().unwrap();
     assert!(TcpStream::connect(address).await.is_err());
     scheduler.stop().await;
-}
-
-#[test]
-fn test_listener_readiness_requires_the_latest_observation() {
-    let state = HeartbeatState::Active {
-        store: StoreHeartbeat {
-            store_id: 10,
-            replica_count: 1,
-        },
-        regions: std::collections::BTreeMap::from([(
-            7,
-            RegionObservation {
-                generation: 4,
-                heartbeat: RegionHeartbeat {
-                    region_id: 7,
-                    store_id: 10,
-                    start_key: Bytes::from_static(b"/registry/"),
-                    end_key: Bytes::from_static(b"/registry0"),
-                    peer_id: 3,
-                    epoch: RegionEpoch {
-                        version: 1,
-                        conf_ver: 1,
-                    },
-                    peers: vec![Peer {
-                        peer_id: 3,
-                        store_id: 10,
-                    }],
-                    leader_id: Some(3),
-                    leader_store_id: Some(10),
-                    leader_term: 4,
-                    watermark: 0,
-                },
-            },
-        )]),
-    };
-    let current = ObservationIdentity {
-        region_id: 7,
-        local_peer_id: 3,
-        generation: 4,
-    };
-    let stale = ControlPlaneReadiness::Ready {
-        observations: vec![ObservationIdentity {
-            generation: 3,
-            ..current
-        }],
-    };
-    assert!(!readiness_matches(&stale, &state));
-    assert!(readiness_matches(
-        &ControlPlaneReadiness::Ready {
-            observations: vec![current],
-        },
-        &state,
-    ));
-    assert!(!readiness_matches(
-        &ControlPlaneReadiness::Pending,
-        &HeartbeatState::Pending,
-    ));
 }
 
 #[tokio::test]
@@ -207,15 +147,13 @@ async fn test_scheduler_transport_failure_is_fatal() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
     let dir = TempDir::new("server-scheduler-failure");
-    let mut config = server_config(
+    let config = server_config(
         scheduler.endpoint(),
         "127.0.0.1:0",
         "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
     );
-    config.scheduler.store_heartbeat_interval_ms = 20;
-    config.scheduler.region_heartbeat_interval_ms = 20;
     let rebound_config = config.clone();
     let server = crate::Server::bind(config).unwrap();
     let client_address = server.client_addr();
@@ -372,12 +310,8 @@ async fn kv_client(address: SocketAddr) -> KvClient<Channel> {
 async fn test_region_heartbeats_are_leader_only_with_full_state() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
-    let (stores, _directories, servings) = serve_three_stores(
-        scheduler.address(),
-        scheduler.address(),
-        Duration::from_millis(20),
-    )
-    .await;
+    let (stores, _directories, servings) =
+        serve_three_stores(scheduler.address(), scheduler.address()).await;
     for store in &stores {
         wait_until_listening(store.client_addr, Duration::from_secs(5)).await;
     }
@@ -450,12 +384,8 @@ async fn test_region_heartbeats_are_leader_only_with_full_state() {
 async fn test_leadership_switch_reports_from_the_new_leader() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
-    let (stores, _directories, mut servings) = serve_three_stores(
-        scheduler.address(),
-        scheduler.address(),
-        Duration::from_secs(60),
-    )
-    .await;
+    let (stores, _directories, mut servings) =
+        serve_three_stores(scheduler.address(), scheduler.address()).await;
     for store in &stores {
         wait_until_listening(store.client_addr, Duration::from_secs(5)).await;
     }
@@ -502,9 +432,11 @@ async fn test_leadership_switch_reports_from_the_new_leader() {
 async fn test_finalize_stop_skips_consumed_peer_task() {
     let fixture = crate::node::test_support::tso_fixture(CLUSTER).await;
     let config = crate::node::test_support::configs();
+    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let ctx = Arc::new(crate::context::NodeContext {
         config,
         store_meta: crate::context::StoreMeta::new(CLUSTER, 1),
+        scheduler,
     });
     let storage =
         crate::raft::SharedStorage::open(&ctx.config.storage.data_dir).expect("storage must open");
@@ -514,6 +446,16 @@ async fn test_finalize_stop_skips_consumed_peer_task() {
         storage,
         snapshots,
         fixture.heartbeats(),
+        fixture.scheduler(),
+        crate::command::Store {
+            store_id: 1,
+            client_address: String::from("127.0.0.1:0"),
+            peer_address: String::from("127.0.0.1:0"),
+        },
+        crate::node::SchedulerPorts {
+            revisions: revision_rx,
+            addresses: address_rx,
+        },
     ));
 
     let (stop, _stop_receiver) = tokio::sync::watch::channel(false);
@@ -587,12 +529,8 @@ async fn wait_for_single_route(address: SocketAddr) -> SchedulerView {
 async fn test_server_restart_identity_n3() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
-    let (stores, directories, mut servings) = serve_three_stores(
-        scheduler.address(),
-        scheduler.address(),
-        Duration::from_millis(20),
-    )
-    .await;
+    let (stores, directories, mut servings) =
+        serve_three_stores(scheduler.address(), scheduler.address()).await;
     let (leader, _) = wait_for_route_leader(scheduler.address(), None).await;
     let before = scheduler_view(scheduler.address(), CLUSTER).await;
     let route = &before.routes[0];
@@ -657,8 +595,6 @@ async fn test_server_restart_identity_n3() {
         directory.path().join("snap"),
     );
     target_config.raft.region_start_timeout_ms = 10_000;
-    target_config.scheduler.store_heartbeat_interval_ms = 20;
-    target_config.scheduler.region_heartbeat_interval_ms = 20;
     let resumed = crate::Server::bind(target_config).unwrap();
     let resumed_address = resumed.client_addr();
     assert_ne!(resumed_address, target_address);
@@ -771,9 +707,7 @@ async fn test_restart_address_cluster_conflict() {
         "127.0.0.1:0",
         dir.path().join("data"),
         dir.path().join("snap"),
-    )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
-    .unwrap();
+    );
     let server = start_running_server(config.clone()).await;
     let before = wait_for_single_route(scheduler.address()).await;
     stop_running_server(server).await.unwrap();
@@ -834,9 +768,7 @@ async fn test_restart_address_allocated_identity() {
         &peer_address.to_string(),
         data_dir.clone(),
         snap_dir,
-    )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
-    .unwrap();
+    );
     let mut client = scheduler_client(scheduler.address());
     let store_id = client
         .alloc_id(native::AllocIdRequest {
@@ -946,9 +878,7 @@ async fn test_restart_address_allocated_adopts_existing_region() {
         &peer_address.to_string(),
         data_dir.clone(),
         dir.path().join("snap"),
-    )
-    .with_heartbeat_intervals(Duration::from_millis(20), Duration::from_millis(20))
-    .unwrap();
+    );
     let server = start_running_server(config).await;
     let view = wait_for_single_route(scheduler.address()).await;
     assert_eq!(view.stores.len(), 1);

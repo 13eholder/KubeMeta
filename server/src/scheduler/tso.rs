@@ -1,234 +1,136 @@
 use std::sync::Arc;
 
-use kubemeta_proto::kubemeta as native;
-use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep_until, timeout_at};
-use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Channel;
-use tonic::Streaming;
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout_at;
 
-use super::convert::{Envelope, RemoteRejection, tso_allocate_request, tso_peek_request, validate};
-use super::{Client, ClientRunError, RETRY_BACKOFF};
+use super::{Client, ClientRunError, SchedulerError};
 use crate::command::{RevisionFailure, RevisionRequest};
 
-const TSO_STREAM_BUFFER: usize = 1;
-
-struct TsoStream {
-    requests: mpsc::Sender<native::TsoRequest>,
-    responses: Streaming<native::TsoResponse>,
+pub(crate) struct TsoWorker {
+    client: Client,
+    requests: mpsc::Receiver<RevisionRequest>,
+    stop: watch::Receiver<bool>,
 }
 
-struct StreamExchange<'a> {
-    stream: &'a mut Option<TsoStream>,
-    completed: bool,
-}
-
-impl Drop for StreamExchange<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.stream.take();
+impl TsoWorker {
+    pub(crate) fn new(
+        client: Client,
+        requests: mpsc::Receiver<RevisionRequest>,
+        stop: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            client,
+            requests,
+            stop,
         }
     }
-}
 
-pub(super) async fn run(
-    client: Client,
-    mut receiver: mpsc::Receiver<RevisionRequest>,
-    mut stop: watch::Receiver<bool>,
-) -> Result<(), ClientRunError> {
-    let mut stream = None;
-    loop {
-        if *stop.borrow_and_update() {
-            receiver.close();
-            settle_requests(&mut receiver);
-            return Ok(());
-        }
-        let request = tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                changed.expect("client stop sender must outlive the TSO worker");
-                if *stop.borrow_and_update() {
-                    receiver.close();
-                    settle_requests(&mut receiver);
-                    return Ok(());
-                }
-                continue;
-            }
-            request = receiver.recv() => match request {
-                Some(request) => request,
-                None => return Err(ClientRunError::RevisionRequestsClosed),
-            }
-        };
-        match process_request(&client, &mut stream, request, &mut stop).await {
-            RequestOutcome::Complete => {}
-            RequestOutcome::Stopped => {
-                receiver.close();
-                settle_requests(&mut receiver);
+    pub(crate) async fn run(mut self) -> Result<(), ClientRunError> {
+        loop {
+            if *self.stop.borrow_and_update() {
+                self.stop().await;
                 return Ok(());
             }
+            let request = tokio::select! {
+                biased;
+                changed = self.stop.changed() => {
+                    changed.expect("client stop sender must outlive the TSO worker");
+                    if *self.stop.borrow_and_update() {
+                        self.stop().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                request = self.requests.recv() => match request {
+                    Some(request) => request,
+                    None => return Err(ClientRunError::RevisionRequestsClosed),
+                }
+            };
+            self.handle(request).await;
         }
     }
-}
 
-enum RequestOutcome {
-    Complete,
-    Stopped,
-}
-
-enum ExchangeOutcome {
-    Response(native::TsoResponse),
-    Rejected(RemoteRejection),
-    TimedOut,
-    Canceled,
-    Stopped,
-}
-
-async fn process_request(
-    client: &Client,
-    stream: &mut Option<TsoStream>,
-    request: RevisionRequest,
-    stop: &mut watch::Receiver<bool>,
-) -> RequestOutcome {
-    match request {
-        RevisionRequest::Allocate {
-            count,
-            min_revision,
-            deadline,
-            reply,
-        } => {
-            process_operation(
-                client,
-                stream,
-                tso_allocate_request(client.cluster_id, count, min_revision),
+    async fn handle(&mut self, request: RevisionRequest) {
+        let mut stop = self.stop.clone();
+        match request {
+            RevisionRequest::Allocate {
+                count,
+                min_revision,
                 deadline,
-                reply,
-                stop,
-                |response| {
-                    super::convert::checked_tso_allocation(response, count, min_revision)
-                },
-            )
-            .await
-        }
-        RevisionRequest::Peek {
-            min_revision,
-            deadline,
-            reply,
-        } => {
-            process_operation(
-                client,
-                stream,
-                tso_peek_request(client.cluster_id, min_revision),
-                deadline,
-                reply,
-                stop,
-                |response| super::convert::checked_tso_peek(response, min_revision),
-            )
-            .await
-        }
-    }
-}
-
-async fn process_operation<T, D>(
-    client: &Client,
-    stream: &mut Option<TsoStream>,
-    request: native::TsoRequest,
-    deadline: Instant,
-    mut reply: oneshot::Sender<Result<T, RevisionFailure>>,
-    stop: &mut watch::Receiver<bool>,
-    decode: D,
-) -> RequestOutcome
-where
-    D: FnOnce(native::TsoResponse) -> T,
-{
-    let result =
-        match exchange_until_reply(client, stream, request, deadline, &mut reply, stop).await {
-            ExchangeOutcome::Response(response) => Ok(decode(response)),
-            ExchangeOutcome::Rejected(rejection) => Err(revision_failure(rejection)),
-            ExchangeOutcome::TimedOut => Err(RevisionFailure::DeadlineExceeded),
-            ExchangeOutcome::Canceled => return RequestOutcome::Complete,
-            ExchangeOutcome::Stopped => {
-                let _ = reply.send(Err(RevisionFailure::Closed));
-                return RequestOutcome::Stopped;
-            }
-        };
-    let _ = reply.send(result);
-    RequestOutcome::Complete
-}
-
-async fn exchange_until_reply<T>(
-    client: &Client,
-    stream: &mut Option<TsoStream>,
-    request: native::TsoRequest,
-    deadline: Instant,
-    reply: &mut oneshot::Sender<Result<T, RevisionFailure>>,
-    stop: &mut watch::Receiver<bool>,
-) -> ExchangeOutcome {
-    loop {
-        if reply.is_closed() {
-            stream.take();
-            return ExchangeOutcome::Canceled;
-        }
-        if *stop.borrow_and_update() {
-            stream.take();
-            return ExchangeOutcome::Stopped;
-        }
-        if Instant::now() >= deadline {
-            return ExchangeOutcome::TimedOut;
-        }
-        let response = {
-            let exchange = exchange_once(&client.inner, stream, request);
-            tokio::pin!(exchange);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = reply.closed() => return ExchangeOutcome::Canceled,
-                    changed = stop.changed() => {
-                        changed.expect("client stop sender must outlive the TSO exchange");
-                        if *stop.borrow_and_update() {
-                            return ExchangeOutcome::Stopped;
+                mut reply,
+            } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let operation = self.client.tso_allocate(count, min_revision);
+                tokio::pin!(operation);
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => return,
+                        changed = stop.changed() => {
+                            changed.expect("client stop sender must outlive the TSO exchange");
+                            if *stop.borrow_and_update() {
+                                let _ = reply.send(Err(RevisionFailure::Closed));
+                                return;
+                            }
+                        }
+                        result = timeout_at(deadline, &mut operation) => {
+                            break match result {
+                                Ok(Ok(range)) => Ok(range),
+                                Ok(Err(source)) => Err(revision_failure(source)),
+                                Err(_) => Err(RevisionFailure::DeadlineExceeded),
+                            };
                         }
                     }
-                    result = timeout_at(deadline, &mut exchange) => {
-                        break match result {
-                            Ok(response) => response,
-                            Err(_) => return ExchangeOutcome::TimedOut,
-                        };
-                    }
-                }
+                };
+                let _ = reply.send(result);
             }
-        };
-        match validate(client.cluster_id, response.header.as_ref()) {
-            Envelope::Accepted => return ExchangeOutcome::Response(response),
-            Envelope::Rejected(rejection) => return ExchangeOutcome::Rejected(rejection),
-            Envelope::ForeignCluster => {}
-        }
-        let resume = Instant::now() + RETRY_BACKOFF;
-        if resume >= deadline {
-            return ExchangeOutcome::TimedOut;
-        }
-        loop {
-            tokio::select! {
-                biased;
-                _ = reply.closed() => {
-                    stream.take();
-                    return ExchangeOutcome::Canceled;
+            RevisionRequest::Peek {
+                min_revision,
+                deadline,
+                mut reply,
+            } => {
+                if reply.is_closed() {
+                    return;
                 }
-                changed = stop.changed() => {
-                    changed.expect("client stop sender must outlive the TSO retry");
-                    if *stop.borrow_and_update() {
-                        stream.take();
-                        return ExchangeOutcome::Stopped;
+                let operation = self.client.tso_peek(min_revision);
+                tokio::pin!(operation);
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => return,
+                        changed = stop.changed() => {
+                            changed.expect("client stop sender must outlive the TSO exchange");
+                            if *stop.borrow_and_update() {
+                                let _ = reply.send(Err(RevisionFailure::Closed));
+                                return;
+                            }
+                        }
+                        result = timeout_at(deadline, &mut operation) => {
+                            break match result {
+                                Ok(Ok(revision)) => Ok(revision),
+                                Ok(Err(source)) => Err(revision_failure(source)),
+                                Err(_) => Err(RevisionFailure::DeadlineExceeded),
+                            };
+                        }
                     }
-                }
-                _ = sleep_until(resume) => break,
+                };
+                let _ = reply.send(result);
             }
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.requests.close();
+        while let Ok(request) = self.requests.try_recv() {
+            reject_request(request);
         }
     }
 }
 
-fn revision_failure(rejection: RemoteRejection) -> RevisionFailure {
-    RevisionFailure::Diagnostic(Arc::from(rejection.to_string()))
+fn revision_failure(source: SchedulerError) -> RevisionFailure {
+    RevisionFailure::Diagnostic(Arc::from(source.to_string()))
 }
 
 fn reject_request(request: RevisionRequest) {
@@ -239,56 +141,6 @@ fn reject_request(request: RevisionRequest) {
         RevisionRequest::Peek { reply, .. } => {
             let _ = reply.send(Err(RevisionFailure::Closed));
         }
-    }
-}
-
-fn settle_requests(receiver: &mut mpsc::Receiver<RevisionRequest>) {
-    while let Ok(request) = receiver.try_recv() {
-        reject_request(request);
-    }
-}
-
-async fn exchange_once(
-    client: &SchedulerClient<Channel>,
-    slot: &mut Option<TsoStream>,
-    request: native::TsoRequest,
-) -> native::TsoResponse {
-    let mut exchange = StreamExchange {
-        stream: slot,
-        completed: false,
-    };
-    if exchange.stream.is_none() {
-        *exchange.stream = Some(open_stream(client).await);
-    }
-    let stream = exchange
-        .stream
-        .as_mut()
-        .expect("TSO stream was opened before the exchange");
-    stream
-        .requests
-        .send(request)
-        .await
-        .unwrap_or_else(|_| panic!("TSO request stream closed"));
-    let response = stream
-        .responses
-        .message()
-        .await
-        .unwrap_or_else(|status| panic!("scheduler TSO failed: {status}"))
-        .unwrap_or_else(|| panic!("TSO response stream ended before a response"));
-    exchange.completed = true;
-    response
-}
-
-async fn open_stream(client: &SchedulerClient<Channel>) -> TsoStream {
-    let (requests, receiver) = mpsc::channel(TSO_STREAM_BUFFER);
-    let response = (*client)
-        .clone()
-        .tso(ReceiverStream::new(receiver))
-        .await
-        .unwrap_or_else(|status| panic!("scheduler TSO failed: {status}"));
-    TsoStream {
-        requests,
-        responses: response.into_inner(),
     }
 }
 

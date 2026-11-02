@@ -6,24 +6,30 @@
 
 mod router;
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use router::Router;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
-    ExecutionError, Peer as CommandPeer, PeerAddressRequest, RangeCommand, RangeOutcome,
-    RegionContext, RevisionRequest, TxnCommand, TxnOutcome,
+    ExecutionError, PeerAddressRequest, RangeCommand, RangeOutcome, RegionContext, RevisionRequest,
+    Store, TxnCommand, TxnOutcome,
 };
-use crate::scheduler::{HeartbeatState, RegionHeartbeat, RegionObservation, StoreHeartbeat};
 use crate::context::{NodeContext, StoreMeta};
 use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
-use crate::tasks::{TaskSet, TaskSetError};
+use crate::scheduler::{
+    AddressWorker, Client, ClientRunError, HeartbeatState, RegionHeartbeat,
+    RegionHeartbeatScheduler, RegionHeartbeatWorker, RegionRetry, StoreHeartbeat,
+    StoreHeartbeatWorker, TsoWorker,
+};
+use crate::tasks::{TaskSet, TaskSetError, drain_workers};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeStartError {
@@ -49,12 +55,39 @@ pub(crate) enum NodeRuntimeError {
     },
 }
 
+pub(crate) enum SchedulerExit {
+    Failed(ClientRunError),
+    Panicked(Box<dyn Any + Send>),
+}
+
+pub(crate) struct SchedulerStop {
+    pub(crate) failure: Option<ClientRunError>,
+    pub(crate) panic: Option<Box<dyn Any + Send>>,
+}
+
+pub(crate) struct SchedulerPorts {
+    pub(crate) revisions: mpsc::Receiver<RevisionRequest>,
+    pub(crate) addresses: mpsc::Receiver<PeerAddressRequest>,
+}
+
 pub(crate) struct NodeStorage {
     storage: SharedStorage,
     ctx: Arc<NodeContext>,
     router: Arc<Router>,
     snapshot_manager: SnapshotManager,
     heartbeats: watch::Sender<Arc<HeartbeatState>>,
+    scheduler: Client,
+    store: Store,
+    scheduler_workers: Mutex<JoinSet<(&'static str, Result<(), ClientRunError>)>>,
+    scheduler_stop: watch::Sender<bool>,
+    scheduler_started: AtomicBool,
+    scheduler_started_notify: Notify,
+    revision_rx: std::sync::Mutex<Option<mpsc::Receiver<RevisionRequest>>>,
+    address_rx: std::sync::Mutex<Option<mpsc::Receiver<PeerAddressRequest>>>,
+    region_tasks_tx: std::sync::Mutex<Option<mpsc::Sender<RegionHeartbeat>>>,
+    region_tasks_rx: std::sync::Mutex<Option<mpsc::Receiver<RegionHeartbeat>>>,
+    region_retry_tx: std::sync::Mutex<Option<mpsc::Sender<RegionRetry>>>,
+    region_retry_rx: std::sync::Mutex<Option<mpsc::Receiver<RegionRetry>>>,
     tasks: Arc<TaskSet>,
     stopping: AtomicBool,
     started: AtomicBool,
@@ -67,8 +100,16 @@ impl NodeStorage {
         storage: SharedStorage,
         snapshot_manager: SnapshotManager,
         heartbeats: watch::Sender<Arc<HeartbeatState>>,
+        scheduler: Client,
+        store: Store,
+        ports: SchedulerPorts,
     ) -> Self {
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
+        let (scheduler_stop, _) = watch::channel(false);
+        let (region_tasks_tx, region_tasks_rx) =
+            mpsc::channel(crate::scheduler::REGION_HEARTBEAT_BUFFER);
+        let (region_retry_tx, region_retry_rx) =
+            mpsc::channel(crate::scheduler::REGION_HEARTBEAT_BUFFER);
         heartbeats.send_replace(Arc::new(HeartbeatState::Pending));
         Self {
             storage,
@@ -76,6 +117,18 @@ impl NodeStorage {
             router,
             snapshot_manager,
             heartbeats,
+            scheduler,
+            store,
+            scheduler_workers: Mutex::new(JoinSet::new()),
+            scheduler_stop,
+            scheduler_started: AtomicBool::new(false),
+            scheduler_started_notify: Notify::new(),
+            revision_rx: std::sync::Mutex::new(Some(ports.revisions)),
+            address_rx: std::sync::Mutex::new(Some(ports.addresses)),
+            region_tasks_tx: std::sync::Mutex::new(Some(region_tasks_tx)),
+            region_tasks_rx: std::sync::Mutex::new(Some(region_tasks_rx)),
+            region_retry_tx: std::sync::Mutex::new(Some(region_retry_tx)),
+            region_retry_rx: std::sync::Mutex::new(Some(region_retry_rx)),
             tasks: Arc::new(TaskSet::new()),
             stopping: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -83,14 +136,115 @@ impl NodeStorage {
         }
     }
 
+    async fn spawn_scheduler_workers(&self) {
+        let mut workers = self.scheduler_workers.lock().await;
+        if self.scheduler_started.load(Ordering::Acquire) {
+            return;
+        }
+        if *self.scheduler_stop.borrow() {
+            self.scheduler_started.store(true, Ordering::Release);
+            self.scheduler_started_notify.notify_one();
+            return;
+        }
+        let revision_rx = self
+            .revision_rx
+            .lock()
+            .expect("revision receiver lock poisoned")
+            .take()
+            .expect("revision receiver is available before scheduler start");
+        let address_rx = self
+            .address_rx
+            .lock()
+            .expect("address receiver lock poisoned")
+            .take()
+            .expect("address receiver is available before scheduler start");
+        let region_tasks_rx = self
+            .region_tasks_rx
+            .lock()
+            .expect("region task receiver lock poisoned")
+            .take()
+            .expect("region task receiver is available before scheduler start");
+        let region_retry_rx = self
+            .region_retry_rx
+            .lock()
+            .expect("region retry receiver lock poisoned")
+            .take()
+            .expect("region retry receiver is available before scheduler start");
+        let region_tasks_tx = self
+            .region_tasks_tx
+            .lock()
+            .expect("region task sender lock poisoned")
+            .take()
+            .expect("region task sender is available before scheduler start");
+        let region_retry_tx = self
+            .region_retry_tx
+            .lock()
+            .expect("region retry sender lock poisoned")
+            .take()
+            .expect("region retry sender is available before scheduler start");
+        let stop = self.scheduler_stop.subscribe();
+        let observations = self.heartbeats.subscribe();
+        let tso = TsoWorker::new(self.scheduler.clone(), revision_rx, stop.clone());
+        workers.spawn(async move { ("tso", tso.run().await) });
+        let address = AddressWorker::new(self.scheduler.clone(), address_rx, stop.clone());
+        workers.spawn(async move { ("peer address", address.run().await) });
+        let store = StoreHeartbeatWorker::new(
+            self.scheduler.clone(),
+            self.store.clone(),
+            observations.clone(),
+            stop.clone(),
+        );
+        workers.spawn(async move { ("store heartbeat", store.run().await) });
+        let region = RegionHeartbeatWorker::new(
+            self.scheduler.clone(),
+            region_tasks_rx,
+            region_retry_tx,
+            stop.clone(),
+        );
+        workers.spawn(async move { ("region heartbeat", region.run().await) });
+        let scheduler =
+            RegionHeartbeatScheduler::new(observations, region_tasks_tx, region_retry_rx, stop);
+        workers.spawn(async move { ("region heartbeat producer", scheduler.run().await) });
+        self.scheduler_started.store(true, Ordering::Release);
+        self.scheduler_started_notify.notify_one();
+    }
+
+    pub(crate) async fn next_scheduler_exit(&self) -> SchedulerExit {
+        while !self.scheduler_started.load(Ordering::Acquire) {
+            self.scheduler_started_notify.notified().await;
+        }
+        let mut workers = self.scheduler_workers.lock().await;
+        match workers.join_next().await {
+            Some(Ok((worker, Ok(())))) => {
+                SchedulerExit::Failed(ClientRunError::WorkerExited { worker })
+            }
+            Some(Ok((_, Err(error)))) => SchedulerExit::Failed(error),
+            Some(Err(error)) if error.is_panic() => SchedulerExit::Panicked(error.into_panic()),
+            Some(Err(error)) => SchedulerExit::Failed(ClientRunError::WorkerJoin(error)),
+            None => SchedulerExit::Failed(ClientRunError::WorkerExited {
+                worker: "all scheduler workers",
+            }),
+        }
+    }
+
+    pub(crate) async fn stop_scheduler_workers(&self) -> SchedulerStop {
+        self.scheduler_stop.send_replace(true);
+        if !self.scheduler_started.swap(true, Ordering::AcqRel) {
+            self.scheduler_started_notify.notify_one();
+        }
+        let mut workers = self.scheduler_workers.lock().await;
+        let mut panic = None;
+        let failure = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
+        SchedulerStop { failure, panic }
+    }
+
     pub(crate) async fn start(
         &self,
-        revision_tx: mpsc::Sender<RevisionRequest>,
-        address_tx: mpsc::Sender<PeerAddressRequest>,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), NodeStartError> {
+        self.spawn_scheduler_workers().await;
         let regions = self.ctx.store_meta.regions();
-        if *stop.borrow_and_update() {
+        if *stop.borrow_and_update() || *self.scheduler_stop.borrow() {
             return Err(NodeStartError::Canceled);
         }
         let mut staged = Vec::with_capacity(regions.len());
@@ -99,7 +253,7 @@ impl NodeStorage {
                 return Err(NodeStartError::Canceled);
             }
             let peer = self
-                .assemble_peer(region_id, revision_tx.clone(), address_tx.clone())
+                .assemble_peer(region_id)
                 .await
                 .map_err(|source| NodeStartError::Region { region_id, source })?;
             self.router.stage(peer.clone());
@@ -210,7 +364,6 @@ impl NodeStorage {
         interval: Duration,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), NodeRuntimeError> {
-        let mut generations: BTreeMap<u64, (u64, RegionHeartbeatIdentity)> = BTreeMap::new();
         loop {
             if *stop.borrow_and_update() {
                 return Ok(());
@@ -228,42 +381,31 @@ impl NodeStorage {
             };
             health?;
 
-            let state = if !self.started.load(Ordering::Acquire)
-                || self.stopping.load(Ordering::Acquire)
-            {
-                HeartbeatState::Pending
-            } else {
-                let mut regions = BTreeMap::new();
-                let mut complete = true;
-                for &region_id in self.ctx.store_meta.regions().keys() {
-                    let Some(peer) = self.router.peer(region_id) else {
-                        complete = false;
-                        break;
-                    };
-                    let heartbeat = peer.heartbeat_snapshot();
-                    let generation = observe_generation(&mut generations, region_id, &heartbeat);
-                    regions.insert(
-                        region_id,
-                        RegionObservation {
-                            generation,
-                            heartbeat,
-                        },
-                    );
-                }
-                if complete {
-                    generations.retain(|region_id, _| regions.contains_key(region_id));
-                    HeartbeatState::Active {
-                        store: StoreHeartbeat {
-                            store_id: self.ctx.store_meta.store_id,
-                            replica_count: regions.len() as u32,
-                        },
-                        regions,
-                    }
-                } else {
-                    generations.clear();
+            let state =
+                if !self.started.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
                     HeartbeatState::Pending
-                }
-            };
+                } else {
+                    let mut regions = BTreeMap::new();
+                    let mut complete = true;
+                    for &region_id in self.ctx.store_meta.regions().keys() {
+                        let Some(peer) = self.router.peer(region_id) else {
+                            complete = false;
+                            break;
+                        };
+                        regions.insert(region_id, peer.heartbeat_snapshot());
+                    }
+                    if complete {
+                        HeartbeatState::Active {
+                            store: StoreHeartbeat {
+                                store_id: self.ctx.store_meta.store_id,
+                                replica_count: regions.len() as u32,
+                            },
+                            regions,
+                        }
+                    } else {
+                        HeartbeatState::Pending
+                    }
+                };
             let changed = {
                 let current = self.heartbeats.borrow();
                 **current != state
@@ -329,12 +471,7 @@ impl NodeStorage {
             .await
     }
 
-    async fn assemble_peer(
-        &self,
-        region_id: u64,
-        revision_tx: mpsc::Sender<RevisionRequest>,
-        address_tx: mpsc::Sender<PeerAddressRequest>,
-    ) -> Result<Peer, RaftStartError> {
+    async fn assemble_peer(&self, region_id: u64) -> Result<Peer, RaftStartError> {
         let peer_id = self.ctx.store_meta.local_peer(region_id).peer_id;
         let raft_group = create_raft(
             peer_id,
@@ -343,7 +480,7 @@ impl NodeStorage {
             &self.snapshot_manager,
             &self.ctx.config.raft,
             &self.storage,
-            address_tx,
+            &self.ctx.scheduler,
         )
         .await?;
         Ok(Peer::new(
@@ -351,7 +488,6 @@ impl NodeStorage {
             region_id,
             Arc::clone(&self.ctx),
             raft_group,
-            revision_tx,
             Arc::clone(&self.tasks),
         ))
     }
@@ -401,36 +537,6 @@ impl NodeStorage {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct RegionHeartbeatIdentity {
-    peer_id: u64,
-    leader_id: Option<u64>,
-    leader_term: u64,
-    peers: Vec<CommandPeer>,
-}
-
-fn observe_generation(
-    generations: &mut BTreeMap<u64, (u64, RegionHeartbeatIdentity)>,
-    region_id: u64,
-    heartbeat: &RegionHeartbeat,
-) -> u64 {
-    let identity = RegionHeartbeatIdentity {
-        peer_id: heartbeat.peer_id,
-        leader_id: heartbeat.leader_id,
-        leader_term: heartbeat.leader_term,
-        peers: heartbeat.peers.clone(),
-    };
-    let generation = match generations.get(&region_id) {
-        None => 1,
-        Some((generation, previous)) if previous == &identity => *generation,
-        Some((generation, _)) => generation
-            .checked_add(1)
-            .expect("heartbeat observation generation exhausted"),
-    };
-    generations.insert(region_id, (generation, identity));
-    generation
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -441,9 +547,9 @@ pub(crate) mod test_support {
     use tokio::sync::{mpsc, oneshot, watch};
 
     use crate::command::{PeerAddressRequest, RevisionRequest, Store};
-    use crate::scheduler::HeartbeatState;
     use crate::config::Config;
     use crate::scheduler::ClientRunError;
+    use crate::scheduler::HeartbeatState;
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
     /// 每次调用返回唯一的临时目录路径；目录由打开该路径的存储创建。
@@ -467,6 +573,7 @@ pub(crate) mod test_support {
         let config = configs();
         let storage = crate::raft::SharedStorage::open(&unique_dir("raft")).unwrap();
         let snapshot_manager = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
+        let scheduler = crate::context::test_scheduler_handle();
         super::create_raft(
             1,
             1,
@@ -474,7 +581,7 @@ pub(crate) mod test_support {
             &snapshot_manager,
             &config.raft,
             &storage,
-            mpsc::channel(1).0,
+            &scheduler,
         )
         .await
         .unwrap()
@@ -509,6 +616,17 @@ pub(crate) mod test_support {
     impl TsoFixture {
         pub(crate) fn client(&self) -> mpsc::Sender<RevisionRequest> {
             self.revision_tx.clone()
+        }
+
+        pub(crate) fn scheduler(&self) -> crate::scheduler::Client {
+            self.control.clone()
+        }
+
+        pub(crate) fn scheduler_handle(&self) -> crate::context::SchedulerHandle {
+            crate::context::SchedulerHandle {
+                revisions: self.revision_tx.clone(),
+                addresses: self.address_tx.clone(),
+            }
         }
 
         pub(crate) fn addresses(&self) -> mpsc::Sender<PeerAddressRequest> {

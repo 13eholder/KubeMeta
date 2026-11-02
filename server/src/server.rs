@@ -20,8 +20,8 @@ use tonic::transport::server::TcpIncoming;
 
 use crate::bootstrap::{self, AssembledNode, BootstrapError};
 use crate::config::Config;
-use crate::node::{NodeRuntimeError, NodeStartError, NodeStorage};
-use crate::scheduler::{ClientRunError, ControlPlaneReadiness, HeartbeatState, ObservationIdentity};
+use crate::node::{NodeRuntimeError, NodeStartError, NodeStorage, SchedulerExit};
+use crate::scheduler::ClientRunError;
 use crate::service::KvStore;
 use crate::tasks::{TaskSetError, drain_workers};
 pub(crate) const LISTEN_BACKLOG: u32 = 1024;
@@ -256,14 +256,6 @@ impl Server {
         };
         let AssembledNode {
             node,
-            store,
-            client,
-            mut heartbeat_rx,
-            revision_tx,
-            revision_rx,
-            address_tx,
-            address_rx,
-            heartbeats,
             observation_interval,
         } = assembled;
 
@@ -290,7 +282,6 @@ impl Server {
                 finalize_stop(&node, &stop, &mut workers, None, None, None, "requested").await,
             );
         }
-        let (ready_tx, mut ready_rx) = watch::channel(ControlPlaneReadiness::Pending);
         let observer = Arc::clone(&node);
         let observer_stop = stop_rx.clone();
         workers.spawn(async move {
@@ -300,25 +291,6 @@ impl Server {
                     .observe(observation_interval, observer_stop)
                     .await
                     .map_err(RunFailure::Node),
-            )
-        });
-        let client_heartbeat_rx = heartbeat_rx.clone();
-        let client_stop = stop_rx.clone();
-        workers.spawn(async move {
-            (
-                "control-plane client",
-                client
-                    .run(
-                        store,
-                        client_heartbeat_rx,
-                        revision_rx,
-                        address_rx,
-                        ready_tx,
-                        heartbeats,
-                        client_stop,
-                    )
-                    .await
-                    .map_err(RunFailure::ClientRun),
             )
         });
 
@@ -342,7 +314,7 @@ impl Server {
         };
         let peer_server = PeerServer::serve(listener, Arc::clone(&node));
         let (peer_shutdown, mut peer_task) = peer_server.into_parts();
-        let start = node.start(revision_tx, address_tx, stop_rx.clone());
+        let start = node.start(stop_rx.clone());
         tokio::pin!(start);
         let mut peer_consumed = false;
         let (started, mut gate_event) = tokio::select! {
@@ -353,6 +325,11 @@ impl Server {
             }
             joined = workers.join_next() => {
                 let event = background_exit(joined);
+                stop.send_replace(true);
+                ((&mut start).await, Some(event))
+            }
+            exit = node.next_scheduler_exit() => {
+                let event = scheduler_exit(exit);
                 stop.send_replace(true);
                 ((&mut start).await, Some(event))
             }
@@ -412,70 +389,6 @@ impl Server {
         }
 
         let node_tasks = node.tasks();
-        loop {
-            if poll_shutdown_once(&mut shutdown).await {
-                gate_event = Some(ExitEvent::Shutdown);
-                break;
-            }
-            let readiness = ready_rx.borrow_and_update().clone();
-            let observations = heartbeat_rx.borrow_and_update().clone();
-            if readiness_matches(&readiness, &observations) {
-                break;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => {
-                    gate_event = Some(ExitEvent::Shutdown);
-                    break;
-                }
-                joined = workers.join_next() => {
-                    gate_event = Some(background_exit(joined));
-                    break;
-                }
-                result = &mut peer_task => {
-                    peer_consumed = true;
-                    gate_event = Some(peer_exit(result));
-                    break;
-                }
-                completed = node_tasks.next_completed() => match completed {
-                    Some(Ok(())) => continue,
-                    Some(Err(source)) => {
-                        gate_event = Some(ExitEvent::Failure(Box::new(RunFailure::TaskCancelled(source))));
-                        break;
-                    }
-                    None => panic!("managed data tasks drained before shutdown"),
-                },
-                changed = ready_rx.changed() => {
-                    if changed.is_err() {
-                        gate_event = Some(background_exit(workers.join_next().await));
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(event) = gate_event {
-            node.begin_stop();
-            stop.send_replace(true);
-            let cleanup = finalize_stop(
-                &node,
-                &stop,
-                &mut workers,
-                None,
-                peer_shutdown,
-                (!peer_consumed).then_some(peer_task),
-                event.reason(),
-            )
-            .await;
-            return match event {
-                ExitEvent::Shutdown => finish_run(None, cleanup),
-                ExitEvent::Failure(primary) => finish_run(Some(*primary), cleanup),
-                ExitEvent::Panic(payload) => {
-                    let _ = cleanup;
-                    std::panic::resume_unwind(payload)
-                }
-            };
-        }
-
         let client_listener = match client_socket.listen(LISTEN_BACKLOG) {
             Ok(listener) => listener,
             Err(source) => {
@@ -495,7 +408,7 @@ impl Server {
             }
         };
         let store = node.store_meta();
-        tracing::info!(event = "process.ready", phase = "client_gate", cluster_id = store.cluster_id, store_id = store.store_id, address = %client_local_addr, peer_address = %peer_local_addr);
+        tracing::info!(event = "process.ready", phase = "client_listen", cluster_id = store.cluster_id, store_id = store.store_id, address = %client_local_addr, peer_address = %peer_local_addr);
         let mut client_server =
             ClientServer::start(client_listener, Arc::clone(&node), stop_rx.clone());
         let mut client_task = client_server
@@ -511,6 +424,7 @@ impl Server {
                 biased;
                 _ = &mut shutdown => break ExitEvent::Shutdown,
                 joined = workers.join_next() => break background_exit(joined),
+                exit = node.next_scheduler_exit() => break scheduler_exit(exit),
                 result = &mut peer_task => {
                     peer_consumed = true;
                     break peer_exit(result);
@@ -583,6 +497,20 @@ async fn finalize_stop(
         client_server.close_connections();
     }
     let mut runtime_failure = drain_workers(workers, RunFailure::WorkerJoin, &mut panic).await;
+    let scheduler = node.stop_scheduler_workers().await;
+    if let Some(source) = scheduler.failure {
+        let error = RunFailure::ClientRun(source);
+        if runtime_failure.is_some() {
+            tracing::error!(event = "worker.failed", phase = "scheduler_stop", error = ?error);
+        } else {
+            runtime_failure = Some(error);
+        }
+    }
+    if let Some(payload) = scheduler.panic
+        && panic.is_none()
+    {
+        panic = Some(payload);
+    }
     if let Err(source) = node.stop().await {
         if runtime_failure.is_some() {
             tracing::error!(event = "worker.failed", phase = "node_stop", error = ?source);
@@ -705,24 +633,13 @@ async fn poll_shutdown_once<F: Future<Output = ()>>(shutdown: &mut std::pin::Pin
     std::future::poll_fn(|cx| Poll::Ready(shutdown.as_mut().poll(cx).is_ready())).await
 }
 
-fn readiness_matches(readiness: &ControlPlaneReadiness, state: &HeartbeatState) -> bool {
-    let (ControlPlaneReadiness::Ready { observations }, HeartbeatState::Active { regions, .. }) =
-        (readiness, state)
-    else {
-        return false;
-    };
-    observations.len() == regions.len()
-        && regions
-            .iter()
-            .zip(observations)
-            .all(|((&region_id, observation), identity)| {
-                let expected = ObservationIdentity {
-                    region_id,
-                    local_peer_id: observation.heartbeat.peer_id,
-                    generation: observation.generation,
-                };
-                *identity == expected
-            })
+fn scheduler_exit(exit: SchedulerExit) -> ExitEvent {
+    match exit {
+        SchedulerExit::Failed(source) => {
+            ExitEvent::Failure(Box::new(RunFailure::ClientRun(source)))
+        }
+        SchedulerExit::Panicked(payload) => ExitEvent::Panic(payload),
+    }
 }
 
 /// 只执行 `TcpSocket::bind`，不调用 listen，先于任何 Scheduler 副作用。

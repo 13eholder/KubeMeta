@@ -32,8 +32,12 @@ async fn test_read_barrier_rejects_stale_leader_view() {
             store_id: store_meta.store_id,
         }],
     });
-    let ctx = Arc::new(NodeContext { config, store_meta });
     let fixture = crate::node::test_support::tso_fixture(1).await;
+    let ctx = Arc::new(NodeContext {
+        config,
+        store_meta,
+        scheduler: fixture.scheduler_handle(),
+    });
     let mut group = raft_group().await;
     let live_tasks = Arc::new(TaskSet::new());
     let live = Peer::new(
@@ -41,7 +45,6 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         1,
         Arc::clone(&ctx),
         group.clone(),
-        fixture.client(),
         Arc::clone(&live_tasks),
     );
     live.start(Instant::now() + Duration::from_secs(60))
@@ -81,7 +84,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         .unwrap();
 
     let stale_tasks = Arc::new(TaskSet::new());
-    let peer = Peer::new(1, 1, ctx, group, fixture.client(), Arc::clone(&stale_tasks));
+    let peer = Peer::new(1, 1, ctx, group, Arc::clone(&stale_tasks));
     let cleanup_peer = peer.clone();
     let result = tokio::spawn(async move {
         peer.range(
@@ -133,7 +136,7 @@ async fn test_bootstrap_unreachable_learner_deadline() {
         &snapshots,
         &config.raft,
         &storage,
-        fixture.addresses(),
+        &fixture.scheduler_handle(),
     )
     .await
     .unwrap();
@@ -277,7 +280,7 @@ async fn test_snapshot_policy() {
         &snapshot_manager,
         &raft_config,
         &storage,
-        tokio::sync::mpsc::channel(1).0,
+        &crate::context::test_scheduler_handle(),
     )
     .await
     .unwrap();
@@ -354,7 +357,7 @@ async fn test_snapshot_policy() {
         &recovered_manager,
         &raft_config,
         &storage,
-        tokio::sync::mpsc::channel(1).0,
+        &crate::context::test_scheduler_handle(),
     )
     .await
     .unwrap();
@@ -394,7 +397,7 @@ async fn test_vote_only_waits_without_initializing() {
         &snapshots,
         &config.raft,
         &storage,
-        fixture.addresses(),
+        &fixture.scheduler_handle(),
     )
     .await
     .unwrap();
@@ -403,9 +406,12 @@ async fn test_vote_only_waits_without_initializing() {
     let peer = Peer::new(
         7,
         1,
-        Arc::new(NodeContext { config, store_meta }),
+        Arc::new(NodeContext {
+            config,
+            store_meta,
+            scheduler: fixture.scheduler_handle(),
+        }),
         group,
-        fixture.client(),
         Arc::clone(&tasks),
     );
     let result = peer.start(Instant::now() + Duration::from_millis(80)).await;
