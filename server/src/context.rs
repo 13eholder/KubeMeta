@@ -5,15 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::command::{Peer, Region};
 use crate::config::Config;
 
-/// 节点级共享上下文：唯一 [`Config`] 与 [`StoreMeta`] 经 Arc 共享；发布后不可变。
 pub(crate) struct NodeContext {
     pub(crate) config: Config,
     pub(crate) store_meta: StoreMeta,
 }
 
-/// 节点元数据：cluster/store 身份与本 Store 承载的 Region 描述集合；
-/// 一个 Store 对同一 Region 至多承载一个副本。regions 私有，描述仅经
-/// [`StoreMeta::add_region`] 添加。
 pub(crate) struct StoreMeta {
     pub(crate) cluster_id: u64,
     pub(crate) store_id: u64,
@@ -21,7 +17,6 @@ pub(crate) struct StoreMeta {
 }
 
 impl StoreMeta {
-    /// 只建立身份与空 Region map；描述经 [`StoreMeta::add_region`] 逐项添加。
     pub(crate) fn new(cluster_id: u64, store_id: u64) -> Self {
         Self {
             cluster_id,
@@ -30,8 +25,6 @@ impl StoreMeta {
         }
     }
 
-    /// 描述唯一添加入口：ID 非法、范围非法或与已有描述重叠即 fail-fast；
-    /// 全部校验先于写入，panic 不改变已有描述。
     pub(crate) fn add_region(&mut self, mut region: Region) {
         let region_id = region.region_id;
         assert!(

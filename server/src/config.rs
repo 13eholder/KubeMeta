@@ -5,11 +5,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-/// 配置固定取自进程工作目录；不提供命令行或环境变量覆盖。
 pub const CONFIG_FILE: &str = "server/config/config.toml";
 
-/// 配置加载失败：文件读取 I/O 与 TOML 解析按底层类型透明区分，
-/// `source()` 返回所持有的原始错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigLoadError {
     #[error("read config file failed")]

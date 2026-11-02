@@ -22,6 +22,7 @@ async fn main() -> ExitCode {
                 .with_target("scheduler", tracing::Level::INFO),
         )
         .init();
+
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
