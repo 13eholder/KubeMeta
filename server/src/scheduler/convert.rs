@@ -2,7 +2,6 @@ use std::num::NonZeroU32;
 
 use kubemeta_proto::kubemeta as native;
 
-use super::Error;
 use crate::command::{
     Interval, Peer, Region, RegionEpoch, RegionRoute, Store, StoreState, TsoRange,
 };
@@ -74,6 +73,10 @@ impl RemoteRejection {
             _ => None,
         }
     }
+
+    pub(crate) fn is_already_bootstrapped(&self) -> bool {
+        self.already_bootstrapped_region_id().is_some()
+    }
 }
 
 impl From<native::Error> for RemoteRejection {
@@ -92,24 +95,29 @@ impl From<native::Error> for RemoteRejection {
     }
 }
 
-pub(super) fn validate(
-    cluster_id: u64,
-    header: Option<&native::ResponseHeader>,
-) -> Result<(), Error> {
+pub(super) enum Envelope {
+    Accepted,
+    Rejected(RemoteRejection),
+    ForeignCluster,
+}
+
+pub(super) fn validate(cluster_id: u64, header: Option<&native::ResponseHeader>) -> Envelope {
     let header = header.expect("scheduler response must carry a header");
     if header.cluster_id != cluster_id {
-        return Err(Error::ClusterMismatch);
+        return Envelope::ForeignCluster;
     }
     match header.error.clone() {
-        Some(error) => Err(Error::Rejected(RemoteRejection::from(error))),
-        None => Ok(()),
+        Some(error) => Envelope::Rejected(RemoteRejection::from(error)),
+        None => Envelope::Accepted,
     }
 }
 
-pub(super) fn validate_discovery(header: Option<&native::ResponseHeader>) -> Result<u64, Error> {
+pub(super) fn validate_discovery(
+    header: Option<&native::ResponseHeader>,
+) -> Result<u64, RemoteRejection> {
     let header = header.expect("scheduler discovery response must carry a header");
     if let Some(error) = header.error.clone() {
-        return Err(Error::Rejected(RemoteRejection::from(error)));
+        return Err(RemoteRejection::from(error));
     }
     assert_ne!(header.cluster_id, 0, "scheduler reported a zero cluster id");
     Ok(header.cluster_id)
@@ -154,8 +162,8 @@ impl From<&Peer> for native::Peer {
     }
 }
 
-impl From<&native::Peer> for Peer {
-    fn from(peer: &native::Peer) -> Self {
+impl From<native::Peer> for Peer {
+    fn from(peer: native::Peer) -> Self {
         Self {
             peer_id: peer.peer_id,
             store_id: peer.store_id,
@@ -172,11 +180,11 @@ impl From<&Interval> for native::Interval {
     }
 }
 
-impl From<&native::Interval> for Interval {
-    fn from(range: &native::Interval) -> Self {
+impl From<native::Interval> for Interval {
+    fn from(range: native::Interval) -> Self {
         Self {
-            start_key: range.start_key.clone(),
-            end_key: range.end_key.clone(),
+            start_key: range.start_key,
+            end_key: range.end_key,
         }
     }
 }
@@ -190,8 +198,8 @@ impl From<&RegionEpoch> for native::RegionEpoch {
     }
 }
 
-impl From<&native::RegionEpoch> for RegionEpoch {
-    fn from(epoch: &native::RegionEpoch) -> Self {
+impl From<native::RegionEpoch> for RegionEpoch {
+    fn from(epoch: native::RegionEpoch) -> Self {
         Self {
             version: epoch.version,
             conf_ver: epoch.conf_ver,
@@ -210,21 +218,15 @@ impl From<&Region> for native::Region {
     }
 }
 
-impl From<&native::Region> for Region {
-    fn from(region: &native::Region) -> Self {
-        let range = region
-            .range
-            .as_ref()
-            .expect("region must carry a range");
-        let epoch = region
-            .epoch
-            .as_ref()
-            .expect("region must carry an epoch");
+impl From<native::Region> for Region {
+    fn from(region: native::Region) -> Self {
+        let range = region.range.expect("region must carry a range");
+        let epoch = region.epoch.expect("region must carry an epoch");
         Self {
             region_id: region.region_id,
             range: Interval::from(range),
             epoch: RegionEpoch::from(epoch),
-            peers: region.peers.iter().map(Peer::from).collect(),
+            peers: region.peers.into_iter().map(Peer::from).collect(),
         }
     }
 }
@@ -239,32 +241,29 @@ impl From<&Store> for native::Store {
     }
 }
 
-impl From<&native::Store> for Store {
-    fn from(store: &native::Store) -> Self {
+impl From<native::Store> for Store {
+    fn from(store: native::Store) -> Self {
         Self {
             store_id: store.store_id,
-            client_address: store.client_address.clone(),
-            peer_address: store.peer_address.clone(),
+            client_address: store.client_address,
+            peer_address: store.peer_address,
         }
     }
 }
 
-impl From<&native::RegionRoute> for RegionRoute {
-    fn from(route: &native::RegionRoute) -> Self {
-        let region = route
-            .region
-            .as_ref()
-            .expect("region route must carry a region");
+impl From<native::RegionRoute> for RegionRoute {
+    fn from(route: native::RegionRoute) -> Self {
+        let region = route.region.expect("region route must carry a region");
         Self {
             region: Region::from(region),
-            leader: route.leader.as_ref().map(Peer::from),
+            leader: route.leader.map(Peer::from),
             leader_term: route.leader_term,
         }
     }
 }
 
-impl From<&native::AllocIdResponse> for IdRange {
-    fn from(response: &native::AllocIdResponse) -> Self {
+impl From<native::AllocIdResponse> for IdRange {
+    fn from(response: native::AllocIdResponse) -> Self {
         Self {
             first_id: response.first_id,
             count: response.count,
@@ -272,8 +271,8 @@ impl From<&native::AllocIdResponse> for IdRange {
     }
 }
 
-impl From<&native::TsoResponse> for TsoRange {
-    fn from(response: &native::TsoResponse) -> Self {
+impl From<native::TsoResponse> for TsoRange {
+    fn from(response: native::TsoResponse) -> Self {
         Self {
             first_revision: response.first_revision,
             count: NonZeroU32::new(response.count).expect("TSO allocation count must be positive"),
@@ -284,7 +283,7 @@ impl From<&native::TsoResponse> for TsoRange {
 
 pub(super) fn region_heartbeat_request(
     cluster_id: u64,
-    input: &RegionHeartbeat,
+    input: RegionHeartbeat,
 ) -> native::RegionHeartbeatRequest {
     let leader_id = input
         .leader_id
@@ -297,8 +296,8 @@ pub(super) fn region_heartbeat_request(
         region: Some(native::Region {
             region_id: input.region_id,
             range: Some(native::Interval {
-                start_key: input.start_key.clone(),
-                end_key: input.end_key.clone(),
+                start_key: input.start_key,
+                end_key: input.end_key,
             }),
             epoch: Some(native::RegionEpoch::from(&input.epoch)),
             peers: input.peers.iter().map(native::Peer::from).collect(),
@@ -314,7 +313,7 @@ pub(super) fn region_heartbeat_request(
 }
 
 pub(super) fn checked_tso_allocation(
-    response: &native::TsoResponse,
+    response: native::TsoResponse,
     count: NonZeroU32,
     min_revision: i64,
 ) -> TsoRange {
@@ -330,7 +329,7 @@ pub(super) fn checked_tso_allocation(
     TsoRange::from(response)
 }
 
-pub(super) fn checked_tso_peek(response: &native::TsoResponse, min_revision: i64) -> i64 {
+pub(super) fn checked_tso_peek(response: native::TsoResponse, min_revision: i64) -> i64 {
     assert!(
         response.current_revision >= min_revision.max(1),
         "TSO peek current revision is below the minimum"
@@ -338,10 +337,10 @@ pub(super) fn checked_tso_peek(response: &native::TsoResponse, min_revision: i64
     response.current_revision
 }
 
-pub(super) fn store_heartbeat_ack(response: &native::StoreHeartbeatResponse) -> Result<(), Error> {
+pub(super) fn store_heartbeat_ack(response: &native::StoreHeartbeatResponse) {
     match StoreState::from_i32(response.store_state).expect("scheduler store state must be known") {
-        StoreState::Up => Ok(()),
-        StoreState::Unspecified => Err(Error::StoreNotUp),
+        StoreState::Up => {}
+        StoreState::Unspecified => panic!("scheduler store state must be up"),
     }
 }
 

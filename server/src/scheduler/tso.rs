@@ -6,10 +6,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
-use tonic::{Status, Streaming};
+use tonic::Streaming;
 
-use super::convert::{tso_allocate_request, tso_peek_request, validate};
-use super::{Client, ClientRunError, Error};
+use super::convert::{Envelope, RemoteRejection, tso_allocate_request, tso_peek_request, validate};
+use super::{Client, ClientRunError, RETRY_BACKOFF};
 use crate::command::{RevisionFailure, RevisionRequest};
 
 const TSO_STREAM_BUFFER: usize = 1;
@@ -78,7 +78,8 @@ enum RequestOutcome {
 
 enum ExchangeOutcome {
     Response(native::TsoResponse),
-    Error(Error),
+    Rejected(RemoteRejection),
+    TimedOut,
     Canceled,
     Stopped,
 }
@@ -104,12 +105,7 @@ async fn process_request(
                 reply,
                 stop,
                 |response| {
-                    validate(client.cluster_id, response.header.as_ref())?;
-                    Ok(super::convert::checked_tso_allocation(
-                        &response,
-                        count,
-                        min_revision,
-                    ))
+                    super::convert::checked_tso_allocation(response, count, min_revision)
                 },
             )
             .await
@@ -126,10 +122,7 @@ async fn process_request(
                 deadline,
                 reply,
                 stop,
-                |response| {
-                    validate(client.cluster_id, response.header.as_ref())?;
-                    Ok(super::convert::checked_tso_peek(&response, min_revision))
-                },
+                |response| super::convert::checked_tso_peek(response, min_revision),
             )
             .await
         }
@@ -146,12 +139,13 @@ async fn process_operation<T, D>(
     decode: D,
 ) -> RequestOutcome
 where
-    D: FnOnce(native::TsoResponse) -> Result<T, Error>,
+    D: FnOnce(native::TsoResponse) -> T,
 {
     let result =
         match exchange_until_reply(client, stream, request, deadline, &mut reply, stop).await {
-            ExchangeOutcome::Response(response) => decode(response).map_err(revision_failure),
-            ExchangeOutcome::Error(error) => Err(revision_failure(error)),
+            ExchangeOutcome::Response(response) => Ok(decode(response)),
+            ExchangeOutcome::Rejected(rejection) => Err(revision_failure(rejection)),
+            ExchangeOutcome::TimedOut => Err(RevisionFailure::DeadlineExceeded),
             ExchangeOutcome::Canceled => return RequestOutcome::Complete,
             ExchangeOutcome::Stopped => {
                 let _ = reply.send(Err(RevisionFailure::Closed));
@@ -179,12 +173,10 @@ async fn exchange_until_reply<T>(
             stream.take();
             return ExchangeOutcome::Stopped;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return ExchangeOutcome::Error(Error::DeadlineExceeded);
+        if Instant::now() >= deadline {
+            return ExchangeOutcome::TimedOut;
         }
-        let rpc_deadline = deadline.min(now + client.rpc_deadline);
-        let result = {
+        let response = {
             let exchange = exchange_once(&client.inner, stream, request);
             tokio::pin!(exchange);
             loop {
@@ -197,50 +189,46 @@ async fn exchange_until_reply<T>(
                             return ExchangeOutcome::Stopped;
                         }
                     }
-                    result = timeout_at(rpc_deadline, &mut exchange) => {
+                    result = timeout_at(deadline, &mut exchange) => {
                         break match result {
-                            Ok(result) => result,
-                            Err(_) => Err(Error::DeadlineExceeded),
+                            Ok(response) => response,
+                            Err(_) => return ExchangeOutcome::TimedOut,
                         };
                     }
                 }
             }
         };
-        match result {
-            Ok(response) => return ExchangeOutcome::Response(response),
-            Err(error) if !error.is_retryable() => return ExchangeOutcome::Error(error),
-            Err(error) => {
-                let resume = Instant::now() + client.retry_backoff;
-                if resume >= deadline {
-                    return ExchangeOutcome::Error(error);
+        match validate(client.cluster_id, response.header.as_ref()) {
+            Envelope::Accepted => return ExchangeOutcome::Response(response),
+            Envelope::Rejected(rejection) => return ExchangeOutcome::Rejected(rejection),
+            Envelope::ForeignCluster => {}
+        }
+        let resume = Instant::now() + RETRY_BACKOFF;
+        if resume >= deadline {
+            return ExchangeOutcome::TimedOut;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = reply.closed() => {
+                    stream.take();
+                    return ExchangeOutcome::Canceled;
                 }
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = reply.closed() => {
-                            stream.take();
-                            return ExchangeOutcome::Canceled;
-                        }
-                        changed = stop.changed() => {
-                            changed.expect("client stop sender must outlive the TSO retry");
-                            if *stop.borrow_and_update() {
-                                stream.take();
-                                return ExchangeOutcome::Stopped;
-                            }
-                        }
-                        _ = sleep_until(resume) => break,
+                changed = stop.changed() => {
+                    changed.expect("client stop sender must outlive the TSO retry");
+                    if *stop.borrow_and_update() {
+                        stream.take();
+                        return ExchangeOutcome::Stopped;
                     }
                 }
+                _ = sleep_until(resume) => break,
             }
         }
     }
 }
 
-fn revision_failure(error: Error) -> RevisionFailure {
-    match error {
-        Error::DeadlineExceeded => RevisionFailure::DeadlineExceeded,
-        error => RevisionFailure::Diagnostic(Arc::from(error.to_string())),
-    }
+fn revision_failure(rejection: RemoteRejection) -> RevisionFailure {
+    RevisionFailure::Diagnostic(Arc::from(rejection.to_string()))
 }
 
 fn reject_request(request: RevisionRequest) {
@@ -264,13 +252,13 @@ async fn exchange_once(
     client: &SchedulerClient<Channel>,
     slot: &mut Option<TsoStream>,
     request: native::TsoRequest,
-) -> Result<native::TsoResponse, Error> {
+) -> native::TsoResponse {
     let mut exchange = StreamExchange {
         stream: slot,
         completed: false,
     };
     if exchange.stream.is_none() {
-        *exchange.stream = Some(open_stream(client).await?);
+        *exchange.stream = Some(open_stream(client).await);
     }
     let stream = exchange
         .stream
@@ -280,28 +268,28 @@ async fn exchange_once(
         .requests
         .send(request)
         .await
-        .map_err(|_| Error::Transport(Status::unavailable("TSO request stream closed")))?;
-    let response = stream.responses.message().await.map_err(Error::Transport)?;
-    let Some(response) = response else {
-        return Err(Error::Transport(Status::unavailable(
-            "TSO response stream ended before a response",
-        )));
-    };
+        .unwrap_or_else(|_| panic!("TSO request stream closed"));
+    let response = stream
+        .responses
+        .message()
+        .await
+        .unwrap_or_else(|status| panic!("scheduler TSO failed: {status}"))
+        .unwrap_or_else(|| panic!("TSO response stream ended before a response"));
     exchange.completed = true;
-    Ok(response)
+    response
 }
 
-async fn open_stream(client: &SchedulerClient<Channel>) -> Result<TsoStream, Error> {
+async fn open_stream(client: &SchedulerClient<Channel>) -> TsoStream {
     let (requests, receiver) = mpsc::channel(TSO_STREAM_BUFFER);
     let response = (*client)
         .clone()
         .tso(ReceiverStream::new(receiver))
         .await
-        .map_err(Error::Transport)?;
-    Ok(TsoStream {
+        .unwrap_or_else(|status| panic!("scheduler TSO failed: {status}"));
+    TsoStream {
         requests,
         responses: response.into_inner(),
-    })
+    }
 }
 
 #[cfg(test)]

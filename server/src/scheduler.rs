@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::SocketAddrV4;
 use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,10 +10,10 @@ use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Status, Streaming};
+use tonic::{Status, Streaming};
 
 use crate::command::{PeerAddressRequest, RegionRoute, RevisionRequest, Store};
 use crate::tasks::drain_workers;
@@ -22,7 +23,9 @@ mod discovery;
 mod heartbeat;
 mod tso;
 
-pub(crate) use self::convert::{BootstrapInput, IdRange, RegionHeartbeat, StoreHeartbeat};
+pub(crate) use self::convert::{
+    BootstrapInput, IdRange, RegionHeartbeat, RemoteRejection, StoreHeartbeat,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HeartbeatState {
@@ -55,23 +58,16 @@ pub(crate) enum ControlPlaneReadiness {
     },
 }
 
-#[cfg(test)]
-const TOTAL_BUDGET: Duration = Duration::from_secs(10);
-const RPC_DEADLINE: Duration = Duration::from_secs(2);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const RETRY_BACKOFF: Duration = Duration::from_millis(50);
-const BOOTSTRAP_ATTEMPTS: u32 = 3;
 const HEARTBEAT_BUFFER: usize = 1;
-const HEARTBEAT_ACK_DEADLINE: Duration = Duration::from_secs(5);
 const HEARTBEAT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const HEARTBEAT_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 #[derive(Clone, Copy)]
 pub(crate) struct HeartbeatConfig {
-    pub(crate) store_interval: Duration,
-    pub(crate) region_interval: Duration,
-    pub(crate) ack_deadline: Duration,
-    pub(crate) retry_backoff: Duration,
-    pub(crate) max_consecutive_failures: u32,
+    store_interval: Duration,
+    region_interval: Duration,
 }
 
 impl HeartbeatConfig {
@@ -79,9 +75,6 @@ impl HeartbeatConfig {
         Self {
             store_interval,
             region_interval,
-            ack_deadline: HEARTBEAT_ACK_DEADLINE,
-            retry_backoff: HEARTBEAT_RETRY_BACKOFF,
-            max_consecutive_failures: HEARTBEAT_MAX_CONSECUTIVE_FAILURES,
         }
     }
 }
@@ -111,63 +104,6 @@ impl std::fmt::Display for ControlPlaneOperation {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("scheduler endpoint is not a valid URI")]
-    Endpoint(#[source] tonic::transport::Error),
-    #[error("scheduler rpc failed: {0}")]
-    Transport(#[source] tonic::Status),
-    #[error("scheduler response timed out")]
-    DeadlineExceeded,
-    #[error("scheduler rejected the request: {0}")]
-    Rejected(#[source] convert::RemoteRejection),
-    #[error("scheduler response belongs to another cluster")]
-    ClusterMismatch,
-    #[error("store heartbeat reported a non-up store")]
-    StoreNotUp,
-}
-
-impl Error {
-    pub(crate) fn is_retryable(&self) -> bool {
-        match self {
-            Self::Transport(status) => matches!(
-                status.code(),
-                Code::Unavailable
-                    | Code::DeadlineExceeded
-                    | Code::Cancelled
-                    | Code::Internal
-                    | Code::Unknown
-            ),
-            Self::DeadlineExceeded => true,
-            Self::Endpoint(_)
-            | Self::Rejected(_)
-            | Self::ClusterMismatch
-            | Self::StoreNotUp => false,
-        }
-    }
-
-    pub(crate) fn is_already_bootstrapped(&self) -> bool {
-        matches!(
-            self,
-            Self::Rejected(remote) if remote.already_bootstrapped_region_id().is_some()
-        )
-    }
-
-    pub(crate) fn is_region_not_found(&self) -> bool {
-        matches!(self, Self::Rejected(remote) if remote.is_region_not_found())
-    }
-
-    pub(crate) fn is_store_not_found(&self) -> bool {
-        matches!(self, Self::Rejected(remote) if remote.is_store_not_found())
-    }
-    pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {
-        match self {
-            Self::Rejected(remote) => remote.already_bootstrapped_region_id(),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
 pub(crate) enum ClientRunError {
     #[error("revision request receiver closed before stop")]
     RevisionRequestsClosed,
@@ -182,14 +118,14 @@ pub(crate) enum ClientRunError {
         store_id: u64,
         consecutive_failures: u32,
         #[source]
-        source: Error,
+        source: RemoteRejection,
     },
     #[error("region heartbeat for region {region_id} failed {consecutive_failures} times")]
     RegionHeartbeat {
         region_id: u64,
         consecutive_failures: u32,
         #[source]
-        source: Error,
+        source: RemoteRejection,
     },
     #[error("client {worker} worker ended before stop")]
     WorkerExited { worker: &'static str },
@@ -197,41 +133,20 @@ pub(crate) enum ClientRunError {
     WorkerJoin(#[source] JoinError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClientPolicy {
-    #[cfg(test)]
-    pub(crate) total_budget: Duration,
-    pub(crate) rpc_deadline: Duration,
-    pub(crate) retry_backoff: Duration,
-}
-
-impl Default for ClientPolicy {
-    fn default() -> Self {
-        Self {
-            #[cfg(test)]
-            total_budget: TOTAL_BUDGET,
-            rpc_deadline: RPC_DEADLINE,
-            retry_backoff: RETRY_BACKOFF,
-        }
-    }
-}
-
-macro_rules! retry_unary {
-    (
-        $client:ident, $request:expr, $deadline:expr, $attempts:expr, $method:ident, $decode:expr
-    ) => {{
+macro_rules! unary {
+    ($client:ident, $request:expr, $method:ident, $decode:expr) => {{
+        let deadline = Instant::now() + REQUEST_DEADLINE;
         let request = $request;
-        let mut attempt = 0;
         loop {
-            attempt += 1;
-            let attempt_deadline = $client.attempt_deadline($deadline)?;
-            let call = $client.inner.$method(request.clone());
-            match timed(call, attempt_deadline).await {
-                Ok(response) => return ($decode)(response),
-                Err(error) => {
-                    $client
-                        .backoff(error, $deadline, attempt, $attempts)
-                        .await?
+            let response = timed($client.inner.$method(request.clone()), deadline).await;
+            match convert::validate($client.cluster_id, response.header.as_ref()) {
+                convert::Envelope::Accepted => return Ok(($decode)(response)),
+                convert::Envelope::Rejected(rejection) => return Err(rejection),
+                convert::Envelope::ForeignCluster => {
+                    if Instant::now() >= deadline {
+                        panic!("scheduler request deadline exceeded");
+                    }
+                    sleep(RETRY_BACKOFF).await;
                 }
             }
         }
@@ -242,39 +157,18 @@ macro_rules! retry_unary {
 pub(crate) struct Client {
     inner: SchedulerClient<Channel>,
     cluster_id: u64,
-    rpc_deadline: Duration,
-    retry_backoff: Duration,
 }
 
 impl Client {
-    pub(crate) async fn connect(
-        endpoint: impl std::fmt::Display,
-        deadline: Instant,
-    ) -> Result<Self, Error> {
-        Self::connect_with_deadline(&endpoint.to_string(), deadline, ClientPolicy::default()).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn connect_with(endpoint: &str, policy: ClientPolicy) -> Result<Self, Error> {
-        let deadline = Instant::now() + policy.total_budget;
-        Self::connect_with_deadline(endpoint, deadline, policy).await
-    }
-
-    async fn connect_with_deadline(
-        endpoint: &str,
-        deadline: Instant,
-        policy: ClientPolicy,
-    ) -> Result<Self, Error> {
+    pub(crate) async fn connect(endpoint: SocketAddrV4) -> Result<Self, RemoteRejection> {
         let channel = Endpoint::from_shared(format!("http://{endpoint}"))
-            .map_err(Error::Endpoint)?
+            .expect("scheduler endpoint must be a valid URI")
             .connect_lazy();
         let mut client = Self {
             inner: SchedulerClient::new(channel),
             cluster_id: 0,
-            rpc_deadline: policy.rpc_deadline,
-            retry_backoff: policy.retry_backoff,
         };
-        client.cluster_id = client.discover_cluster(deadline).await?;
+        client.cluster_id = client.discover_cluster().await?;
         Ok(client)
     }
 
@@ -372,109 +266,76 @@ impl Client {
         })
     }
 
-    async fn discover_cluster(&mut self, deadline: Instant) -> Result<u64, Error> {
-        retry_unary!(
-            self,
-            native::GetMembersRequest {},
+    async fn discover_cluster(&mut self) -> Result<u64, RemoteRejection> {
+        let deadline = Instant::now() + REQUEST_DEADLINE;
+        let response = timed(
+            self.inner.get_members(native::GetMembersRequest {}),
             deadline,
-            u32::MAX,
-            get_members,
-            |response: native::GetMembersResponse| -> Result<u64, Error> {
-                convert::validate_discovery(response.header.as_ref())
-            }
         )
+        .await;
+        convert::validate_discovery(response.header.as_ref())
     }
 
-    pub(crate) async fn alloc_id(
-        &mut self,
-        count: u32,
-        deadline: Instant,
-    ) -> Result<IdRange, Error> {
+    pub(crate) async fn alloc_id(&mut self, count: u32) -> Result<IdRange, RemoteRejection> {
         assert_ne!(count, 0, "allocated id count must be positive");
-        retry_unary!(
+        unary!(
             self,
             native::AllocIdRequest {
                 header: self.header(),
                 count,
             },
-            deadline,
-            u32::MAX,
             alloc_id,
-            |response: native::AllocIdResponse| -> Result<IdRange, Error> {
-                convert::validate(self.cluster_id, response.header.as_ref())?;
+            |response: native::AllocIdResponse| {
                 assert_eq!(
                     response.count, count,
                     "allocated id count must match the request"
                 );
-                Ok(IdRange::from(&response))
+                IdRange::from(response)
             }
         )
     }
 
-    pub(crate) async fn put_store(
-        &mut self,
-        store: &Store,
-        deadline: Instant,
-    ) -> Result<(), Error> {
-        retry_unary!(
+    pub(crate) async fn put_store(&mut self, store: &Store) -> Result<(), RemoteRejection> {
+        unary!(
             self,
             native::PutStoreRequest {
                 header: self.header(),
                 store: Some(store.into()),
             },
-            deadline,
-            u32::MAX,
             put_store,
-            |response: native::PutStoreResponse| -> Result<(), Error> {
-                convert::validate(self.cluster_id, response.header.as_ref())?;
-                Ok(())
-            }
+            |_: native::PutStoreResponse| ()
         )
     }
 
     pub(crate) async fn bootstrap(
         &mut self,
         input: &BootstrapInput,
-        deadline: Instant,
-    ) -> Result<(), Error> {
-        retry_unary!(
+    ) -> Result<(), RemoteRejection> {
+        unary!(
             self,
             native::BootstrapRequest {
                 header: self.header(),
                 region: Some((&input.region).into()),
                 store_id: input.store_id,
             },
-            deadline,
-            BOOTSTRAP_ATTEMPTS,
             bootstrap,
-            |response: native::BootstrapResponse| -> Result<(), Error> {
-                convert::validate(self.cluster_id, response.header.as_ref())?;
-                Ok(())
-            }
+            |_: native::BootstrapResponse| ()
         )
     }
 
-    pub(crate) async fn get_region(
-        &mut self,
-        key: Bytes,
-        deadline: Instant,
-    ) -> Result<RegionRoute, Error> {
-        retry_unary!(
+    pub(crate) async fn get_region(&mut self, key: Bytes) -> Result<RegionRoute, RemoteRejection> {
+        unary!(
             self,
             native::GetRegionRequest {
                 header: self.header(),
-                key: key.clone(),
+                key,
             },
-            deadline,
-            u32::MAX,
             get_region,
-            |response: native::GetRegionResponse| -> Result<RegionRoute, Error> {
-                convert::validate(self.cluster_id, response.header.as_ref())?;
+            |response: native::GetRegionResponse| {
                 let route = response
                     .route
-                    .as_ref()
                     .expect("get region response must carry a route");
-                Ok(RegionRoute::from(route))
+                RegionRoute::from(route)
             }
         )
     }
@@ -482,125 +343,80 @@ impl Client {
     pub(crate) async fn get_region_by_id(
         &mut self,
         region_id: u64,
-        deadline: Instant,
-    ) -> Result<RegionRoute, Error> {
-        retry_unary!(
+    ) -> Result<RegionRoute, RemoteRejection> {
+        unary!(
             self,
             native::GetRegionByIdRequest {
                 header: self.header(),
                 region_id,
             },
-            deadline,
-            u32::MAX,
             get_region_by_id,
-            |response: native::GetRegionByIdResponse| -> Result<RegionRoute, Error> {
-                convert::validate(self.cluster_id, response.header.as_ref())?;
+            |response: native::GetRegionByIdResponse| {
                 let route = response
                     .route
-                    .as_ref()
                     .expect("get region by id response must carry a route");
-                Ok(RegionRoute::from(route))
+                RegionRoute::from(route)
             }
         )
     }
 
-    pub(crate) async fn get_store(
-        &mut self,
-        store_id: u64,
-        deadline: Instant,
-    ) -> Result<Store, Error> {
-        retry_unary!(
+    async fn get_store(&mut self, store_id: u64) -> Result<Store, RemoteRejection> {
+        unary!(
             self,
             native::GetStoreRequest {
                 header: self.header(),
                 store_id,
             },
-            deadline,
-            u32::MAX,
             get_store,
-            |response: native::GetStoreResponse| -> Result<Store, Error> {
-                convert::validate(self.cluster_id, response.header.as_ref())?;
+            |response: native::GetStoreResponse| {
                 let store = response
                     .store
-                    .as_ref()
                     .expect("get store response must carry the store");
-                Ok(Store::from(store))
+                Store::from(store)
             }
         )
     }
 
-    pub(crate) async fn get_all_stores(&mut self, deadline: Instant) -> Result<Vec<Store>, Error> {
-        retry_unary!(
+    pub(crate) async fn get_all_stores(&mut self) -> Result<Vec<Store>, RemoteRejection> {
+        unary!(
             self,
             native::GetAllStoresRequest {
                 header: self.header(),
             },
-            deadline,
-            u32::MAX,
             get_all_stores,
-            |response: native::GetAllStoresResponse| -> Result<Vec<Store>, Error> {
-                convert::validate(self.cluster_id, response.header.as_ref())?;
-                Ok(response.stores.iter().map(Store::from).collect())
+            |response: native::GetAllStoresResponse| {
+                response.stores.into_iter().map(Store::from).collect()
             }
         )
     }
 
-    async fn store_heartbeat(
-        &mut self,
-        input: &StoreHeartbeat,
-        deadline: Instant,
-    ) -> Result<(), Error> {
-        let request = native::StoreHeartbeatRequest {
-            header: self.header(),
-            store_id: input.store_id,
-            replica_count: input.replica_count,
-        };
-        let attempt_deadline = self.attempt_deadline(deadline)?;
-        let response = timed(self.inner.store_heartbeat(request), attempt_deadline).await?;
-        convert::validate(self.cluster_id, response.header.as_ref())?;
-        convert::store_heartbeat_ack(&response)
+    async fn store_heartbeat(&mut self, input: &StoreHeartbeat) -> Result<(), RemoteRejection> {
+        unary!(
+            self,
+            native::StoreHeartbeatRequest {
+                header: self.header(),
+                store_id: input.store_id,
+                replica_count: input.replica_count,
+            },
+            store_heartbeat,
+            |response: native::StoreHeartbeatResponse| convert::store_heartbeat_ack(&response)
+        )
     }
 
-    async fn region_heartbeat(&mut self, region_id: u64) -> Result<RegionHeartbeatStream, Error> {
+    async fn region_heartbeat(&mut self, region_id: u64) -> RegionHeartbeatStream {
         let (requests, receiver) =
             mpsc::channel::<native::RegionHeartbeatRequest>(HEARTBEAT_BUFFER);
-        let response = self
-            .inner
-            .region_heartbeat(ReceiverStream::new(receiver))
-            .await
-            .map_err(Error::Transport)?;
-        Ok(RegionHeartbeatStream {
+        let response = timed(
+            self.inner.region_heartbeat(ReceiverStream::new(receiver)),
+            Instant::now() + REQUEST_DEADLINE,
+        )
+        .await;
+        RegionHeartbeatStream {
             requests,
-            responses: response.into_inner(),
+            responses: response,
             cluster_id: self.cluster_id,
             region_id,
-        })
-    }
-
-    fn attempt_deadline(&self, deadline: Instant) -> Result<Instant, Error> {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::DeadlineExceeded);
         }
-        Ok(deadline.min(now + self.rpc_deadline))
-    }
-
-    async fn backoff(
-        &self,
-        error: Error,
-        deadline: Instant,
-        attempt: u32,
-        max_attempts: u32,
-    ) -> Result<(), Error> {
-        if !error.is_retryable() || attempt >= max_attempts {
-            return Err(error);
-        }
-        let resume = Instant::now() + self.retry_backoff;
-        if resume >= deadline {
-            return Err(error);
-        }
-        sleep_until(resume).await;
-        Ok(())
     }
 }
 
@@ -611,36 +427,46 @@ struct RegionHeartbeatStream {
     region_id: u64,
 }
 
+enum HeartbeatAck {
+    Acked,
+    Discarded,
+}
+
 impl RegionHeartbeatStream {
-    async fn exchange(&mut self, input: &RegionHeartbeat) -> Result<(), Error> {
+    async fn exchange(&mut self, input: RegionHeartbeat) -> Result<HeartbeatAck, RemoteRejection> {
         assert_eq!(
             input.region_id, self.region_id,
             "heartbeat input must match its stream region"
         );
         let request = convert::region_heartbeat_request(self.cluster_id, input);
-        self.requests.send(request).await.map_err(|_| {
-            Error::Transport(Status::unavailable(
-                "region heartbeat request stream is closed",
-            ))
-        })?;
-        let response = self.responses.message().await.map_err(Error::Transport)?;
-        let Some(response) = response else {
-            return Err(Error::Transport(Status::unavailable(
-                "region heartbeat stream ended before a response",
-            )));
-        };
-        convert::validate(self.cluster_id, response.header.as_ref())
+        self.requests
+            .send(request)
+            .await
+            .unwrap_or_else(|_| panic!("region heartbeat request stream is closed"));
+        let response = timeout_at(
+            Instant::now() + REQUEST_DEADLINE,
+            self.responses.message(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("scheduler request deadline exceeded"))
+        .unwrap_or_else(|status| panic!("scheduler region heartbeat failed: {status}"))
+        .unwrap_or_else(|| panic!("region heartbeat stream ended before a response"));
+        match convert::validate(self.cluster_id, response.header.as_ref()) {
+            convert::Envelope::Accepted => Ok(HeartbeatAck::Acked),
+            convert::Envelope::Rejected(rejection) => Err(rejection),
+            convert::Envelope::ForeignCluster => Ok(HeartbeatAck::Discarded),
+        }
     }
 }
 
 async fn timed<T>(
     call: impl Future<Output = Result<tonic::Response<T>, Status>>,
     deadline: Instant,
-) -> Result<T, Error> {
+) -> T {
     match timeout_at(deadline, call).await {
-        Ok(Ok(response)) => Ok(response.into_inner()),
-        Ok(Err(status)) => Err(Error::Transport(status)),
-        Err(_elapsed) => Err(Error::DeadlineExceeded),
+        Ok(Ok(response)) => response.into_inner(),
+        Ok(Err(status)) => panic!("scheduler rpc failed: {status}"),
+        Err(_elapsed) => panic!("scheduler request deadline exceeded"),
     }
 }
 

@@ -18,7 +18,7 @@ use crate::config::{ClusterConfig, Config};
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
 use crate::scheduler::test_support::{SchedulerHarness, TempDir, scheduler_client, scheduler_view};
-use crate::scheduler::{Client, ClientPolicy};
+use crate::scheduler::Client;
 
 const CLUSTER: u64 = 71;
 const REGISTRY_START: &[u8] = b"/registry/";
@@ -161,7 +161,7 @@ async fn start_three_stores(scheduler: &SchedulerHarness) -> (Vec<RunningStore>,
                 client_address: "127.0.0.1:0".parse().unwrap(),
                 peer_address: "127.0.0.1:0".parse().unwrap(),
             },
-            scheduler.endpoint().parse().unwrap(),
+            scheduler.endpoint(),
             ClusterConfig {
                 replicas: 3,
                 bootstrap: index == 0,
@@ -257,7 +257,7 @@ async fn test_bootstrap_times_out_when_stores_are_missing() {
             client_address: "127.0.0.1:0".parse().unwrap(),
             peer_address: "127.0.0.1:0".parse().unwrap(),
         },
-        scheduler.endpoint().parse().unwrap(),
+        scheduler.endpoint(),
         ClusterConfig {
             replicas: 3,
             bootstrap: true,
@@ -329,8 +329,7 @@ async fn test_join_discovers_the_bootstrap_record() {
 
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    let discovered = join_topology(&mut client, joiner, 3, deadline, &mut stop)
+    let discovered = join_topology(&mut client, joiner, 3, &mut stop)
         .await
         .unwrap();
     assert_eq!(discovered.region_id, region.region_id);
@@ -346,12 +345,12 @@ async fn test_join_discovers_the_bootstrap_record() {
     );
 
     let outsider = register_store(&scheduler, CLUSTER, 3).await;
-    match join_topology(&mut client, outsider, 3, deadline, &mut stop).await {
+    match join_topology(&mut client, outsider, 3, &mut stop).await {
         Ok(_) => panic!("a store outside the record must not join"),
         Err(BootstrapError::Topology { .. }) => {}
         Err(other) => panic!("expected a topology error, got {other}"),
     }
-    let restored = join_topology(&mut client, joiner, 3, deadline, &mut stop)
+    let restored = join_topology(&mut client, joiner, 3, &mut stop)
         .await
         .unwrap();
     assert_eq!(restored.peers, expected);
@@ -382,13 +381,7 @@ async fn test_join_single_replica() {
     assert_eq!(region.peers.len(), 1);
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
-    let discovered = join_topology(
-        &mut client,
-        view.stores[0].store_id,
-        1,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-        &mut stop,
-    )
+    let discovered = join_topology(&mut client, view.stores[0].store_id, 1, &mut stop)
     .await
     .unwrap();
     assert_eq!(discovered.region_id, region.region_id);
@@ -413,13 +406,7 @@ async fn test_already_bootstrapped_matching_record_is_adopted() {
 
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
-    let discovered = bootstrap_topology(
-        &mut client,
-        second,
-        2,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-        &mut stop,
-    )
+    let discovered = bootstrap_topology(&mut client, second, 2, &mut stop)
     .await
     .unwrap();
     assert_eq!(discovered.region_id, prewritten);
@@ -468,13 +455,7 @@ async fn test_already_bootstrapped_mismatching_record_is_rejected() {
 
     let mut client = discovery_client(&scheduler).await;
     let (_stop, mut stop) = watch::channel(false);
-    match bootstrap_topology(
-        &mut client,
-        first,
-        3,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-        &mut stop,
-    )
+    match bootstrap_topology(&mut client, first, 3, &mut stop)
     .await
     {
         Ok(_) => panic!("a mismatching record must not be adopted"),
@@ -502,7 +483,7 @@ async fn test_start_dynamic_peer_port() {
             client_address: "127.0.0.1:0".parse().unwrap(),
             peer_address: "127.0.0.1:0".parse().unwrap(),
         },
-        scheduler.endpoint().parse().unwrap(),
+        scheduler.endpoint(),
         ClusterConfig {
             replicas: 1,
             bootstrap: true,
@@ -806,7 +787,7 @@ async fn prewrite_bootstrap(
 }
 
 async fn discovery_client(scheduler: &SchedulerHarness) -> Client {
-    Client::connect_with(&scheduler.endpoint(), ClientPolicy::default())
+    Client::connect(scheduler.endpoint())
         .await
         .expect("scheduler discovery must succeed")
 }

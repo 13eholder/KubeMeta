@@ -7,15 +7,14 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::{
-    IdentityOutcome, RetryOutcome, observation_identity, readiness_for, wait_for_identity,
-    wait_for_retry,
+    RetryOutcome, observation_identity, readiness_for, wait_for_retry,
 };
 use crate::command::{Peer, RegionEpoch};
 use crate::scheduler::{
     HeartbeatState, ObservationIdentity, RegionHeartbeat, RegionObservation, StoreHeartbeat,
 };
 use crate::scheduler::test_support::SchedulerHarness;
-use crate::scheduler::{Client, ClientRunError, ControlPlaneReadiness, Error, HeartbeatConfig};
+use crate::scheduler::{Client, ClientRunError, ControlPlaneReadiness, HeartbeatConfig};
 
 fn observation(
     region_id: u64,
@@ -128,41 +127,6 @@ fn test_heartbeat_readiness_identity() {
     );
 }
 
-#[tokio::test]
-async fn test_heartbeat_progress_keeps_deadline() {
-    let original = observation(7, 1, Some(1), 2, 1);
-    let identity = observation_identity(7, &original);
-    let (sender, mut receiver) = watch::channel(Arc::new(active(BTreeMap::from([(7, original)]))));
-    let (_stop_sender, mut stop_receiver) = watch::channel(false);
-    let deadline = Instant::now() + Duration::from_millis(100);
-    let update_sender = sender.clone();
-    let update = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        update_sender.send_replace(Arc::new(active(BTreeMap::from([(
-            7,
-            observation(7, 1, Some(1), 2, 2),
-        )]))));
-    });
-    let result = tokio::time::timeout_at(
-        deadline + Duration::from_millis(30),
-        wait_for_identity(
-            std::future::pending::<Result<(), Error>>(),
-            &mut receiver,
-            &mut stop_receiver,
-            identity,
-            deadline,
-        ),
-    )
-    .await
-    .expect("progress updates must not extend the original deadline")
-    .expect("observation and stop channels remain open");
-    assert!(matches!(
-        result,
-        IdentityOutcome::Complete(Err(Error::DeadlineExceeded))
-    ));
-    update.await.unwrap();
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn test_heartbeat_progress_does_not_end_retry_backoff() {
     let original = observation(7, 1, Some(1), 2, 0);
@@ -230,12 +194,7 @@ async fn test_heartbeat_retry_detects_identity_change_before_wait() {
 async fn test_heartbeat_input_close_is_typed() {
     let mut scheduler = SchedulerHarness::reserve(41).await;
     scheduler.serve().await;
-    let client = Client::connect(
-        &scheduler.endpoint(),
-        Instant::now() + Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
+    let client = Client::connect(scheduler.endpoint()).await.unwrap();
     let (state_tx, state_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
     drop(state_tx);
     let (_stop, stop_rx) = watch::channel(false);
@@ -257,13 +216,11 @@ async fn test_pending_registers_current_store_before_active() {
     let mut scheduler = SchedulerHarness::reserve(41).await;
     scheduler.serve().await;
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut client = Client::connect(&scheduler.endpoint(), deadline)
-        .await
-        .unwrap();
-    let store_id = client.alloc_id(1, deadline).await.unwrap().first_id;
+    let mut client = Client::connect(scheduler.endpoint()).await.unwrap();
+    let store_id = client.alloc_id(1).await.unwrap().first_id;
     assert!(
         client
-            .get_store(store_id, deadline)
+            .get_store(store_id)
             .await
             .unwrap_err()
             .is_store_not_found()
@@ -286,7 +243,7 @@ async fn test_pending_registers_current_store_before_active() {
         stop_rx,
     ));
     loop {
-        match query.get_store(store_id, deadline).await {
+        match query.get_store(store_id).await {
             Ok(current) => {
                 assert_eq!(current, store);
                 break;

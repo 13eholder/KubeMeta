@@ -28,7 +28,7 @@ use crate::config::{ClusterConfig, Config};
 use crate::scheduler::test_support::{
     SchedulerHarness, SchedulerView, TempDir, scheduler_client, scheduler_view,
 };
-use crate::scheduler::{ClientRunError, ControlPlaneReadiness};
+use crate::scheduler::ControlPlaneReadiness;
 use crate::server::test_support::{serve_three_stores, stop_three_stores, wait_for_route_leader};
 
 const CLUSTER: u64 = 73;
@@ -203,7 +203,7 @@ async fn test_precompleted_shutdown_has_no_scheduler_side_effects() {
 }
 
 #[tokio::test]
-async fn test_scheduler_failure_returns_typed_run_error() {
+async fn test_scheduler_transport_failure_is_fatal() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
     let dir = TempDir::new("server-scheduler-failure");
@@ -236,35 +236,11 @@ async fn test_scheduler_failure_returns_typed_run_error() {
     assert!(response.header.is_some());
 
     scheduler.stop().await;
-    let error = tokio::time::timeout(Duration::from_secs(20), serving)
+    let joined = tokio::time::timeout(Duration::from_secs(20), serving)
         .await
-        .expect("Server must supervise a real Scheduler transport failure")
-        .unwrap()
-        .expect_err("a stopped Scheduler must end Server::run with RunError");
-    let mut source = std::error::Error::source(&error);
-    let client_error = loop {
-        let current = source.expect("typed client failure must remain in the source chain");
-        if let Some(client_error) = current.downcast_ref::<ClientRunError>() {
-            break client_error;
-        }
-        source = std::error::Error::source(current);
-    };
-    assert!(matches!(
-        client_error,
-        ClientRunError::StoreHeartbeat {
-            consecutive_failures: 5,
-            ..
-        } | ClientRunError::RegionHeartbeat {
-            consecutive_failures: 5,
-            ..
-        }
-    ));
-    assert!(
-        std::error::Error::source(client_error)
-            .and_then(|source| source.downcast_ref::<crate::scheduler::Error>())
-            .is_some(),
-        "the original Scheduler RPC error must remain available"
-    );
+        .expect("Server must fail fast on a Scheduler transport failure");
+    let joined = joined.expect_err("a stopped Scheduler must abort Server::run");
+    assert!(joined.is_panic());
     let rebound = crate::Server::bind(rebound_config).unwrap();
     drop(rebound);
 }
@@ -672,7 +648,7 @@ async fn test_server_restart_identity_n3() {
             client_address: "127.0.0.1:0".parse().unwrap(),
             peer_address: "127.0.0.1:0".parse().unwrap(),
         },
-        scheduler.endpoint().parse().unwrap(),
+        scheduler.endpoint(),
         ClusterConfig {
             replicas: 3,
             bootstrap: target_index == 0,
@@ -805,7 +781,7 @@ async fn test_restart_address_cluster_conflict() {
     let mut other_scheduler = SchedulerHarness::reserve(CLUSTER + 1).await;
     other_scheduler.serve().await;
     let mut changed_config = config;
-    changed_config.scheduler.endpoint = other_scheduler.endpoint().parse().unwrap();
+    changed_config.scheduler.endpoint = other_scheduler.endpoint();
     let error = crate::Server::bind(changed_config)
         .unwrap()
         .run(std::future::pending::<()>())

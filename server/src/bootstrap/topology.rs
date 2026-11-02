@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use super::{BootstrapError, check_cancelled};
 use crate::command::{Interval, Peer, Region, RegionEpoch, RegionRoute, Store};
@@ -23,10 +23,9 @@ pub(super) async fn bootstrap_topology(
     scheduler: &mut Client,
     store_id: u64,
     replicas: u32,
-    deadline: Instant,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Region, BootstrapError> {
-    let mut stores = wait_for_stores(scheduler, replicas, deadline, stop).await?;
+    let mut stores = wait_for_stores(scheduler, replicas, stop).await?;
     check_cancelled(stop)?;
     let id_count = replicas
         .checked_add(1)
@@ -34,7 +33,7 @@ pub(super) async fn bootstrap_topology(
             reason: format!("replica count {replicas} leaves no id for the region"),
         })?;
     let ids = scheduler
-        .alloc_id(id_count, deadline)
+        .alloc_id(id_count)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::AllocId,
@@ -64,7 +63,7 @@ pub(super) async fn bootstrap_topology(
         });
     }
     let input = BootstrapInput { store_id, region };
-    let result = scheduler.bootstrap(&input, deadline).await;
+    let result = scheduler.bootstrap(&input).await;
     check_cancelled(stop)?;
     match result {
         Ok(()) => Ok(input.region),
@@ -73,7 +72,7 @@ pub(super) async fn bootstrap_topology(
                 .already_bootstrapped_region_id()
                 .expect("typed bootstrap rejection carries its region");
             let route = scheduler
-                .get_region_by_id(region_id, deadline)
+                .get_region_by_id(region_id)
                 .await
                 .map_err(|source| BootstrapError::Scheduler {
                     operation: ControlPlaneOperation::GetRegion,
@@ -128,10 +127,9 @@ pub(super) async fn join_topology(
     scheduler: &mut Client,
     store_id: u64,
     replicas: u32,
-    deadline: Instant,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Region, BootstrapError> {
-    let route = wait_for_region(scheduler, deadline, stop).await?;
+    let route = wait_for_region(scheduler, stop).await?;
     check_cancelled(stop)?;
     discover_route(store_id, route, replicas)
 }
@@ -139,18 +137,25 @@ pub(super) async fn join_topology(
 async fn wait_for_stores(
     scheduler: &mut Client,
     replicas: u32,
-    deadline: Instant,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Vec<Store>, BootstrapError> {
-    let deadline = deadline.min(Instant::now() + TOPOLOGY_WAIT_TIMEOUT);
+    let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
     loop {
         check_cancelled(stop)?;
-        let stores = scheduler.get_all_stores(deadline).await.map_err(|source| {
-            BootstrapError::Scheduler {
-                operation: ControlPlaneOperation::GetAllStores,
-                source,
+        let stores = match timeout_at(deadline, scheduler.get_all_stores()).await {
+            Ok(Ok(stores)) => stores,
+            Ok(Err(source)) => {
+                return Err(BootstrapError::Scheduler {
+                    operation: ControlPlaneOperation::GetAllStores,
+                    source,
+                });
             }
-        })?;
+            Err(_) => {
+                return Err(BootstrapError::Topology {
+                    reason: format!("timed out waiting for {replicas} stores"),
+                });
+            }
+        };
         check_cancelled(stop)?;
         if stores.len() > replicas as usize {
             return Err(BootstrapError::Topology {
@@ -183,15 +188,24 @@ async fn wait_for_stores(
 
 async fn wait_for_region(
     scheduler: &mut Client,
-    deadline: Instant,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<RegionRoute, BootstrapError> {
-    let deadline = deadline.min(Instant::now() + TOPOLOGY_WAIT_TIMEOUT);
+    let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
     loop {
         check_cancelled(stop)?;
-        let result = scheduler
-            .get_region(Bytes::from_static(REGION_START), deadline)
-            .await;
+        let result = match timeout_at(
+            deadline,
+            scheduler.get_region(Bytes::from_static(REGION_START)),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                return Err(BootstrapError::Topology {
+                    reason: String::from("timed out waiting for the bootstrap record"),
+                });
+            }
+        };
         check_cancelled(stop)?;
         match result {
             Ok(route) => return Ok(route),

@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until};
 
 use super::{
-    Client, ClientRunError, ControlPlaneReadiness, Error, HeartbeatConfig, HeartbeatState,
-    ObservationIdentity, RegionObservation,
+    Client, ClientRunError, ControlPlaneReadiness, HeartbeatAck, HeartbeatConfig, HeartbeatState,
+    ObservationIdentity, RegionObservation, RemoteRejection,
 };
 use crate::command::Store;
 use crate::tasks::drain_workers;
@@ -43,17 +43,14 @@ pub(super) async fn run_store(
             continue;
         }
 
-        let deadline = Instant::now() + config.ack_deadline;
         let operation = async {
             if let Some(input) = &input {
-                match client.store_heartbeat(input, deadline).await {
-                    Err(error) if error.is_store_not_found() => {
-                        client.put_store(&store, deadline).await
-                    }
+                match client.store_heartbeat(input).await {
+                    Err(error) if error.is_store_not_found() => client.put_store(&store).await,
                     result => result,
                 }
             } else {
-                client.put_store(&store, deadline).await
+                client.put_store(&store).await
             }
         };
         tokio::pin!(operation);
@@ -66,12 +63,7 @@ pub(super) async fn run_store(
                         return Ok(());
                     }
                 }
-                result = timeout_at(deadline, &mut operation) => {
-                    break match result {
-                        Ok(result) => result,
-                        Err(_) => Err(Error::DeadlineExceeded),
-                    };
-                }
+                result = &mut operation => break result,
                 changed = observations.changed() => {
                     if changed.is_err() {
                         return Err(ClientRunError::HeartbeatStateClosed);
@@ -98,14 +90,14 @@ pub(super) async fn run_store(
                     tracing::warn!(event = "control_plane.degraded", phase = "store_heartbeat", cluster_id, store_id = store.store_id, error = ?source);
                 }
                 failures += 1;
-                if failures >= config.max_consecutive_failures {
+                if failures >= super::HEARTBEAT_MAX_CONSECUTIVE_FAILURES {
                     return Err(ClientRunError::StoreHeartbeat {
                         store_id: store.store_id,
                         consecutive_failures: failures,
                         source,
                     });
                 }
-                due = Instant::now() + config.retry_backoff;
+                due = Instant::now() + super::HEARTBEAT_RETRY_BACKOFF;
             }
         }
     }
@@ -164,10 +156,8 @@ pub(super) async fn run_regions(
             }
             joined = workers.join_next(), if !workers.is_empty() => {
                 break match joined {
-                    Some(Ok((region_id, Ok(())))) => Err(ClientRunError::RegionHeartbeat {
-                        region_id,
-                        consecutive_failures: 0,
-                        source: Error::Transport(tonic::Status::unavailable("region heartbeat worker ended")),
+                    Some(Ok((_region_id, Ok(())))) => Err(ClientRunError::WorkerExited {
+                        worker: "region heartbeat",
                     }),
                     Some(Ok((_, Err(error)))) => Err(error),
                     Some(Err(error)) if error.is_panic() => {
@@ -249,21 +239,24 @@ async fn run_region(
         if *stop.borrow_and_update() {
             return Ok(());
         }
-        let observation = region_observation(&state, region_id).cloned();
-        let Some(observation) = observation.filter(is_local_leader) else {
-            stream = None;
-            stream_identity = None;
-            reported_at = None;
-            match wait_event(&mut observations, &mut stop, None).await? {
-                WaitEvent::StateChanged => {
-                    state = observations.borrow_and_update().clone();
-                }
-                WaitEvent::Due => unreachable!(),
-                WaitEvent::Stopped => return Ok(()),
+        let identity = match region_observation(&state, region_id) {
+            Some(observation) if is_local_leader(observation) => {
+                observation_identity(region_id, observation)
             }
-            continue;
+            _ => {
+                stream = None;
+                stream_identity = None;
+                reported_at = None;
+                match wait_event(&mut observations, &mut stop, None).await? {
+                    WaitEvent::StateChanged => {
+                        state = observations.borrow_and_update().clone();
+                    }
+                    WaitEvent::Due => unreachable!(),
+                    WaitEvent::Stopped => return Ok(()),
+                }
+                continue;
+            }
         };
-        let identity = observation_identity(region_id, &observation);
         if stream_identity != Some(identity) {
             stream = None;
             stream_identity = Some(identity);
@@ -284,13 +277,13 @@ async fn run_region(
         }
 
         if stream.is_none() {
-            let deadline = Instant::now() + config.ack_deadline;
             match wait_for_identity(
-                client.region_heartbeat(region_id),
+                async {
+                    Ok::<_, RemoteRejection>(client.region_heartbeat(region_id).await)
+                },
                 &mut observations,
                 &mut stop,
                 identity,
-                deadline,
             )
             .await?
             {
@@ -300,7 +293,7 @@ async fn run_region(
                         tracing::warn!(event = "control_plane.degraded", phase = "region_heartbeat", cluster_id = client.cluster_id, region_id, error = ?source);
                     }
                     failures += 1;
-                    if failures >= config.max_consecutive_failures {
+                    if failures >= super::HEARTBEAT_MAX_CONSECUTIVE_FAILURES {
                         return Err(ClientRunError::RegionHeartbeat {
                             region_id,
                             consecutive_failures: failures,
@@ -312,7 +305,7 @@ async fn run_region(
                         &mut state,
                         &mut stop,
                         identity,
-                        Instant::now() + config.retry_backoff,
+                        Instant::now() + super::HEARTBEAT_RETRY_BACKOFF,
                     )
                     .await?;
                     continue;
@@ -325,21 +318,22 @@ async fn run_region(
             }
         }
 
-        let input = observation.heartbeat.clone();
-        let deadline = Instant::now() + config.ack_deadline;
+        let input = region_observation(&state, region_id)
+            .expect("heartbeat observation must persist within its generation")
+            .heartbeat
+            .clone();
         let exchanged = wait_for_identity(
             stream
                 .as_mut()
                 .expect("heartbeat stream was opened before exchange")
-                .exchange(&input),
+                .exchange(input),
             &mut observations,
             &mut stop,
             identity,
-            deadline,
         )
         .await?;
         match exchanged {
-            IdentityOutcome::Complete(Ok(())) => {
+            IdentityOutcome::Complete(Ok(HeartbeatAck::Acked)) => {
                 let current = observations.borrow_and_update().clone();
                 if observation_identity_in(&current, region_id) != Some(identity) {
                     state = current;
@@ -359,6 +353,9 @@ async fn run_region(
                 failures = 0;
                 state = current;
             }
+            IdentityOutcome::Complete(Ok(HeartbeatAck::Discarded)) => {
+                reported_at = Some(Instant::now());
+            }
             IdentityOutcome::Complete(Err(source)) => {
                 stream = None;
                 reported_at = None;
@@ -366,7 +363,7 @@ async fn run_region(
                     tracing::warn!(event = "control_plane.degraded", phase = "region_heartbeat", cluster_id = client.cluster_id, region_id, error = ?source);
                 }
                 failures += 1;
-                if failures >= config.max_consecutive_failures {
+                if failures >= super::HEARTBEAT_MAX_CONSECUTIVE_FAILURES {
                     return Err(ClientRunError::RegionHeartbeat {
                         region_id,
                         consecutive_failures: failures,
@@ -378,7 +375,7 @@ async fn run_region(
                     &mut state,
                     &mut stop,
                     identity,
-                    Instant::now() + config.retry_backoff,
+                    Instant::now() + super::HEARTBEAT_RETRY_BACKOFF,
                 )
                 .await?;
             }
@@ -506,17 +503,16 @@ async fn wait_for_retry(
 
 #[derive(Debug)]
 enum IdentityOutcome<T> {
-    Complete(Result<T, Error>),
+    Complete(Result<T, RemoteRejection>),
     Changed,
     Stopped,
 }
 
 async fn wait_for_identity<T>(
-    operation: impl Future<Output = Result<T, Error>>,
+    operation: impl Future<Output = Result<T, RemoteRejection>>,
     observations: &mut watch::Receiver<Arc<HeartbeatState>>,
     stop: &mut watch::Receiver<bool>,
     identity: ObservationIdentity,
-    deadline: Instant,
 ) -> Result<IdentityOutcome<T>, ClientRunError> {
     tokio::pin!(operation);
     loop {
@@ -535,11 +531,8 @@ async fn wait_for_identity<T>(
                     return Ok(IdentityOutcome::Stopped);
                 }
             }
-            result = timeout_at(deadline, &mut operation) => {
-                return Ok(IdentityOutcome::Complete(match result {
-                    Ok(result) => result,
-                    Err(_) => Err(Error::DeadlineExceeded),
-                }));
+            result = &mut operation => {
+                return Ok(IdentityOutcome::Complete(result));
             }
             changed = observations.changed() => {
                 if changed.is_err() {

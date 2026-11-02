@@ -11,8 +11,6 @@ pub(crate) enum PeerAddressFailure {
     Closed,
     #[error("store has not registered its current address")]
     StoreNotFound,
-    #[error("peer address discovery unavailable: {0}")]
-    Unavailable(Arc<str>),
     #[error("invalid peer address discovery response: {0}")]
     InvalidResponse(Arc<str>),
 }

@@ -437,7 +437,6 @@ pub(crate) mod test_support {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
 
     use tokio::sync::{mpsc, oneshot, watch};
 
@@ -517,11 +516,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) async fn register(&self, store: &Store) {
-            self.control
-                .clone()
-                .put_store(store, tokio::time::Instant::now() + Duration::from_secs(10))
-                .await
-                .unwrap();
+            self.control.clone().put_store(store).await.unwrap();
         }
 
         pub(crate) fn heartbeats(&self) -> watch::Sender<Arc<HeartbeatState>> {
@@ -576,7 +571,9 @@ pub(crate) mod test_support {
         let server = ::scheduler::start(config)
             .await
             .expect("scheduler must reserve its endpoint");
-        let address = server.local_addr();
+        let SocketAddr::V4(address) = server.local_addr() else {
+            panic!("scheduler must bind an IPv4 endpoint");
+        };
         let (shutdown, receiver) = oneshot::channel();
         let cleanup_dir = directory.clone();
         let task = tokio::spawn(async move {
@@ -589,14 +586,10 @@ pub(crate) mod test_support {
             result
         });
 
-        let mut client = crate::scheduler::Client::connect_with(
-            &format!("{address}"),
-            crate::scheduler::ClientPolicy::default(),
-        )
-        .await
-        .expect("scheduler discovery must succeed");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        client.alloc_id(10_000, deadline).await.unwrap();
+        let mut client = crate::scheduler::Client::connect(address)
+            .await
+            .expect("scheduler discovery must succeed");
+        client.alloc_id(10_000).await.unwrap();
         let control = client.clone();
         let permit_capacity = configs().node.admission_permits.get() * 3;
         let (revision_tx, revision_rx) = mpsc::channel(permit_capacity);

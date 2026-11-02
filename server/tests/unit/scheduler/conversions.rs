@@ -7,7 +7,6 @@ use super::*;
 use crate::command::{
     Interval, Peer, Region, RegionEpoch, RegionRoute, Store, TsoRange,
 };
-use crate::scheduler::Error;
 
 const CLUSTER: u64 = 41;
 
@@ -51,7 +50,7 @@ fn acknowledged() -> native::ResponseHeader {
 
 #[test]
 fn test_route_and_entity_conversions() {
-    let route = RegionRoute::from(&wire_route());
+    let route = RegionRoute::from(wire_route());
     assert_eq!(route.region.region_id, 7);
     assert_eq!(route.region.range.start_key.as_ref(), b"/registry/");
     assert_eq!(route.region.range.end_key.as_ref(), b"/registry0");
@@ -111,9 +110,9 @@ fn test_route_and_entity_conversions() {
     let wire = native::Store::from(&store);
     assert_eq!(wire.store_id, 10);
     assert_eq!(wire.client_address, store.client_address);
-    assert_eq!(Store::from(&wire), store);
+    assert_eq!(Store::from(wire), store);
 
-    let ids = IdRange::from(&native::AllocIdResponse {
+    let ids = IdRange::from(native::AllocIdResponse {
         header: Some(acknowledged()),
         first_id: 11,
         count: 3,
@@ -124,14 +123,16 @@ fn test_route_and_entity_conversions() {
 
 #[test]
 fn test_envelope_validation() {
-    validate(CLUSTER, Some(&acknowledged())).unwrap();
-
+    assert!(matches!(
+        validate(CLUSTER, Some(&acknowledged())),
+        Envelope::Accepted
+    ));
     assert!(matches!(
         validate(CLUSTER + 1, Some(&acknowledged())),
-        Err(Error::ClusterMismatch)
+        Envelope::ForeignCluster
     ));
 
-    let remote = validate(
+    let Envelope::Rejected(remote) = validate(
         CLUSTER,
         Some(&native::ResponseHeader {
             cluster_id: CLUSTER,
@@ -142,14 +143,12 @@ fn test_envelope_validation() {
                 )),
             }),
         }),
-    )
-    .unwrap_err();
-    let Error::Rejected(remote) = remote else {
+    ) else {
         panic!("remote business error must remain typed");
     };
     assert!(remote.is_region_not_found());
 
-    let bootstrapped = validate(
+    let Envelope::Rejected(remote) = validate(
         CLUSTER,
         Some(&native::ResponseHeader {
             cluster_id: CLUSTER,
@@ -164,9 +163,7 @@ fn test_envelope_validation() {
                 )),
             }),
         }),
-    )
-    .unwrap_err();
-    let Error::Rejected(remote) = bootstrapped else {
+    ) else {
         panic!("remote bootstrap error must remain typed");
     };
     assert_eq!(remote.already_bootstrapped_region_id(), Some(7));
@@ -192,9 +189,6 @@ fn test_discovery_validation() {
         }),
     }))
     .unwrap_err();
-    let Error::Rejected(remote) = remote else {
-        panic!("remote discovery error must remain typed");
-    };
     assert!(remote.is_store_not_found());
 }
 
@@ -209,7 +203,7 @@ fn test_zero_cluster_is_an_invariant() {
 
 #[test]
 fn test_tso_conversions() {
-    let range = TsoRange::from(&native::TsoResponse {
+    let range = TsoRange::from(native::TsoResponse {
         header: Some(acknowledged()),
         first_revision: 2,
         count: 3,
@@ -240,7 +234,7 @@ fn test_tso_conversions() {
 #[test]
 #[should_panic(expected = "TSO allocation count must be positive")]
 fn test_zero_tso_count_is_an_invariant() {
-    let _ = TsoRange::from(&native::TsoResponse {
+    let _ = TsoRange::from(native::TsoResponse {
         header: Some(acknowledged()),
         first_revision: 2,
         count: 0,
@@ -293,7 +287,7 @@ fn tso_response(first_revision: i64, count: u32, current_revision: i64) -> nativ
 
 #[test]
 fn test_region_heartbeat_request() {
-    let request = region_heartbeat_request(CLUSTER, &region_heartbeat());
+    let request = region_heartbeat_request(CLUSTER, region_heartbeat());
     assert_eq!(request.header.unwrap().cluster_id, CLUSTER);
     let region = request.region.unwrap();
     assert_eq!(region.region_id, 7);
@@ -325,61 +319,62 @@ fn test_region_heartbeat_request() {
 fn test_region_heartbeat_requires_elected_leader() {
     let mut heartbeat = region_heartbeat();
     heartbeat.leader_id = None;
-    let _ = region_heartbeat_request(CLUSTER, &heartbeat);
+    let _ = region_heartbeat_request(CLUSTER, heartbeat);
 }
 
 #[test]
 fn test_tso_allocation_contract() {
     let count = NonZeroU32::new(3).unwrap();
     assert_eq!(
-        checked_tso_allocation(&tso_response(2, 3, 4), count, 0),
+        checked_tso_allocation(tso_response(2, 3, 4), count, 0),
         TsoRange {
             first_revision: 2,
             count,
             current_revision: 4,
         }
     );
-    assert_eq!(checked_tso_peek(&tso_response(0, 0, 3), 1), 3);
+    assert_eq!(checked_tso_peek(tso_response(0, 0, 3), 1), 3);
 }
 
 #[test]
 #[should_panic(expected = "TSO allocation count must match the request")]
 fn test_tso_allocation_count_contract() {
-    let _ = checked_tso_allocation(&tso_response(2, 2, 3), NonZeroU32::new(3).unwrap(), 0);
+    let _ = checked_tso_allocation(tso_response(2, 2, 3), NonZeroU32::new(3).unwrap(), 0);
 }
 
 #[test]
 #[should_panic(expected = "TSO allocation must exceed the minimum revision")]
 fn test_tso_allocation_floor_contract() {
-    let _ = checked_tso_allocation(&tso_response(1, 1, 1), NonZeroU32::new(1).unwrap(), 1);
+    let _ = checked_tso_allocation(tso_response(1, 1, 1), NonZeroU32::new(1).unwrap(), 1);
 }
 
 #[test]
 #[should_panic(expected = "TSO peek current revision is below the minimum")]
 fn test_tso_peek_floor_contract() {
-    let _ = checked_tso_peek(&tso_response(0, 0, 2), 3);
+    let _ = checked_tso_peek(tso_response(0, 0, 2), 3);
 }
 
 #[test]
 fn test_store_heartbeat_acknowledgement() {
-    assert!(store_heartbeat_ack(&native::StoreHeartbeatResponse {
+    store_heartbeat_ack(&native::StoreHeartbeatResponse {
         header: Some(acknowledged()),
         store_state: native::StoreState::Up as i32,
-    })
-    .is_ok());
-    assert!(matches!(
-        store_heartbeat_ack(&native::StoreHeartbeatResponse {
-            header: Some(acknowledged()),
-            store_state: native::StoreState::Unspecified as i32,
-        }),
-        Err(Error::StoreNotUp)
-    ));
+    });
+}
+
+#[test]
+#[should_panic(expected = "scheduler store state must be up")]
+fn test_non_up_store_state_is_an_invariant() {
+    store_heartbeat_ack(&native::StoreHeartbeatResponse {
+        header: Some(acknowledged()),
+        store_state: native::StoreState::Unspecified as i32,
+    });
 }
 
 #[test]
 #[should_panic(expected = "scheduler store state must be known")]
 fn test_unknown_store_state_is_an_invariant() {
-    let _ = store_heartbeat_ack(&native::StoreHeartbeatResponse {
+    store_heartbeat_ack(&native::StoreHeartbeatResponse {
         header: Some(acknowledged()),
         store_state: 9,
     });

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -69,8 +69,11 @@ impl SchedulerHarness {
         self.address
     }
 
-    pub(crate) fn endpoint(&self) -> String {
-        self.address.to_string()
+    pub(crate) fn endpoint(&self) -> SocketAddrV4 {
+        match self.address {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => panic!("scheduler harness binds an IPv4 endpoint"),
+        }
     }
 
     pub(crate) async fn serve(&mut self) {

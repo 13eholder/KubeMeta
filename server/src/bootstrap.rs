@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
 use topology::{REGION_START, bootstrap_topology, discover_route, join_topology};
 
 use crate::command::{PeerAddressRequest, RevisionRequest, Store};
@@ -16,12 +15,11 @@ use crate::config::Config;
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
 use crate::scheduler::{
-    Client, ControlPlaneOperation, Error as SchedulerError, HeartbeatConfig, HeartbeatState,
+    Client, ControlPlaneOperation, HeartbeatConfig, HeartbeatState, RemoteRejection,
 };
 use crate::tasks::join_error;
 
 const STORE_ID_COUNT: u32 = 1;
-const CONTROL_PLANE_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) struct AssembledNode {
     pub(crate) node: Arc<NodeStorage>,
@@ -45,8 +43,7 @@ pub(crate) async fn assemble(
     check_cancelled(&mut stop)?;
     let (storage, snapshots, persisted) = node::prepare(&config).await?;
     check_cancelled(&mut stop)?;
-    let deadline = Instant::now() + CONTROL_PLANE_DEADLINE;
-    let mut client = Client::connect(config.scheduler.endpoint, deadline)
+    let mut client = Client::connect(config.scheduler.endpoint)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::Discover,
@@ -64,7 +61,7 @@ pub(crate) async fn assemble(
         }
         None => {
             let store_id = client
-                .alloc_id(STORE_ID_COUNT, deadline)
+                .alloc_id(STORE_ID_COUNT)
                 .await
                 .map_err(|source| BootstrapError::Scheduler {
                     operation: ControlPlaneOperation::AllocId,
@@ -90,7 +87,7 @@ pub(crate) async fn assemble(
         peer_address: peer_local_addr.to_string(),
     };
     client
-        .put_store(&store, deadline)
+        .put_store(&store)
         .await
         .map_err(|source| BootstrapError::Scheduler {
             operation: ControlPlaneOperation::PutStore,
@@ -99,17 +96,13 @@ pub(crate) async fn assemble(
     check_cancelled(&mut stop)?;
     if store_meta.regions().is_empty() {
         let region = if config.cluster.bootstrap {
-            match client
-                .get_region(Bytes::from_static(REGION_START), deadline)
-                .await
-            {
+            match client.get_region(Bytes::from_static(REGION_START)).await {
                 Ok(route) => discover_route(store.store_id, route, config.cluster.replicas)?,
                 Err(error) if error.is_region_not_found() => {
                     bootstrap_topology(
                         &mut client,
                         store.store_id,
                         config.cluster.replicas,
-                        deadline,
                         &mut stop,
                     )
                     .await?
@@ -126,7 +119,6 @@ pub(crate) async fn assemble(
                 &mut client,
                 store.store_id,
                 config.cluster.replicas,
-                deadline,
                 &mut stop,
             )
             .await?
@@ -192,7 +184,7 @@ pub enum BootstrapError {
     Scheduler {
         operation: ControlPlaneOperation,
         #[source]
-        source: SchedulerError,
+        source: RemoteRejection,
     },
     #[error("node bootstrap was canceled")]
     Canceled,

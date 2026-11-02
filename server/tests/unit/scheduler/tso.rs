@@ -75,33 +75,6 @@ async fn test_revision_cancel_discards_stream() {
     fixture.close().await;
 }
 
-#[tokio::test]
-async fn test_revision_original_deadline() {
-    let mut fixture = tso_fixture(CLUSTER).await;
-    let sender = fixture.client();
-    fixture.stop_scheduler().await;
-
-    let deadline = Instant::now() + Duration::from_millis(250);
-    let outer_deadline = deadline + Duration::from_millis(100);
-    let result = tokio::time::timeout_at(
-        outer_deadline,
-        allocate_revision(
-            &sender,
-            NonZeroU32::new(1).expect("allocation count must be positive"),
-            0,
-            deadline,
-        ),
-    )
-    .await
-    .expect("TSO retries must remain within the original deadline");
-    assert!(matches!(
-        result,
-        Err(RevisionFailure::DeadlineExceeded | RevisionFailure::Diagnostic(_))
-    ));
-    assert!(Instant::now() <= outer_deadline);
-    fixture.close().await;
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn test_revision_close_settles_replies() {
     let fixture = tso_fixture(CLUSTER).await;

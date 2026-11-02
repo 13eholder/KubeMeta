@@ -1,7 +1,7 @@
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout_at;
 
-use super::{Client, ClientRunError, Error};
+use super::{Client, ClientRunError, RemoteRejection};
 use crate::command::{PeerAddressFailure, PeerAddressRequest};
 
 pub(super) async fn run(
@@ -28,7 +28,7 @@ pub(super) async fn run(
         if request.reply.is_closed() {
             continue;
         }
-        let operation = client.get_store(request.store_id, request.deadline);
+        let operation = client.get_store(request.store_id);
         tokio::pin!(operation);
         let result = loop {
             tokio::select! {
@@ -57,15 +57,11 @@ pub(super) async fn run(
     }
 }
 
-fn failure(error: Error) -> PeerAddressFailure {
-    match error {
-        Error::DeadlineExceeded => PeerAddressFailure::DeadlineExceeded,
-        Error::Rejected(remote) if remote.is_store_not_found() => PeerAddressFailure::StoreNotFound,
-        error @ Error::Rejected(_)
-        | error @ Error::ClusterMismatch
-        | error @ Error::StoreNotUp
-        | error @ Error::Endpoint(_) => PeerAddressFailure::InvalidResponse(error.to_string().into()),
-        error => PeerAddressFailure::Unavailable(error.to_string().into()),
+fn failure(error: RemoteRejection) -> PeerAddressFailure {
+    if error.is_store_not_found() {
+        PeerAddressFailure::StoreNotFound
+    } else {
+        PeerAddressFailure::InvalidResponse(error.to_string().into())
     }
 }
 
