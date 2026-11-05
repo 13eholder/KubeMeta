@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tokio::sync::mpsc;
 
-use crate::command::{Peer, PeerAddressRequest, Region, RevisionRequest};
+use crate::command::{Peer, Region, RevisionRequest};
 use crate::config::Config;
+use crate::scheduler::PeerAddressRequest;
 
 pub(crate) struct NodeContext {
     pub(crate) config: Config,

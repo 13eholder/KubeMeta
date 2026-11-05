@@ -3,7 +3,8 @@ use std::io;
 
 use scheduler::{CONFIG_FILE, Config, start};
 use tokio::signal;
-use tracing_subscriber::{filter::Targets, prelude::*};
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
 
 #[tokio::main]
 async fn main() {

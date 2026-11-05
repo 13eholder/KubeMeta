@@ -150,7 +150,7 @@ impl Replica {
         } else {
             PeerServer::serve(listener, node.clone()).into_parts()
         };
-        let _ = node.start(tso.stop_receiver()).await;
+        let _ = node.start().await;
         Self {
             node,
             peer_shutdown,
@@ -215,7 +215,7 @@ impl Replica {
             .unwrap();
         node.finish_stop();
         match stopped {
-            Err(crate::node::NodeRuntimeError::GroupFatal { source, .. })
+            Err(crate::node::NodeRuntimeError::GroupFatal(source))
                 if matches!(*source, openraft::error::Fatal::StorageError(_)) => {}
             other => panic!("the killed core must stop with its snapshot fatal: {other:?}"),
         }

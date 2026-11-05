@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 use super::BootstrapError;
 use super::test_support::server_config;
@@ -59,6 +59,23 @@ async fn wait_until_bootstrapped(scheduler_address: SocketAddr) {
     })
     .await
     .expect("bootstrap must complete before the deadline");
+}
+
+async fn wait_until_serving(scheduler_address: SocketAddr) {
+    let view = scheduler_view(scheduler_address, CLUSTER).await;
+    for store in &view.stores {
+        let address: SocketAddr = store.client_address.parse().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if tokio::net::TcpStream::connect(address).await.is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stores must finish starting before shutdown");
+    }
 }
 
 #[tokio::test]
@@ -196,6 +213,7 @@ async fn start_three_stores(scheduler: &SchedulerHarness) -> (Vec<RunningStore>,
         stores.push(store.unwrap());
     }
     wait_until_bootstrapped(scheduler.address()).await;
+    wait_until_serving(scheduler.address()).await;
     (stores, directories)
 }
 
@@ -290,19 +308,6 @@ async fn test_join_discovers_the_bootstrap_record() {
     let (stores, _directories) = start_three_stores(&scheduler).await;
 
     let view = scheduler_view(scheduler.address(), CLUSTER).await;
-    for store in &view.stores {
-        let address: SocketAddr = store.client_address.parse().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                match tokio::net::TcpStream::connect(address).await {
-                    Ok(_) => break,
-                    Err(_) => tokio::task::yield_now().await,
-                }
-            }
-        })
-        .await
-        .expect("original stores must finish opening before the topology changes");
-    }
     let region = view.routes[0]
         .region
         .as_ref()
@@ -328,10 +333,7 @@ async fn test_join_discovers_the_bootstrap_record() {
         .expect("the joiner store carries a peer");
 
     let mut client = discovery_client(&scheduler).await;
-    let (_stop, mut stop) = watch::channel(false);
-    let discovered = join_topology(&mut client, joiner, 3, &mut stop)
-        .await
-        .unwrap();
+    let discovered = join_topology(&mut client, joiner, 3).await.unwrap();
     assert_eq!(discovered.region_id, region.region_id);
     assert_eq!(discovered.peers, expected);
     assert_eq!(
@@ -345,14 +347,12 @@ async fn test_join_discovers_the_bootstrap_record() {
     );
 
     let outsider = register_store(&scheduler, CLUSTER, 3).await;
-    match join_topology(&mut client, outsider, 3, &mut stop).await {
+    match join_topology(&mut client, outsider, 3).await {
         Ok(_) => panic!("a store outside the record must not join"),
         Err(BootstrapError::Topology { .. }) => {}
         Err(other) => panic!("expected a topology error, got {other}"),
     }
-    let restored = join_topology(&mut client, joiner, 3, &mut stop)
-        .await
-        .unwrap();
+    let restored = join_topology(&mut client, joiner, 3).await.unwrap();
     assert_eq!(restored.peers, expected);
     stop_three_stores(stores).await;
     scheduler.stop().await;
@@ -380,8 +380,7 @@ async fn test_join_single_replica() {
         .expect("route carries the region");
     assert_eq!(region.peers.len(), 1);
     let mut client = discovery_client(&scheduler).await;
-    let (_stop, mut stop) = watch::channel(false);
-    let discovered = join_topology(&mut client, view.stores[0].store_id, 1, &mut stop)
+    let discovered = join_topology(&mut client, view.stores[0].store_id, 1)
         .await
         .unwrap();
     assert_eq!(discovered.region_id, region.region_id);
@@ -405,10 +404,7 @@ async fn test_already_bootstrapped_matching_record_is_adopted() {
     let prewritten = prewrite_bootstrap(&scheduler, CLUSTER, &[first, second]).await;
 
     let mut client = discovery_client(&scheduler).await;
-    let (_stop, mut stop) = watch::channel(false);
-    let discovered = bootstrap_topology(&mut client, second, 2, &mut stop)
-        .await
-        .unwrap();
+    let discovered = bootstrap_topology(&mut client, second, 2).await.unwrap();
     assert_eq!(discovered.region_id, prewritten);
 
     let view = scheduler_view(scheduler.address(), CLUSTER).await;
@@ -454,8 +450,7 @@ async fn test_already_bootstrapped_mismatching_record_is_rejected() {
     let prewritten = prewrite_bootstrap(&scheduler, CLUSTER, &[first, second]).await;
 
     let mut client = discovery_client(&scheduler).await;
-    let (_stop, mut stop) = watch::channel(false);
-    match bootstrap_topology(&mut client, first, 3, &mut stop).await {
+    match bootstrap_topology(&mut client, first, 3).await {
         Ok(_) => panic!("a mismatching record must not be adopted"),
         Err(BootstrapError::Topology { .. }) => {}
         Err(other) => panic!("expected a topology error, got {other}"),
@@ -611,7 +606,8 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     let peer_address = peer_local.to_string();
 
     let config = restart_config(data_dir.clone(), snap_dir.clone(), peer_address.clone());
-    let (storage, snapshots, empty) = super::node::prepare(&config).await.unwrap();
+    let (storage, snapshots, empty) =
+        crate::raft::open_storage(&config.storage.data_dir, &config.storage.snap_dir).unwrap();
     assert!(empty.is_none());
     let store_meta = restart_store_meta();
     storage.persist_identity(CLUSTER, RESTART_STORE).unwrap();
@@ -639,7 +635,7 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     ));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
-    node.start(tso.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
 
     let write = node
         .txn(
@@ -675,7 +671,8 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     rebound.bind(peer_local).unwrap();
 
     let config = restart_config(data_dir, snap_dir, peer_address);
-    let (storage, snapshots, restored) = super::node::prepare(&config).await.unwrap();
+    let (storage, snapshots, restored) =
+        crate::raft::open_storage(&config.storage.data_dir, &config.storage.snap_dir).unwrap();
     let store_meta = restored.expect("current store metadata must recover");
     assert_eq!(store_meta.local_peer(RESTART_REGION).peer_id, RESTART_PEER);
     let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
@@ -701,7 +698,7 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     ));
     let listener = rebound.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
-    node.start(tso.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
 
     assert_eq!(
         node.heartbeat_snapshot(RESTART_REGION).watermark,

@@ -1,8 +1,3 @@
-//! Router：Region 注册表与直接派发。
-//!
-//! dispatch 读锁内精确匹配 region_id、clone Peer 后锁外调用；已登记组存活至
-//! 所有句柄释放。命令等待期限按共享 [`NodeContext`] 即时换算。
-
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;

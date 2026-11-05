@@ -7,12 +7,14 @@ use openraft::error::{RPCError, RaftError};
 use openraft::network::RPCTypes;
 use openraft::{LeaderId, Vote};
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 use crate::command::{Interval, Region, RegionEpoch};
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::{NodeStorage, test_support};
 use crate::raft::{SharedStorage, SnapshotManager};
+use crate::scheduler::PeerAddressRequest;
 
 fn vote(term: u64, node_id: u64) -> Vote<u64> {
     Vote {
@@ -68,7 +70,7 @@ async fn target(
         },
     ));
     let server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
-    node.start(fixture.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
     (node, server, address)
 }
 
@@ -200,6 +202,25 @@ async fn test_vote_hard_ttl_stalled_connection() {
 }
 
 #[tokio::test]
+async fn test_vote_discovery_wait_respects_hard_ttl() {
+    let (addresses, _unserved) = mpsc::channel(4);
+    let mut factory = NetworkFactory::new(7, 3, 12, addresses);
+    let mut network = factory.new_client(12, &member()).await;
+    let ttl = Duration::from_millis(100);
+    let error = network
+        .vote(VoteRequest::new(vote(2, 12), None), RPCOption::new(ttl))
+        .await
+        .unwrap_err();
+    let RPCError::Timeout(timeout) = error else {
+        panic!("unanswered address discovery must consume the caller's hard TTL");
+    };
+    assert_eq!(timeout.action, RPCTypes::Vote);
+    assert_eq!(timeout.id, 12);
+    assert_eq!(timeout.target, 12);
+    assert_eq!(timeout.timeout, ttl);
+}
+
+#[tokio::test]
 async fn test_outer_timeout_discovers_new_address() {
     let fixture = test_support::tso_fixture(7).await;
     let (node, server, address) = target(&fixture).await;
@@ -274,13 +295,16 @@ async fn test_late_discovery_keeps_new_connection() {
         Poll::Ready(result) => panic!("discovery completed before its worker ran: {result:?}"),
     })
     .await;
-    peer_address(
-        &fixture.addresses(),
-        77,
-        Instant::now() + Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
+    let (reply, resolved) = oneshot::channel();
+    fixture
+        .addresses()
+        .send(PeerAddressRequest {
+            store_id: 77,
+            reply,
+        })
+        .await
+        .unwrap();
+    resolved.await.unwrap().unwrap();
     fixture.register(&test_support::store(77, address)).await;
     current
         .vote(

@@ -43,7 +43,7 @@ impl TsoWorker {
                 }
                 request = self.requests.recv() => match request {
                     Some(request) => request,
-                    None => return Err(ClientRunError::RevisionRequestsClosed),
+                    None => return Err(ClientRunError::InputClosed),
                 }
             };
             self.handle(request).await;

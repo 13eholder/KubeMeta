@@ -8,6 +8,7 @@ mod state_machine;
 pub(crate) mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ pub(crate) use state_machine::ViewReader;
 use tokio::time::Instant;
 
 use crate::command::{Peer, RaftCommand, RaftOutcome};
+use crate::context::StoreMeta;
 use crate::raft::state_machine::AppliedView;
 
 openraft::declare_raft_types!(
@@ -163,6 +165,29 @@ pub enum RaftStartError {
 }
 
 const MAX_IN_SNAPSHOT_LOG_TO_KEEP: u64 = 1000;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StorageOpenError {
+    #[error("open rocksdb storage")]
+    RocksDb(#[from] kubemeta_rocksdb::Error),
+    #[error("persisted store metadata")]
+    Metadata(#[from] LogStoreError),
+    #[error("open snapshot inventory")]
+    Snapshots(#[from] SnapshotStoreError),
+}
+
+pub(crate) fn open_storage(
+    data_dir: &Path,
+    snap_dir: &Path,
+) -> Result<(SharedStorage, SnapshotManager, Option<StoreMeta>), StorageOpenError> {
+    let storage = SharedStorage::open(data_dir)?;
+    let meta = storage.load_meta()?;
+    let snapshots = SnapshotManager::open(
+        snap_dir.to_path_buf(),
+        meta.as_ref().map(StoreMeta::regions),
+    )?;
+    Ok((storage, snapshots, meta))
+}
 
 /// 构造单组 RaftGroup。
 pub(crate) async fn create_raft(

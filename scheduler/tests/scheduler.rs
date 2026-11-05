@@ -1155,7 +1155,9 @@ async fn test_restart_recovery() {
     let running = launch(config(dir.path())).await;
     let mut client = Client::connect(running.address).await;
     bootstrapped(&mut client).await;
-    let response = client.store_heartbeat(store_heartbeat_request(STORE, 3)).await;
+    let response = client
+        .store_heartbeat(store_heartbeat_request(STORE, 3))
+        .await;
     success(response.header);
     let response = client.heartbeat(heartbeat_request(5)).await;
     success(response.header);

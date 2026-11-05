@@ -1,11 +1,9 @@
-mod discovery;
 mod error;
 mod kv;
 pub(crate) mod meta;
 mod result;
 mod revision;
 
-pub(crate) use discovery::{PeerAddressFailure, PeerAddressRequest, peer_address};
 pub(crate) use error::{ExecutionError, OutcomeUnknownCause};
 pub(crate) use kv::{
     DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,

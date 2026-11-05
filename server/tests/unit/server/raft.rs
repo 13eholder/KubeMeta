@@ -111,7 +111,7 @@ async fn inbound_node(initialize: bool) -> Inbound {
     ));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = PeerServer::serve(listener, Arc::clone(&node));
-    let _ = node.start(tso.stop_receiver()).await;
+    let _ = node.start().await;
     Inbound {
         peer_server,
         address,
@@ -467,19 +467,13 @@ async fn test_formation_bootstrap_and_join() {
 
     let join_second = {
         let node = formed[1].0.clone();
-        let stop = formed[1].2.stop_receiver();
-        tokio::spawn(async move { node.start(stop).await })
+        tokio::spawn(async move { node.start().await })
     };
     let join_third = {
         let node = formed[2].0.clone();
-        let stop = formed[2].2.stop_receiver();
-        tokio::spawn(async move { node.start(stop).await })
+        tokio::spawn(async move { node.start().await })
     };
-    formed[0]
-        .0
-        .start(formed[0].2.stop_receiver())
-        .await
-        .unwrap();
+    formed[0].0.start().await.unwrap();
     join_second.await.unwrap().unwrap();
     join_third.await.unwrap().unwrap();
 
@@ -814,8 +808,8 @@ async fn test_nondefault_payload_entries_real_replication() {
                 },
             ),
     );
-    let _ = leader.start(leader_tso.stop_receiver()).await;
-    let _ = follower.start(follower_tso.stop_receiver()).await;
+    let _ = leader.start().await;
+    let _ = follower.start().await;
     let group = leader.registered_raft_group_for_test(1).unwrap();
     crate::raft::start_bootstrap(
         &group,
@@ -1051,14 +1045,11 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
     })
     .await
     .unwrap();
-    let error = node.start(tso.stop_receiver()).await.unwrap_err();
+    let error = node.start().await.unwrap_err();
     assert!(matches!(
         error,
-        crate::node::NodeStartError::Region {
-            region_id: 1,
-            source: crate::raft::RaftStartError::Deadline { peer_id: 1 }
-                | crate::raft::RaftStartError::LeaderWait(_),
-        }
+        crate::raft::RaftStartError::Deadline { peer_id: 1 }
+            | crate::raft::RaftStartError::LeaderWait(_)
     ));
     node.begin_stop();
     tso.close().await;

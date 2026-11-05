@@ -20,7 +20,7 @@ use tonic::transport::server::TcpIncoming;
 
 use crate::bootstrap::{self, AssembledNode, BootstrapError};
 use crate::config::Config;
-use crate::node::{NodeRuntimeError, NodeStartError, NodeStorage, SchedulerExit};
+use crate::node::{NodeRuntimeError, NodeStorage, SchedulerExit};
 use crate::scheduler::ClientRunError;
 use crate::service::KvStore;
 use crate::tasks::{TaskSetError, drain_workers};
@@ -63,7 +63,7 @@ enum RunFailure {
     #[error("listen client endpoint")]
     ListenClient(#[source] std::io::Error),
     #[error(transparent)]
-    Start(NodeStartError),
+    Start(crate::raft::RaftStartError),
     #[error("serve client endpoint")]
     Client(#[source] tonic::transport::Error),
     #[error("client server task join failed")]
@@ -234,10 +234,9 @@ impl Server {
         }
 
         let (stop, stop_rx) = watch::channel(false);
-        let assembly =
-            bootstrap::assemble(config, client_local_addr, peer_local_addr, stop_rx.clone());
+        let assembly = bootstrap::assemble(config, client_local_addr, peer_local_addr);
         tokio::pin!(assembly);
-        let (assembled, canceled_during_assembly) = tokio::select! {
+        let (assembled, shutdown_during_assembly) = tokio::select! {
             biased;
             _ = &mut shutdown => {
                 stop.send_replace(true);
@@ -247,7 +246,6 @@ impl Server {
         };
         let assembled = match assembled {
             Ok(assembled) => assembled,
-            Err(BootstrapError::Canceled) if canceled_during_assembly => return Ok(()),
             Err(source) => {
                 return Err(RunError {
                     source: Box::new(RunFailure::Assemble(source)),
@@ -260,7 +258,7 @@ impl Server {
         } = assembled;
 
         let mut workers: JoinSet<(&'static str, Result<(), RunFailure>)> = JoinSet::new();
-        if canceled_during_assembly || *stop_rx.borrow() {
+        if shutdown_during_assembly || *stop_rx.borrow() {
             return finish_run(
                 None,
                 finalize_stop(
@@ -314,7 +312,7 @@ impl Server {
         };
         let peer_server = PeerServer::serve(listener, Arc::clone(&node));
         let (peer_shutdown, mut peer_task) = peer_server.into_parts();
-        let start = node.start(stop_rx.clone());
+        let start = node.start();
         tokio::pin!(start);
         let mut peer_consumed = false;
         let (started, mut gate_event) = tokio::select! {
@@ -342,13 +340,11 @@ impl Server {
             result = &mut start => (result, None),
         };
         if let Err(source) = started {
-            if !matches!(source, NodeStartError::Canceled) || gate_event.is_none() {
-                let failure = RunFailure::Start(source);
-                if matches!(gate_event, None | Some(ExitEvent::Shutdown)) {
-                    gate_event = Some(ExitEvent::Failure(Box::new(failure)));
-                } else {
-                    tracing::error!(event = "worker.failed", phase = "node_start", error = ?failure);
-                }
+            let failure = RunFailure::Start(source);
+            if matches!(gate_event, None | Some(ExitEvent::Shutdown)) {
+                gate_event = Some(ExitEvent::Failure(Box::new(failure)));
+            } else {
+                tracing::error!(event = "worker.failed", phase = "node_start", error = ?failure);
             }
         }
         if let Some(event) = gate_event.take() {

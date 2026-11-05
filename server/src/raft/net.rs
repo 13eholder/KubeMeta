@@ -13,12 +13,13 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 use tonic::transport::{Channel, Endpoint};
 
 use super::{TypeConfig, wire};
-use crate::command::{Peer, PeerAddressFailure, PeerAddressRequest, peer_address};
+use crate::command::Peer;
+use crate::scheduler::PeerAddressRequest;
 
 #[derive(Default)]
 struct CachedTarget {
@@ -120,8 +121,10 @@ impl Drop for Attempt {
 impl Network {
     async fn client(
         &self,
+        action: RPCTypes,
         deadline: Instant,
-    ) -> Result<(RaftClient<Channel>, Attempt), PeerAddressFailure> {
+        hard_ttl: Duration,
+    ) -> Result<(RaftClient<Channel>, Attempt), TransportFailure> {
         let generation = {
             let mut connections = self.connections.lock().unwrap();
             let entry = connections.entry(self.target).or_default();
@@ -134,10 +137,39 @@ impl Network {
                 .expect("connection generation exhausted");
             entry.generation
         };
-        let address = peer_address(&self.addresses, self.target_node.store_id, deadline).await?;
+        let closed = || TransportFailure::Unreachable {
+            message: "peer address discovery is closed".to_owned(),
+        };
+        let (reply, receiver) = oneshot::channel();
+        let request = PeerAddressRequest {
+            store_id: self.target_node.store_id,
+            reply,
+        };
+        match timeout_at(deadline, self.addresses.send(request)).await {
+            Err(_) => return Err(TransportFailure::Timeout { action, hard_ttl }),
+            Ok(Err(_)) => return Err(closed()),
+            Ok(Ok(())) => {}
+        }
+        let address = match timeout_at(deadline, receiver).await {
+            Err(_) => return Err(TransportFailure::Timeout { action, hard_ttl }),
+            Ok(Err(_)) => return Err(closed()),
+            Ok(Ok(result)) => result.map_err(|source| {
+                if source.is_store_not_found() {
+                    TransportFailure::Unreachable {
+                        message: source.to_string(),
+                    }
+                } else {
+                    TransportFailure::Network {
+                        message: source.to_string(),
+                    }
+                }
+            })?,
+        };
         let client = Endpoint::from_shared(format!("http://{address}"))
             .map(|endpoint| RaftClient::new(endpoint.connect_lazy()))
-            .map_err(|source| PeerAddressFailure::InvalidResponse(source.to_string().into()))?;
+            .map_err(|source| TransportFailure::Network {
+                message: source.to_string(),
+            })?;
         let mut connections = self.connections.lock().unwrap();
         let entry = connections
             .get_mut(&self.target)
@@ -182,15 +214,7 @@ impl Network {
         if Instant::now() >= deadline {
             return Err(TransportFailure::Timeout { action, hard_ttl });
         }
-        let (client, attempt) = self.client(deadline).await.map_err(|error| match error {
-            PeerAddressFailure::DeadlineExceeded => TransportFailure::Timeout { action, hard_ttl },
-            PeerAddressFailure::InvalidResponse(message) => TransportFailure::Network {
-                message: message.to_string(),
-            },
-            error => TransportFailure::Unreachable {
-                message: error.to_string(),
-            },
-        })?;
+        let (client, attempt) = self.client(action, deadline, hard_ttl).await?;
         match timeout_at(deadline, invoke(client)).await {
             Ok(Ok(response)) => Ok((response.into_inner(), attempt)),
             Ok(Err(status)) => Err(classify_status(action, hard_ttl, status)),

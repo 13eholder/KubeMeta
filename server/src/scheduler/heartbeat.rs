@@ -5,10 +5,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    Client, ClientRunError, HeartbeatState, REGION_HEARTBEAT_INTERVAL,
-    REGION_HEARTBEAT_MAX_FAILURES, REGION_HEARTBEAT_RETRY, RegionHeartbeat, RegionHeartbeatEvent,
-    RegionHeartbeatSession, STORE_HEARTBEAT_INTERVAL, STORE_HEARTBEAT_MAX_ATTEMPTS, SchedulerError,
-    StoreHeartbeat,
+    Client, ClientRunError, HeartbeatState, REGION_HEARTBEAT_INTERVAL, REGION_HEARTBEAT_RETRY,
+    RegionHeartbeat, RegionHeartbeatEvent, RegionHeartbeatSession, STORE_HEARTBEAT_INTERVAL,
+    SchedulerError, StoreHeartbeat,
 };
 use crate::command::Store;
 
@@ -70,11 +69,7 @@ impl StoreHeartbeatWorker {
                         store_id = self.store.store_id,
                         error = ?source
                     );
-                    return Err(ClientRunError::StoreHeartbeat {
-                        store_id: self.store.store_id,
-                        consecutive_failures: STORE_HEARTBEAT_MAX_ATTEMPTS,
-                        source,
-                    });
+                    return Err(ClientRunError::Heartbeat(source));
                 }
                 StoreOutcome::Stopped => {
                     self.stop().await;
@@ -190,11 +185,14 @@ impl RegionHeartbeatWorker {
                         }
                     }
                     RegionHeartbeatEvent::Failed { region_id, source } => {
-                        return Err(ClientRunError::RegionHeartbeat {
+                        tracing::warn!(
+                            event = "control_plane.degraded",
+                            phase = "region_heartbeat",
+                            cluster_id = self.client.cluster_id(),
                             region_id,
-                            consecutive_failures: REGION_HEARTBEAT_MAX_FAILURES,
-                            source,
-                        });
+                            error = ?source
+                        );
+                        return Err(ClientRunError::Heartbeat(source));
                     }
                 }
                 continue;
@@ -305,7 +303,7 @@ impl RegionHeartbeatScheduler {
                 }
                 changed = self.observations.changed() => {
                     if changed.is_err() {
-                        return Err(ClientRunError::HeartbeatStateClosed);
+                        return Err(ClientRunError::InputClosed);
                     }
                     self.sync_state();
                 }
@@ -420,7 +418,7 @@ async fn wait_event(
                 _ = sleep_until(deadline) => return Ok(WaitEvent::Due),
                 changed = observations.changed() => {
                     if changed.is_err() {
-                        return Err(ClientRunError::HeartbeatStateClosed);
+                        return Err(ClientRunError::InputClosed);
                     }
                     observations.borrow_and_update();
                     return Ok(WaitEvent::StateChanged);
@@ -437,7 +435,7 @@ async fn wait_event(
                 }
                 changed = observations.changed() => {
                     if changed.is_err() {
-                        return Err(ClientRunError::HeartbeatStateClosed);
+                        return Err(ClientRunError::InputClosed);
                     }
                     observations.borrow_and_update();
                     return Ok(WaitEvent::StateChanged);

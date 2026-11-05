@@ -229,7 +229,7 @@ async fn store() -> (KvStore, StoreFixture) {
             addresses: address_rx,
         },
     ));
-    node.start(fixture.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
     (
         KvStore::new(node.clone()),
         StoreFixture { tso: fixture, node },
@@ -657,7 +657,7 @@ async fn test_multiple_regions_response_identity() {
             addresses: address_rx,
         },
     ));
-    node.start(fixture.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
     let fixture = StoreFixture {
         tso: fixture,
         node: node.clone(),

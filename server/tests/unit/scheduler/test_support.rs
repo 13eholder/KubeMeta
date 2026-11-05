@@ -173,7 +173,7 @@ pub(crate) async fn scheduler_view(address: SocketAddr, cluster_id: u64) -> Sche
 pub(crate) async fn run_ports(
     client: super::Client,
     revisions: tokio::sync::mpsc::Receiver<crate::command::RevisionRequest>,
-    addresses: tokio::sync::mpsc::Receiver<crate::command::PeerAddressRequest>,
+    addresses: tokio::sync::mpsc::Receiver<crate::scheduler::PeerAddressRequest>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), super::ClientRunError> {
     let mut workers = tokio::task::JoinSet::new();

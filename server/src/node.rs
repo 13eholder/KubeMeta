@@ -18,41 +18,25 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
-    ExecutionError, PeerAddressRequest, RangeCommand, RangeOutcome, RegionContext, RevisionRequest,
-    Store, TxnCommand, TxnOutcome,
+    ExecutionError, RangeCommand, RangeOutcome, RegionContext, RevisionRequest, Store, TxnCommand,
+    TxnOutcome,
 };
 use crate::context::{NodeContext, StoreMeta};
 use crate::peer::Peer;
 use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
 use crate::scheduler::{
-    AddressWorker, Client, ClientRunError, HeartbeatState, RegionHeartbeat,
+    AddressWorker, Client, ClientRunError, HeartbeatState, PeerAddressRequest, RegionHeartbeat,
     RegionHeartbeatScheduler, RegionHeartbeatWorker, RegionRetry, StoreHeartbeat,
     StoreHeartbeatWorker, TsoWorker,
 };
 use crate::tasks::{TaskSet, TaskSetError, drain_workers};
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum NodeStartError {
-    #[error("node start was canceled")]
-    Canceled,
-    #[error("start region {region_id}")]
-    Region {
-        region_id: u64,
-        #[source]
-        source: RaftStartError,
-    },
-}
-
-#[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeRuntimeError {
     #[error("managed data tasks did not drain cleanly")]
     DataTasks(#[source] TaskSetError),
-    #[error("raft group for region {region_id} reached a fatal state")]
-    GroupFatal {
-        region_id: u64,
-        #[source]
-        source: Box<openraft::error::Fatal<u64>>,
-    },
+    #[error("raft group reached a fatal state")]
+    GroupFatal(#[source] Box<openraft::error::Fatal<u64>>),
 }
 
 pub(crate) enum SchedulerExit {
@@ -218,7 +202,10 @@ impl NodeStorage {
             Some(Ok((worker, Ok(())))) => {
                 SchedulerExit::Failed(ClientRunError::WorkerExited { worker })
             }
-            Some(Ok((_, Err(error)))) => SchedulerExit::Failed(error),
+            Some(Ok((worker, Err(error)))) => {
+                tracing::error!(event = "worker.failed", phase = "scheduler", worker, error = ?error);
+                SchedulerExit::Failed(error)
+            }
             Some(Err(error)) if error.is_panic() => SchedulerExit::Panicked(error.into_panic()),
             Some(Err(error)) => SchedulerExit::Failed(ClientRunError::WorkerJoin(error)),
             None => SchedulerExit::Failed(ClientRunError::WorkerExited {
@@ -238,59 +225,36 @@ impl NodeStorage {
         SchedulerStop { failure, panic }
     }
 
-    pub(crate) async fn start(
-        &self,
-        mut stop: watch::Receiver<bool>,
-    ) -> Result<(), NodeStartError> {
+    pub(crate) async fn start(&self) -> Result<(), RaftStartError> {
         self.spawn_scheduler_workers().await;
         let regions = self.ctx.store_meta.regions();
-        if *stop.borrow_and_update() || *self.scheduler_stop.borrow() {
-            return Err(NodeStartError::Canceled);
-        }
         let mut staged = Vec::with_capacity(regions.len());
         for &region_id in regions.keys() {
-            if *stop.borrow_and_update() {
-                return Err(NodeStartError::Canceled);
-            }
-            let peer = self
-                .assemble_peer(region_id)
-                .await
-                .map_err(|source| NodeStartError::Region { region_id, source })?;
+            let peer = self.assemble_peer(region_id).await.map_err(|source| {
+                tracing::error!(
+                    event = "worker.failed",
+                    phase = "node_start",
+                    region_id,
+                    error = ?source
+                );
+                source
+            })?;
             self.router.stage(peer.clone());
             staged.push((region_id, peer));
-            if *stop.borrow_and_update() {
-                return Err(NodeStartError::Canceled);
-            }
         }
         for (region_id, peer) in staged {
-            if *stop.borrow_and_update() {
-                return Err(NodeStartError::Canceled);
-            }
             let deadline = Instant::now()
                 + Duration::from_millis(self.ctx.config.raft.region_start_timeout_ms);
-            {
-                let operation = peer.start(deadline);
-                tokio::pin!(operation);
-                loop {
-                    tokio::select! {
-                        biased;
-                        changed = stop.changed() => {
-                            changed.expect("node stop sender must outlive start");
-                            if *stop.borrow_and_update() {
-                                return Err(NodeStartError::Canceled);
-                            }
-                        }
-                        result = &mut operation => {
-                            result.map_err(|source| NodeStartError::Region { region_id, source })?;
-                            break;
-                        }
-                    }
-                }
-            }
+            peer.start(deadline).await.map_err(|source| {
+                tracing::error!(
+                    event = "worker.failed",
+                    phase = "node_start",
+                    region_id,
+                    error = ?source
+                );
+                source
+            })?;
             self.router.register(peer);
-            if *stop.borrow_and_update() {
-                return Err(NodeStartError::Canceled);
-            }
         }
         self.started.store(true, Ordering::Release);
         Ok(())
@@ -320,13 +284,9 @@ impl NodeStorage {
             .map(NodeRuntimeError::DataTasks);
         for peer in &peers {
             if let Err(source) = peer.stop().await {
-                let error = NodeRuntimeError::GroupFatal {
-                    region_id: peer.region_id(),
-                    source: Box::new(source),
-                };
-                if failure.is_some() {
-                    tracing::error!(event = "worker.failed", phase = "node_stop", cluster_id = self.ctx.store_meta.cluster_id, store_id = self.ctx.store_meta.store_id, error = ?error);
-                } else {
+                let error = NodeRuntimeError::GroupFatal(Box::new(source));
+                tracing::error!(event = "worker.failed", phase = "node_stop", cluster_id = self.ctx.store_meta.cluster_id, store_id = self.ctx.store_meta.store_id, region_id = peer.region_id(), error = ?error);
+                if failure.is_none() {
                     failure = Some(error);
                 }
             }
@@ -350,10 +310,8 @@ impl NodeStorage {
                 if stopping && source == openraft::error::Fatal::Stopped {
                     continue;
                 }
-                return Err(NodeRuntimeError::GroupFatal {
-                    region_id: peer.region_id(),
-                    source: Box::new(source),
-                });
+                tracing::error!(event = "worker.failed", phase = "node_observe", cluster_id = self.ctx.store_meta.cluster_id, store_id = self.ctx.store_meta.store_id, region_id = peer.region_id(), error = ?source);
+                return Err(NodeRuntimeError::GroupFatal(Box::new(source)));
             }
         }
         Ok(())
@@ -546,10 +504,9 @@ pub(crate) mod test_support {
 
     use tokio::sync::{mpsc, oneshot, watch};
 
-    use crate::command::{PeerAddressRequest, RevisionRequest, Store};
+    use crate::command::{RevisionRequest, Store};
     use crate::config::Config;
-    use crate::scheduler::ClientRunError;
-    use crate::scheduler::HeartbeatState;
+    use crate::scheduler::{ClientRunError, HeartbeatState, PeerAddressRequest};
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
     /// 每次调用返回唯一的临时目录路径；目录由打开该路径的存储创建。
@@ -639,10 +596,6 @@ pub(crate) mod test_support {
 
         pub(crate) fn heartbeats(&self) -> watch::Sender<Arc<HeartbeatState>> {
             self.heartbeats.clone()
-        }
-
-        pub(crate) fn stop_receiver(&self) -> watch::Receiver<bool> {
-            self.stop.subscribe()
         }
 
         pub(crate) async fn stop_scheduler(&mut self) {

@@ -9,7 +9,9 @@ use crate::node::NodeStorage;
 
 mod convert;
 
-use convert::{cas_error, cas_response, command_meta, execution_error, range_error, range_response};
+use convert::{
+    cas_error, cas_response, command_meta, execution_error, range_error, range_response,
+};
 
 pub struct KvStore {
     node: Arc<NodeStorage>,

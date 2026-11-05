@@ -1,11 +1,11 @@
-use std::env;
-use std::io;
 use std::process::ExitCode;
+use std::{env, io};
 
 use anyhow::{Context, Result};
 use server::{CONFIG_FILE, Config, Server};
 use tokio::signal;
-use tracing_subscriber::{filter::Targets, prelude::*};
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
 
 #[tokio::main]
 async fn main() -> ExitCode {

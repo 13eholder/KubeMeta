@@ -252,10 +252,9 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
     let mut joins = tokio::task::JoinSet::new();
     for fixture in nodes.iter().skip(1) {
         let node = Arc::clone(&fixture.node);
-        let stop = tso.stop_receiver();
-        joins.spawn(async move { node.start(stop).await });
+        joins.spawn(async move { node.start().await });
     }
-    nodes[0].node.start(tso.stop_receiver()).await.unwrap();
+    nodes[0].node.start().await.unwrap();
     while let Some(joined) = joins.join_next().await {
         joined.unwrap().unwrap();
     }

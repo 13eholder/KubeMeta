@@ -1,8 +1,11 @@
-use tokio::sync::{mpsc, watch};
-use tokio::time::timeout_at;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Client, ClientRunError, SchedulerError};
-use crate::command::{PeerAddressFailure, PeerAddressRequest};
+
+pub(crate) struct PeerAddressRequest {
+    pub(crate) store_id: u64,
+    pub(crate) reply: oneshot::Sender<Result<String, SchedulerError>>,
+}
 
 pub(crate) struct AddressWorker {
     client: Client,
@@ -26,7 +29,6 @@ impl AddressWorker {
     pub(crate) async fn run(mut self) -> Result<(), ClientRunError> {
         loop {
             if *self.stop.borrow_and_update() {
-                self.stop().await;
                 return Ok(());
             }
             let request = tokio::select! {
@@ -34,14 +36,13 @@ impl AddressWorker {
                 changed = self.stop.changed() => {
                     changed.expect("client stop sender must outlive address discovery");
                     if *self.stop.borrow_and_update() {
-                        self.stop().await;
                         return Ok(());
                     }
                     continue;
                 }
                 request = self.requests.recv() => match request {
                     Some(request) => request,
-                    None => return Err(ClientRunError::AddressRequestsClosed),
+                    None => return Err(ClientRunError::InputClosed),
                 }
             };
             self.handle(request).await;
@@ -62,35 +63,15 @@ impl AddressWorker {
                 changed = stop.changed() => {
                     changed.expect("client stop sender must outlive address discovery");
                     if *stop.borrow_and_update() {
-                        let _ = request.reply.send(Err(PeerAddressFailure::Closed));
                         return;
                     }
                 }
-                result = timeout_at(request.deadline, &mut operation) => {
-                    break match result {
-                        Ok(Ok(store)) => Ok(store.peer_address),
-                        Ok(Err(source)) => Err(failure(source)),
-                        Err(_) => Err(PeerAddressFailure::DeadlineExceeded),
-                    };
+                result = &mut operation => {
+                    break result.map(|store| store.peer_address);
                 }
             }
         };
         let _ = request.reply.send(result);
-    }
-
-    async fn stop(&mut self) {
-        self.requests.close();
-        while let Ok(request) = self.requests.try_recv() {
-            let _ = request.reply.send(Err(PeerAddressFailure::Closed));
-        }
-    }
-}
-
-fn failure(source: SchedulerError) -> PeerAddressFailure {
-    if source.is_store_not_found() {
-        PeerAddressFailure::StoreNotFound
-    } else {
-        PeerAddressFailure::InvalidResponse(source.to_string().into())
     }
 }
 

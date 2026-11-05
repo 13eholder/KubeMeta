@@ -7,11 +7,11 @@ use tokio::sync::{mpsc, watch};
 
 use super::*;
 use crate::command::{
-    ExecutionError, Peer as CommandPeer, PeerAddressRequest, PutCommand, RangeOption, RegionEpoch,
-    RevisionRequest, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+    ExecutionError, Peer as CommandPeer, PutCommand, RangeOption, RegionEpoch, RevisionRequest,
+    TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 use crate::context::{NodeContext, StoreMeta};
-use crate::scheduler::HeartbeatState;
+use crate::scheduler::{HeartbeatState, PeerAddressRequest};
 
 fn far_deadline() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -148,13 +148,8 @@ async fn test_begin_stop_then_stop_after_start_failure() {
         fixture.heartbeats(),
     );
 
-    let error = node.start(fixture.stop_receiver()).await.unwrap_err();
-    let NodeStartError::Region { region_id, source } = error else {
-        panic!("expected a region start error, got {error:?}");
-    };
-    assert_eq!(region_id, 1);
     assert!(matches!(
-        source,
+        node.start().await.unwrap_err(),
         RaftStartError::CatchUp { peer_id: 2, .. } | RaftStartError::Deadline { peer_id: 1 }
     ));
 
@@ -196,48 +191,6 @@ async fn test_begin_stop_then_stop_after_start_failure() {
         .unwrap_err();
     assert_eq!(write, ExecutionError::RegionNotFound { region_id: 1 });
     assert!(node.registered_raft_group_for_test(1).is_none());
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_start_cancel_keeps_created_groups_for_stop() {
-    let (ctx, revision_rx, address_rx) =
-        context_with_regions(&[(1, b"a", b"m"), (2, b"m", b"z"), (3, b"z", b"{")]);
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let node = node_with_context(
-        Arc::clone(&ctx),
-        fixture.scheduler(),
-        revision_rx,
-        address_rx,
-        fixture.heartbeats(),
-    );
-    let (stop, stop_rx) = watch::channel(false);
-    let start = node.start(stop_rx);
-    tokio::pin!(start);
-    tokio::select! {
-        biased;
-        result = &mut start => panic!("startup completed before cancellation: {result:?}"),
-        _ = async {
-            loop {
-                if node
-                    .router
-                    .peers()
-                    .iter()
-                    .any(|peer| peer.region_id() == 1)
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        } => {}
-    }
-
-    stop.send_replace(true);
-    assert!(matches!(start.await, Err(NodeStartError::Canceled)));
-    assert!(!node.router.peers().is_empty());
-    node.begin_stop();
-    fixture.close().await;
-    node.stop().await.unwrap();
-    node.finish_stop();
 }
 
 /// stage 后复制视图可用而业务查找不可用；完整 start 后业务真实写读。
@@ -290,8 +243,8 @@ async fn test_peer_registration_visibility() {
 
     // Join 无 leader 达到启动期限：失败不收尾，组留驻 stage。
     assert!(matches!(
-        staged_node.start(fixture.stop_receiver()).await,
-        Err(NodeStartError::Region { region_id: 1, .. })
+        staged_node.start().await,
+        Err(RaftStartError::LeaderWait(_) | RaftStartError::Deadline { .. })
     ));
     assert!(staged_node.registered_raft_group_for_test(1).is_some());
     let command = put_txn(Bytes::copy_from_slice(b"/registry/pods/default/p"), b"v");
@@ -313,7 +266,7 @@ async fn test_peer_registration_visibility() {
         address_rx,
         fixture.heartbeats(),
     );
-    node.start(fixture.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
     let write = node.txn(route(1), command).await.unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
     let read = node
@@ -350,7 +303,7 @@ async fn test_multiple_regions_isolated() {
         address_rx,
         fixture.heartbeats(),
     );
-    node.start(fixture.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
 
     let a1 = node
         .txn(
@@ -732,7 +685,7 @@ async fn test_observe_publishes_pending_and_full_active_state() {
     let (observe_stop, observe_stop_rx) = watch::channel(false);
     let observer =
         tokio::spawn(Arc::clone(&node).observe(Duration::from_millis(10), observe_stop_rx));
-    node.start(fixture.stop_receiver()).await.unwrap();
+    node.start().await.unwrap();
     let initial = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let state = heartbeat_rx.borrow_and_update().clone();

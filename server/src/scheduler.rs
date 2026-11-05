@@ -24,7 +24,7 @@ mod tso;
 pub(crate) use self::convert::{
     BootstrapInput, IdRange, RegionHeartbeat, SchedulerError, StoreHeartbeat,
 };
-pub(crate) use self::discovery::AddressWorker;
+pub(crate) use self::discovery::{AddressWorker, PeerAddressRequest};
 pub(crate) use self::heartbeat::{
     RegionHeartbeatScheduler, RegionHeartbeatWorker, RegionRetry, StoreHeartbeatWorker,
 };
@@ -50,52 +50,12 @@ pub(crate) enum HeartbeatState {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlPlaneOperation {
-    Discover,
-    AllocId,
-    PutStore,
-    Bootstrap,
-    GetRegion,
-    GetAllStores,
-}
-
-impl std::fmt::Display for ControlPlaneOperation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::Discover => "discover",
-            Self::AllocId => "alloc id",
-            Self::PutStore => "put store",
-            Self::Bootstrap => "bootstrap",
-            Self::GetRegion => "get region",
-            Self::GetAllStores => "get all stores",
-        };
-        f.write_str(name)
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClientRunError {
-    #[error("revision request receiver closed before stop")]
-    RevisionRequestsClosed,
-    #[error("peer address request receiver closed before stop")]
-    AddressRequestsClosed,
-    #[error("heartbeat state receiver closed")]
-    HeartbeatStateClosed,
-    #[error("store heartbeat for store {store_id} failed {consecutive_failures} times")]
-    StoreHeartbeat {
-        store_id: u64,
-        consecutive_failures: u32,
-        #[source]
-        source: SchedulerError,
-    },
-    #[error("region heartbeat for region {region_id} failed {consecutive_failures} times")]
-    RegionHeartbeat {
-        region_id: u64,
-        consecutive_failures: u32,
-        #[source]
-        source: SchedulerError,
-    },
+    #[error("scheduler worker input closed before stop")]
+    InputClosed,
+    #[error("heartbeat worker failed")]
+    Heartbeat(#[source] SchedulerError),
     #[error("client {worker} worker ended before stop")]
     WorkerExited { worker: &'static str },
     #[error("client worker join failed")]

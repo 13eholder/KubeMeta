@@ -2,13 +2,11 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::{BootstrapError, check_cancelled};
+use super::BootstrapError;
 use crate::command::{Interval, Peer, Region, RegionEpoch, RegionRoute, Store};
-use crate::scheduler::BootstrapInput;
-use crate::scheduler::{Client, ControlPlaneOperation};
+use crate::scheduler::{BootstrapInput, Client};
 
 pub(super) const REGION_START: &[u8] = b"/registry/";
 pub(super) const REGION_END: &[u8] = b"/registry0";
@@ -23,10 +21,8 @@ pub(super) async fn bootstrap_topology(
     scheduler: &mut Client,
     store_id: u64,
     replicas: u32,
-    stop: &mut watch::Receiver<bool>,
 ) -> Result<Region, BootstrapError> {
-    let mut stores = wait_for_stores(scheduler, replicas, stop).await?;
-    check_cancelled(stop)?;
+    let mut stores = wait_for_stores(scheduler, replicas).await?;
     let id_count = replicas
         .checked_add(1)
         .ok_or_else(|| BootstrapError::Topology {
@@ -35,11 +31,7 @@ pub(super) async fn bootstrap_topology(
     let ids = scheduler
         .alloc_id(id_count)
         .await
-        .map_err(|source| BootstrapError::Scheduler {
-            operation: ControlPlaneOperation::AllocId,
-            source,
-        })?;
-    check_cancelled(stop)?;
+        .map_err(|source| BootstrapError::Scheduler { source })?;
     stores.sort_by_key(|store| store.store_id);
     let region = Region {
         region_id: ids.first_id,
@@ -64,7 +56,6 @@ pub(super) async fn bootstrap_topology(
     }
     let input = BootstrapInput { store_id, region };
     let result = scheduler.bootstrap(&input).await;
-    check_cancelled(stop)?;
     match result {
         Ok(()) => Ok(input.region),
         Err(error) if error.is_already_bootstrapped() => {
@@ -74,11 +65,7 @@ pub(super) async fn bootstrap_topology(
             let route = scheduler
                 .get_region_by_id(region_id)
                 .await
-                .map_err(|source| BootstrapError::Scheduler {
-                    operation: ControlPlaneOperation::GetRegion,
-                    source,
-                })?;
-            check_cancelled(stop)?;
+                .map_err(|source| BootstrapError::Scheduler { source })?;
             let actual: BTreeSet<_> = route
                 .region
                 .peers
@@ -93,10 +80,7 @@ pub(super) async fn bootstrap_topology(
             }
             discover_route(store_id, route, replicas)
         }
-        Err(source) => Err(BootstrapError::Scheduler {
-            operation: ControlPlaneOperation::Bootstrap,
-            source,
-        }),
+        Err(source) => Err(BootstrapError::Scheduler { source }),
     }
 }
 
@@ -127,28 +111,21 @@ pub(super) async fn join_topology(
     scheduler: &mut Client,
     store_id: u64,
     replicas: u32,
-    stop: &mut watch::Receiver<bool>,
 ) -> Result<Region, BootstrapError> {
-    let route = wait_for_region(scheduler, stop).await?;
-    check_cancelled(stop)?;
+    let route = wait_for_region(scheduler).await?;
     discover_route(store_id, route, replicas)
 }
 
 async fn wait_for_stores(
     scheduler: &mut Client,
     replicas: u32,
-    stop: &mut watch::Receiver<bool>,
 ) -> Result<Vec<Store>, BootstrapError> {
     let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
     loop {
-        check_cancelled(stop)?;
         let stores = match timeout_at(deadline, scheduler.get_all_stores()).await {
             Ok(Ok(stores)) => stores,
             Ok(Err(source)) => {
-                return Err(BootstrapError::Scheduler {
-                    operation: ControlPlaneOperation::GetAllStores,
-                    source,
-                });
+                return Err(BootstrapError::Scheduler { source });
             }
             Err(_) => {
                 return Err(BootstrapError::Topology {
@@ -156,7 +133,6 @@ async fn wait_for_stores(
                 });
             }
         };
-        check_cancelled(stop)?;
         if stores.len() > replicas as usize {
             return Err(BootstrapError::Topology {
                 reason: format!(
@@ -176,23 +152,13 @@ async fn wait_for_stores(
                 ),
             });
         }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow_and_update() { return Err(BootstrapError::Canceled); }
-            }
-            _ = sleep(TOPOLOGY_POLL_INTERVAL) => {}
-        }
+        sleep(TOPOLOGY_POLL_INTERVAL).await;
     }
 }
 
-async fn wait_for_region(
-    scheduler: &mut Client,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<RegionRoute, BootstrapError> {
+async fn wait_for_region(scheduler: &mut Client) -> Result<RegionRoute, BootstrapError> {
     let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
     loop {
-        check_cancelled(stop)?;
         let result = match timeout_at(
             deadline,
             scheduler.get_region(Bytes::from_static(REGION_START)),
@@ -206,7 +172,6 @@ async fn wait_for_region(
                 });
             }
         };
-        check_cancelled(stop)?;
         match result {
             Ok(route) => return Ok(route),
             Err(error) if error.is_region_not_found() => {
@@ -215,19 +180,10 @@ async fn wait_for_region(
                         reason: String::from("timed out waiting for the bootstrap record"),
                     });
                 }
-                tokio::select! {
-                    biased;
-                    changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow_and_update() { return Err(BootstrapError::Canceled); }
-                    }
-                    _ = sleep(TOPOLOGY_POLL_INTERVAL) => {}
-                }
+                sleep(TOPOLOGY_POLL_INTERVAL).await;
             }
             Err(source) => {
-                return Err(BootstrapError::Scheduler {
-                    operation: ControlPlaneOperation::GetRegion,
-                    source,
-                });
+                return Err(BootstrapError::Scheduler { source });
             }
         }
     }
