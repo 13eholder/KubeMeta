@@ -23,13 +23,16 @@ use crate::command::{
 };
 use crate::context::{NodeContext, StoreMeta};
 use crate::peer::Peer;
-use crate::raft::{RaftStartError, SharedStorage, SnapshotManager, create_raft};
+use crate::raft::{RaftStartError, SnapshotManager, create_raft};
 use crate::scheduler::{
     AddressWorker, Client, ClientRunError, HeartbeatState, PeerAddressRequest, RegionHeartbeat,
     RegionHeartbeatScheduler, RegionHeartbeatWorker, RegionRetry, StoreHeartbeat,
     StoreHeartbeatWorker, TsoWorker,
 };
+use crate::storage::SharedStorage;
 use crate::tasks::{TaskSet, TaskSetError, drain_workers};
+
+const OBSERVATION_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeRuntimeError {
@@ -319,7 +322,6 @@ impl NodeStorage {
 
     pub(crate) async fn observe(
         self: Arc<Self>,
-        interval: Duration,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), NodeRuntimeError> {
         loop {
@@ -380,7 +382,7 @@ impl NodeStorage {
                         return Ok(());
                     }
                 }
-                _ = sleep_until(Instant::now() + interval) => {}
+                _ = sleep_until(Instant::now() + OBSERVATION_INTERVAL) => {}
             }
         }
     }
@@ -528,7 +530,7 @@ pub(crate) mod test_support {
     /// 独立真实 RaftGroup。
     pub(crate) async fn raft_group() -> crate::raft::RaftGroup {
         let config = configs();
-        let storage = crate::raft::SharedStorage::open(&unique_dir("raft")).unwrap();
+        let storage = crate::storage::SharedStorage::open(&unique_dir("raft")).unwrap();
         let snapshot_manager = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
         let scheduler = crate::context::test_scheduler_handle();
         super::create_raft(

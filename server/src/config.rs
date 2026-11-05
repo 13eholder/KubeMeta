@@ -27,8 +27,6 @@ pub struct Config {
     pub(crate) scheduler: SchedulerConfig,
     pub(crate) node: NodeConfig,
     #[serde(default)]
-    pub(crate) cluster: ClusterConfig,
-    #[serde(default)]
     pub(crate) raft: RaftConfig,
     pub(crate) storage: StorageConfig,
 }
@@ -70,48 +68,6 @@ fn default_admission_permits() -> NonZeroUsize {
 pub(crate) struct StorageConfig {
     pub(crate) data_dir: PathBuf,
     pub(crate) snap_dir: PathBuf,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ClusterConfig {
-    #[serde(
-        default = "default_replicas",
-        deserialize_with = "deserialize_replicas"
-    )]
-    pub(crate) replicas: u32,
-    #[serde(default = "default_bootstrap")]
-    pub(crate) bootstrap: bool,
-}
-
-impl Default for ClusterConfig {
-    fn default() -> Self {
-        Self {
-            replicas: default_replicas(),
-            bootstrap: default_bootstrap(),
-        }
-    }
-}
-
-fn default_replicas() -> u32 {
-    1
-}
-
-fn default_bootstrap() -> bool {
-    true
-}
-
-fn deserialize_replicas<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let replicas = u32::deserialize(deserializer)?;
-    if replicas == 0 {
-        return Err(serde::de::Error::custom(
-            "cluster replicas must be at least 1",
-        ));
-    }
-    Ok(replicas)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -184,28 +140,14 @@ impl Config {
                 client_address,
                 peer_address,
             },
-            ClusterConfig::default(),
             scheduler_endpoint,
             data_dir,
             snap_dir,
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_cluster(
-        network: NetworkConfig,
-        scheduler_endpoint: SocketAddrV4,
-        cluster: ClusterConfig,
-        data_dir: PathBuf,
-        snap_dir: PathBuf,
-    ) -> Self {
-        assert!(cluster.replicas >= 1, "cluster replicas must be at least 1");
-        Self::from_parts(network, cluster, scheduler_endpoint, data_dir, snap_dir)
-    }
-
     fn from_parts(
         network: NetworkConfig,
-        cluster: ClusterConfig,
         scheduler_endpoint: SocketAddrV4,
         data_dir: PathBuf,
         snap_dir: PathBuf,
@@ -219,7 +161,6 @@ impl Config {
                 command_timeout_ms: default_command_timeout_ms(),
                 admission_permits: default_admission_permits(),
             },
-            cluster,
             raft: RaftConfig::default(),
             storage: StorageConfig { data_dir, snap_dir },
         }

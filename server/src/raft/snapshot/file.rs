@@ -58,24 +58,22 @@ impl SnapshotFile {
 
 impl Drop for SnapshotFile {
     fn drop(&mut self) {
-        if self.remove_on_drop {
-            if let Err(error) = fs_err::remove_file(&self.path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                tracing::warn!(event = "snapshot.cleanup_failed", phase = "snapshot_file", path = %self.path.display(), error = ?error);
-            }
+        if self.remove_on_drop
+            && let Err(error) = fs_err::remove_file(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(event = "snapshot.cleanup_failed", phase = "snapshot_file", path = %self.path.display(), error = ?error);
         }
     }
 }
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        if !self.keep {
-            if let Err(error) = fs_err::remove_file(&self.path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                tracing::warn!(event = "snapshot.cleanup_failed", phase = "temp_path", path = %self.path.display(), error = ?error);
-            }
+        if !self.keep
+            && let Err(error) = fs_err::remove_file(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(event = "snapshot.cleanup_failed", phase = "temp_path", path = %self.path.display(), error = ?error);
         }
     }
 }

@@ -8,12 +8,10 @@ mod state_machine;
 pub(crate) mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use log_store::RaftLogStore;
-pub(crate) use log_store::{LogStoreError, SharedStorage};
 pub(crate) use net::NetworkFactory;
 use openraft::ChangeMembers;
 use openraft::metrics::RaftMetrics;
@@ -26,8 +24,8 @@ pub(crate) use state_machine::ViewReader;
 use tokio::time::Instant;
 
 use crate::command::{Peer, RaftCommand, RaftOutcome};
-use crate::context::StoreMeta;
 use crate::raft::state_machine::AppliedView;
+use crate::storage::SharedStorage;
 
 openraft::declare_raft_types!(
 pub(crate) TypeConfig:
@@ -166,29 +164,6 @@ pub enum RaftStartError {
 
 const MAX_IN_SNAPSHOT_LOG_TO_KEEP: u64 = 1000;
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum StorageOpenError {
-    #[error("open rocksdb storage")]
-    RocksDb(#[from] kubemeta_rocksdb::Error),
-    #[error("persisted store metadata")]
-    Metadata(#[from] LogStoreError),
-    #[error("open snapshot inventory")]
-    Snapshots(#[from] SnapshotStoreError),
-}
-
-pub(crate) fn open_storage(
-    data_dir: &Path,
-    snap_dir: &Path,
-) -> Result<(SharedStorage, SnapshotManager, Option<StoreMeta>), StorageOpenError> {
-    let storage = SharedStorage::open(data_dir)?;
-    let meta = storage.load_meta()?;
-    let snapshots = SnapshotManager::open(
-        snap_dir.to_path_buf(),
-        meta.as_ref().map(StoreMeta::regions),
-    )?;
-    Ok((storage, snapshots, meta))
-}
-
 /// 构造单组 RaftGroup。
 pub(crate) async fn create_raft(
     peer_id: u64,
@@ -199,7 +174,7 @@ pub(crate) async fn create_raft(
     storage: &SharedStorage,
     scheduler: &crate::context::SchedulerHandle,
 ) -> Result<RaftGroup, RaftStartError> {
-    let log_store: RaftLogStore = storage.log_store(region_id);
+    let log_store: RaftLogStore = RaftLogStore::new(region_id, storage.db());
     let snapshot_store = snapshot_manager
         .create_store(region_id)
         .await
@@ -262,7 +237,7 @@ pub(crate) async fn start_bootstrap(
         let self_node = peers.get(&self_id).expect(
             "bootstrap peers must carry the local peer; enforced when describing the region",
         );
-        raft.initialize(BTreeMap::from([(self_id, self_node.clone())]))
+        raft.initialize(BTreeMap::from([(self_id, *self_node)]))
             .await?;
         raft.wait(Some(remaining(deadline)))
             .current_leader(self_id, "bootstrap leader")
@@ -271,7 +246,7 @@ pub(crate) async fn start_bootstrap(
         if peers.len() > 1 {
             for (&peer_id, node) in peers {
                 if peer_id != self_id {
-                    raft.add_learner(peer_id, node.clone(), false)
+                    raft.add_learner(peer_id, *node, false)
                         .await
                         .map_err(|source| RaftStartError::AddLearner { peer_id, source })?;
                 }

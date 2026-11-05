@@ -59,6 +59,7 @@ impl SchedulerError {
         Self { kind, message }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_region_not_found(&self) -> bool {
         self.kind == SchedulerErrorKind::RegionNotFound
     }

@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use std::{env, io};
+use std::{env, future::Future, io};
 
 use anyhow::{Context, Result};
 use server::{CONFIG_FILE, Config, Server};
@@ -39,10 +39,11 @@ async fn run() -> Result<()> {
 
     let config = Config::load().with_context(|| format!("load config {CONFIG_FILE}"))?;
     let server = Server::bind(config).context("bind server endpoints")?;
+    let mut shutdown = std::pin::pin!(handle_signal().context("register shutdown signals")?);
     let mut signal_result = Ok(());
     let result = server
         .run(async {
-            signal_result = handle_signal().await;
+            signal_result = shutdown.as_mut().await;
         })
         .await
         .context("run server");
@@ -56,11 +57,14 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-async fn handle_signal() -> io::Result<()> {
+fn handle_signal() -> io::Result<impl Future<Output = io::Result<()>> + Send> {
+    let mut interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())?;
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        biased;
-        result = signal::ctrl_c() => result,
-        received = terminate.recv() => received.ok_or_else(|| io::Error::other("SIGTERM stream closed")),
-    }
+    Ok(async move {
+        tokio::select! {
+            biased;
+            received = interrupt.recv() => received.ok_or_else(|| io::Error::other("SIGINT stream closed")),
+            received = terminate.recv() => received.ok_or_else(|| io::Error::other("SIGTERM stream closed")),
+        }
+    })
 }

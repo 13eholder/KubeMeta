@@ -69,13 +69,17 @@ impl Peer {
             .map_err(|_| RaftStartError::Deadline {
                 peer_id: self.peer_id,
             })??;
-        if self.ctx.config.cluster.bootstrap && !initialized {
+        if !initialized && self.should_bootstrap() {
             start_bootstrap(&self.raft_group, self.peer_id, &peers, deadline).await?;
         } else {
             start_join(&self.raft_group, self.peer_id, &peers, deadline).await?;
         }
         self.assert_identity(&self.ctx.store_meta);
         Ok(())
+    }
+
+    fn should_bootstrap(&self) -> bool {
+        self.region_meta().peers.len() == 1
     }
 
     pub(crate) fn close(&self) {

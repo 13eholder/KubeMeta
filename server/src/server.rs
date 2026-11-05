@@ -18,7 +18,7 @@ use tonic::codegen::tokio_stream::StreamExt;
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
-use crate::bootstrap::{self, AssembledNode, BootstrapError};
+use crate::bootstrap;
 use crate::config::Config;
 use crate::node::{NodeRuntimeError, NodeStorage, SchedulerExit};
 use crate::scheduler::ClientRunError;
@@ -56,8 +56,8 @@ pub struct RunError {
 
 #[derive(Debug, thiserror::Error)]
 enum RunFailure {
-    #[error("assemble node: {0}")]
-    Assemble(#[source] BootstrapError),
+    #[error("bootstrap node: {0}")]
+    Bootstrap(#[source] anyhow::Error),
     #[error("listen peer endpoint")]
     ListenPeer(#[source] std::io::Error),
     #[error("listen client endpoint")]
@@ -229,64 +229,23 @@ impl Server {
         } = self;
 
         let mut shutdown = pin!(shutdown);
-        if poll_shutdown_once(&mut shutdown).await {
-            return Ok(());
-        }
 
         let (stop, stop_rx) = watch::channel(false);
-        let assembly = bootstrap::assemble(config, client_local_addr, peer_local_addr);
-        tokio::pin!(assembly);
-        let (assembled, shutdown_during_assembly) = tokio::select! {
-            biased;
-            _ = &mut shutdown => {
-                stop.send_replace(true);
-                ((&mut assembly).await, true)
-            }
-            result = &mut assembly => (result, false),
-        };
-        let assembled = match assembled {
-            Ok(assembled) => assembled,
-            Err(source) => {
-                return Err(RunError {
-                    source: Box::new(RunFailure::Assemble(source)),
-                });
-            }
-        };
-        let AssembledNode {
-            node,
-            observation_interval,
-        } = assembled;
+        let node = bootstrap::bootstrap(config, client_local_addr, peer_local_addr)
+            .await
+            .map_err(|source| RunError {
+                source: Box::new(RunFailure::Bootstrap(source)),
+            })?;
 
         let mut workers: JoinSet<(&'static str, Result<(), RunFailure>)> = JoinSet::new();
-        if shutdown_during_assembly || *stop_rx.borrow() {
-            return finish_run(
-                None,
-                finalize_stop(
-                    &node,
-                    &stop,
-                    &mut workers,
-                    None,
-                    None,
-                    None,
-                    "startup_cancelled",
-                )
-                .await,
-            );
-        }
-        if poll_shutdown_once(&mut shutdown).await {
-            stop.send_replace(true);
-            return finish_run(
-                None,
-                finalize_stop(&node, &stop, &mut workers, None, None, None, "requested").await,
-            );
-        }
         let observer = Arc::clone(&node);
         let observer_stop = stop_rx.clone();
+
         workers.spawn(async move {
             (
                 "Node observer",
                 observer
-                    .observe(observation_interval, observer_stop)
+                    .observe(observer_stop)
                     .await
                     .map_err(RunFailure::Node),
             )
@@ -317,10 +276,6 @@ impl Server {
         let mut peer_consumed = false;
         let (started, mut gate_event) = tokio::select! {
             biased;
-            _ = &mut shutdown => {
-                stop.send_replace(true);
-                ((&mut start).await, Some(ExitEvent::Shutdown))
-            }
             joined = workers.join_next() => {
                 let event = background_exit(joined);
                 stop.send_replace(true);
@@ -366,22 +321,6 @@ impl Server {
                     std::panic::resume_unwind(payload)
                 }
             };
-        }
-        if poll_shutdown_once(&mut shutdown).await {
-            stop.send_replace(true);
-            return finish_run(
-                None,
-                finalize_stop(
-                    &node,
-                    &stop,
-                    &mut workers,
-                    None,
-                    peer_shutdown,
-                    Some(peer_task),
-                    "requested",
-                )
-                .await,
-            );
         }
 
         let node_tasks = node.tasks();
@@ -465,7 +404,6 @@ impl Server {
 }
 
 struct StopOutcome {
-    runtime_failure: Option<RunFailure>,
     panic: Option<Box<dyn Any + Send>>,
 }
 
@@ -492,51 +430,41 @@ async fn finalize_stop(
     if let Some(client_server) = &client_server {
         client_server.close_connections();
     }
-    let mut runtime_failure = drain_workers(workers, RunFailure::WorkerJoin, &mut panic).await;
+    if let Some(source) = drain_workers(workers, RunFailure::WorkerJoin, &mut panic).await {
+        tracing::error!(event = "worker.failed", phase = "shutdown", error = ?source);
+    }
     let scheduler = node.stop_scheduler_workers().await;
     if let Some(source) = scheduler.failure {
-        let error = RunFailure::ClientRun(source);
-        if runtime_failure.is_some() {
-            tracing::error!(event = "worker.failed", phase = "scheduler_stop", error = ?error);
-        } else {
-            runtime_failure = Some(error);
-        }
+        tracing::error!(event = "worker.failed", phase = "scheduler_stop", error = ?source);
     }
     if let Some(payload) = scheduler.panic
         && panic.is_none()
     {
         panic = Some(payload);
     }
-    if let Err(source) = node.stop().await {
-        if runtime_failure.is_some() {
-            tracing::error!(event = "worker.failed", phase = "node_stop", error = ?source);
-        } else {
-            runtime_failure = Some(RunFailure::Node(source));
-        }
+    if let Err(source) = node.stop().await
+        && matches!(&source, NodeRuntimeError::DataTasks(_))
+    {
+        tracing::error!(event = "worker.failed", phase = "node_stop", error = ?source);
     }
     if let Some(mut client_server) = client_server
         && let Some(client_task) = client_server.task.take()
     {
-        let failure = match client_task.await {
-            Ok(Ok(())) => None,
+        match client_task.await {
+            Ok(Ok(())) => {}
             Ok(Err(RunFailure::Client(source))) => {
                 tracing::error!(event = "shutdown.transport_error", phase = "client", error = ?source);
-                None
             }
-            Ok(Err(source)) => Some(source),
+            Ok(Err(source)) => {
+                tracing::error!(event = "worker.failed", phase = "client_join", error = ?source);
+            }
             Err(source) if source.is_panic() => {
                 if panic.is_none() {
                     panic = Some(source.into_panic());
                 }
-                None
             }
-            Err(source) => Some(RunFailure::ClientJoin(source)),
-        };
-        if let Some(error) = failure {
-            if runtime_failure.is_some() {
-                tracing::error!(event = "worker.failed", phase = "client_join", error = ?error);
-            } else {
-                runtime_failure = Some(error);
+            Err(source) => {
+                tracing::error!(event = "worker.failed", phase = "client_join", error = ?source);
             }
         }
     }
@@ -555,11 +483,7 @@ async fn finalize_stop(
                 }
             }
             Err(source) => {
-                if runtime_failure.is_some() {
-                    tracing::error!(event = "worker.failed", phase = "peer_join", error = ?source);
-                } else {
-                    runtime_failure = Some(RunFailure::PeerCancelled(source));
-                }
+                tracing::error!(event = "worker.failed", phase = "peer_join", error = ?source);
             }
         }
     }
@@ -570,25 +494,14 @@ async fn finalize_stop(
         cluster_id = store.cluster_id,
         store_id = store.store_id
     );
-    StopOutcome {
-        runtime_failure,
-        panic,
-    }
+    StopOutcome { panic }
 }
 
 fn finish_run(primary: Option<RunFailure>, outcome: StopOutcome) -> Result<(), RunError> {
     if let Some(panic) = outcome.panic {
         std::panic::resume_unwind(panic);
     }
-    let failure = match (primary, outcome.runtime_failure) {
-        (Some(primary), Some(secondary)) => {
-            tracing::error!(event = "worker.failed", phase = "shutdown", error = ?secondary);
-            Some(primary)
-        }
-        (Some(primary), None) | (None, Some(primary)) => Some(primary),
-        (None, None) => None,
-    };
-    failure.map_or(Ok(()), |source| {
+    primary.map_or(Ok(()), |source| {
         Err(RunError {
             source: Box::new(source),
         })

@@ -157,6 +157,17 @@ impl Client {
         )
     }
 
+    pub(crate) async fn is_bootstrapped(&mut self) -> Result<bool, SchedulerError> {
+        unary!(
+            self,
+            native::IsBootstrappedRequest {
+                header: self.header()
+            },
+            is_bootstrapped,
+            |response: native::IsBootstrappedResponse| response.bootstrapped
+        )
+    }
+
     pub(crate) async fn get_region(&mut self, key: Bytes) -> Result<RegionRoute, SchedulerError> {
         unary!(
             self,
@@ -211,6 +222,7 @@ impl Client {
         )
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_all_stores(&mut self) -> Result<Vec<Store>, SchedulerError> {
         unary!(
             self,

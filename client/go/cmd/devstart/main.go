@@ -39,16 +39,12 @@ const (
 var errInterrupted = errors.New("interrupted")
 
 type launchOptions struct {
-	replicas int
 	basePort int
 }
 
 func (o launchOptions) validate() error {
-	if o.replicas < 1 {
-		return fmt.Errorf("replicas must be positive")
-	}
-	if o.basePort < 1 || o.basePort > 65533 || o.replicas > (65535-o.basePort-2)/3+1 {
-		return fmt.Errorf("base-port and replicas exceed the TCP port range")
+	if o.basePort < 1 || o.basePort > 65533 {
+		return fmt.Errorf("base-port exceeds the TCP port range")
 	}
 	return nil
 }
@@ -57,17 +53,16 @@ func (o launchOptions) schedulerAddress() string {
 	return fmt.Sprintf("127.0.0.1:%d", o.basePort+1)
 }
 
-func (o launchOptions) clientAddress(index int) string {
-	return fmt.Sprintf("127.0.0.1:%d", o.basePort+3*index)
+func (o launchOptions) clientAddress() string {
+	return fmt.Sprintf("127.0.0.1:%d", o.basePort)
 }
 
-func (o launchOptions) peerAddress(index int) string {
-	return fmt.Sprintf("127.0.0.1:%d", o.basePort+3*index+2)
+func (o launchOptions) peerAddress() string {
+	return fmt.Sprintf("127.0.0.1:%d", o.basePort+2)
 }
 
 func main() {
 	var options launchOptions
-	flag.IntVar(&options.replicas, "replicas", 3, "Store节点数量")
 	flag.IntVar(&options.basePort, "base-port", defaultBasePort, "独立TCP端口区间的起始端口")
 	flag.Parse()
 	err := run(options)
@@ -108,8 +103,8 @@ func run(options launchOptions) error {
 	if err != nil {
 		return err
 	}
-	exits := make(chan *child, options.replicas+1)
-	children := make([]*child, 0, options.replicas+1)
+	exits := make(chan *child, 2)
+	children := make([]*child, 0, 2)
 	defer func() {
 		for index := len(children) - 1; index >= 0; index-- {
 			children[index].stop()
@@ -124,19 +119,14 @@ func run(options launchOptions) error {
 	}
 	scheduler := newChild("scheduler", schedulerBinary, schedulerWork, exits)
 	children = append(children, scheduler)
-	for index := 0; index < options.replicas; index++ {
-		if err := interrupted(sigCh); err != nil {
-			return err
-		}
-		serverWork := filepath.Join(workDir, fmt.Sprintf("server-%d-work", index))
-		if err := writeConfig(
-			filepath.Join(serverWork, "server", "config", "config.toml"),
-			renderServerConfig(filepath.Join(serverWork, "data"), filepath.Join(serverWork, "snap"), options, index),
-		); err != nil {
-			return err
-		}
-		children = append(children, newChild(fmt.Sprintf("server-%d", index), serverBinary, serverWork, exits))
+	serverWork := filepath.Join(workDir, "server-work")
+	if err := writeConfig(
+		filepath.Join(serverWork, "server", "config", "config.toml"),
+		renderServerConfig(filepath.Join(serverWork, "data"), filepath.Join(serverWork, "snap"), options),
+	); err != nil {
+		return err
 	}
+	children = append(children, newChild("server", serverBinary, serverWork, exits))
 	if err := scheduler.start(); err != nil {
 		return fmt.Errorf("spawn scheduler: %w", err)
 	}
@@ -155,11 +145,11 @@ func run(options launchOptions) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("cluster_id=%d\nscheduler_address=%s\nscheduler_pid=%d\nreplicas=%d\nwork_dir=%s\n",
-		clusterID, options.schedulerAddress(), scheduler.cmd.Process.Pid, options.replicas, workDir)
-	for index, server := range children[1:] {
-		fmt.Printf("server[%d]_pid=%d client_address=%s peer_address=%s bootstrap=%t data_dir=%s snap_dir=%s\n",
-			index, server.cmd.Process.Pid, options.clientAddress(index), options.peerAddress(index), index == 0,
+	fmt.Printf("cluster_id=%d\nscheduler_address=%s\nscheduler_pid=%d\nwork_dir=%s\n",
+		clusterID, options.schedulerAddress(), scheduler.cmd.Process.Pid, workDir)
+	for _, server := range children[1:] {
+		fmt.Printf("server_pid=%d client_address=%s peer_address=%s data_dir=%s snap_dir=%s\n",
+			server.cmd.Process.Pid, options.clientAddress(), options.peerAddress(),
 			filepath.Join(server.cmd.Dir, "data"), filepath.Join(server.cmd.Dir, "snap"))
 	}
 	fmt.Printf("region_id=%d leader_peer_id=%d leader_store_id=%d leader_client_address=%s\nrange_cas_revision=%d\n",
@@ -310,7 +300,7 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 			return false
 		}
 		route := routeResponse.GetRoute()
-		if route.GetRegion() == nil || len(route.GetRegion().GetPeers()) != options.replicas || route.GetLeader().GetStoreId() == 0 {
+		if route.GetRegion() == nil || len(route.GetRegion().GetPeers()) != 1 || route.GetLeader().GetStoreId() == 0 {
 			return false
 		}
 		leaderStore := route.GetLeader().GetStoreId()
@@ -325,13 +315,11 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 			return false
 		}
 		dialer := net.Dialer{Timeout: probeTimeout}
-		for index := 0; index < options.replicas; index++ {
-			connection, err := dialer.DialContext(ctx, "tcp", options.clientAddress(index))
-			if err != nil {
-				return false
-			}
-			connection.Close()
+		connection, err := dialer.DialContext(ctx, "tcp", options.clientAddress())
+		if err != nil {
+			return false
 		}
+		connection.Close()
 		before, err := client.Get(ctx, key)
 		if err != nil || len(before.Kvs) > 1 {
 			return false
@@ -461,7 +449,7 @@ func renderSchedulerConfig(clusterID uint64, dataDir string, options launchOptio
 	))
 }
 
-func renderServerConfig(dataDir, snapDir string, options launchOptions, index int) []byte {
+func renderServerConfig(dataDir, snapDir string, options launchOptions) []byte {
 	return []byte(fmt.Sprintf(`[network]
 client_address = %q
 peer_address = %q
@@ -473,15 +461,11 @@ endpoint = %q
 command_timeout_ms = 3000
 admission_permits = 128
 
-[cluster]
-replicas = %d
-bootstrap = %t
-
 [storage]
 data_dir = %q
 snap_dir = %q
-`, options.clientAddress(index), options.peerAddress(index), options.schedulerAddress(),
-		options.replicas, index == 0, dataDir, snapDir))
+`, options.clientAddress(), options.peerAddress(), options.schedulerAddress(),
+		dataDir, snapDir))
 }
 
 func removeWorkDir(path string) {

@@ -9,9 +9,6 @@ endpoint = "127.0.0.1:2380"
 command_timeout_ms = 3000
 admission_permits = 128
 
-[cluster]
-replicas = 1
-bootstrap = true
 
 [raft]
 snapshot_logs = 1000
