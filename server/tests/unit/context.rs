@@ -11,7 +11,8 @@ use crate::command::{
 };
 use crate::node::test_support;
 use crate::peer::Peer;
-use crate::raft::{SharedStorage, SnapshotManager, create_raft};
+use crate::raft::{SnapshotManager, create_raft};
+use crate::storage::SharedStorage;
 use crate::tasks::TaskSet;
 
 fn interval(region_id: u64, start: &[u8], end: &[u8]) -> Region {

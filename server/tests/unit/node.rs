@@ -35,7 +35,7 @@ fn context_with_regions(
     let mut store_meta = StoreMeta::new(1, 1);
     for &(region_id, start, end) in regions {
         store_meta.add_region(crate::command::Region {
-            region_id: region_id,
+            region_id,
             range: crate::command::Interval {
                 start_key: Bytes::copy_from_slice(start),
                 end_key: Bytes::copy_from_slice(end),
@@ -130,6 +130,11 @@ async fn test_begin_stop_then_stop_after_start_failure() {
         })
         .collect(),
     });
+    let members: BTreeMap<u64, crate::command::Peer> = store_meta.regions()[&1]
+        .peers
+        .iter()
+        .map(|peer| (peer.peer_id, *peer))
+        .collect();
     let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let ctx = Arc::new(NodeContext {
         config,
@@ -150,6 +155,19 @@ async fn test_begin_stop_then_stop_after_start_failure() {
 
     assert!(matches!(
         node.start().await.unwrap_err(),
+        RaftStartError::LeaderWait(_) | RaftStartError::Deadline { peer_id: 1 }
+    ));
+    let group = node.registered_raft_group_for_test(1).unwrap();
+    let error = crate::raft::start_bootstrap(
+        &group,
+        1,
+        &members,
+        Instant::now() + Duration::from_millis(300),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
         RaftStartError::CatchUp { peer_id: 2, .. } | RaftStartError::Deadline { peer_id: 1 }
     ));
 
@@ -200,7 +218,6 @@ async fn test_peer_registration_visibility() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let mut config = test_support::configs();
     config.raft.region_start_timeout_ms = 1;
-    config.cluster.bootstrap = false;
     let (staged_scheduler, staged_revision_rx, staged_address_rx) =
         crate::context::test_scheduler_ports();
     let staged_ctx = Arc::new(NodeContext {
@@ -214,10 +231,16 @@ async fn test_peer_registration_visibility() {
                     end_key: Bytes::from_static(b"/registry0"),
                 },
                 epoch: crate::command::RegionEpoch::default(),
-                peers: vec![crate::command::Peer {
-                    peer_id: 1,
-                    store_id: store_meta.store_id,
-                }],
+                peers: vec![
+                    crate::command::Peer {
+                        peer_id: 1,
+                        store_id: store_meta.store_id,
+                    },
+                    crate::command::Peer {
+                        peer_id: 2,
+                        store_id: 2,
+                    },
+                ],
             });
             store_meta
         },
@@ -683,8 +706,7 @@ async fn test_observe_publishes_pending_and_full_active_state() {
     ));
 
     let (observe_stop, observe_stop_rx) = watch::channel(false);
-    let observer =
-        tokio::spawn(Arc::clone(&node).observe(Duration::from_millis(10), observe_stop_rx));
+    let observer = tokio::spawn(Arc::clone(&node).observe(observe_stop_rx));
     node.start().await.unwrap();
     let initial = tokio::time::timeout(Duration::from_secs(5), async {
         loop {

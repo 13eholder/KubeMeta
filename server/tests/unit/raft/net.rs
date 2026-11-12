@@ -13,8 +13,9 @@ use super::*;
 use crate::command::{Interval, Region, RegionEpoch};
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::{NodeStorage, test_support};
-use crate::raft::{SharedStorage, SnapshotManager};
+use crate::raft::SnapshotManager;
 use crate::scheduler::PeerAddressRequest;
+use crate::storage::SharedStorage;
 
 fn vote(term: u64, node_id: u64) -> Vote<u64> {
     Vote {

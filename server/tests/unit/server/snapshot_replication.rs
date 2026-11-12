@@ -72,6 +72,7 @@ impl Replica {
     async fn open(
         id: u64,
         peers: &BTreeMap<u64, Store>,
+        region_peers: &[u64],
         socket: TcpSocket,
         chunks: Option<Arc<Mutex<Vec<Chunk>>>>,
     ) -> Self {
@@ -80,7 +81,6 @@ impl Replica {
             socket.local_addr().unwrap().to_string()
         );
         let mut config = configs();
-        config.cluster.bootstrap = false;
         config.raft.snapshot_logs = 100_000;
         config.raft.snapshot_chunk_bytes = CHUNK_BYTES;
         config.raft.install_snapshot_timeout_ms = INSTALL_TIMEOUT_MS;
@@ -95,11 +95,11 @@ impl Replica {
                 end_key: Bytes::from_static(b"/registry0"),
             },
             epoch: crate::command::RegionEpoch::default(),
-            peers: peers
+            peers: region_peers
                 .iter()
-                .map(|(&peer_id, store)| crate::command::Peer {
+                .map(|&peer_id| crate::command::Peer {
                     peer_id,
-                    store_id: store.store_id,
+                    store_id: peers[&peer_id].store_id,
                 })
                 .collect(),
         });
@@ -248,23 +248,6 @@ fn sockets() -> (BTreeMap<u64, Store>, Vec<TcpSocket>) {
         })
         .collect();
     (peers, sockets)
-}
-
-async fn bootstrap(replica: &Replica, peers: &BTreeMap<u64, Store>) {
-    crate::raft::start_bootstrap(
-        &replica.group(),
-        1,
-        &BTreeMap::from([(
-            1,
-            Member {
-                peer_id: 1,
-                store_id: peers[&1].store_id,
-            },
-        )]),
-        Instant::now() + WAIT,
-    )
-    .await
-    .unwrap();
 }
 
 async fn write(group: &RaftGroup, revision: i64, key: &[u8], previous: i64, value: Option<Bytes>) {
@@ -446,8 +429,7 @@ async fn send(
 async fn test_purged_leader_snapshot_learner_catch_up() {
     let (peers, mut sockets) = sockets();
     let learner_socket = sockets.pop().unwrap();
-    let leader = Replica::open(1, &peers, sockets.pop().unwrap(), None).await;
-    bootstrap(&leader, &peers).await;
+    let leader = Replica::open(1, &peers, &[1], sockets.pop().unwrap(), None).await;
     let source = leader.group();
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;
     history(&source).await;
@@ -485,7 +467,7 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
         .await
         .unwrap();
     let chunks = Arc::new(Mutex::new(Vec::new()));
-    let learner = Replica::open(2, &peers, learner_socket, Some(chunks.clone())).await;
+    let learner = Replica::open(2, &peers, &[1, 2], learner_socket, Some(chunks.clone())).await;
     let target = learner.group();
     assert!(
         target
@@ -596,9 +578,8 @@ async fn test_purged_leader_snapshot_learner_catch_up() {
 #[tokio::test]
 async fn test_snapshot_stream_mismatch_reset_and_seek() {
     let (peers, mut sockets) = sockets();
-    let learner = Replica::open(2, &peers, sockets.pop().unwrap(), None).await;
-    let leader = Replica::open(1, &peers, sockets.pop().unwrap(), None).await;
-    bootstrap(&leader, &peers).await;
+    let learner = Replica::open(2, &peers, &[1, 2], sockets.pop().unwrap(), None).await;
+    let leader = Replica::open(1, &peers, &[1], sockets.pop().unwrap(), None).await;
     let source = leader.group();
     let target = learner.group();
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;
@@ -721,9 +702,8 @@ async fn test_snapshot_stream_mismatch_reset_and_seek() {
 #[tokio::test]
 async fn test_snapshot_premature_done_preserves_published_state() {
     let (peers, mut sockets) = sockets();
-    let learner = Replica::open(2, &peers, sockets.pop().unwrap(), None).await;
-    let leader = Replica::open(1, &peers, sockets.pop().unwrap(), None).await;
-    bootstrap(&leader, &peers).await;
+    let learner = Replica::open(2, &peers, &[1, 2], sockets.pop().unwrap(), None).await;
+    let leader = Replica::open(1, &peers, &[1], sockets.pop().unwrap(), None).await;
     let source = leader.group();
     let target = learner.group();
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;
@@ -781,9 +761,8 @@ async fn test_snapshot_premature_done_preserves_published_state() {
 #[tokio::test]
 async fn test_snapshot_envelope_rejections_leave_receiver_empty() {
     let (peers, mut sockets) = sockets();
-    let learner = Replica::open(2, &peers, sockets.pop().unwrap(), None).await;
-    let leader = Replica::open(1, &peers, sockets.pop().unwrap(), None).await;
-    bootstrap(&leader, &peers).await;
+    let learner = Replica::open(2, &peers, &[1, 2], sockets.pop().unwrap(), None).await;
+    let leader = Replica::open(1, &peers, &[1], sockets.pop().unwrap(), None).await;
     let source = leader.group();
     let target = learner.group();
     write(&source, 2, KEY, 0, Some(Bytes::from_static(b"first"))).await;

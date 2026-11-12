@@ -5,141 +5,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
-use tokio::net::TcpStream;
-use tokio::sync::oneshot;
 
-use crate::config::{ClusterConfig, Config};
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
 use crate::node::test_support::{TsoFixture, configs, tso_fixture, unique_dir};
-use crate::scheduler::test_support::{TempDir, scheduler_view};
+use crate::scheduler::test_support::scheduler_view;
 
 const CLUSTER: u64 = 73;
-
-pub(crate) struct Serving {
-    shutdown: oneshot::Sender<()>,
-    pub(crate) task: tokio::task::JoinHandle<Result<(), crate::RunError>>,
-}
-
-impl Serving {
-    pub(crate) async fn stop(self) {
-        let _ = self.shutdown.send(());
-        self.task.await.unwrap().unwrap();
-    }
-}
-
-pub(crate) struct StoreHandle {
-    pub(crate) store_id: u64,
-    pub(crate) region_id: u64,
-    pub(crate) peer_id: u64,
-    pub(crate) client_addr: SocketAddr,
-}
-
-async fn start_store(config: Config) -> (StoreHandle, Serving) {
-    let server = crate::Server::bind(config).unwrap();
-    let client_addr = server.client_addr();
-    let (shutdown, receiver) = oneshot::channel();
-    let task = tokio::spawn(server.run(async move {
-        let _ = receiver.await;
-    }));
-    let handle = StoreHandle {
-        store_id: 0,
-        region_id: 0,
-        peer_id: 0,
-        client_addr,
-    };
-    (handle, Serving { shutdown, task })
-}
-
-pub(crate) async fn serve_three_stores(
-    scheduler_endpoint: SocketAddr,
-    scheduler_address: SocketAddr,
-) -> (Vec<StoreHandle>, Vec<TempDir>, Vec<Serving>) {
-    let directories: Vec<_> = (0..3).map(|_| TempDir::new("server-n3")).collect();
-    let mut starting = Vec::new();
-    for (index, directory) in directories.iter().enumerate() {
-        let mut config = Config::new_cluster(
-            crate::config::NetworkConfig {
-                client_address: "127.0.0.1:0".parse().unwrap(),
-                peer_address: "127.0.0.1:0".parse().unwrap(),
-            },
-            scheduler_endpoint.to_string().parse().unwrap(),
-            ClusterConfig {
-                replicas: 3,
-                bootstrap: index == 0,
-            },
-            directory.path().join("data"),
-            directory.path().join("snap"),
-        );
-        config.raft.region_start_timeout_ms = 10_000;
-        starting.push(tokio::spawn(start_store(config)));
-    }
-    let mut stores = Vec::new();
-    let mut servings = Vec::new();
-    for task in starting {
-        let (handle, serving) = task.await.unwrap();
-        stores.push(handle);
-        servings.push(serving);
-    }
-    for store in &stores {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if TcpStream::connect(store.client_addr).await.is_ok() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("every formed store must listen for clients");
-    }
-    let view = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let view = scheduler_view(scheduler_address, CLUSTER).await;
-            let formed = view.routes.len() == 1
-                && view.routes[0]
-                    .region
-                    .as_ref()
-                    .is_some_and(|region| region.peers.len() == 3);
-            if formed {
-                break view;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the cluster route must describe every store before fixtures resolve");
-    let region = view.routes[0]
-        .region
-        .as_ref()
-        .expect("route carries the region");
-    let peer_by_store: BTreeMap<u64, u64> = region
-        .peers
-        .iter()
-        .map(|peer| (peer.store_id, peer.peer_id))
-        .collect();
-    let store_by_address: BTreeMap<String, u64> = view
-        .stores
-        .iter()
-        .map(|store| (store.client_address.clone(), store.store_id))
-        .collect();
-    for store in &mut stores {
-        let store_id = store_by_address
-            .get(&store.client_addr.to_string())
-            .copied()
-            .expect("every formed store must be registered with the scheduler");
-        store.store_id = store_id;
-        store.region_id = region.region_id;
-        store.peer_id = peer_by_store[&store_id];
-    }
-    (stores, directories, servings)
-}
-
-pub(crate) async fn stop_three_stores(servings: Vec<Serving>) {
-    for serving in servings {
-        serving.stop().await;
-    }
-}
 
 pub(crate) async fn wait_for_route_leader(
     address: SocketAddr,
@@ -197,14 +69,22 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
     for store in peers.values() {
         tso.register(store).await;
     }
+    let members: BTreeMap<u64, crate::command::Peer> = peers
+        .iter()
+        .map(|(&peer_id, store)| {
+            (
+                peer_id,
+                crate::command::Peer {
+                    peer_id,
+                    store_id: store.store_id,
+                },
+            )
+        })
+        .collect();
     let mut nodes = Vec::new();
     for (index, socket) in sockets.into_iter().enumerate() {
         let peer_id = index as u64 + 1;
-        let mut config = configs();
-        config.cluster = ClusterConfig {
-            replicas: u32::try_from(count).unwrap(),
-            bootstrap: peer_id == 1,
-        };
+        let config = configs();
         let mut store_meta = StoreMeta::new(CLUSTER, peer_id * 10);
         store_meta.add_region(crate::command::Region {
             region_id: 1,
@@ -227,7 +107,7 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
             store_meta,
             scheduler,
         });
-        let storage = crate::raft::SharedStorage::open(&unique_dir("node-cluster")).unwrap();
+        let storage = crate::storage::SharedStorage::open(&unique_dir("node-cluster")).unwrap();
         let snapshots = crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone());
         let node = Arc::new(NodeStorage::new(
             ctx,
@@ -250,11 +130,29 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
         nodes.push(NodeFixture { node, peer_server });
     }
     let mut joins = tokio::task::JoinSet::new();
-    for fixture in nodes.iter().skip(1) {
+    for fixture in &nodes {
         let node = Arc::clone(&fixture.node);
         joins.spawn(async move { node.start().await });
     }
-    nodes[0].node.start().await.unwrap();
+    let bootstrap = Arc::clone(&nodes[0].node);
+    let group = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(group) = bootstrap.registered_raft_group_for_test(1) {
+                break group;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the bootstrap node must stage its group");
+    crate::raft::start_bootstrap(
+        &group,
+        1,
+        &members,
+        tokio::time::Instant::now() + Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
     while let Some(joined) = joins.join_next().await {
         joined.unwrap().unwrap();
     }

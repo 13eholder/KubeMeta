@@ -206,7 +206,7 @@ async fn store() -> (KvStore, StoreFixture) {
         }],
     });
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let storage = crate::raft::SharedStorage::open(&config.storage.data_dir).unwrap();
+    let storage = crate::storage::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
     let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
@@ -634,7 +634,7 @@ async fn test_multiple_regions_response_identity() {
         }],
     });
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
-    let storage = crate::raft::SharedStorage::open(&config.storage.data_dir).unwrap();
+    let storage = crate::storage::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
     let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(

@@ -128,19 +128,6 @@ fn test_config_new_fields() {
 }
 
 #[test]
-fn test_cluster_partial_override() {
-    let replicas_only =
-        Config::from_toml(&format!("{VALID_TOML}\n[cluster]\nreplicas = 3\n")).unwrap();
-    assert_eq!(replicas_only.cluster.replicas, 3);
-    assert!(replicas_only.cluster.bootstrap);
-
-    let bootstrap_only =
-        Config::from_toml(&format!("{VALID_TOML}\n[cluster]\nbootstrap = false\n")).unwrap();
-    assert_eq!(bootstrap_only.cluster.replicas, 1);
-    assert!(!bootstrap_only.cluster.bootstrap);
-}
-
-#[test]
 fn test_raft_partial_override() {
     let config =
         Config::from_toml(&format!("{VALID_TOML}\n[raft]\nsnapshot_logs = 500\n")).unwrap();
@@ -153,7 +140,7 @@ fn test_raft_partial_override() {
 }
 
 #[test]
-fn test_config_replicas_zero_rejected() {
-    let contents = format!("{VALID_TOML}\n[cluster]\nreplicas = 0\n");
+fn test_config_cluster_section_rejected() {
+    let contents = format!("{VALID_TOML}\n[cluster]\nreplicas = 1\n");
     assert!(Config::from_toml(&contents).is_err());
 }

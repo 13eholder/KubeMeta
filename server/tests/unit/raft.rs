@@ -6,6 +6,7 @@ use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
 use tokio::time::Instant;
 
 use super::*;
+use crate::bootstrap::{persist_identity, persist_regions};
 use crate::command::{
     PutCommand, RaftCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand,
     TxnFailure, TxnOption, TxnSuccess,
@@ -326,7 +327,7 @@ async fn test_snapshot_policy() {
         (metrics.snapshot.unwrap(), metrics.purged.unwrap())
     };
     assert!(purged.index < snapshot.index);
-    let mut log_reader = storage.log_store(1);
+    let mut log_reader = RaftLogStore::new(1, storage.db());
     assert!(
         log_reader
             .try_get_log_entries(0..purged.index)
@@ -383,9 +384,9 @@ async fn test_vote_only_waits_without_initializing() {
         }],
     });
     let storage = SharedStorage::open(&config.storage.data_dir).unwrap();
-    storage.persist_identity(1, 1).unwrap();
-    storage.persist_regions(store_meta.regions()).unwrap();
-    let mut logs = storage.log_store(1);
+    persist_identity(&storage, 1, 1).unwrap();
+    persist_regions(&storage, store_meta.regions()).unwrap();
+    let mut logs = RaftLogStore::new(1, storage.db());
     let vote = openraft::Vote::new(3, 7);
     logs.save_vote(&vote).await.unwrap();
     let snapshots = SnapshotManager::new(config.storage.snap_dir.clone());

@@ -14,7 +14,8 @@ use crate::command::{
 };
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::test_support::{TsoFixture, configs, raft_group, tso_fixture, unique_dir};
-use crate::raft::{SharedStorage, SnapshotManager, create_raft};
+use crate::raft::{SnapshotManager, create_raft};
+use crate::storage::SharedStorage;
 
 fn create_txn(key: &[u8], value: &[u8]) -> TxnCommand {
     TxnCommand {
@@ -62,12 +63,24 @@ fn ctx_with_region(
     peer_id: u64,
     start: &[u8],
     end: &[u8],
-    bootstrap: bool,
+    single_peer: bool,
     scheduler: crate::context::SchedulerHandle,
 ) -> Arc<NodeContext> {
-    let mut config = configs();
-    config.cluster.bootstrap = bootstrap;
+    let config = configs();
     let mut store_meta = StoreMeta::new(1, 1);
+    let mut peers = vec![crate::command::Peer {
+        peer_id,
+        store_id: store_meta.store_id,
+    }];
+    if !single_peer && peer_id != 1 {
+        peers.insert(
+            0,
+            crate::command::Peer {
+                peer_id: 1,
+                store_id: 99,
+            },
+        );
+    }
     store_meta.add_region(crate::command::Region {
         region_id: 1,
         range: crate::command::Interval {
@@ -75,10 +88,7 @@ fn ctx_with_region(
             end_key: Bytes::copy_from_slice(end),
         },
         epoch: crate::command::RegionEpoch::default(),
-        peers: vec![crate::command::Peer {
-            peer_id: peer_id,
-            store_id: store_meta.store_id,
-        }],
+        peers,
     });
     Arc::new(NodeContext {
         config,
@@ -107,13 +117,13 @@ async fn peer() -> (Peer, Arc<TaskSet>, TsoFixture) {
     (peer, tasks, fixture)
 }
 
-async fn peer_with_identity(peer_id: u64, bootstrap: bool) -> (Peer, Arc<TaskSet>, TsoFixture) {
+async fn peer_with_identity(peer_id: u64, single_peer: bool) -> (Peer, Arc<TaskSet>, TsoFixture) {
     let fixture = tso_fixture(1).await;
     let ctx = ctx_with_region(
         peer_id,
         b"/registry/",
         b"/registry0",
-        bootstrap,
+        single_peer,
         fixture.scheduler_handle(),
     );
     let config = configs();

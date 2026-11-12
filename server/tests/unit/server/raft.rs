@@ -15,11 +15,11 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::command::{Peer as Member, Store};
-use crate::config::ClusterConfig;
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::NodeStorage;
 use crate::node::test_support::{configs, unique_dir};
-use crate::raft::{NetworkFactory, SharedStorage, TypeConfig};
+use crate::raft::{NetworkFactory, TypeConfig};
+use crate::storage::SharedStorage;
 
 const CLUSTER: u64 = 5;
 const RPC_TTL: Duration = Duration::from_secs(5);
@@ -60,7 +60,23 @@ async fn inbound_node(initialize: bool) -> Inbound {
 
     let mut config = configs();
     config.raft.region_start_timeout_ms = 50;
-    config.cluster.bootstrap = initialize;
+    let start_timeout = Duration::from_millis(config.raft.region_start_timeout_ms);
+    let members: BTreeMap<u64, Member> = BTreeMap::from([
+        (
+            1,
+            Member {
+                peer_id: 1,
+                store_id: 1,
+            },
+        ),
+        (
+            2,
+            Member {
+                peer_id: 2,
+                store_id: 2,
+            },
+        ),
+    ]);
     let mut store_meta = StoreMeta::new(CLUSTER, 1);
     store_meta.add_region(crate::command::Region {
         region_id: 1,
@@ -69,19 +85,7 @@ async fn inbound_node(initialize: bool) -> Inbound {
             end_key: Bytes::from_static(b"/registry0"),
         },
         epoch: crate::command::RegionEpoch::default(),
-        peers: (BTreeMap::from([
-            (1, crate::node::test_support::store(1, peer_address.clone())),
-            (
-                2,
-                crate::node::test_support::store(2, String::from("127.0.0.1:1")),
-            ),
-        ]))
-        .iter()
-        .map(|(&peer_id, store)| crate::command::Peer {
-            peer_id,
-            store_id: store.store_id,
-        })
-        .collect(),
+        peers: members.values().copied().collect(),
     });
     let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let ctx = Arc::new(NodeContext {
@@ -112,6 +116,19 @@ async fn inbound_node(initialize: bool) -> Inbound {
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = PeerServer::serve(listener, Arc::clone(&node));
     let _ = node.start().await;
+    if initialize {
+        let group = node.registered_raft_group_for_test(1).unwrap();
+        let local = BTreeMap::from([(
+            1,
+            Member {
+                peer_id: 1,
+                store_id: 1,
+            },
+        )]);
+        crate::raft::start_bootstrap(&group, 1, &local, Instant::now() + start_timeout)
+            .await
+            .unwrap();
+    }
     Inbound {
         peer_server,
         address,
@@ -373,7 +390,6 @@ async fn formation_node(
     peers: &BTreeMap<u64, Store>,
     socket: TcpSocket,
     region_start_timeout_ms: u64,
-    bootstrap: bool,
 ) -> (
     Arc<NodeStorage>,
     TcpSocket,
@@ -382,10 +398,6 @@ async fn formation_node(
     let mut config = configs();
     config.raft.max_payload_entries = 2;
     config.raft.region_start_timeout_ms = region_start_timeout_ms;
-    config.cluster = ClusterConfig {
-        replicas: peers.len().try_into().unwrap(),
-        bootstrap,
-    };
     let mut store_meta = StoreMeta::new(CLUSTER, peer_id);
     store_meta.add_region(crate::command::Region {
         region_id: 1,
@@ -458,24 +470,51 @@ async fn test_formation_bootstrap_and_join() {
 
     let mut formed = Vec::new();
     for (index, socket) in sockets.into_iter().enumerate() {
-        let (node, socket, tso) =
-            formation_node(index as u64 + 1, &peers, socket, 60_000, index == 0).await;
+        let (node, socket, tso) = formation_node(index as u64 + 1, &peers, socket, 60_000).await;
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let server = PeerServer::serve(listener, Arc::clone(&node));
         formed.push((node, server, tso));
     }
 
-    let join_second = {
-        let node = formed[1].0.clone();
-        tokio::spawn(async move { node.start().await })
-    };
-    let join_third = {
-        let node = formed[2].0.clone();
-        tokio::spawn(async move { node.start().await })
-    };
-    formed[0].0.start().await.unwrap();
-    join_second.await.unwrap().unwrap();
-    join_third.await.unwrap().unwrap();
+    let mut starts = tokio::task::JoinSet::new();
+    for (node, _, _) in &formed {
+        let node = Arc::clone(node);
+        starts.spawn(async move { node.start().await });
+    }
+    let bootstrap = Arc::clone(&formed[0].0);
+    let group = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(group) = bootstrap.registered_raft_group_for_test(1) {
+                break group;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the bootstrap node must stage its group");
+    let members: BTreeMap<u64, Member> = peers
+        .iter()
+        .map(|(&peer_id, store)| {
+            (
+                peer_id,
+                Member {
+                    peer_id,
+                    store_id: store.store_id,
+                },
+            )
+        })
+        .collect();
+    crate::raft::start_bootstrap(
+        &group,
+        1,
+        &members,
+        Instant::now() + Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    while let Some(started) = starts.join_next().await {
+        started.unwrap().unwrap();
+    }
 
     let expected_voters = BTreeSet::from([1u64, 2, 3]);
     for (node, _, _) in &formed {
@@ -784,10 +823,9 @@ async fn test_nondefault_payload_entries_real_replication() {
         .collect();
     let second_socket = sockets.pop().unwrap();
     let first_socket = sockets.pop().unwrap();
-    let (leader, first_socket, leader_tso) =
-        formation_node(1, &peers, first_socket, 200, false).await;
+    let (leader, first_socket, leader_tso) = formation_node(1, &peers, first_socket, 200).await;
     let (follower, second_socket, follower_tso) =
-        formation_node(2, &peers, second_socket, 200, false).await;
+        formation_node(2, &peers, second_socket, 200).await;
     let leader_server = PeerServer::serve(
         first_socket.listen(crate::server::LISTEN_BACKLOG).unwrap(),
         leader.clone(),
@@ -985,7 +1023,6 @@ async fn test_peer_task_cancellation_closes_half_open_io() {
 #[tokio::test]
 async fn test_bootstrap_deadline_closes_half_open_peer() {
     let mut config = configs();
-    config.cluster.bootstrap = false;
     config.raft.region_start_timeout_ms = 1_500;
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -998,13 +1035,19 @@ async fn test_bootstrap_deadline_closes_half_open_peer() {
             end_key: Bytes::from_static(b"/registry0"),
         },
         epoch: crate::command::RegionEpoch::default(),
-        peers: (BTreeMap::from([(1, crate::node::test_support::store(1, format!("{address}")))]))
-            .iter()
-            .map(|(&peer_id, store)| crate::command::Peer {
-                peer_id,
-                store_id: store.store_id,
-            })
-            .collect(),
+        peers: (BTreeMap::from([
+            (1, crate::node::test_support::store(1, format!("{address}"))),
+            (
+                2,
+                crate::node::test_support::store(2, String::from("127.0.0.1:1")),
+            ),
+        ]))
+        .iter()
+        .map(|(&peer_id, store)| crate::command::Peer {
+            peer_id,
+            store_id: store.store_id,
+        })
+        .collect(),
     });
     let tso = crate::node::test_support::tso_fixture(CLUSTER).await;
     let storage = SharedStorage::open(&unique_dir("peer-supervision")).unwrap();
