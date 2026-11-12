@@ -43,11 +43,19 @@ pub(crate) async fn bootstrap(
     let mut client = Client::connect(config.scheduler.endpoint)
         .await
         .context("connect scheduler")?;
+    let bootstrapped = client
+        .is_bootstrapped()
+        .await
+        .context("query scheduler bootstrap state")?;
+    let has_identity = persisted.is_some();
 
     let mut store_meta = match persisted {
         Some(meta) => {
             if meta.cluster_id != client.cluster_id() {
                 anyhow::bail!("persisted cluster identity differs from the scheduler");
+            }
+            if !bootstrapped && !meta.regions().is_empty() {
+                anyhow::bail!("persisted regions require a bootstrapped scheduler");
             }
             meta
         }
@@ -75,64 +83,42 @@ pub(crate) async fn bootstrap(
         .context("register store with scheduler")?;
 
     if store_meta.regions().is_empty() {
-        let region = if client
-            .is_bootstrapped()
-            .await
-            .context("query scheduler bootstrap state")?
-        {
-            client
-                .get_region(Bytes::from_static(REGION_START))
-                .await
-                .context("fetch bootstrapped region")?
-                .region
+        let region = if !bootstrapped {
+            Some(bootstrap_region(&mut client, store_meta.store_id).await?)
+        } else if has_identity {
+            Some(
+                client
+                    .get_region(Bytes::from_static(REGION_START))
+                    .await
+                    .context("fetch bootstrapped region")?
+                    .region,
+            )
         } else {
-            let ids = client.alloc_id(2).await.context("allocate region ids")?;
-            let region = Region {
-                region_id: ids.first_id,
-                range: Interval {
-                    start_key: Bytes::from_static(REGION_START),
-                    end_key: Bytes::from_static(REGION_END),
-                },
-                epoch: INITIAL_EPOCH,
-                peers: vec![Peer {
-                    peer_id: ids.first_id + 1,
-                    store_id: store_meta.store_id,
-                }],
-            };
-            let input = BootstrapInput {
-                store_id: store_meta.store_id,
-                region,
-            };
-            match client.bootstrap(&input).await {
-                Ok(()) => input.region,
-                Err(error) if error.is_already_bootstrapped() => {
-                    let region_id = error
-                        .already_bootstrapped_region_id()
-                        .expect("typed bootstrap rejection carries its region");
-                    client
-                        .get_region_by_id(region_id)
-                        .await
-                        .context("fetch bootstrapped region")?
-                        .region
-                }
-                Err(source) => {
-                    return Err(anyhow::Error::new(source).context("bootstrap region"));
-                }
-            }
+            None
         };
-        store_meta.add_region(region);
-        let shared = storage.clone();
-        store_meta = blocking(move || {
-            persist_regions(&shared, store_meta.regions()).context("persist region metadata")?;
-            Ok(store_meta)
-        })
-        .await?;
+        if let Some(region) = region.filter(|region| {
+            region
+                .peers
+                .iter()
+                .any(|peer| peer.store_id == store_meta.store_id)
+        }) {
+            store_meta.add_region(region);
+            let shared = storage.clone();
+            store_meta = blocking(move || {
+                persist_regions(&shared, store_meta.regions())
+                    .context("persist region metadata")?;
+                Ok(store_meta)
+            })
+            .await?;
+        }
     }
     let capacity = store_meta
         .regions()
         .len()
+        .max(1)
         .checked_mul(config.node.admission_permits.get())
         .expect("request channel capacity overflowed");
+
     let (revision_tx, revision_rx) = mpsc::channel(capacity);
     let (address_tx, address_rx) = mpsc::channel(capacity);
     let (heartbeat_tx, _) = watch::channel(Arc::new(HeartbeatState::Pending));
@@ -157,6 +143,39 @@ pub(crate) async fn bootstrap(
         },
     ));
     Ok(node)
+}
+
+async fn bootstrap_region(client: &mut Client, store_id: u64) -> Result<Region> {
+    let ids = client.alloc_id(2).await.context("allocate region ids")?;
+    let input = BootstrapInput {
+        store_id,
+        region: Region {
+            region_id: ids.first_id,
+            range: Interval {
+                start_key: Bytes::from_static(REGION_START),
+                end_key: Bytes::from_static(REGION_END),
+            },
+            epoch: INITIAL_EPOCH,
+            peers: vec![Peer {
+                peer_id: ids.first_id + 1,
+                store_id,
+            }],
+        },
+    };
+    match client.bootstrap(&input).await {
+        Ok(()) => Ok(input.region),
+        Err(error) if error.is_already_bootstrapped() => {
+            let region_id = error
+                .already_bootstrapped_region_id()
+                .expect("typed bootstrap rejection carries its region");
+            Ok(client
+                .get_region_by_id(region_id)
+                .await
+                .context("fetch bootstrapped region")?
+                .region)
+        }
+        Err(source) => Err(anyhow::Error::new(source).context("bootstrap region")),
+    }
 }
 
 pub(crate) fn load_meta(storage: &SharedStorage) -> Result<Option<StoreMeta>> {

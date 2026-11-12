@@ -168,6 +168,146 @@ async fn test_start_adopts_scheduler_bootstrap_record() {
 }
 
 #[tokio::test]
+async fn test_start_empty_store_in_bootstrapped_cluster() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let owner = register_store(&scheduler, CLUSTER, 1).await;
+    let region_id = prewrite_bootstrap(&scheduler, CLUSTER, &[owner]).await;
+    let dir = TempDir::new("bootstrap-empty-store");
+    let config = server_config(
+        scheduler.endpoint(),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
+        dir.path().join("data"),
+        dir.path().join("snap"),
+    );
+    let mut identity = None;
+    for _ in 0..2 {
+        let server = crate::Server::bind(config.clone()).unwrap();
+        let address = server.client_addr();
+        let client_address = address.to_string();
+        let (shutdown, receiver) = oneshot::channel();
+        let mut serving = tokio::spawn(server.run(async move {
+            let _ = receiver.await;
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if serving.is_finished() {
+                    panic!(
+                        "empty store exited during startup: {:?}",
+                        (&mut serving).await
+                    );
+                }
+                if tokio::net::TcpStream::connect(address).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("empty store must open its client endpoint");
+        let view = scheduler_view(scheduler.address(), CLUSTER).await;
+        let store = view
+            .stores
+            .iter()
+            .find(|store| store.client_address == client_address)
+            .expect("empty store must register its current address");
+        assert_ne!(store.store_id, owner);
+        if let Some(previous) = identity {
+            assert_eq!(store.store_id, previous);
+        }
+        identity = Some(store.store_id);
+        let region = view.routes[0].region.as_ref().unwrap();
+        assert_eq!(region.region_id, region_id);
+        assert_eq!(region.peers.len(), 1);
+        assert_eq!(region.peers[0].store_id, owner);
+        let _ = shutdown.send(());
+        serving.await.unwrap().unwrap();
+        let (_, _, persisted) = open_node_storage(&config);
+        let meta = persisted.unwrap();
+        assert_eq!(meta.store_id, store.store_id);
+        assert!(meta.regions().is_empty());
+    }
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_bootstrap_reuses_unfinished_store_identity() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let store_id = register_store(&scheduler, CLUSTER, 1).await;
+    let dir = TempDir::new("bootstrap-unfinished");
+    let config = server_config(
+        scheduler.endpoint(),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
+        dir.path().join("data"),
+        dir.path().join("snap"),
+    );
+    let (storage, _, _) = open_node_storage(&config);
+    persist_identity(&storage, CLUSTER, store_id).unwrap();
+    drop(storage);
+    let node = super::bootstrap(
+        config,
+        "127.0.0.1:25101".parse().unwrap(),
+        "127.0.0.1:25102".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let view = scheduler_view(scheduler.address(), CLUSTER).await;
+    assert!(view.bootstrapped);
+    assert_eq!(node.store_meta().store_id, store_id);
+    let region = node.store_meta().regions().values().next().unwrap();
+    assert_eq!(region.peers[0].store_id, store_id);
+    assert_eq!(
+        view.routes[0].region.as_ref().unwrap().region_id,
+        region.region_id
+    );
+    drop(node);
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_bootstrap_rejects_regions_without_scheduler_bootstrap() {
+    let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
+    scheduler.serve().await;
+    let store_id = register_store(&scheduler, CLUSTER, 1).await;
+    let before = scheduler_view(scheduler.address(), CLUSTER).await;
+    let dir = TempDir::new("bootstrap-conflicting-regions");
+    let config = server_config(
+        scheduler.endpoint(),
+        "127.0.0.1:0",
+        "127.0.0.1:0",
+        dir.path().join("data"),
+        dir.path().join("snap"),
+    );
+    let mut meta = StoreMeta::new(CLUSTER, store_id);
+    let mut region = restart_store_meta()
+        .regions()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    region.peers[0].store_id = store_id;
+    meta.add_region(region);
+    let (storage, _, _) = open_node_storage(&config);
+    persist_identity(&storage, CLUSTER, store_id).unwrap();
+    persist_regions(&storage, meta.regions()).unwrap();
+    drop(storage);
+    let result = super::bootstrap(
+        config,
+        "127.0.0.1:25101".parse().unwrap(),
+        "127.0.0.1:25102".parse().unwrap(),
+    )
+    .await;
+    assert!(result.is_err());
+    let after = scheduler_view(scheduler.address(), CLUSTER).await;
+    assert!(!after.bootstrapped);
+    assert_eq!(after.stores, before.stores);
+    scheduler.stop().await;
+}
+
+#[tokio::test]
 async fn test_start_dynamic_peer_port() {
     let mut scheduler = SchedulerHarness::reserve(CLUSTER).await;
     scheduler.serve().await;
