@@ -208,26 +208,15 @@ async fn store() -> (KvStore, StoreFixture) {
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
     let storage = crate::storage::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
-    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
         Arc::new(NodeContext {
             config,
             store_meta,
-            scheduler,
+            scheduler: fixture.scheduler_handle(),
         }),
         storage,
         snapshots,
         fixture.heartbeats(),
-        fixture.scheduler(),
-        crate::command::Store {
-            store_id: 1,
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
-        },
-        crate::node::SchedulerPorts {
-            revisions: revision_rx,
-            addresses: address_rx,
-        },
     ));
     node.start().await.unwrap();
     (
@@ -626,26 +615,15 @@ async fn test_multiple_regions_response_identity() {
     let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
     let storage = crate::storage::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
-    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
         Arc::new(NodeContext {
             config,
             store_meta,
-            scheduler,
+            scheduler: fixture.scheduler_handle(),
         }),
         storage,
         snapshots,
         fixture.heartbeats(),
-        fixture.scheduler(),
-        crate::command::Store {
-            store_id: 1,
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
-        },
-        crate::node::SchedulerPorts {
-            revisions: revision_rx,
-            addresses: address_rx,
-        },
     ));
     node.start().await.unwrap();
     let fixture = StoreFixture {

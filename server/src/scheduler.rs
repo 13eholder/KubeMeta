@@ -26,7 +26,7 @@ pub(crate) use self::convert::{
 };
 pub(crate) use self::discovery::{AddressWorker, PeerAddressRequest};
 pub(crate) use self::heartbeat::{
-    RegionHeartbeatScheduler, RegionHeartbeatWorker, RegionRetry, StoreHeartbeatWorker,
+    RegionHeartbeatScheduler, RegionHeartbeatWorker, StoreHeartbeatWorker,
 };
 pub(crate) use self::tso::TsoWorker;
 
@@ -58,8 +58,6 @@ pub(crate) enum ClientRunError {
     Heartbeat(#[source] SchedulerError),
     #[error("client {worker} worker ended before stop")]
     WorkerExited { worker: &'static str },
-    #[error("client worker join failed")]
-    WorkerJoin(#[source] tokio::task::JoinError),
 }
 
 macro_rules! unary {

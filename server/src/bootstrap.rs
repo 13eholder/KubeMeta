@@ -13,9 +13,12 @@ use crate::config::Config;
 use crate::context::{NodeContext, SchedulerHandle, StoreMeta};
 use crate::node::NodeStorage;
 use crate::raft::SnapshotManager;
-use crate::scheduler::{BootstrapInput, Client, HeartbeatState};
+use crate::raft::join_error;
+use crate::scheduler::{
+    AddressWorker, BootstrapInput, Client, HeartbeatState, REGION_HEARTBEAT_BUFFER,
+    RegionHeartbeatScheduler, RegionHeartbeatWorker, StoreHeartbeatWorker, TsoWorker,
+};
 use crate::storage::{META_CF, META_REGION_KEY, META_STORE_KEY, SharedStorage, meta_region_key};
-use crate::tasks::join_error;
 
 const REGION_START: &[u8] = b"/registry/";
 const REGION_END: &[u8] = b"/registry0";
@@ -24,11 +27,25 @@ const INITIAL_EPOCH: RegionEpoch = RegionEpoch {
     conf_ver: 1,
 };
 
+pub(crate) struct AssembledNode {
+    pub(crate) node: Arc<NodeStorage>,
+    pub(crate) workers: SchedulerWorkers,
+}
+
+pub(crate) struct SchedulerWorkers {
+    pub(crate) tso: TsoWorker,
+    pub(crate) address: AddressWorker,
+    pub(crate) store: StoreHeartbeatWorker,
+    pub(crate) region: RegionHeartbeatWorker,
+    pub(crate) producer: RegionHeartbeatScheduler,
+}
+
 pub(crate) async fn bootstrap(
     config: Config,
     client_local_addr: SocketAddrV4,
     peer_local_addr: SocketAddrV4,
-) -> Result<Arc<NodeStorage>> {
+    stop: watch::Receiver<bool>,
+) -> Result<AssembledNode> {
     fs_err::create_dir_all(&config.storage.data_dir).context("create data directory")?;
     fs_err::create_dir_all(&config.storage.snap_dir).context("create snapshot directory")?;
 
@@ -122,6 +139,9 @@ pub(crate) async fn bootstrap(
     let (revision_tx, revision_rx) = mpsc::channel(capacity);
     let (address_tx, address_rx) = mpsc::channel(capacity);
     let (heartbeat_tx, _) = watch::channel(Arc::new(HeartbeatState::Pending));
+    let (region_tasks_tx, region_tasks_rx) = mpsc::channel(REGION_HEARTBEAT_BUFFER);
+    let (region_retry_tx, region_retry_rx) = mpsc::channel(REGION_HEARTBEAT_BUFFER);
+
     let ctx = Arc::new(NodeContext {
         config,
         store_meta,
@@ -134,15 +154,32 @@ pub(crate) async fn bootstrap(
         ctx,
         storage,
         snapshots,
-        heartbeat_tx,
-        client,
-        store,
-        crate::node::SchedulerPorts {
-            revisions: revision_rx,
-            addresses: address_rx,
-        },
+        heartbeat_tx.clone(),
     ));
-    Ok(node)
+
+    let workers = SchedulerWorkers {
+        tso: TsoWorker::new(client.clone(), revision_rx, stop.clone()),
+        address: AddressWorker::new(client.clone(), address_rx, stop.clone()),
+        store: StoreHeartbeatWorker::new(
+            client.clone(),
+            store,
+            heartbeat_tx.subscribe(),
+            stop.clone(),
+        ),
+        region: RegionHeartbeatWorker::new(
+            client.clone(),
+            region_tasks_rx,
+            region_retry_tx,
+            stop.clone(),
+        ),
+        producer: RegionHeartbeatScheduler::new(
+            heartbeat_tx.subscribe(),
+            region_tasks_tx,
+            region_retry_rx,
+            stop,
+        ),
+    };
+    Ok(AssembledNode { node, workers })
 }
 
 async fn bootstrap_region(client: &mut Client, store_id: u64) -> Result<Region> {

@@ -264,11 +264,10 @@ async fn kv_client(address: SocketAddr) -> KvClient<Channel> {
 async fn test_finalize_stop_skips_consumed_peer_task() {
     let fixture = crate::node::test_support::tso_fixture(CLUSTER).await;
     let config = crate::node::test_support::configs();
-    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let ctx = Arc::new(crate::context::NodeContext {
         config,
         store_meta: crate::context::StoreMeta::new(CLUSTER, 1),
-        scheduler,
+        scheduler: fixture.scheduler_handle(),
     });
     let storage = crate::storage::SharedStorage::open(&ctx.config.storage.data_dir)
         .expect("storage must open");
@@ -278,16 +277,6 @@ async fn test_finalize_stop_skips_consumed_peer_task() {
         storage,
         snapshots,
         fixture.heartbeats(),
-        fixture.scheduler(),
-        crate::command::Store {
-            store_id: 1,
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
-        },
-        crate::node::SchedulerPorts {
-            revisions: revision_rx,
-            addresses: address_rx,
-        },
     ));
 
     let (stop, _stop_receiver) = tokio::sync::watch::channel(false);

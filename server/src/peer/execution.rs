@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::num::NonZeroU32;
+use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use openraft::error::ClientWriteError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
@@ -13,9 +16,66 @@ use crate::command::{
     peek_revision,
 };
 use crate::raft::RaftGroup;
-use crate::tasks::{TaskParent, TaskSet, TaskSetError};
 
 const MAX_REVISION_REPLACEMENTS: u8 = 3;
+
+struct DataTasks {
+    closed: AtomicBool,
+    tasks: StdMutex<JoinSet<()>>,
+}
+
+impl DataTasks {
+    fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            tasks: StdMutex::new(JoinSet::new()),
+        }
+    }
+
+    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) -> bool {
+        let mut tasks = self.tasks.lock().expect("peer task set lock poisoned");
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        tasks.spawn(future);
+        true
+    }
+
+    fn close(&self) {
+        let _tasks = self.tasks.lock().expect("peer task set lock poisoned");
+        self.closed.store(true, Ordering::Release);
+    }
+
+    async fn wait(&self) {
+        let mut tasks =
+            std::mem::take(&mut *self.tasks.lock().expect("peer task set lock poisoned"));
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result
+                && error.is_panic()
+            {
+                resume_unwind(error.into_panic());
+            }
+        }
+    }
+}
+
+fn reap_children(children: &mut JoinSet<()>) {
+    while let Some(result) = children.try_join_next() {
+        if let Err(error) = result
+            && error.is_panic()
+        {
+            resume_unwind(error.into_panic());
+        }
+    }
+}
+
+async fn join_child(children: &mut JoinSet<()>) {
+    if let Some(Err(error)) = children.join_next().await
+        && error.is_panic()
+    {
+        resume_unwind(error.into_panic());
+    }
+}
 
 pub(super) struct AdmissionGate {
     closed: StdMutex<bool>,
@@ -121,22 +181,18 @@ impl Drop for CallerLifetime {
 pub(super) struct PeerExecution {
     permits: Arc<Semaphore>,
     tso: mpsc::Sender<RevisionRequest>,
-    tasks: Arc<TaskSet>,
+    tasks: Arc<DataTasks>,
     writes: Arc<WriteCoordinator>,
     reads: Arc<ReadCoordinator>,
     admission: Arc<AdmissionGate>,
 }
 
 impl PeerExecution {
-    pub(super) fn new(
-        permit_capacity: usize,
-        ctx: &crate::context::NodeContext,
-        tasks: Arc<TaskSet>,
-    ) -> Self {
+    pub(super) fn new(permit_capacity: usize, ctx: &crate::context::NodeContext) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(permit_capacity)),
             tso: ctx.scheduler.revisions.clone(),
-            tasks,
+            tasks: Arc::new(DataTasks::new()),
             writes: Arc::new(WriteCoordinator::new()),
             reads: Arc::new(ReadCoordinator::new()),
             admission: Arc::new(AdmissionGate::new()),
@@ -145,6 +201,12 @@ impl PeerExecution {
 
     pub(super) fn close(&self) {
         self.admission.close();
+        self.tasks.close();
+    }
+
+    pub(super) async fn stop(&self) {
+        self.close();
+        self.tasks.wait().await;
     }
 
     pub(super) async fn txn(
@@ -303,7 +365,7 @@ impl WriteCoordinator {
         job: WriteJob,
         raft: RaftGroup,
         tso: mpsc::Sender<RevisionRequest>,
-        tasks: Arc<TaskSet>,
+        tasks: Arc<DataTasks>,
         admission: Arc<AdmissionGate>,
     ) {
         let mut state = self.state.lock().expect("write queue lock poisoned");
@@ -320,26 +382,25 @@ impl WriteCoordinator {
             return;
         }
         let coordinator = Arc::clone(self);
-        let task_set = Arc::clone(&tasks);
-        let spawned = task_set.spawn(None, move |parent| {
-            run_write_queue(coordinator, raft, tso, parent, tasks, admission)
-        });
-        match spawned {
-            Ok(()) => {
-                state.pending.push_back(job);
-                state.running = true;
-            }
-            Err(TaskSetError::Closed) => {
-                drop(state);
-                finish_write(
-                    job,
-                    Err(not_admitted("task set closed to new write queue tasks")),
-                );
-            }
-            Err(TaskSetError::Cancelled { .. }) => {
-                unreachable!("top-level registration rejects only closed task sets")
-            }
+        let runner_tasks = Arc::clone(&tasks);
+        if !tasks.spawn(run_write_queue(
+            coordinator,
+            raft,
+            tso,
+            runner_tasks,
+            admission,
+        )) {
+            drop(state);
+            finish_write(
+                job,
+                Err(not_admitted(
+                    "peer tasks are closed to new write queue tasks",
+                )),
+            );
+            return;
         }
+        state.pending.push_back(job);
+        state.running = true;
     }
 }
 
@@ -365,18 +426,27 @@ async fn run_write_queue(
     coordinator: Arc<WriteCoordinator>,
     raft: RaftGroup,
     tso: mpsc::Sender<RevisionRequest>,
-    parent: TaskParent,
-    tasks: Arc<TaskSet>,
+    tasks: Arc<DataTasks>,
     admission: Arc<AdmissionGate>,
 ) {
+    let mut children = JoinSet::new();
     loop {
-        let mut pending = {
+        reap_children(&mut children);
+        let pending = {
             let mut state = coordinator.state.lock().expect("write queue lock poisoned");
             if state.pending.is_empty() {
-                state.running = false;
-                return;
+                if children.is_empty() {
+                    state.running = false;
+                    return;
+                }
+                None
+            } else {
+                Some(std::mem::take(&mut state.pending))
             }
-            std::mem::take(&mut state.pending)
+        };
+        let Some(mut pending) = pending else {
+            join_child(&mut children).await;
+            continue;
         };
         while !pending.is_empty() {
             let batch_len = pending.len().min(u32::MAX as usize);
@@ -388,8 +458,8 @@ async fn run_write_queue(
                 raft.clone(),
                 tso.clone(),
                 &mut cancellation_rx,
-                &parent,
-                &tasks,
+                &mut children,
+                Arc::clone(&tasks),
                 Arc::clone(&admission),
             )
             .await;
@@ -405,8 +475,8 @@ async fn run_write_batch(
     raft: RaftGroup,
     tso: mpsc::Sender<RevisionRequest>,
     cancellation_rx: &mut watch::Receiver<u64>,
-    parent: &TaskParent,
-    tasks: &Arc<TaskSet>,
+    children: &mut JoinSet<()>,
+    tasks: Arc<DataTasks>,
     admission: Arc<AdmissionGate>,
 ) {
     let Some((jobs, allocation)) = allocate_write_batch(jobs, &raft, &tso, cancellation_rx).await
@@ -464,10 +534,9 @@ async fn run_write_batch(
                 let completion_coordinator = Arc::clone(&coordinator);
                 let completion_raft = raft.clone();
                 let completion_tso = tso.clone();
-                let completion_tasks = Arc::clone(tasks);
+                let completion_tasks = Arc::clone(&tasks);
                 let completion_admission = Arc::clone(&admission);
-                tasks
-                    .spawn(Some(parent), move |_| async move {
+                children.spawn(async move {
                         match receiver.await {
                             Err(_) => finish_write(
                                 job,
@@ -527,8 +596,7 @@ async fn run_write_batch(
                                 }
                             },
                         }
-                    })
-                    .expect("write completion task registers under its live queue parent");
+                    });
             }
         }
     }
@@ -757,7 +825,7 @@ impl ReadCoordinator {
         job: ReadJob,
         raft: RaftGroup,
         tso: mpsc::Sender<RevisionRequest>,
-        tasks: Arc<TaskSet>,
+        tasks: Arc<DataTasks>,
         admission: Arc<AdmissionGate>,
     ) {
         let mut state = self.state.lock().expect("read queue lock poisoned");
@@ -766,44 +834,44 @@ impl ReadCoordinator {
             return;
         }
         let coordinator = Arc::clone(self);
-        let task_set = Arc::clone(&tasks);
-        let spawned = task_set.spawn(None, move |parent| {
-            run_read_queue(tasks, coordinator, raft, tso, parent, admission)
-        });
-        match spawned {
-            Ok(()) => {
-                state.pending.push_back(job);
-                state.running = true;
-            }
-            Err(TaskSetError::Closed) => {
-                drop(state);
-                finish_or_drop_read(job, "task set closed to new read queue tasks");
-            }
-            Err(TaskSetError::Cancelled { .. }) => {
-                unreachable!("top-level registration rejects only closed task sets")
-            }
+        if !tasks.spawn(run_read_queue(coordinator, raft, tso, admission)) {
+            drop(state);
+            finish_or_drop_read(job, "peer tasks are closed to new read queue tasks");
+            return;
         }
+        state.pending.push_back(job);
+        state.running = true;
     }
 }
 
 async fn run_read_queue(
-    tasks: Arc<TaskSet>,
     coordinator: Arc<ReadCoordinator>,
     raft: RaftGroup,
     tso: mpsc::Sender<RevisionRequest>,
-    parent: TaskParent,
     admission: Arc<AdmissionGate>,
 ) {
+    let mut children = JoinSet::new();
     loop {
+        reap_children(&mut children);
         let batch = {
             let mut state = coordinator.state.lock().expect("read queue lock poisoned");
             if state.pending.is_empty() {
-                state.running = false;
-                return;
+                if children.is_empty() {
+                    state.running = false;
+                    return;
+                }
+                None
+            } else {
+                Some(
+                    std::mem::take(&mut state.pending)
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                )
             }
-            std::mem::take(&mut state.pending)
-                .into_iter()
-                .collect::<Vec<_>>()
+        };
+        let Some(batch) = batch else {
+            join_child(&mut children).await;
+            continue;
         };
         let (batch_cancellations, cancellation_rx) = watch::channel(0);
         for job in &batch {
@@ -814,17 +882,13 @@ async fn run_read_queue(
         let batch_raft = raft.clone();
         let batch_tso = tso.clone();
         let batch_admission = Arc::clone(&admission);
-        tasks
-            .spawn(Some(&parent), move |_| {
-                process_read_batch(
-                    batch,
-                    batch_raft,
-                    batch_tso,
-                    cancellation_rx,
-                    batch_admission,
-                )
-            })
-            .expect("read batch task registers under its live queue parent");
+        children.spawn(process_read_batch(
+            batch,
+            batch_raft,
+            batch_tso,
+            cancellation_rx,
+            batch_admission,
+        ));
     }
 }
 

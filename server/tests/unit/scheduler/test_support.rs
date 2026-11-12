@@ -197,16 +197,36 @@ pub(crate) async fn run_ports(
                     }
                     Some(Ok((_, Err(error)))) => Err(error),
                     Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                    Some(Err(error)) => Err(super::ClientRunError::WorkerJoin(error)),
+                    Some(Err(_)) => Err(super::ClientRunError::WorkerExited { worker: "join" }),
                     None => Err(super::ClientRunError::WorkerExited { worker: "all" }),
                 };
             }
         }
     }
     let mut panic = None;
-    let failure =
-        crate::tasks::drain_workers(&mut workers, super::ClientRunError::WorkerJoin, &mut panic)
-            .await;
+    let mut failure = None;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok((_, Ok(()))) => {}
+            Ok((worker, Err(error))) => {
+                if failure.is_some() {
+                    tracing::error!(event = "worker.failed", phase = "drain", worker, error = ?error);
+                } else {
+                    failure = Some(error);
+                }
+            }
+            Err(error) if error.is_panic() => {
+                if panic.is_none() {
+                    panic = Some(error.into_panic());
+                }
+            }
+            Err(_) => {
+                if failure.is_none() {
+                    failure = Some(super::ClientRunError::WorkerExited { worker: "join" });
+                }
+            }
+        }
+    }
     if let Some(payload) = panic {
         std::panic::resume_unwind(payload);
     }

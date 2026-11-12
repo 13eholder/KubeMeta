@@ -13,7 +13,6 @@ use crate::node::test_support;
 use crate::peer::Peer;
 use crate::raft::{SnapshotManager, create_raft};
 use crate::storage::SharedStorage;
-use crate::tasks::TaskSet;
 
 fn interval(region_id: u64, start: &[u8], end: &[u8]) -> Region {
     Region {
@@ -110,8 +109,7 @@ async fn test_region_descriptors_invalid() {
     )
     .await
     .unwrap();
-    let tasks = Arc::new(TaskSet::new());
-    let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group, Arc::clone(&tasks));
+    let peer = Peer::new(7, 7, Arc::clone(&ctx), raft_group);
     peer.start(far_deadline()).await.unwrap();
 
     let write = peer
@@ -158,9 +156,7 @@ async fn test_region_descriptors_invalid() {
     );
     peer.close();
     fixture.close().await;
-    tasks.close_external_producers();
     peer.stop().await.unwrap();
-    tasks.wait().await.unwrap();
 }
 
 #[test]

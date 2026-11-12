@@ -10,11 +10,11 @@ use serde::de::DeserializeOwned;
 
 use super::TypeConfig;
 use crate::codec::{decode_value, encode_value};
+use crate::raft::join_error;
 use crate::storage::{
     LOG_CF, LogStoreError, META_CF, RAFT_COMMITTED, RAFT_LAST_PURGED, RAFT_VOTE, raft_log_key,
     raft_meta_key, raft_region_prefix,
 };
-use crate::tasks::join_error;
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;

@@ -11,7 +11,7 @@ use super::format::{SnapshotDataMeta, encode_payload, read_meta};
 use super::{Node, NodeId, SnapshotStoreError};
 use crate::command::Region;
 use crate::mvcc::MvccView;
-use crate::tasks::join_error;
+use crate::raft::join_error;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct SnapshotKey {

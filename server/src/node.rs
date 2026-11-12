@@ -6,55 +6,32 @@
 
 mod router;
 
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use router::Router;
-use tokio::sync::{Mutex, Notify, mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use crate::command::{
-    ExecutionError, RangeCommand, RangeOutcome, RegionContext, RevisionRequest, Store, TxnCommand,
-    TxnOutcome,
+    ExecutionError, RangeCommand, RangeOutcome, RegionContext, TxnCommand, TxnOutcome,
 };
 use crate::context::{NodeContext, StoreMeta};
 use crate::peer::Peer;
 use crate::raft::{RaftStartError, SnapshotManager, create_raft};
-use crate::scheduler::{
-    AddressWorker, Client, ClientRunError, HeartbeatState, PeerAddressRequest, RegionHeartbeat,
-    RegionHeartbeatScheduler, RegionHeartbeatWorker, RegionRetry, StoreHeartbeat,
-    StoreHeartbeatWorker, TsoWorker,
-};
+#[cfg(test)]
+use crate::scheduler::RegionHeartbeat;
+use crate::scheduler::{HeartbeatState, StoreHeartbeat};
 use crate::storage::SharedStorage;
-use crate::tasks::{TaskSet, TaskSetError, drain_workers};
 
 const OBSERVATION_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeRuntimeError {
-    #[error("managed data tasks did not drain cleanly")]
-    DataTasks(#[source] TaskSetError),
     #[error("raft group reached a fatal state")]
     GroupFatal(#[source] Box<openraft::error::Fatal<u64>>),
-}
-
-pub(crate) enum SchedulerExit {
-    Failed(ClientRunError),
-    Panicked(Box<dyn Any + Send>),
-}
-
-pub(crate) struct SchedulerStop {
-    pub(crate) failure: Option<ClientRunError>,
-    pub(crate) panic: Option<Box<dyn Any + Send>>,
-}
-
-pub(crate) struct SchedulerPorts {
-    pub(crate) revisions: mpsc::Receiver<RevisionRequest>,
-    pub(crate) addresses: mpsc::Receiver<PeerAddressRequest>,
 }
 
 pub(crate) struct NodeStorage {
@@ -63,19 +40,6 @@ pub(crate) struct NodeStorage {
     router: Arc<Router>,
     snapshot_manager: SnapshotManager,
     heartbeats: watch::Sender<Arc<HeartbeatState>>,
-    scheduler: Client,
-    store: Store,
-    scheduler_workers: Mutex<JoinSet<(&'static str, Result<(), ClientRunError>)>>,
-    scheduler_stop: watch::Sender<bool>,
-    scheduler_started: AtomicBool,
-    scheduler_started_notify: Notify,
-    revision_rx: std::sync::Mutex<Option<mpsc::Receiver<RevisionRequest>>>,
-    address_rx: std::sync::Mutex<Option<mpsc::Receiver<PeerAddressRequest>>>,
-    region_tasks_tx: std::sync::Mutex<Option<mpsc::Sender<RegionHeartbeat>>>,
-    region_tasks_rx: std::sync::Mutex<Option<mpsc::Receiver<RegionHeartbeat>>>,
-    region_retry_tx: std::sync::Mutex<Option<mpsc::Sender<RegionRetry>>>,
-    region_retry_rx: std::sync::Mutex<Option<mpsc::Receiver<RegionRetry>>>,
-    tasks: Arc<TaskSet>,
     stopping: AtomicBool,
     started: AtomicBool,
     stop_complete: AtomicBool,
@@ -87,16 +51,8 @@ impl NodeStorage {
         storage: SharedStorage,
         snapshot_manager: SnapshotManager,
         heartbeats: watch::Sender<Arc<HeartbeatState>>,
-        scheduler: Client,
-        store: Store,
-        ports: SchedulerPorts,
     ) -> Self {
         let router = Arc::new(Router::new(Arc::clone(&ctx)));
-        let (scheduler_stop, _) = watch::channel(false);
-        let (region_tasks_tx, region_tasks_rx) =
-            mpsc::channel(crate::scheduler::REGION_HEARTBEAT_BUFFER);
-        let (region_retry_tx, region_retry_rx) =
-            mpsc::channel(crate::scheduler::REGION_HEARTBEAT_BUFFER);
         heartbeats.send_replace(Arc::new(HeartbeatState::Pending));
         Self {
             storage,
@@ -104,132 +60,13 @@ impl NodeStorage {
             router,
             snapshot_manager,
             heartbeats,
-            scheduler,
-            store,
-            scheduler_workers: Mutex::new(JoinSet::new()),
-            scheduler_stop,
-            scheduler_started: AtomicBool::new(false),
-            scheduler_started_notify: Notify::new(),
-            revision_rx: std::sync::Mutex::new(Some(ports.revisions)),
-            address_rx: std::sync::Mutex::new(Some(ports.addresses)),
-            region_tasks_tx: std::sync::Mutex::new(Some(region_tasks_tx)),
-            region_tasks_rx: std::sync::Mutex::new(Some(region_tasks_rx)),
-            region_retry_tx: std::sync::Mutex::new(Some(region_retry_tx)),
-            region_retry_rx: std::sync::Mutex::new(Some(region_retry_rx)),
-            tasks: Arc::new(TaskSet::new()),
             stopping: AtomicBool::new(false),
             started: AtomicBool::new(false),
             stop_complete: AtomicBool::new(false),
         }
     }
 
-    async fn spawn_scheduler_workers(&self) {
-        let mut workers = self.scheduler_workers.lock().await;
-        if self.scheduler_started.load(Ordering::Acquire) {
-            return;
-        }
-        if *self.scheduler_stop.borrow() {
-            self.scheduler_started.store(true, Ordering::Release);
-            self.scheduler_started_notify.notify_one();
-            return;
-        }
-        let revision_rx = self
-            .revision_rx
-            .lock()
-            .expect("revision receiver lock poisoned")
-            .take()
-            .expect("revision receiver is available before scheduler start");
-        let address_rx = self
-            .address_rx
-            .lock()
-            .expect("address receiver lock poisoned")
-            .take()
-            .expect("address receiver is available before scheduler start");
-        let region_tasks_rx = self
-            .region_tasks_rx
-            .lock()
-            .expect("region task receiver lock poisoned")
-            .take()
-            .expect("region task receiver is available before scheduler start");
-        let region_retry_rx = self
-            .region_retry_rx
-            .lock()
-            .expect("region retry receiver lock poisoned")
-            .take()
-            .expect("region retry receiver is available before scheduler start");
-        let region_tasks_tx = self
-            .region_tasks_tx
-            .lock()
-            .expect("region task sender lock poisoned")
-            .take()
-            .expect("region task sender is available before scheduler start");
-        let region_retry_tx = self
-            .region_retry_tx
-            .lock()
-            .expect("region retry sender lock poisoned")
-            .take()
-            .expect("region retry sender is available before scheduler start");
-        let stop = self.scheduler_stop.subscribe();
-        let observations = self.heartbeats.subscribe();
-        let tso = TsoWorker::new(self.scheduler.clone(), revision_rx, stop.clone());
-        workers.spawn(async move { ("tso", tso.run().await) });
-        let address = AddressWorker::new(self.scheduler.clone(), address_rx, stop.clone());
-        workers.spawn(async move { ("peer address", address.run().await) });
-        let store = StoreHeartbeatWorker::new(
-            self.scheduler.clone(),
-            self.store.clone(),
-            observations.clone(),
-            stop.clone(),
-        );
-        workers.spawn(async move { ("store heartbeat", store.run().await) });
-        let region = RegionHeartbeatWorker::new(
-            self.scheduler.clone(),
-            region_tasks_rx,
-            region_retry_tx,
-            stop.clone(),
-        );
-        workers.spawn(async move { ("region heartbeat", region.run().await) });
-        let scheduler =
-            RegionHeartbeatScheduler::new(observations, region_tasks_tx, region_retry_rx, stop);
-        workers.spawn(async move { ("region heartbeat producer", scheduler.run().await) });
-        self.scheduler_started.store(true, Ordering::Release);
-        self.scheduler_started_notify.notify_one();
-    }
-
-    pub(crate) async fn next_scheduler_exit(&self) -> SchedulerExit {
-        while !self.scheduler_started.load(Ordering::Acquire) {
-            self.scheduler_started_notify.notified().await;
-        }
-        let mut workers = self.scheduler_workers.lock().await;
-        match workers.join_next().await {
-            Some(Ok((worker, Ok(())))) => {
-                SchedulerExit::Failed(ClientRunError::WorkerExited { worker })
-            }
-            Some(Ok((worker, Err(error)))) => {
-                tracing::error!(event = "worker.failed", phase = "scheduler", worker, error = ?error);
-                SchedulerExit::Failed(error)
-            }
-            Some(Err(error)) if error.is_panic() => SchedulerExit::Panicked(error.into_panic()),
-            Some(Err(error)) => SchedulerExit::Failed(ClientRunError::WorkerJoin(error)),
-            None => SchedulerExit::Failed(ClientRunError::WorkerExited {
-                worker: "all scheduler workers",
-            }),
-        }
-    }
-
-    pub(crate) async fn stop_scheduler_workers(&self) -> SchedulerStop {
-        self.scheduler_stop.send_replace(true);
-        if !self.scheduler_started.swap(true, Ordering::AcqRel) {
-            self.scheduler_started_notify.notify_one();
-        }
-        let mut workers = self.scheduler_workers.lock().await;
-        let mut panic = None;
-        let failure = drain_workers(&mut workers, ClientRunError::WorkerJoin, &mut panic).await;
-        SchedulerStop { failure, panic }
-    }
-
     pub(crate) async fn start(&self) -> Result<(), RaftStartError> {
-        self.spawn_scheduler_workers().await;
         let regions = self.ctx.store_meta.regions();
         let mut staged = Vec::with_capacity(regions.len());
         for &region_id in regions.keys() {
@@ -270,7 +107,6 @@ impl NodeStorage {
         for peer in self.router.peers() {
             peer.close();
         }
-        self.tasks.close_external_producers();
     }
 
     pub(crate) async fn stop(&self) -> Result<(), NodeRuntimeError> {
@@ -279,12 +115,7 @@ impl NodeStorage {
         }
         self.begin_stop();
         let peers = self.router.peers();
-        let mut failure = self
-            .tasks
-            .wait()
-            .await
-            .err()
-            .map(NodeRuntimeError::DataTasks);
+        let mut failure = None;
         for peer in &peers {
             if let Err(source) = peer.stop().await {
                 let error = NodeRuntimeError::GroupFatal(Box::new(source));
@@ -387,10 +218,6 @@ impl NodeStorage {
         }
     }
 
-    pub(crate) fn tasks(&self) -> Arc<TaskSet> {
-        Arc::clone(&self.tasks)
-    }
-
     pub(crate) fn replication_peer(&self, region_id: u64) -> Option<Peer> {
         self.router.peer(region_id)
     }
@@ -448,7 +275,6 @@ impl NodeStorage {
             region_id,
             Arc::clone(&self.ctx),
             raft_group,
-            Arc::clone(&self.tasks),
         ))
     }
 
@@ -575,10 +401,6 @@ pub(crate) mod test_support {
     impl TsoFixture {
         pub(crate) fn client(&self) -> mpsc::Sender<RevisionRequest> {
             self.revision_tx.clone()
-        }
-
-        pub(crate) fn scheduler(&self) -> crate::scheduler::Client {
-            self.control.clone()
         }
 
         pub(crate) fn scheduler_handle(&self) -> crate::context::SchedulerHandle {

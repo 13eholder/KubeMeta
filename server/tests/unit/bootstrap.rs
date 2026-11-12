@@ -251,9 +251,11 @@ async fn test_bootstrap_reuses_unfinished_store_identity() {
         config,
         "127.0.0.1:25101".parse().unwrap(),
         "127.0.0.1:25102".parse().unwrap(),
+        tokio::sync::watch::channel(false).1,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .node;
     let view = scheduler_view(scheduler.address(), CLUSTER).await;
     assert!(view.bootstrapped);
     assert_eq!(node.store_meta().store_id, store_id);
@@ -298,6 +300,7 @@ async fn test_bootstrap_rejects_regions_without_scheduler_bootstrap() {
         config,
         "127.0.0.1:25101".parse().unwrap(),
         "127.0.0.1:25102".parse().unwrap(),
+        tokio::sync::watch::channel(false).1,
     )
     .await;
     assert!(result.is_err());
@@ -440,26 +443,15 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     let store_meta = restart_store_meta();
     persist_identity(&storage, CLUSTER, RESTART_STORE).unwrap();
     persist_regions(&storage, store_meta.regions()).unwrap();
-    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
         Arc::new(NodeContext {
             config,
             store_meta,
-            scheduler,
+            scheduler: tso.scheduler_handle(),
         }),
         storage,
         snapshots,
         tso.heartbeats(),
-        tso.scheduler(),
-        crate::command::Store {
-            store_id: RESTART_STORE,
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
-        },
-        crate::node::SchedulerPorts {
-            revisions: revision_rx,
-            addresses: address_rx,
-        },
     ));
     let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
@@ -502,26 +494,15 @@ async fn test_restart_with_persistent_state_joins_and_restores_the_watermark() {
     let (storage, snapshots, restored) = open_node_storage(&config);
     let store_meta = restored.expect("current store metadata must recover");
     assert_eq!(store_meta.local_peer(RESTART_REGION).peer_id, RESTART_PEER);
-    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
         Arc::new(NodeContext {
             config,
             store_meta,
-            scheduler,
+            scheduler: tso.scheduler_handle(),
         }),
         storage,
         snapshots,
         tso.heartbeats(),
-        tso.scheduler(),
-        crate::command::Store {
-            store_id: RESTART_STORE,
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
-        },
-        crate::node::SchedulerPorts {
-            revisions: revision_rx,
-            addresses: address_rx,
-        },
     ));
     let listener = rebound.listen(crate::server::LISTEN_BACKLOG).unwrap();
     let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));

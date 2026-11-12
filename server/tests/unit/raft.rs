@@ -14,7 +14,6 @@ use crate::command::{
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::test_support::{configs, raft_group, snapshot_store, unique_dir};
 use crate::peer::Peer;
-use crate::tasks::TaskSet;
 
 /// 屏障按完整 LogId 比较：旧 leader 的高 index 视图仍须 fail-fast。
 #[tokio::test]
@@ -40,14 +39,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         scheduler: fixture.scheduler_handle(),
     });
     let mut group = raft_group().await;
-    let live_tasks = Arc::new(TaskSet::new());
-    let live = Peer::new(
-        1,
-        1,
-        Arc::clone(&ctx),
-        group.clone(),
-        Arc::clone(&live_tasks),
-    );
+    let live = Peer::new(1, 1, Arc::clone(&ctx), group.clone());
     live.start(Instant::now() + Duration::from_secs(60))
         .await
         .unwrap();
@@ -84,8 +76,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
         .await
         .unwrap();
 
-    let stale_tasks = Arc::new(TaskSet::new());
-    let peer = Peer::new(1, 1, ctx, group, Arc::clone(&stale_tasks));
+    let peer = Peer::new(1, 1, ctx, group);
     let cleanup_peer = peer.clone();
     let result = tokio::spawn(async move {
         peer.range(
@@ -101,18 +92,10 @@ async fn test_read_barrier_rejects_stale_leader_view() {
     live.close();
     cleanup_peer.close();
     fixture.close().await;
-    live_tasks.close_external_producers();
-    stale_tasks.close_external_producers();
-    cleanup_peer.stop().await.unwrap();
-    live_tasks.wait().await.unwrap();
-    let stale_task_result = tokio::spawn({
-        let stale_tasks = Arc::clone(&stale_tasks);
-        async move { stale_tasks.wait().await }
-    })
-    .await;
+    let stale_task_result = tokio::spawn(async move { cleanup_peer.stop().await }).await;
     assert!(
         stale_task_result
-            .expect_err("the TaskSet owner must observe the stale read panic")
+            .expect_err("the peer owner must observe the stale read panic")
             .is_panic()
     );
 }
@@ -403,7 +386,6 @@ async fn test_vote_only_waits_without_initializing() {
     .await
     .unwrap();
     assert!(group.is_initialized().await.unwrap());
-    let tasks = Arc::new(TaskSet::new());
     let peer = Peer::new(
         7,
         1,
@@ -413,7 +395,6 @@ async fn test_vote_only_waits_without_initializing() {
             scheduler: fixture.scheduler_handle(),
         }),
         group,
-        Arc::clone(&tasks),
     );
     let result = peer.start(Instant::now() + Duration::from_millis(80)).await;
     assert!(matches!(
@@ -423,10 +404,8 @@ async fn test_vote_only_waits_without_initializing() {
             | RaftStartError::Deadline { .. })
     ));
     peer.close();
-    tasks.close_external_producers();
     fixture.close().await;
     peer.stop().await.unwrap();
-    tasks.wait().await.unwrap();
     assert_eq!(logs.read_vote().await.unwrap(), Some(vote));
     assert!(logs.try_get_log_entries(0..).await.unwrap().is_empty());
 }

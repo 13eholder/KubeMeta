@@ -97,16 +97,15 @@ fn ctx_with_region(
     })
 }
 
-async fn peer_over(ctx: Arc<NodeContext>) -> (Peer, Arc<TaskSet>) {
-    let tasks = Arc::new(TaskSet::new());
-    let peer = Peer::new(1, 1, ctx, raft_group().await, Arc::clone(&tasks));
+async fn peer_over(ctx: Arc<NodeContext>) -> Peer {
+    let peer = Peer::new(1, 1, ctx, raft_group().await);
     peer.start(far_deadline()).await.unwrap();
-    (peer, tasks)
+    peer
 }
 
-async fn peer() -> (Peer, Arc<TaskSet>, TsoFixture) {
+async fn peer() -> (Peer, TsoFixture) {
     let fixture = tso_fixture(1).await;
-    let (peer, tasks) = peer_over(ctx_with_region(
+    let peer = peer_over(ctx_with_region(
         1,
         b"/registry/",
         b"/registry0",
@@ -114,10 +113,10 @@ async fn peer() -> (Peer, Arc<TaskSet>, TsoFixture) {
         fixture.scheduler_handle(),
     ))
     .await;
-    (peer, tasks, fixture)
+    (peer, fixture)
 }
 
-async fn peer_with_identity(peer_id: u64, single_peer: bool) -> (Peer, Arc<TaskSet>, TsoFixture) {
+async fn peer_with_identity(peer_id: u64, single_peer: bool) -> (Peer, TsoFixture) {
     let fixture = tso_fixture(1).await;
     let ctx = ctx_with_region(
         peer_id,
@@ -140,25 +139,18 @@ async fn peer_with_identity(peer_id: u64, single_peer: bool) -> (Peer, Arc<TaskS
     )
     .await
     .unwrap();
-    let tasks = Arc::new(TaskSet::new());
-    (
-        Peer::new(peer_id, 1, ctx, raft_group, Arc::clone(&tasks)),
-        tasks,
-        fixture,
-    )
+    (Peer::new(peer_id, 1, ctx, raft_group), fixture)
 }
 
-async fn stop_peer(peer: &Peer, tasks: &TaskSet, fixture: TsoFixture) {
+async fn stop_peer(peer: &Peer, fixture: TsoFixture) {
     peer.close();
     fixture.close().await;
-    tasks.close_external_producers();
     peer.stop().await.unwrap();
-    tasks.wait().await.unwrap();
 }
 
 #[tokio::test]
 async fn test_peer_mismatched_region() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     let error = peer
         .txn(
             meta(2),
@@ -174,14 +166,14 @@ async fn test_peer_mismatched_region() {
             actual_region_id: 1,
         }
     );
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 /// 范围门禁：[a, m) 的边界与越界形状；拒绝写不推进 revision。
 #[tokio::test]
 async fn test_region_bounds() {
     let fixture = tso_fixture(1).await;
-    let (peer, tasks) = peer_over(ctx_with_region(
+    let peer = peer_over(ctx_with_region(
         1,
         b"/registry/pods/default/a",
         b"/registry/pods/default/m",
@@ -275,13 +267,13 @@ async fn test_region_bounds() {
     assert_eq!(after.result.kvs.len(), 1);
     assert_eq!(after.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
     assert_eq!(after.revision, base);
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 /// 未来 revision 在读取前拒绝；错误携带真实 requested/current 值，视图不变。
 #[tokio::test]
 async fn test_peer_future_revision_reports_real_values() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     let created = peer
         .txn(
             meta(1),
@@ -331,12 +323,12 @@ async fn test_peer_future_revision_reports_real_values() {
         current.result.kvs[0].value.as_deref(),
         Some(b"v".as_slice())
     );
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
 async fn test_peer_dropped_read_member_does_not_cancel_batch_member() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     let abandoned_peer = peer.clone();
     let surviving_peer = peer.clone();
     let mut abandoned = Box::pin(abandoned_peer.range(
@@ -360,12 +352,12 @@ async fn test_peer_dropped_read_member_does_not_cancel_batch_member() {
     let result = surviving.await.unwrap();
     assert_eq!(result.revision, 1);
     assert!(result.result.kvs.is_empty());
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
 async fn test_peer_concurrent_writes_and_noop_use_ordered_revisions() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     let left = peer.clone();
     let middle = peer.clone();
     let right = peer.clone();
@@ -421,7 +413,7 @@ async fn test_peer_concurrent_writes_and_noop_use_ordered_revisions() {
         .unwrap();
     assert_eq!(read.revision, 5);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"a".as_slice()));
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
@@ -436,7 +428,7 @@ async fn test_peer_empty_latest_range_advances_watermark_and_negative_is_empty()
     )
     .await
     .unwrap();
-    let (peer, tasks) = peer_over(ctx_with_region(
+    let peer = peer_over(ctx_with_region(
         1,
         b"/registry/",
         b"/registry0",
@@ -474,12 +466,12 @@ async fn test_peer_empty_latest_range_advances_watermark_and_negative_is_empty()
         .unwrap();
     assert_eq!(negative.revision, 4);
     assert!(negative.result.kvs.is_empty());
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
 async fn test_peer_historical_range_filters_newer_versions_from_loaded_view() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     let created = peer
         .txn(
             meta(1),
@@ -555,12 +547,12 @@ async fn test_peer_historical_range_filters_newer_versions_from_loaded_view() {
         .unwrap();
     assert_eq!(negative.revision, historical.revision);
     assert!(negative.result.kvs.is_empty());
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
 async fn test_peer_expired_write_does_not_consume_revision() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     let expired = peer
         .txn(
             meta(1),
@@ -579,7 +571,7 @@ async fn test_peer_expired_write_does_not_consume_revision() {
         .await
         .unwrap();
     assert_eq!(write.revision, 2);
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
@@ -593,16 +585,15 @@ async fn test_peer_new_rejects_identity_mismatch() {
     );
     let group = raft_group().await;
     let cleanup_group = group.clone();
-    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Peer::new(7, 1, ctx, group, Arc::new(TaskSet::new()))
-    }));
+    let attempt =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Peer::new(7, 1, ctx, group)));
     assert!(attempt.is_err());
     cleanup_group.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_peer_start_initializes_voter_with_peer_id() {
-    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    let (peer, fixture) = peer_with_identity(42, true).await;
     peer.start(far_deadline()).await.unwrap();
     {
         let metrics = peer.raft_group.raft_for_test().metrics();
@@ -617,12 +608,12 @@ async fn test_peer_start_initializes_voter_with_peer_id() {
             BTreeSet::from([42])
         );
     }
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
 async fn test_peer_heartbeat_snapshot_matches_raft_state() {
-    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    let (peer, fixture) = peer_with_identity(42, true).await;
     peer.start(far_deadline()).await.unwrap();
     let write = peer
         .txn(
@@ -657,12 +648,12 @@ async fn test_peer_heartbeat_snapshot_matches_raft_state() {
     }
     assert_eq!(snapshot.watermark, write.revision);
     assert_eq!(snapshot.watermark, peer.raft_group.view().watermark());
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
 async fn test_peer_without_leader_rejects_write_and_read_barrier() {
-    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    let (peer, fixture) = peer_with_identity(42, true).await;
     let expected = ExecutionError::NotLeader {
         leader_peer_id: None,
         leader_store_id: None,
@@ -683,7 +674,7 @@ async fn test_peer_without_leader_rejects_write_and_read_barrier() {
     );
     assert_eq!(peer.raft_group.view().watermark(), 0);
 
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[tokio::test]
@@ -745,14 +736,14 @@ async fn test_follower_not_leader_preserves_rejection_and_leader_execution() {
 
 #[tokio::test]
 async fn test_peer_start_uses_initialization_state() {
-    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    let (peer, fixture) = peer_with_identity(42, true).await;
     peer.start(far_deadline()).await.unwrap();
     let membership = peer.raft_group.view().membership().clone();
     peer.start(far_deadline()).await.unwrap();
     assert_eq!(peer.raft_group.view().membership(), &membership);
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 
-    let (joining, join_tasks, join_fixture) = peer_with_identity(7, false).await;
+    let (joining, join_fixture) = peer_with_identity(7, false).await;
     let error = joining
         .start(Instant::now() + Duration::from_millis(80))
         .await
@@ -771,13 +762,13 @@ async fn test_peer_start_uses_initialization_state() {
             .log_id()
             .is_none()
     );
-    stop_peer(&joining, &join_tasks, join_fixture).await;
+    stop_peer(&joining, join_fixture).await;
 }
 
 /// stop 停止本组并核对可观察停止原因：预期 Fatal::Stopped 豁免为 Ok。
 #[tokio::test]
 async fn test_peer_stop_reports_expected_stop() {
-    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    let (peer, fixture) = peer_with_identity(42, true).await;
     peer.start(far_deadline()).await.unwrap();
     peer.stop().await.unwrap();
     assert_eq!(
@@ -786,14 +777,12 @@ async fn test_peer_stop_reports_expected_stop() {
     );
     peer.close();
     fixture.close().await;
-    tasks.close_external_producers();
-    tasks.wait().await.unwrap();
 }
 
 /// close 后新的写读确定拒绝，重复 close 幂等。
 #[tokio::test]
 async fn test_close_rejects_new_admissions() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     peer.close();
     peer.close();
     let key = b"/registry/pods/default/closed";
@@ -815,14 +804,14 @@ async fn test_close_rejects_new_admissions() {
             diagnostic: Some(Arc::from("peer execution is closed to new admissions")),
         }
     );
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 /// close 与入队/接纳竞争：leaderless 组上已离队未接纳的工作确定不提交，
 /// 已接纳工作按真实结果结清（NotLeader），close 后新请求确定拒绝。
 #[tokio::test]
 async fn test_close_rejects_queued_work_before_admission() {
-    let (peer, tasks, fixture) = peer_with_identity(42, true).await;
+    let (peer, fixture) = peer_with_identity(42, true).await;
     let key = b"/registry/pods/default/queued";
     let mut pending = Vec::new();
     for _ in 0..4 {
@@ -872,14 +861,14 @@ async fn test_close_rejects_queued_work_before_admission() {
             diagnostic: Some(Arc::from("peer execution is closed to new admissions")),
         }
     );
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 /// 已 admission 的写按真实结果结清：close 与真实提交并发时，成功结果
 /// revision 唯一且发布视图一致，permit 不提前释放（无悬挂请求）。
 #[tokio::test]
 async fn test_close_lets_admitted_work_settle_with_real_results() {
-    let (peer, tasks, fixture) = peer().await;
+    let (peer, fixture) = peer().await;
     let mut pending = Vec::new();
     for index in 0..8 {
         pending.push(tokio::spawn({
@@ -922,7 +911,7 @@ async fn test_close_lets_admitted_work_settle_with_real_results() {
     let watermark = peer.raft_group.view().watermark();
     assert!(watermark >= 2, "at least one write must have been admitted");
     assert_eq!(revisions.last().copied().unwrap_or(0), watermark);
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 #[test]
@@ -989,12 +978,9 @@ async fn test_persisted_member_store_mismatch() {
         )
         .await
         .unwrap();
-    let tasks = Arc::new(TaskSet::new());
     let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Peer::new(1, 1, ctx, group.clone(), Arc::clone(&tasks))
+        Peer::new(1, 1, ctx, group.clone())
     }));
     assert!(rejected.is_err());
-    tasks.close_external_producers();
     group.shutdown().await;
-    tasks.wait().await.unwrap();
 }

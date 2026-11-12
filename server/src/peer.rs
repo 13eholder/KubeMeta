@@ -11,7 +11,6 @@ use crate::command::{
 use crate::context::{NodeContext, StoreMeta};
 use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
 use crate::scheduler::RegionHeartbeat;
-use crate::tasks::TaskSet;
 
 mod execution;
 use execution::PeerExecution;
@@ -33,12 +32,10 @@ impl Peer {
         region_id: u64,
         ctx: Arc<NodeContext>,
         raft_group: RaftGroup,
-        tasks: Arc<TaskSet>,
     ) -> Self {
         let execution = Arc::new(PeerExecution::new(
             ctx.config.node.admission_permits.get(),
             &ctx,
-            tasks,
         ));
         let peer = Self {
             region_id,
@@ -87,6 +84,7 @@ impl Peer {
     }
 
     pub(crate) async fn stop(&self) -> Result<(), openraft::error::Fatal<u64>> {
+        self.execution.stop().await;
         self.raft_group.shutdown().await;
         match self.core_stop_reason().await {
             None | Some(openraft::error::Fatal::Stopped) => Ok(()),

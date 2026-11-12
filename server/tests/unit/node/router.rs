@@ -16,7 +16,6 @@ use crate::command::{
 use crate::context::{NodeContext, StoreMeta};
 use crate::node::test_support::{configs, raft_group};
 use crate::peer::Peer;
-use crate::tasks::TaskSet;
 
 fn ctx(scheduler: crate::context::SchedulerHandle) -> Arc<NodeContext> {
     let config = configs();
@@ -71,24 +70,15 @@ fn point_range(key: &[u8]) -> RangeCommand {
 async fn staged_peer(
     ctx: &Arc<NodeContext>,
     fixture: crate::node::test_support::TsoFixture,
-) -> (Peer, Arc<TaskSet>, crate::node::test_support::TsoFixture) {
-    let tasks = Arc::new(TaskSet::new());
-    let peer = Peer::new(
-        1,
-        1,
-        Arc::clone(ctx),
-        raft_group().await,
-        Arc::clone(&tasks),
-    );
-    (peer, tasks, fixture)
+) -> (Peer, crate::node::test_support::TsoFixture) {
+    let peer = Peer::new(1, 1, Arc::clone(ctx), raft_group().await);
+    (peer, fixture)
 }
 
-async fn stop_peer(peer: &Peer, tasks: &TaskSet, fixture: crate::node::test_support::TsoFixture) {
+async fn stop_peer(peer: &Peer, fixture: crate::node::test_support::TsoFixture) {
     peer.close();
     fixture.close().await;
-    tasks.close_external_producers();
     peer.stop().await.unwrap();
-    tasks.wait().await.unwrap();
 }
 
 /// stage 只发布复制视图：复制查找命中，业务查找在 register 前确定拒绝。
@@ -96,7 +86,7 @@ async fn stop_peer(peer: &Peer, tasks: &TaskSet, fixture: crate::node::test_supp
 async fn test_stage_publishes_replication_view_only() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let ctx = ctx(fixture.scheduler_handle());
-    let (peer, tasks, fixture) = staged_peer(&ctx, fixture).await;
+    let (peer, fixture) = staged_peer(&ctx, fixture).await;
     let router = Router::new(Arc::clone(&ctx));
     router.stage(peer.clone());
 
@@ -117,7 +107,7 @@ async fn test_stage_publishes_replication_view_only() {
         .await
         .unwrap_err();
     assert_eq!(missing, ExecutionError::RegionNotFound { region_id: 9 });
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 /// register 后业务可用；同 Region 重复 stage、重复 register 与未 stage 的
@@ -126,7 +116,7 @@ async fn test_stage_publishes_replication_view_only() {
 async fn test_register_releases_business_view_and_rejections_fail_fast() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let ctx = ctx(fixture.scheduler_handle());
-    let (peer, tasks, fixture) = staged_peer(&ctx, fixture).await;
+    let (peer, fixture) = staged_peer(&ctx, fixture).await;
     let router = Router::new(Arc::clone(&ctx));
 
     let unstaged = std::panic::AssertUnwindSafe(|| router.register(peer.clone()));
@@ -152,7 +142,7 @@ async fn test_register_releases_business_view_and_rejections_fail_fast() {
         .unwrap();
     assert_eq!(read.result.kvs.len(), 1);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }
 
 /// epoch 与不可变描述严格相等：更低/更高的请求值都不接受，拒绝不改变
@@ -161,7 +151,7 @@ async fn test_register_releases_business_view_and_rejections_fail_fast() {
 async fn test_router_epoch_mismatch_rejected() {
     let fixture = crate::node::test_support::tso_fixture(1).await;
     let ctx = ctx(fixture.scheduler_handle());
-    let (peer, tasks, fixture) = staged_peer(&ctx, fixture).await;
+    let (peer, fixture) = staged_peer(&ctx, fixture).await;
     let router = Router::new(Arc::clone(&ctx));
     router.stage(peer.clone());
     peer.start(far_deadline()).await.unwrap();
@@ -209,5 +199,5 @@ async fn test_router_epoch_mismatch_rejected() {
         .unwrap();
     assert!(matches!(write.result, TxnResult::AppliedPut(_)));
     assert!(write.revision > 1);
-    stop_peer(&peer, &tasks, fixture).await;
+    stop_peer(&peer, fixture).await;
 }

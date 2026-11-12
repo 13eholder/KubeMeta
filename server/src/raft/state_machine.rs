@@ -15,7 +15,7 @@ use super::snapshot::{
 };
 use crate::command::{RaftCommand, RaftOutcome, RangeCommand, RangeOutcome, TxnOutcome};
 use crate::mvcc::{MvccSnapshot, MvccStateMachine, MvccView};
-use crate::tasks::join_error;
+use crate::raft::join_error;
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;

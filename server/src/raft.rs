@@ -27,6 +27,13 @@ use crate::command::{Peer, RaftCommand, RaftOutcome};
 use crate::raft::state_machine::AppliedView;
 use crate::storage::SharedStorage;
 
+pub(crate) fn join_error(error: tokio::task::JoinError) -> tokio::task::JoinError {
+    match error.try_into_panic() {
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(error) => error,
+    }
+}
+
 openraft::declare_raft_types!(
 pub(crate) TypeConfig:
     D = RaftCommand,

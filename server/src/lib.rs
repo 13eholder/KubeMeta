@@ -11,7 +11,6 @@ mod scheduler;
 mod server;
 mod service;
 mod storage;
-mod tasks;
 
 pub use config::{CONFIG_FILE, Config, ConfigLoadError};
 pub use server::{BindError, RunError, Server};

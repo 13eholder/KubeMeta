@@ -49,26 +49,15 @@ async fn target(
         epoch: RegionEpoch::default(),
         peers: vec![member()],
     });
-    let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
     let node = Arc::new(NodeStorage::new(
         Arc::new(NodeContext {
             config,
             store_meta,
-            scheduler,
+            scheduler: fixture.scheduler_handle(),
         }),
         storage,
         snapshots,
         fixture.heartbeats(),
-        fixture.scheduler(),
-        crate::command::Store {
-            store_id: 77,
-            client_address: String::from("127.0.0.1:0"),
-            peer_address: String::from("127.0.0.1:0"),
-        },
-        crate::node::SchedulerPorts {
-            revisions: revision_rx,
-            addresses: address_rx,
-        },
     ));
     let server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
     node.start().await.unwrap();

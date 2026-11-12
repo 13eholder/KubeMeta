@@ -101,30 +101,14 @@ pub(crate) async fn formed_nodes(count: u64) -> NodeCluster {
                 })
                 .collect(),
         });
-        let (scheduler, revision_rx, address_rx) = crate::context::test_scheduler_ports();
         let ctx = Arc::new(NodeContext {
             config,
             store_meta,
-            scheduler,
+            scheduler: tso.scheduler_handle(),
         });
         let storage = crate::storage::SharedStorage::open(&unique_dir("node-cluster")).unwrap();
         let snapshots = crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone());
-        let node = Arc::new(NodeStorage::new(
-            ctx,
-            storage,
-            snapshots,
-            tso.heartbeats(),
-            tso.scheduler(),
-            crate::command::Store {
-                store_id: peer_id * 10,
-                client_address: String::from("127.0.0.1:0"),
-                peer_address: String::from("127.0.0.1:0"),
-            },
-            crate::node::SchedulerPorts {
-                revisions: revision_rx,
-                addresses: address_rx,
-            },
-        ));
+        let node = Arc::new(NodeStorage::new(ctx, storage, snapshots, tso.heartbeats()));
         let listener = socket.listen(crate::server::LISTEN_BACKLOG).unwrap();
         let peer_server = crate::server::PeerServer::serve(listener, Arc::clone(&node));
         nodes.push(NodeFixture { node, peer_server });
