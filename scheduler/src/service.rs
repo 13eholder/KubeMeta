@@ -616,8 +616,8 @@ fn request_error(error: RequestError) -> native::Error {
             let winner = encode_bootstrap_error(record);
             native::Error {
                 message: format!(
-                    "cluster is already bootstrapped by store {} region {} peer {}",
-                    winner.store_id, winner.region_id, winner.peer_id
+                    "cluster is already bootstrapped with region {}",
+                    winner.region_id
                 ),
                 kind: Some(native::error::Kind::AlreadyBootstrapped(winner)),
             }
@@ -640,11 +640,7 @@ fn request_error(error: RequestError) -> native::Error {
                 "region epoch mismatch: requested version {} conf_ver {}, current version {} conf_ver {}",
                 requested.version, requested.conf_ver, current.version, current.conf_ver
             ),
-            kind: Some(native::error::Kind::EpochMismatch(native::EpochMismatch {
-                region_id: 0,
-                requested_epoch: Some(encode_epoch(requested)),
-                current_epoch: Some(encode_epoch(current)),
-            })),
+            kind: Some(native::error::Kind::RouteMismatch(native::RouteMismatch {})),
         },
         RequestError::IdExhausted => native::Error {
             message: "metadata id space is exhausted".to_owned(),
@@ -1029,15 +1025,7 @@ fn encode_id_range(range: IdRange) -> native::AllocIdResponse {
 
 fn encode_bootstrap_error(record: BootstrapRecord) -> native::AlreadyBootstrapped {
     native::AlreadyBootstrapped {
-        store_id: record.store_id.get(),
         region_id: record.region.id.get(),
-        peer_id: record
-            .region
-            .peers
-            .iter()
-            .map(|peer| peer.id.get())
-            .min()
-            .unwrap_or(0),
     }
 }
 

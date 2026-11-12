@@ -7,9 +7,7 @@ use crate::command::{Peer, RegionEpoch, Store};
 use crate::scheduler::{BootstrapInput, RegionHeartbeat};
 
 const CLUSTER: u64 = 41;
-const STORE: u64 = 6;
 const REGION: u64 = 7;
-const PEER: u64 = 8;
 
 fn invalid_request() -> native::Error {
     native::Error {
@@ -24,11 +22,7 @@ fn already_bootstrapped() -> native::Error {
     native::Error {
         message: String::from("bootstrap already recorded"),
         kind: Some(native::error::Kind::AlreadyBootstrapped(
-            native::AlreadyBootstrapped {
-                store_id: STORE,
-                region_id: REGION,
-                peer_id: PEER,
-            },
+            native::AlreadyBootstrapped { region_id: REGION },
         )),
     }
 }

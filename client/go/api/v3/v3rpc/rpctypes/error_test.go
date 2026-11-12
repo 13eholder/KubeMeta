@@ -56,6 +56,7 @@ func TestErrorNormalizesPlainCanonicalDescriptions(t *testing.T) {
 		{"NoLeader", "etcdserver: no leader", ErrNoLeader},
 		{"NotLeader", "etcdserver: not leader", ErrNotLeader},
 		{"Stopped", "etcdserver: server stopped", ErrStopped},
+		{"Timeout", "etcdserver: request timed out", ErrTimeout},
 		{"Canceled", "etcdserver: request canceled", errCanceled},
 		{"DeadlineExceeded", "etcdserver: context deadline exceeded", errDeadlineExceeded},
 	}

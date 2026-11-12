@@ -11,7 +11,7 @@ use crate::command::{
 };
 
 impl TryFrom<native::RangeRequest> for RangeCommand {
-    type Error = native::Error;
+    type Error = ExecutionError;
 
     fn try_from(request: native::RangeRequest) -> Result<Self, Self::Error> {
         let limit = usize::try_from(request.limit)
@@ -48,17 +48,11 @@ impl TryFrom<native::RangeRequest> for RangeCommand {
                 keys_only: request.keys_only,
             },
         )
-        .map_err(|error| native::Error {
-            message: error.to_string(),
-            kind: Some(native::error::Kind::UnrepresentableRange(
-                native::UnrepresentableRange {},
-            )),
-        })
     }
 }
 
 impl TryFrom<native::CasRequest> for TxnCommand {
-    type Error = native::Error;
+    type Error = ExecutionError;
 
     fn try_from(request: native::CasRequest) -> Result<Self, Self::Error> {
         let option = match request.condition.and_then(|condition| condition.kind) {
@@ -106,14 +100,11 @@ impl TryFrom<native::CasRequest> for TxnCommand {
 }
 /// 根请求边界：header/context/epoch 必须存在，缺失不补默认；
 /// cluster_id 与共享 StoreMeta 精确相等。
-///
-/// native Error 是接口固定的错误类型，按值返回以满足统一错误信封。
-#[allow(clippy::result_large_err)]
 pub(crate) fn command_meta(
     header: Option<native::RequestHeader>,
     context: Option<native::RegionContext>,
     expected_cluster_id: u64,
-) -> Result<RegionContext, native::Error> {
+) -> Result<RegionContext, ExecutionError> {
     let Some(header) = header else {
         return Err(invalid_argument("header", "request header is required"));
     };
@@ -140,36 +131,15 @@ pub(crate) fn command_meta(
 }
 
 /// 参数类非法请求：文本只作诊断，字段名用于定位。
-pub(crate) fn invalid_argument(field: &str, reason: &str) -> native::Error {
-    native::Error {
-        message: format!("invalid {field}: {reason}"),
-        kind: Some(native::error::Kind::InvalidRequest(
-            native::InvalidRequest {
-                cause: Some(native::invalid_request::Cause::Argument(
-                    native::InvalidArgument {
-                        field: field.to_owned(),
-                        reason: reason.to_owned(),
-                    },
-                )),
-            },
-        )),
-    }
+fn invalid_argument(field: &'static str, reason: &'static str) -> ExecutionError {
+    ExecutionError::InvalidArgument { field, reason }
 }
 
 /// 集群身份不匹配：expected 是服务端配置，actual 是请求值，永不自动重绑定。
-pub(crate) fn cluster_id_mismatch(expected: u64, actual: u64) -> native::Error {
-    native::Error {
-        message: format!("cluster id mismatch: expected {expected}, actual {actual}"),
-        kind: Some(native::error::Kind::InvalidRequest(
-            native::InvalidRequest {
-                cause: Some(native::invalid_request::Cause::ClusterIdMismatch(
-                    native::ClusterIdMismatch {
-                        expected_cluster_id: expected,
-                        actual_cluster_id: actual,
-                    },
-                )),
-            },
-        )),
+fn cluster_id_mismatch(expected: u64, actual: u64) -> ExecutionError {
+    ExecutionError::ClusterIdMismatch {
+        expected_cluster_id: expected,
+        actual_cluster_id: actual,
     }
 }
 
@@ -198,34 +168,44 @@ pub(crate) fn result_meta(
     }
 }
 /// `ExecutionError` → native 错误编码：业务失败只经响应头，RPC 本身保持 OK。
-/// `requested_range` 为持有的请求形状，`current_range` 取真实描述，
-/// 两者缺失都不伪造。
-pub(crate) fn execution_error(
-    error: ExecutionError,
-    region_id: u64,
-    requested_range: Option<native::KeyRange>,
-    current_range: Option<&crate::command::Interval>,
-) -> native::Error {
+pub(crate) fn execution_error(error: ExecutionError) -> native::Error {
     let message = error.to_string();
     let kind = match error {
-        ExecutionError::NotAdmitted { diagnostic } => {
-            let reason = diagnostic
-                .map(|diagnostic| diagnostic.to_string())
-                .unwrap_or_else(|| message.clone());
-            native::error::Kind::NotAdmitted(native::NotAdmitted { reason })
+        ExecutionError::InvalidArgument { field, reason } => {
+            native::error::Kind::InvalidRequest(native::InvalidRequest {
+                cause: Some(native::invalid_request::Cause::Argument(
+                    native::InvalidArgument {
+                        field: field.to_owned(),
+                        reason: reason.to_owned(),
+                    },
+                )),
+            })
         }
-        ExecutionError::ReadUnavailable { diagnostic } => {
-            let reason = diagnostic
-                .map(|diagnostic| diagnostic.to_string())
-                .unwrap_or_else(|| message.clone());
-            native::error::Kind::ReadUnavailable(native::ReadUnavailable { reason })
+        ExecutionError::ClusterIdMismatch {
+            expected_cluster_id,
+            actual_cluster_id,
+        } => native::error::Kind::InvalidRequest(native::InvalidRequest {
+            cause: Some(native::invalid_request::Cause::ClusterIdMismatch(
+                native::ClusterIdMismatch {
+                    expected_cluster_id,
+                    actual_cluster_id,
+                },
+            )),
+        }),
+        ExecutionError::UnrepresentableRange => {
+            native::error::Kind::UnrepresentableRange(native::UnrepresentableRange {})
+        }
+        ExecutionError::NotAdmitted { .. } => {
+            native::error::Kind::NotAdmitted(native::NotAdmitted {})
+        }
+        ExecutionError::ReadUnavailable { .. } => {
+            native::error::Kind::ReadUnavailable(native::ReadUnavailable {})
         }
         ExecutionError::OutcomeUnknown {
             cause,
             leader_peer_id,
             leader_store_id,
         } => {
-            let reason = cause.to_string();
             let cause = match cause {
                 OutcomeUnknownCause::Timeout => outcome_unknown::Cause::Timeout,
                 OutcomeUnknownCause::ReplyLost => outcome_unknown::Cause::ReplyLost,
@@ -233,7 +213,6 @@ pub(crate) fn execution_error(
             };
             native::error::Kind::OutcomeUnknown(native::OutcomeUnknown {
                 cause: cause as i32,
-                reason,
                 leader_peer_id,
                 leader_store_id,
             })
@@ -245,37 +224,13 @@ pub(crate) fn execution_error(
             requested_revision,
             current_revision,
         }),
-        ExecutionError::RegionMismatch {
-            requested_region_id,
-            actual_region_id,
-        } => native::error::Kind::RegionMismatch(native::RegionMismatch {
-            requested_region_id,
-            actual_region_id,
-        }),
+        ExecutionError::RegionMismatch { .. }
+        | ExecutionError::EpochMismatch { .. }
+        | ExecutionError::KeyOutOfRegion => {
+            native::error::Kind::RouteMismatch(native::RouteMismatch {})
+        }
         ExecutionError::RegionNotFound { region_id } => {
             native::error::Kind::RegionNotFound(native::RegionNotFound { region_id })
-        }
-        ExecutionError::EpochMismatch {
-            region_id,
-            requested_epoch,
-            current_epoch,
-        } => native::error::Kind::EpochMismatch(native::EpochMismatch {
-            region_id,
-            requested_epoch: Some(native::RegionEpoch {
-                version: requested_epoch.version,
-                conf_ver: requested_epoch.conf_ver,
-            }),
-            current_epoch: Some(native::RegionEpoch {
-                version: current_epoch.version,
-                conf_ver: current_epoch.conf_ver,
-            }),
-        }),
-        ExecutionError::KeyOutOfRegion => {
-            native::error::Kind::KeyOutOfRegion(native::KeyOutOfRegion {
-                region_id,
-                requested_range,
-                current_range: current_range.map(native_interval),
-            })
         }
         ExecutionError::NotLeader {
             leader_peer_id,
@@ -292,13 +247,6 @@ pub(crate) fn execution_error(
     }
 }
 
-/// Region 描述的真实有限区间；描述缺失时返回 None，不伪造 actual 范围。
-fn native_interval(range: &crate::command::Interval) -> native::Interval {
-    native::Interval {
-        start_key: range.start_key.clone(),
-        end_key: range.end_key.clone(),
-    }
-}
 /// 错误 Range 响应：header 携带 typed error，不带 execution/result。
 pub(crate) fn range_error(cluster_id: u64, error: native::Error) -> native::RangeResponse {
     native::RangeResponse {

@@ -1,14 +1,8 @@
+use super::ExecutionError;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use super::meta::{KeyInterval, KeyRange};
-
-#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RangeError {
-    #[error("range cannot be normalized to a single resource view")]
-    UnrepresentableRange,
-}
 
 /// Kubernetes 不使用嵌套事务，成功分支只执行单点 put/delete，
 /// 失败分支只允许无操作或回读同一个 key 的最新数据。
@@ -92,7 +86,7 @@ impl ValidatedRange {
     ///
     /// 接受Kubernetes v1.35.5已验证的五种调用形态：
     /// 点读、带或不带尾`/`的资源LIST、资源内续页、同资源有界区间。
-    fn new(key: Bytes, range_end: Bytes) -> Result<Self, RangeError> {
+    fn new(key: Bytes, range_end: Bytes) -> Result<Self, ExecutionError> {
         // 单点读取：range_end为空，读取一个完整key。
         if range_end.is_empty() {
             let (resource, _) = split_key(&key);
@@ -124,7 +118,7 @@ impl ValidatedRange {
 
         let (resource, _) = split_key(&key);
         if !is_resource_prefix(resource) {
-            return Err(RangeError::UnrepresentableRange);
+            return Err(ExecutionError::UnrepresentableRange);
         }
         let resource_len = resource.len();
         let resource = key.slice(..resource_len);
@@ -139,7 +133,7 @@ impl ValidatedRange {
             // namespace范围的range_end落在同一资源内，取资源内suffix上界。
             range_end
                 .strip_prefix(resource.as_ref())
-                .ok_or(RangeError::UnrepresentableRange)?;
+                .ok_or(ExecutionError::UnrepresentableRange)?;
             Some(range_end.slice(resource_len..))
         };
         Ok(Self {
@@ -173,7 +167,7 @@ impl RangeCommand {
         key: Bytes,
         range_end: Bytes,
         option: RangeOption,
-    ) -> Result<Self, RangeError> {
+    ) -> Result<Self, ExecutionError> {
         Ok(Self {
             range: ValidatedRange::new(key, range_end)?,
             option,

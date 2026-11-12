@@ -9,14 +9,11 @@ use crate::command::{
     TxnSuccess,
 };
 
-fn invalid_argument(error: native::Error) -> (String, String) {
-    let Some(native::error::Kind::InvalidRequest(invalid)) = error.kind else {
-        panic!("expected InvalidRequest");
+fn invalid_argument(error: ExecutionError) -> (&'static str, &'static str) {
+    let ExecutionError::InvalidArgument { field, reason } = error else {
+        panic!("expected InvalidArgument");
     };
-    let Some(native::invalid_request::Cause::Argument(argument)) = invalid.cause else {
-        panic!("expected InvalidRequest.argument");
-    };
-    (argument.field, argument.reason)
+    (field, reason)
 }
 
 fn point(key: &[u8]) -> native::KeyRange {
@@ -75,9 +72,7 @@ fn assert_invalid_cas(mutate: impl FnOnce(&mut native::CasRequest)) {
     let mut request = valid_update();
     mutate(&mut request);
     let error = TxnCommand::try_from(request).unwrap_err();
-    let Some(native::error::Kind::InvalidRequest(_)) = error.kind else {
-        panic!("cas wire rejection must be InvalidRequest");
-    };
+    assert!(matches!(error, ExecutionError::InvalidArgument { .. }));
 }
 
 #[test]
@@ -181,14 +176,7 @@ fn test_range_unrepresentable() {
 
     for (name, range) in invalid {
         let error = RangeCommand::try_from(range_request(range)).unwrap_err();
-        assert!(!error.message.is_empty(), "{name}");
-        assert!(
-            matches!(
-                error.kind,
-                Some(native::error::Kind::UnrepresentableRange(_))
-            ),
-            "{name}"
-        );
+        assert_eq!(error, ExecutionError::UnrepresentableRange, "{name}");
     }
 }
 
@@ -297,7 +285,6 @@ fn test_cas_wire_rejections() {
     });
     assert_invalid_cas(|request| request.failure = 7);
 
-    // 拒绝字段可定位，且都经过 typed InvalidRequest。
     let mut request = valid_update();
     request.condition = None;
     assert_eq!(
@@ -383,18 +370,13 @@ fn test_command_meta_validation() {
         1,
     )
     .unwrap_err();
-    let Some(native::error::Kind::InvalidRequest(invalid)) = mismatch.kind else {
-        panic!("cluster mismatch must be InvalidRequest");
-    };
-    assert!(matches!(
-        invalid.cause,
-        Some(native::invalid_request::Cause::ClusterIdMismatch(
-            native::ClusterIdMismatch {
-                expected_cluster_id: 1,
-                actual_cluster_id: 2
-            }
-        ))
-    ));
+    assert_eq!(
+        mismatch,
+        ExecutionError::ClusterIdMismatch {
+            expected_cluster_id: 1,
+            actual_cluster_id: 2,
+        }
+    );
 
     assert_eq!(
         command_meta(

@@ -23,6 +23,18 @@ impl std::fmt::Display for OutcomeUnknownCause {
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub(crate) enum ExecutionError {
+    #[error("invalid {field}: {reason}")]
+    InvalidArgument {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("cluster id mismatch: expected {expected_cluster_id}, actual {actual_cluster_id}")]
+    ClusterIdMismatch {
+        expected_cluster_id: u64,
+        actual_cluster_id: u64,
+    },
+    #[error("range cannot be normalized to a single resource view")]
+    UnrepresentableRange,
     #[error("peer is unavailable{}", .diagnostic.as_deref().map(|diagnostic| format!(": {diagnostic}")).unwrap_or_default())]
     NotAdmitted { diagnostic: Option<Arc<str>> },
     #[error("peer is unavailable{}", .diagnostic.as_deref().map(|diagnostic| format!(": {diagnostic}")).unwrap_or_default())]
@@ -35,7 +47,9 @@ pub(crate) enum ExecutionError {
         leader_store_id: Option<u64>,
     },
     /// 请求的 revision 高于当前发布视图；保留真实请求/当前值。
-    #[error("etcdserver: mvcc: required revision is a future revision")]
+    #[error(
+        "requested revision {requested_revision} is ahead of current revision {current_revision}"
+    )]
     FutureRevision {
         requested_revision: i64,
         current_revision: i64,

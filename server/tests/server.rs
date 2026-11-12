@@ -1061,7 +1061,6 @@ async fn test_server_envelope_rejections() {
         assert_eq!(not_found.region_id, region_id);
     }
 
-    // epoch 与不可变描述不等：typed requested/current，不降级接受。
     let mut wrong_epoch = range(id, point(KEY), 0);
     wrong_epoch.context = Some(RegionContext {
         region_id: id.region_id,
@@ -1071,18 +1070,10 @@ async fn test_server_envelope_rejections() {
         }),
     });
     let rejected = range_call(&mut kv, wrong_epoch).await;
-    let ErrorKind::EpochMismatch(mismatch) = error_kind(range_error(&rejected)) else {
-        panic!("epoch mismatch must be typed");
-    };
-    assert_eq!(mismatch.region_id, id.region_id);
-    assert_eq!(
-        mismatch.requested_epoch,
-        Some(RegionEpoch {
-            version: id.epoch_version + 1,
-            conf_ver: id.epoch_conf_ver
-        })
-    );
-    assert_eq!(mismatch.current_epoch, Some(id.epoch()));
+    assert!(matches!(
+        error_kind(range_error(&rejected)),
+        ErrorKind::RouteMismatch(_)
+    ));
 
     let created = cas_call(&mut kv, create(id, KEY, b"v1")).await;
     assert!(execution(&created).revision > 1);
@@ -1214,8 +1205,6 @@ async fn test_server_shape_rejections() {
     deployment.shutdown().await;
 }
 
-/// Region 范围门禁：[/registry/, /registry0) 之外的写/读在 admission 前
-/// 拒绝并携带真实请求形状与描述范围；拒绝不推进 revision。
 #[tokio::test]
 async fn test_server_region_bounds() {
     let deployment = Deployment::start().await;
@@ -1225,29 +1214,17 @@ async fn test_server_region_bounds() {
     // 越界写：右界点、右界之后、左界之前均拒绝且无副作用。
     for key in [b"/registry0".as_slice(), b"/secrets/s", b"/regist"] {
         let rejected = cas_call(&mut kv, create(id, key, b"x")).await;
-        let ErrorKind::KeyOutOfRegion(out) = error_kind(cas_error(&rejected)) else {
-            panic!("out-of-region write must be KeyOutOfRegion");
-        };
-        assert_eq!(out.region_id, id.region_id);
-        assert_eq!(
-            out.requested_range,
-            Some(point(key)),
-            "requested range comes from the rejected request"
-        );
-        assert_eq!(
-            out.current_range,
-            Some(kubemeta_proto::kubemeta::Interval {
-                start_key: Bytes::from_static(b"/registry/"),
-                end_key: Bytes::from_static(b"/registry0"),
-            })
-        );
+        assert!(matches!(
+            error_kind(cas_error(&rejected)),
+            ErrorKind::RouteMismatch(_)
+        ));
     }
     // 越界点读同样拒绝。
     for key in [b"/registry0".as_slice(), b"/regist"] {
         let rejected = range_call(&mut kv, range(id, point(key), 0)).await;
         assert!(matches!(
             error_kind(range_error(&rejected)),
-            ErrorKind::KeyOutOfRegion(_)
+            ErrorKind::RouteMismatch(_)
         ));
     }
 
@@ -1262,7 +1239,7 @@ async fn test_server_region_bounds() {
     let rejected = cas_call(&mut kv, create(id, b"/secrets/s", b"x")).await;
     assert!(matches!(
         error_kind(cas_error(&rejected)),
-        ErrorKind::KeyOutOfRegion(_)
+        ErrorKind::RouteMismatch(_)
     ));
 
     let read = range_call(&mut kv, range(id, point(KEY), 0)).await;

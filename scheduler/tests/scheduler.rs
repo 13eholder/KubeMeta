@@ -470,33 +470,10 @@ fn address_occupied(error: &native::Error) -> (String, u64) {
     }
 }
 
-fn already_bootstrapped(error: &native::Error) -> (u64, u64, u64) {
+fn already_bootstrapped(error: &native::Error) -> u64 {
     match error_kind(error) {
-        ErrorKind::AlreadyBootstrapped(winner) => {
-            (winner.store_id, winner.region_id, winner.peer_id)
-        }
+        ErrorKind::AlreadyBootstrapped(winner) => winner.region_id,
         other => panic!("expected an already bootstrapped error, got {other:?}"),
-    }
-}
-
-fn epoch_mismatch(error: &native::Error) -> (u64, (u64, u64), (u64, u64)) {
-    match error_kind(error) {
-        ErrorKind::EpochMismatch(mismatch) => {
-            let requested = mismatch
-                .requested_epoch
-                .as_ref()
-                .expect("epoch mismatch carries the requested epoch");
-            let current = mismatch
-                .current_epoch
-                .as_ref()
-                .expect("epoch mismatch carries the current epoch");
-            (
-                mismatch.region_id,
-                (requested.version, requested.conf_ver),
-                (current.version, current.conf_ver),
-            )
-        }
-        other => panic!("expected an epoch mismatch error, got {other:?}"),
     }
 }
 
@@ -901,10 +878,7 @@ async fn test_bootstrap_idempotent_and_conflict() {
     success(response.header);
 
     let response = client.bootstrap(bootstrap_request(STORE, 5, 6)).await;
-    assert_eq!(
-        already_bootstrapped(&failure(response.header)),
-        (STORE, REGION, PEER)
-    );
+    assert_eq!(already_bootstrapped(&failure(response.header)), REGION);
 
     let response = client.bootstrap(bootstrap_request(7, 5, 6)).await;
     assert_eq!(store_not_found(&failure(response.header)), 7);
@@ -1011,7 +985,10 @@ async fn test_region_heartbeat_order_and_monotonicity() {
 
     let fifth = next_heartbeat(&mut responses).await;
     assert_eq!(fifth.region_id, 0);
-    assert_eq!(epoch_mismatch(&failure(fifth.header)), (0, (2, 1), (1, 1)));
+    assert!(matches!(
+        error_kind(&failure(fifth.header)),
+        ErrorKind::RouteMismatch(_)
+    ));
 
     assert!(responses.message().await.unwrap().is_none());
 
@@ -1321,10 +1298,7 @@ async fn test_bootstrap_n3_and_restart_recovery() {
     assert_eq!(route.leader_term, Some(2));
 
     let response = client.bootstrap(bootstrap_request(2, 3, 4)).await;
-    assert_eq!(
-        already_bootstrapped(&failure(response.header)),
-        (2, N3_REGION, 6)
-    );
+    assert_eq!(already_bootstrapped(&failure(response.header)), N3_REGION);
     let response = client.region_by_id(region_by_id_request(N3_REGION)).await;
     success(response.header);
     assert_eq!(response.route.unwrap().region, Some(n3_region()));
@@ -1515,11 +1489,11 @@ async fn test_concurrent_bootstrap_single_winner() {
     );
     let winner = match (error_of(&a.header), error_of(&b.header)) {
         (None, Some(error)) => {
-            assert_eq!(already_bootstrapped(&error), (STORE, REGION, PEER));
+            assert_eq!(already_bootstrapped(&error), REGION);
             (STORE, REGION, PEER)
         }
         (Some(error), None) => {
-            assert_eq!(already_bootstrapped(&error), (5, 6, 7));
+            assert_eq!(already_bootstrapped(&error), 6);
             (5, 6, 7)
         }
         _ => panic!("concurrent bootstrap must have exactly one winner"),

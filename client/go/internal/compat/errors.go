@@ -85,8 +85,6 @@ func conservativeDecision(op Operation) ErrorDecision {
 //
 //   - InvalidRequest（参数/集群不匹配）：admission 前拒绝，未执行且不重试；
 //     变体缺少 cause 属于非法响应，按保守未知处理。
-//   - RegionNotFound/RegionMismatch/EpochMismatch/KeyOutOfRegion：admission 前
-//     拒绝，确定未生效；刷新相关元数据后有限重试，不能单凭名称断言可恢复。
 //   - NotAdmitted：暂时失败，预算内可重试。
 //   - ReadUnavailable：读屏障失败只说明读没有成功结果，读路径预算内可重试；
 //     写路径收到它是与操作不相容的响应，保守未知且不重放。
@@ -116,7 +114,7 @@ func ClassifyError(op Operation, err *native.Error) (ErrorDecision, error) {
 		default:
 			return conservativeDecision(op), errors.New("compat: invalid request error cause is missing or unknown")
 		}
-	case *native.Error_RegionNotFound, *native.Error_RegionMismatch, *native.Error_EpochMismatch, *native.Error_KeyOutOfRegion:
+	case *native.Error_RegionNotFound, *native.Error_RouteMismatch:
 		return ErrorDecision{Retry: RetryRefreshMetadata, Effect: noEffect(op)}, nil
 	case *native.Error_NotAdmitted:
 		return ErrorDecision{Retry: RetryTemporary, Effect: noEffect(op)}, nil
@@ -150,9 +148,6 @@ func ClassifyError(op Operation, err *native.Error) (ErrorDecision, error) {
 // 该 sentinel（保持 err == rpctypes.Err* 可比较，不做通用包裹），其余使用有实际
 // 依据的标准 gRPC status 并保留原生诊断。nil 保持 nil。不新增公开
 // NativeError/ErrOutcomeUnknown 包装。
-//
-// InvalidRequest.argument 中只有空 key 有 canonical sentinel：以服务端提供的
-// 结构化定位字段 field=="key" 识别，不扫描 message/reason 自由文本。
 func MapError(err *native.Error) error {
 	if err == nil {
 		return nil
@@ -164,11 +159,8 @@ func MapError(err *native.Error) error {
 		if request == nil {
 			return unmappedError("invalid request error is missing its cause", diagnostic)
 		}
-		switch cause := request.GetCause().(type) {
+		switch request.GetCause().(type) {
 		case *native.InvalidRequest_Argument:
-			if cause.Argument != nil && cause.Argument.GetField() == "key" {
-				return rpctypes.ErrEmptyKey
-			}
 			return status.Errorf(codes.InvalidArgument, "compat: invalid argument: %s", diagnostic)
 		case *native.InvalidRequest_ClusterIdMismatch:
 			// 永久拒绝，永不重新绑定集群。
@@ -178,7 +170,7 @@ func MapError(err *native.Error) error {
 		}
 	case *native.Error_RegionNotFound:
 		return status.Errorf(codes.Unavailable, "compat: region not found: %s", diagnostic)
-	case *native.Error_RegionMismatch, *native.Error_EpochMismatch, *native.Error_KeyOutOfRegion:
+	case *native.Error_RouteMismatch:
 		// 路由/前置条件不匹配：刷新重试耗尽后按 FailedPrecondition 暴露。
 		return status.Errorf(codes.FailedPrecondition, "compat: %s", diagnostic)
 	case *native.Error_NotAdmitted:
@@ -192,8 +184,7 @@ func MapError(err *native.Error) error {
 	case *native.Error_OutcomeUnknown:
 		switch kind.OutcomeUnknown.GetCause() {
 		case native.OutcomeUnknown_TIMEOUT:
-			// 有真实超时依据：DeadlineExceeded，保留原生诊断，不编造 etcd 措辞。
-			return status.Errorf(codes.DeadlineExceeded, "compat: outcome unknown due to timeout: %s", diagnostic)
+			return rpctypes.ErrTimeout
 		case native.OutcomeUnknown_REPLY_LOST:
 			// 回执丢失：不编造超时，明确说明可能已生效。
 			return status.Errorf(codes.Unknown, "compat: outcome unknown after reply loss, the write may have taken effect: %s", diagnostic)

@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package kubemeta;
 
-import "kubemeta/meta.proto";
-
 option go_package = "github.com/13eholder/KubeMeta/client/api/kubemeta;kubemeta";
 
 message RequestHeader {
@@ -16,14 +14,13 @@ message ResponseHeader {
 }
 
 message Error {
+  reserved 4, 5, 6;
+  reserved "region_mismatch", "epoch_mismatch", "key_out_of_region";
   // 仅作诊断，不用于重试判定或类别匹配。
   string message = 1;
   oneof kind {
     InvalidRequest invalid_request = 2;
     RegionNotFound region_not_found = 3;
-    RegionMismatch region_mismatch = 4;
-    EpochMismatch epoch_mismatch = 5;
-    KeyOutOfRegion key_out_of_region = 6;
     NotAdmitted not_admitted = 7;
     ReadUnavailable read_unavailable = 8;
     OutcomeUnknown outcome_unknown = 9;
@@ -34,6 +31,7 @@ message Error {
     IdExhausted id_exhausted = 14;
     NotLeader not_leader = 15;
     UnrepresentableRange unrepresentable_range = 16;
+    RouteMismatch route_mismatch = 17;
   }
 }
 
@@ -63,29 +61,16 @@ message RegionNotFound {
   uint64 region_id = 1;
 }
 
-message RegionMismatch {
-  uint64 requested_region_id = 1;
-  uint64 actual_region_id = 2;
-}
-
-message EpochMismatch {
-  uint64 region_id = 1;
-  RegionEpoch requested_epoch = 2;
-  RegionEpoch current_epoch = 3;
-}
-
-message KeyOutOfRegion {
-  uint64 region_id = 1;
-  KeyRange requested_range = 2;
-  Interval current_range = 3;
-}
+message RouteMismatch {}
 
 message NotAdmitted {
-  string reason = 1;
+  reserved 1;
+  reserved "reason";
 }
 
 message ReadUnavailable {
-  string reason = 1;
+  reserved 1;
+  reserved "reason";
 }
 
 message OutcomeUnknown {
@@ -96,7 +81,8 @@ message OutcomeUnknown {
     FORWARD_TO_LEADER = 3;
   }
   Cause cause = 1;
-  string reason = 2;
+  reserved 2;
+  reserved "reason";
   optional uint64 leader_store_id = 3;
   optional uint64 leader_peer_id = 4;
 }
@@ -107,9 +93,9 @@ message FutureRevision {
 }
 
 message AlreadyBootstrapped {
-  uint64 store_id = 1;
+  reserved 1, 3;
+  reserved "store_id", "peer_id";
   uint64 region_id = 2;
-  uint64 peer_id = 3;
 }
 
 message AddressOccupied {

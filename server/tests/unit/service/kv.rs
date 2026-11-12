@@ -530,7 +530,6 @@ async fn test_kv_envelope_rejections() {
     assert_eq!(mismatch.expected_cluster_id, CLUSTER_ID);
     assert_eq!(mismatch.actual_cluster_id, 2);
 
-    // epoch 与不可变描述不等：保留 requested/current。
     let mut wrong_epoch = range(point(KEY), 0);
     wrong_epoch.context = Some(native::RegionContext {
         region_id: 1,
@@ -540,19 +539,10 @@ async fn test_kv_envelope_rejections() {
         }),
     });
     let epoch = call_range(&store, wrong_epoch).await;
-    let native::error::Kind::EpochMismatch(mismatch) =
-        error_kind(error(epoch.header.as_ref().unwrap()))
-    else {
-        panic!("epoch mismatch must be typed");
-    };
-    assert_eq!(mismatch.region_id, 1);
-    assert_eq!(
-        mismatch.current_epoch,
-        Some(native::RegionEpoch {
-            version: EPOCH.0,
-            conf_ver: EPOCH.1
-        })
-    );
+    assert!(matches!(
+        error_kind(error(epoch.header.as_ref().unwrap())),
+        native::error::Kind::RouteMismatch(_)
+    ));
 
     // 未注册 Region：region 0 与 9 都是精确 miss，没有默认 Region。
     for region_id in [0, 9] {
@@ -710,19 +700,10 @@ async fn test_multiple_regions_response_identity() {
     let mut misdirected = create(KEY, b"x");
     misdirected.context = Some(context(2));
     let misdirected = call_cas(&store, misdirected).await;
-    let native::error::Kind::KeyOutOfRegion(out) =
-        error_kind(error(misdirected.header.as_ref().unwrap()))
-    else {
-        panic!("misdirected key must be KeyOutOfRegion");
-    };
-    assert_eq!(out.region_id, 2);
-    assert_eq!(
-        out.current_range,
-        Some(native::Interval {
-            start_key: Bytes::from_static(b"/registry/services/"),
-            end_key: Bytes::from_static(b"/registry/services0"),
-        })
-    );
+    assert!(matches!(
+        error_kind(error(misdirected.header.as_ref().unwrap())),
+        native::error::Kind::RouteMismatch(_)
+    ));
 
     let pod_after = call_range(&store, range(point(KEY), 0)).await;
     assert_eq!(pod_after.execution.as_ref().unwrap().region_id, 1);

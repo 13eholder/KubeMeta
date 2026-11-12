@@ -1,9 +1,4 @@
 // Package rpctypes 提供 KubeMeta 兼容边界必要的 etcd 风格错误面。
-//
-// 只包含手册 §7 固定的九组 (gRPC 类别, 描述)：七个客户端 sentinel（Err*）与对应
-// ErrGRPC* 基础值，以及取消/截止两项仅有 ErrGRPC 基础值的条目。不复制上游
-// auth/version 等完整错误枚举；这些固定描述只服务兼容纯方法，不得用于判定原生
-// （kubemeta）错误类别。
 package rpctypes
 
 import (
@@ -30,7 +25,6 @@ func (e EtcdError) Code() codes.Code { return e.code }
 // Error implements the error interface.
 func (e EtcdError) Error() string { return e.desc }
 
-// 固定 sentinel：类别与描述来自手册 §7，不按命名规律外推新增别名。
 var (
 	ErrEmptyKey          = EtcdError{code: codes.InvalidArgument, desc: "etcdserver: key is not provided"}
 	ErrCompacted         = EtcdError{code: codes.OutOfRange, desc: "etcdserver: mvcc: required revision has been compacted"}
@@ -39,6 +33,7 @@ var (
 	ErrNoLeader          = EtcdError{code: codes.Unavailable, desc: "etcdserver: no leader"}
 	ErrNotLeader         = EtcdError{code: codes.FailedPrecondition, desc: "etcdserver: not leader"}
 	ErrStopped           = EtcdError{code: codes.Unavailable, desc: "etcdserver: server stopped"}
+	ErrTimeout           = EtcdError{code: codes.Unavailable, desc: "etcdserver: request timed out"}
 
 	// 取消/截止仅有 ErrGRPC 基础值，没有 ErrCanceled/ErrDeadlineExceeded 客户端别名。
 	errCanceled         = EtcdError{code: codes.Canceled, desc: "etcdserver: request canceled"}
@@ -54,11 +49,11 @@ var (
 	ErrGRPCNoLeader          = status.Error(ErrNoLeader.code, ErrNoLeader.desc)
 	ErrGRPCNotLeader         = status.Error(ErrNotLeader.code, ErrNotLeader.desc)
 	ErrGRPCStopped           = status.Error(ErrStopped.code, ErrStopped.desc)
+	ErrGRPCTimeout           = status.Error(ErrTimeout.code, ErrTimeout.desc)
 	ErrGRPCCanceled          = status.Error(errCanceled.code, errCanceled.desc)
 	ErrGRPCDeadlineExceeded  = status.Error(errDeadlineExceeded.code, errDeadlineExceeded.desc)
 )
 
-// errStringToError 是 Error 的固定识别表：九组 canonical 描述 → EtcdError。
 var errStringToError = map[string]EtcdError{
 	ErrEmptyKey.desc:          ErrEmptyKey,
 	ErrCompacted.desc:         ErrCompacted,
@@ -67,6 +62,7 @@ var errStringToError = map[string]EtcdError{
 	ErrNoLeader.desc:          ErrNoLeader,
 	ErrNotLeader.desc:         ErrNotLeader,
 	ErrStopped.desc:           ErrStopped,
+	ErrTimeout.desc:           ErrTimeout,
 	errCanceled.desc:          errCanceled,
 	errDeadlineExceeded.desc:  errDeadlineExceeded,
 }

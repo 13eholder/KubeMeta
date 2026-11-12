@@ -145,11 +145,7 @@ fn test_envelope_validation() {
             error: Some(native::Error {
                 message: String::from("bootstrap already recorded"),
                 kind: Some(native::error::Kind::AlreadyBootstrapped(
-                    native::AlreadyBootstrapped {
-                        store_id: 10,
-                        region_id: 7,
-                        peer_id: 1,
-                    },
+                    native::AlreadyBootstrapped { region_id: 7 },
                 )),
             }),
         }),

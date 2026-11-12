@@ -808,10 +808,7 @@ fn test_request_error_kinds() {
     }));
     match winner.kind {
         Some(native::error::Kind::AlreadyBootstrapped(winner)) => {
-            assert_eq!(
-                (winner.store_id, winner.region_id, winner.peer_id),
-                (2, 3, 4)
-            );
+            assert_eq!(winner.region_id, 3);
         }
         other => panic!("expected an already bootstrapped error, got {other:?}"),
     }
@@ -832,26 +829,10 @@ fn test_request_error_kinds() {
             conf_ver: 1,
         },
     });
-    match epoch.kind {
-        Some(native::error::Kind::EpochMismatch(mismatch)) => {
-            assert_eq!(mismatch.region_id, 0);
-            assert_eq!(
-                mismatch.requested_epoch,
-                Some(native::RegionEpoch {
-                    version: 2,
-                    conf_ver: 1
-                })
-            );
-            assert_eq!(
-                mismatch.current_epoch,
-                Some(native::RegionEpoch {
-                    version: 1,
-                    conf_ver: 1
-                })
-            );
-        }
-        other => panic!("expected an epoch mismatch error, got {other:?}"),
-    }
+    assert!(matches!(
+        epoch.kind,
+        Some(native::error::Kind::RouteMismatch(_))
+    ));
 
     let exhausted = request_error(RequestError::IdExhausted);
     assert!(matches!(
@@ -888,14 +869,7 @@ fn test_encode_records() {
         store_id: store_id(2),
         region: region_record(3, 4, 2),
     });
-    assert_eq!(
-        winner,
-        native::AlreadyBootstrapped {
-            store_id: 2,
-            region_id: 3,
-            peer_id: 4,
-        }
-    );
+    assert_eq!(winner, native::AlreadyBootstrapped { region_id: 3 });
 }
 
 #[test]
@@ -1604,10 +1578,7 @@ async fn test_bootstrap_rpc() {
         .into_inner();
     match response_error(response.header).kind {
         Some(native::error::Kind::AlreadyBootstrapped(winner)) => {
-            assert_eq!(
-                (winner.store_id, winner.region_id, winner.peer_id),
-                (2, 3, 4)
-            );
+            assert_eq!(winner.region_id, 3);
         }
         other => panic!("expected an already bootstrapped error, got {other:?}"),
     }
@@ -1786,10 +1757,7 @@ async fn test_bootstrap_n3_rpc() {
         .into_inner();
     match response_error(response.header).kind {
         Some(native::error::Kind::AlreadyBootstrapped(winner)) => {
-            assert_eq!(
-                (winner.store_id, winner.region_id, winner.peer_id),
-                (2, 5, 6)
-            );
+            assert_eq!(winner.region_id, 5);
         }
         other => panic!("expected an already bootstrapped error, got {other:?}"),
     }

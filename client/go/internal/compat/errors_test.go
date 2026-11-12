@@ -56,45 +56,24 @@ func nativeUnrepresentableRange(message string) *native.Error {
 	}
 }
 
-func nativeRegionMismatch(requested, actual uint64) *native.Error {
+func nativeRouteMismatch() *native.Error {
 	return &native.Error{
-		Message: fmt.Sprintf("region mismatch: requested %d, actual %d", requested, actual),
-		Kind: &native.Error_RegionMismatch{RegionMismatch: &native.RegionMismatch{
-			RequestedRegionId: requested,
-			ActualRegionId:    actual,
-		}},
-	}
-}
-
-func nativeEpochMismatch() *native.Error {
-	return &native.Error{
-		Message: "region epoch mismatch",
-		Kind: &native.Error_EpochMismatch{EpochMismatch: &native.EpochMismatch{
-			RegionId:       1,
-			RequestedEpoch: &native.RegionEpoch{Version: 2, ConfVer: 1},
-			CurrentEpoch:   &native.RegionEpoch{Version: 1, ConfVer: 1},
-		}},
-	}
-}
-
-func nativeKeyOutOfRegion() *native.Error {
-	return &native.Error{
-		Message: "key is out of the region range",
-		Kind:    &native.Error_KeyOutOfRegion{KeyOutOfRegion: &native.KeyOutOfRegion{RegionId: 1}},
+		Message: "route mismatch",
+		Kind:    &native.Error_RouteMismatch{RouteMismatch: &native.RouteMismatch{}},
 	}
 }
 
 func nativeNotAdmitted(reason string) *native.Error {
 	return &native.Error{
 		Message: reason,
-		Kind:    &native.Error_NotAdmitted{NotAdmitted: &native.NotAdmitted{Reason: reason}},
+		Kind:    &native.Error_NotAdmitted{NotAdmitted: &native.NotAdmitted{}},
 	}
 }
 
 func nativeReadUnavailable(reason string) *native.Error {
 	return &native.Error{
 		Message: reason,
-		Kind:    &native.Error_ReadUnavailable{ReadUnavailable: &native.ReadUnavailable{Reason: reason}},
+		Kind:    &native.Error_ReadUnavailable{ReadUnavailable: &native.ReadUnavailable{}},
 	}
 }
 
@@ -111,7 +90,7 @@ func nativeFutureRevision(requested, current int64) *native.Error {
 func nativeOutcomeUnknown(cause native.OutcomeUnknown_Cause, reason string) *native.Error {
 	return &native.Error{
 		Message: reason,
-		Kind:    &native.Error_OutcomeUnknown{OutcomeUnknown: &native.OutcomeUnknown{Cause: cause, Reason: reason}},
+		Kind:    &native.Error_OutcomeUnknown{OutcomeUnknown: &native.OutcomeUnknown{Cause: cause}},
 	}
 }
 
@@ -119,9 +98,7 @@ func nativeAlreadyBootstrapped() *native.Error {
 	return &native.Error{
 		Message: "store already bootstrapped",
 		Kind: &native.Error_AlreadyBootstrapped{AlreadyBootstrapped: &native.AlreadyBootstrapped{
-			StoreId:  1,
 			RegionId: 1,
-			PeerId:   1,
 		}},
 	}
 }
@@ -156,9 +133,7 @@ func TestErrorDecisionClassify(t *testing.T) {
 		{"cluster mismatch", nativeClusterMismatch(1, 2), RetryNone, EffectReadOnly, RetryNone, EffectNotApplied, false, false},
 		{"invalid request without cause", nativeInvalidWithoutCause(), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, true, true},
 		{"region not found", nativeRegionNotFound(9), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
-		{"region mismatch", nativeRegionMismatch(1, 2), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
-		{"epoch mismatch", nativeEpochMismatch(), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
-		{"key out of region", nativeKeyOutOfRegion(), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
+		{"route mismatch", nativeRouteMismatch(), RetryRefreshMetadata, EffectReadOnly, RetryRefreshMetadata, EffectNotApplied, false, false},
 		{"not admitted", nativeNotAdmitted("append rejected"), RetryTemporary, EffectReadOnly, RetryTemporary, EffectNotApplied, false, false},
 		{"read unavailable", nativeReadUnavailable("barrier wait timed out"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, true},
 		{"future revision", nativeFutureRevision(5, 4), RetryNone, EffectReadOnly, RetryNone, EffectNotApplied, false, false},
@@ -227,7 +202,7 @@ func TestErrorDecisionMap(t *testing.T) {
 			err  *native.Error
 			want error
 		}{
-			{"empty key", nativeInvalidArgument("key", "key is not provided"), rpctypes.ErrEmptyKey},
+			{"server timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), rpctypes.ErrTimeout},
 			{"cluster mismatch", nativeClusterMismatch(1, 2), rpctypes.ErrClusterIDMismatch},
 			{"future revision", nativeFutureRevision(5, 4), rpctypes.ErrFutureRev},
 			{"not leader", nativeNotLeader(7, 3), rpctypes.ErrNotLeader},
@@ -253,15 +228,13 @@ func TestErrorDecisionMap(t *testing.T) {
 			contains string
 		}{
 			{"other argument", nativeInvalidArgument("limit", "range limit must not be negative"), codes.InvalidArgument, "range limit must not be negative"},
+			{"key argument", nativeInvalidArgument("key", "unsupported key"), codes.InvalidArgument, "unsupported key"},
 			{"unrepresentable range", nativeUnrepresentableRange("range diagnostic"), codes.InvalidArgument, "range diagnostic"},
 			{"empty error without variant", &native.Error{}, codes.Unknown, "no diagnostic provided"},
 			{"region not found", nativeRegionNotFound(9), codes.Unavailable, "region 9 is not registered"},
-			{"region mismatch", nativeRegionMismatch(1, 2), codes.FailedPrecondition, "requested 1, actual 2"},
-			{"epoch mismatch", nativeEpochMismatch(), codes.FailedPrecondition, "region epoch mismatch"},
-			{"key out of region", nativeKeyOutOfRegion(), codes.FailedPrecondition, "out of the region range"},
+			{"route mismatch", nativeRouteMismatch(), codes.FailedPrecondition, "route mismatch"},
 			{"not admitted", nativeNotAdmitted("append rejected"), codes.Unavailable, "append rejected"},
 			{"read unavailable", nativeReadUnavailable("barrier wait timed out"), codes.Unavailable, "barrier wait timed out"},
-			{"outcome timeout", nativeOutcomeUnknown(native.OutcomeUnknown_TIMEOUT, "deadline elapsed"), codes.DeadlineExceeded, "deadline elapsed"},
 			{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), codes.Unknown, "may have taken effect"},
 			{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, "cause missing"), codes.Unknown, "cause missing"},
 			{"outcome forward to leader", nativeOutcomeUnknown(native.OutcomeUnknown_FORWARD_TO_LEADER, "leader changed"), codes.Unknown, "may have taken effect"},
@@ -298,7 +271,6 @@ func TestErrorDecisionMap(t *testing.T) {
 	})
 
 	t.Run("reason text does not select the empty key sentinel", func(t *testing.T) {
-		// 空 key 只由结构化定位字段 field=="key" 识别；自由文本不作类别依据。
 		mapped := MapError(nativeInvalidArgument("other", "the key argument must not be empty"))
 		if mapped == rpctypes.ErrEmptyKey {
 			t.Fatal("MapError() inferred the empty-key cause from free text")

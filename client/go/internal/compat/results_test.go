@@ -226,7 +226,7 @@ func TestDecodeRangeResponse(t *testing.T) {
 		}{
 			{"nil response", nil},
 			{"nil header", &native.RangeResponse{}},
-			{"error with success payload", &native.RangeResponse{Header: &native.ResponseHeader{ClusterId: 1, Error: nativeRegionMismatch(1, 2)}, Execution: execution, Result: &native.RangeResult{}}},
+			{"error with success payload", &native.RangeResponse{Header: &native.ResponseHeader{ClusterId: 1, Error: nativeRouteMismatch()}, Execution: execution, Result: &native.RangeResult{}}},
 			{"missing execution", &native.RangeResponse{Header: header, Result: &native.RangeResult{}}},
 			{"missing result", &native.RangeResponse{Header: header, Execution: execution}},
 			{"negative count", &native.RangeResponse{Header: header, Execution: execution, Result: &native.RangeResult{Count: -1}}},
@@ -428,7 +428,7 @@ func TestDecodeCasResponse(t *testing.T) {
 		// 错误信封同时带成功 payload：按协议失败处理，不得依据一半 RegionMismatch
 		// 断言写未生效。
 		resp := &native.CasResponse{
-			Header:    &native.ResponseHeader{ClusterId: 1, Error: nativeRegionMismatch(1, 2)},
+			Header:    &native.ResponseHeader{ClusterId: 1, Error: nativeRouteMismatch()},
 			Execution: execution,
 			Result:    &native.CasResult{Kind: &native.CasResult_FailedNothing{FailedNothing: &native.FailedNothing{}}},
 		}

@@ -299,7 +299,7 @@ func TestCommitRetriesOnlyDefiniteRejections(t *testing.T) {
 			return &native.CasResponse{Header: &native.ResponseHeader{ClusterId: 3, Error: stubOutcomeUnknown()}}, nil
 		})
 		client := cluster.connect(t, func(cfg *Config) { cfg.MaxUnaryRetries = 5 })
-		if _, err := createTxn(client); status.Code(err) != codes.DeadlineExceeded {
+		if _, err := createTxn(client); err != rpctypes.ErrTimeout {
 			t.Fatalf("Commit() error = %v, want the unknown outcome exposed", err)
 		}
 		if cluster.store.casCount() != 1 {
