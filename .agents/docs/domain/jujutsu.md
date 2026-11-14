@@ -1,6 +1,6 @@
 # Jujutsu：面向 agent 的版本管理范式
 
-**最后核实**：2026-10-13
+**最后核实**：2026-11-14
 
 ## 适用范围与证据
 
@@ -111,6 +111,14 @@ jj --at-op "$PREVIEW_OP" diff --from "$BEFORE_COMMIT" --to @ --summary
 
 **使用建议**：真实执行后既检查受影响后代的冲突，也将最终文件树与整理前 commit ID 比较；纯历史整理应保持内容一致，用户授权的回退则按目标版本与保留文件清单核验。不要只比较目标提交自身，或把退出码 0 当作内容等价证明。
 
+### 仅重写描述并保留时间
+
+**源码事实（0.45.1）**：`metaedit` 改写时更新提交者信息；`debug.commit-timestamp` 可通过单次命令配置指定提交者时间，作者时间独立保留。Git 后端默认写入 `change-id` 头；要求原提交头精确不变时，逐提交匹配 `git.write-change-id-header`。若相同 Git 对象 ID 已对应不同的 JJ 扩展元数据，后端会递减提交者时间避碰，因此指定时间后仍须核验实际写入值。[S11][S12]
+
+**实测观察**：在 `0.45.1+visualjj-59361a35ff2fa5c72ce36e45cc1c9a15e346c0f6` 的独立仓库副本按拓扑顺序逐提交改写，并为每次命令恢复该提交原有的提交者身份、时间及 `change-id` 头配置，可以保持文件树、作者与提交者身份及时间、其他提交头和映射后的父提交顺序。重复强制改写相同对象时观察到提交者时间退一秒；当前对象已满足目标元数据时跳过改写。
+
+**使用建议**：先保存全部受影响后代的原始提交头与描述，在隔离副本验证；真实执行逐条比较原始提交对象，父提交 ID 按旧新映射核对。备份书签随祖先改写移动，需要恢复到记录的原始完整 commit ID；改写后的文档变更另建提交。
+
 ## 5. 冲突：先修最早冲突，再检查后代
 
 **文档事实**：JJ 可将冲突记录在提交中，rebase 成功返回也可能产生内容冲突；书签冲突则是指针有多个候选目标，须另行检查 `jj bookmark list`。[S1][S3][S4]
@@ -209,3 +217,5 @@ jj git push --remote origin --bookmark master
 [S8]: https://docs.jj-vcs.dev/latest/cli-reference/ "官方：CLI 参考与本机帮助优先级"
 [S9]: https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits "官方：不可改写提交配置"
 [S10]: https://docs.jj-vcs.dev/latest/git-compatibility/ "官方：Git 后端、共置、引用同步与兼容边界"
+[S11]: https://github.com/jj-vcs/jj/blob/v0.45.1/lib/src/settings.rs "源码：UserSettings::signature 与 debug.commit-timestamp"
+[S12]: https://github.com/jj-vcs/jj/blob/v0.45.1/lib/src/git_backend.rs "源码：GitBackend::write_commit 的 change-id 头及元数据碰撞避让"
