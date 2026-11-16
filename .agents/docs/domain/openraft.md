@@ -1,8 +1,9 @@
 # OpenRaft 0.9.25：调用、取消与存储边界
 
+**最后核实**：2026-12-10
+
 ## 适用范围与证据身份
 
-- **最后核实**：2026-10-31
 - **依赖基线**：本仓库 `Cargo.toml` 固定 `openraft = "=0.9.25"`，启用 `storage-v2`、`serde`；当前 `TypeConfig` 使用 `TokioRuntime` 与宏默认的 `OneshotResponder`。更换 runtime/responder 时不能直接沿用取消与回执结论。
 - **发布包 SHA-256**：`a97014fb78acb77be3a40ac2da305f6dd3a6b243f3a908ace87d29b3972eaafd`，与 `Cargo.lock` 一致。
 - **上游源码 commit**：`8815cdba2826f74e848acef361ad03f93bb1c3f8`，来自发布包 `.cargo_vcs_info.json`，仓库内路径为 `openraft/`。
@@ -60,7 +61,7 @@
 - 通道无界不等于应用可以无限提交；限制在途工作是应用责任。
 - 释放调用方资源与终结 raft 侧工作不是同一事件。不能因 RPC 超时或取消就推断在途容量已经归还。
 
-**项目消费**：当前项目用 permit 和独立完成任务维持 raft 侧在途容量；这是项目策略，不是 OpenRaft 自动提供的机制。
+**项目消费**：当前项目在 `peer.rs` 准入处用 `Semaphore` permit 限制并发，并在请求期限内直接 `timeout_at` / `sleep_until` 等待 `oneshot` 回执；这是项目策略，不是 OpenRaft 自动提供的机制。
 
 **证据**：S1 `Raft`（199–205）、`Raft::new`（241–243）；S2 `call_core`（96–123）；S3 请求消费（1176–1178）；S4 `OneshotResponder::send`（42–50）。
 
@@ -129,13 +130,13 @@ add_learner(id, node, false) 在建立复制后返回，不等待追平；blocki
 **已核实事实**：
 
 - `Raft::shutdown` 取一次关闭 sender，等待 core task，然后关闭并等待取得的 tick JoinHandle；不等待 SM worker handle，也不排空 API/notify 队列。
-- core 主循环优先响应 shutdown；已 admission 到 API channel 的请求不因此保证提交。项目须先停止派发/admission，等待自己的完成任务终结，再关闭 Raft，不能把调用方取消视为排空。
+- core 主循环优先响应 shutdown；已 admission 到 API channel 的请求不因此保证提交。项目须先关闭业务准入并等待客户端服务任务收束，再关闭 Raft，不能把调用方取消视为排空。
 - core 持有 SM handle 的强 command sender；core 结束后 sender drop，SM worker 收到已排队命令后才观察通道关闭并退出。其 JoinHandle 被丢弃而非 await，因此 shutdown 返回后仍可能有 SM 工作。
 - 在单 voter、Never、无远端成员的条件下，没有远端 vote/replication 或自动 snapshot builder；self-quorum 读屏障不创建远端等待任务。多节点配置必须单独追踪相应任务与传输生命周期。
 - StateMachine 自身持有的 drop 通知可以观察该对象/资源释放；ViewReader 或 Peer clone 的 drop 不能替代。即使有通知，也不能将其写成 OpenRaft worker JoinHandle 已 join。
 - 当前 shutdown 丢弃 core join 结果与 tick JoinError，返回 Ok 不证明没有 core fatal/panic。metrics.running_state 可观察正常收尾路径的 core fatal，主动关闭的 Stopped 是预期结果；panic 未执行 metrics 收尾时不能靠该字段获得完整错误。
 
-**条件与不保证**：上述是库边界，不批准项目降低既定关闭承诺，也不替代项目完成任务追踪。并发调用时 tick handle 只被一个调用取走，其他调用不能各自据此证明已等待同一次 tick join；项目若承诺每次 shutdown 返回均已收束，应串行化自身关闭。DB 由 SharedStorage/RaftLogStore 的 Arc 所有权决定，NodeStorage::shutdown(&self) 不释放仍由节点持有的 DB。
+**条件与不保证**：上述是库边界，不批准项目降低既定关闭承诺，也不替代项目自身的业务准入关闭与服务任务收束。并发调用时 tick handle 只被一个调用取走，其他调用不能各自据此证明已等待同一次 tick join；项目若承诺每次 shutdown 返回均已收束，应串行化自身关闭。DB 由 SharedStorage/RaftLogStore 的 Arc 所有权决定，NodeStorage::stop(&self) 不释放仍由节点持有的 DB。
 
 
 **关闭后只读探测（2026-09-22 补核实）**：`join_core_task` 在返回前把结果放入私有 CoreState::Done；此时 API receiver 已关闭。随后调用 `Raft::is_initialized()` 会经发送失败路径取得该停止原因，因而可区分预期 `Fatal::Stopped` 与 `Panicked/StorageError` 等可观察 core fatal，而不追加业务命令。这个探测只用于 shutdown 已返回之后，不证明收到全部 SM/tick 错误；SM 退出通知也不分类正常/异常。来源：S1 `is_initialized`、S2 `send_msg/get_core_stopped_error/join_core_task`，经独立源码审阅核对。
@@ -147,7 +148,7 @@ add_learner(id, node, false) 在建立复制后返回，不等待追平；blocki
 
 单 voter 的 initialize 回执不等于 Leader：仍须处理持久化 vote 后的本地 VoteResponse。可等待 Leader/current_leader，再执行 ensure_linearizable 等应用水位；失败须传播并收尾。初始化成功后调用方持有 Raft，可以显式 shutdown；Raft::new 自身失败则只有库内部 Drop 取消保证。
 
-**条件与不保证**：不承诺任意 new 失败返回时所有内部任务已经实际退出；也不以最后一个 Raft clone 的 Drop 代替显式等待。涉及该保证的项目规格须先解决差异，不得让实现 agent 猜测。
+**条件与不保证**：OpenRaft 不保证任意 new 失败返回时所有内部任务已经实际退出；也不以最后一个 Raft clone 的 Drop 代替显式等待。涉及该保证的项目规格须先解决差异，不得让实现 agent 猜测。
 
 **证据**：S1 `new`（230–327）、`initialize`（690–729）、S3 本地 SaveVote 回执（1635–1663）、S15 Drop/spawn（41–79）、S16 `Wait::state/current_leader`；其余恢复边界见 K6。
 
@@ -257,7 +258,7 @@ RPCOption 的 hard_ttl 通过方法读取，超时会使进行中的 RPC future 
 
 ## 项目对照与重新核实条件
 
-- 项目配置、网络与状态机接线见 [`server/src/raft.rs`](../../../server/src/raft.rs)，启动编排见 [`server/src/bootstrap.rs`](../../../server/src/bootstrap.rs)；部署前提与身份/发布不变量由[系统不变量](../architecture/invariants.md)维护。
-- 当前行为入口：[请求生命周期](../architecture/request-flow.md)。项目的 permit、完成任务、完整视图发布及 fresh-start 限制与库事实分开维护。
-- 升级 OpenRaft、改变 feature/runtime/responder、引入多节点/learner、实现快照或恢复、改变存储执行方式时，只重新核实受影响条目并更新本文；不因一个条目失效而重读整个库。
+- 项目配置、网络与状态机接线见 [`server/src/raft.rs`](../../../server/src/raft.rs)，请求准入与回执等待见 [`server/src/peer.rs`](../../../server/src/peer.rs)，启动编排与持久身份/快照恢复见 [`server/src/node.rs`](../../../server/src/node.rs)；部署前提与身份/发布不变量由[系统不变量](../architecture/invariants.md)维护。
+- 当前行为入口：[请求生命周期](../architecture/request-flow.md)。项目的 `Semaphore` 准入、按请求期限直接 `timeout_at` / `sleep_until` 等待 `oneshot` 回执、完整 `AppliedView` 发布及同 Store 持久身份与快照/日志重启恢复策略，与 OpenRaft 库原生事实分开维护。
+- 升级 OpenRaft、改变 feature/runtime/responder、调整成员变更或快照/恢复机制、改变存储执行方式时，只重新核实受影响条目并更新本文；不因一个条目失效而重读整个库。
 - 跨节点故障恢复、任意错误安全重试、全局 exactly-once 与性能上界需要各自的适用条件和运行证据；超出已列条件时重新核实，不以缓存补猜。

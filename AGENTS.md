@@ -27,6 +27,7 @@
 | 改模块边界、加模块                            | [architecture/module-boundaries.md](.agents/docs/architecture/module-boundaries.md)    |
 | 确认某 RPC/字段是否支持                       | [architecture/api-subset.md](.agents/docs/architecture/api-subset.md)                  |
 | 追踪一次请求的完整路径                        | [architecture/request-flow.md](.agents/docs/architecture/request-flow.md)              |
+| 核对 K8s 存储层调用模式、负载特征或 etcd 客户端兼容契约 | [domain/etcd-go-client.md](.agents/docs/domain/etcd-go-client.md)                      |
 | 修改 Raft 调用、取消、读屏障或存储适配        | [domain/openraft.md](.agents/docs/domain/openraft.md) 中对应主题；按需读取，不全量加载 |
 | 写测试 / 确认测试边界                         | [conventions/testing.md](.agents/docs/conventions/testing.md)                          |
 | 编写提交信息                                  | [conventions/commits.md](.agents/docs/conventions/commits.md)                          |
