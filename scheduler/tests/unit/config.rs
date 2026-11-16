@@ -14,6 +14,14 @@ fn test_config_defaults() {
     assert_eq!(config.data_dir(), Path::new("/tmp/kube-meta/scheduler"));
     assert_eq!(config.listen_address(), "127.0.0.1:2380".parse().unwrap());
     assert_eq!(config.advertise_address().to_string(), "127.0.0.1:2380");
+    assert_eq!(config.bootstrap_peers(), 3);
+
+    let single = Config::from_toml(&format!("{VALID}bootstrap_peers = 1\n")).unwrap();
+    assert_eq!(single.bootstrap_peers(), 1);
+    assert!(matches!(
+        single.with_bootstrap_peers(0),
+        Err(ConfigError::InvalidBootstrapPeers)
+    ));
 }
 
 #[test]

@@ -63,6 +63,18 @@ fn config_with_cluster(cluster: u64, dir: &Path) -> Config {
         dir.to_path_buf(),
     )
     .unwrap()
+    .with_bootstrap_peers(1)
+    .unwrap()
+}
+
+fn config_n3(dir: &Path) -> Config {
+    Config::new(
+        CLUSTER,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ADVERTISE,
+        dir.to_path_buf(),
+    )
+    .unwrap()
 }
 
 struct Running {
@@ -356,10 +368,9 @@ fn scan_request(
     }
 }
 
-fn bootstrap_request(store_id: u64, region_id: u64, peer_id: u64) -> native::BootstrapRequest {
+fn bootstrap_request(store_id: u64) -> native::BootstrapRequest {
     native::BootstrapRequest {
         header: header(),
-        region: Some(region_record(region_id, peer_id, store_id)),
         store_id,
     }
 }
@@ -478,17 +489,20 @@ fn already_bootstrapped(error: &native::Error) -> u64 {
 }
 
 async fn bootstrapped(client: &mut Client) {
-    let response = client.alloc_id(alloc_request(4)).await;
+    let response = client.alloc_id(alloc_request(2)).await;
     success(response.header);
-    assert_eq!((response.first_id, response.count), (1, 4));
+    assert_eq!((response.first_id, response.count), (1, 2));
     let response = client
         .put_store(put_store_request(store_record(STORE)))
         .await;
     success(response.header);
-    let response = client
-        .bootstrap(bootstrap_request(STORE, REGION, PEER))
-        .await;
+    let response = client.bootstrap(bootstrap_request(STORE)).await;
     success(response.header);
+    assert_eq!(
+        response.status,
+        native::BootstrapStatus::BootstrapReady as i32
+    );
+    assert_eq!(response.region, Some(region_record(REGION, PEER, STORE)));
 }
 
 #[tokio::test]
@@ -860,66 +874,38 @@ async fn test_bootstrap_idempotent_and_conflict() {
     let running = launch(config(dir.path())).await;
     let mut client = Client::connect(running.address).await;
 
-    let response = client.alloc_id(alloc_request(10)).await;
+    let response = client.alloc_id(alloc_request(2)).await;
     success(response.header);
-    assert_eq!((response.first_id, response.count), (1, 10));
+    assert_eq!((response.first_id, response.count), (1, 2));
     let response = client
         .put_store(put_store_request(store_record(STORE)))
         .await;
     success(response.header);
 
-    let response = client
-        .bootstrap(bootstrap_request(STORE, REGION, PEER))
-        .await;
+    let response = client.bootstrap(bootstrap_request(STORE)).await;
     success(response.header);
-    let response = client
-        .bootstrap(bootstrap_request(STORE, REGION, PEER))
-        .await;
-    success(response.header);
+    assert_eq!(
+        response.status,
+        native::BootstrapStatus::BootstrapReady as i32
+    );
+    assert_eq!(response.region, Some(region_record(REGION, PEER, STORE)));
 
-    let response = client.bootstrap(bootstrap_request(STORE, 5, 6)).await;
+    let response = client.bootstrap(bootstrap_request(STORE)).await;
+    success(response.header);
+    assert_eq!(
+        response.status,
+        native::BootstrapStatus::BootstrapReady as i32
+    );
+
+    let response = client.bootstrap(bootstrap_request(7)).await;
     assert_eq!(already_bootstrapped(&failure(response.header)), REGION);
 
-    let response = client.bootstrap(bootstrap_request(7, 5, 6)).await;
-    assert_eq!(store_not_found(&failure(response.header)), 7);
-
-    let mut wrong_range = bootstrap_request(STORE, 5, 6);
-    wrong_range.region.as_mut().unwrap().range = Some(native::Interval {
-        start_key: Bytes::from_static(b"/other/"),
-        end_key: Bytes::from_static(b"/other0"),
-    });
-    let response = client.bootstrap(wrong_range).await;
-    assert_eq!(argument_field(&failure(response.header)), "region");
-
-    let mut wrong_epoch = bootstrap_request(STORE, 5, 6);
-    wrong_epoch.region.as_mut().unwrap().epoch = Some(native::RegionEpoch {
-        version: 2,
-        conf_ver: 1,
-    });
-    let response = client.bootstrap(wrong_epoch).await;
-    assert_eq!(argument_field(&failure(response.header)), "region.epoch");
-
-    let mut wrong_peer = bootstrap_request(STORE, 5, 6);
-    wrong_peer.region.as_mut().unwrap().peers[0].store_id = 9;
-    let response = client.bootstrap(wrong_peer).await;
-    assert_eq!(argument_field(&failure(response.header)), "region.peers");
-
-    let response = client.bootstrap(bootstrap_request(STORE, 32, 6)).await;
-    assert_eq!(argument_field(&failure(response.header)), "id");
-
-    let response = client
-        .bootstrap(native::BootstrapRequest {
-            header: header(),
-            region: None,
-            store_id: STORE,
-        })
-        .await;
-    assert_eq!(argument_field(&failure(response.header)), "region");
+    let response = client.bootstrap(bootstrap_request(0)).await;
+    assert_eq!(argument_field(&failure(response.header)), "store_id");
 
     let response = client
         .bootstrap(native::BootstrapRequest {
             header: cluster_header(CLUSTER + 1),
-            region: Some(region_record(REGION, PEER, STORE)),
             store_id: STORE,
         })
         .await;
@@ -1233,14 +1219,6 @@ fn n3_region() -> native::Region {
     }
 }
 
-fn n3_bootstrap_request() -> native::BootstrapRequest {
-    native::BootstrapRequest {
-        header: header(),
-        region: Some(n3_region()),
-        store_id: 2,
-    }
-}
-
 fn n3_heartbeat_request(term: u64) -> native::RegionHeartbeatRequest {
     native::RegionHeartbeatRequest {
         header: header(),
@@ -1252,27 +1230,44 @@ fn n3_heartbeat_request(term: u64) -> native::RegionHeartbeatRequest {
     }
 }
 
-async fn bootstrapped_n3(client: &mut Client) {
-    let response = client.alloc_id(alloc_request(8)).await;
+async fn bootstrapped_n3(client: &mut Client) -> native::Region {
+    let response = client.alloc_id(alloc_request(3)).await;
     success(response.header);
-    assert_eq!((response.first_id, response.count), (1, 8));
-    for store in [2u64, 3, 4] {
+    assert_eq!((response.first_id, response.count), (1, 3));
+    for store in [2u64, 3] {
         let response = client
             .put_store(put_store_request(store_record(store)))
             .await;
         success(response.header);
+        let response = client.bootstrap(bootstrap_request(store)).await;
+        success(response.header);
+        assert_eq!(
+            response.status,
+            native::BootstrapStatus::BootstrapPending as i32
+        );
     }
-    let response = client.bootstrap(n3_bootstrap_request()).await;
+    let response = client.alloc_id(alloc_request(1)).await;
     success(response.header);
+    assert_eq!((response.first_id, response.count), (4, 1));
+    let response = client.put_store(put_store_request(store_record(4))).await;
+    success(response.header);
+    let response = client.bootstrap(bootstrap_request(4)).await;
+    success(response.header);
+    assert_eq!(
+        response.status,
+        native::BootstrapStatus::BootstrapReady as i32
+    );
+    response.region.expect("ready bootstrap returns n3 region")
 }
 
 #[tokio::test]
 async fn test_bootstrap_n3_and_restart_recovery() {
     let dir = TempDir::new("bootstrap-n3-recovery");
-    let running = launch(config(dir.path())).await;
+    let running = launch(config_n3(dir.path())).await;
     let mut client = Client::connect(running.address).await;
 
-    bootstrapped_n3(&mut client).await;
+    let region = bootstrapped_n3(&mut client).await;
+    assert_eq!(region, n3_region());
 
     let response = client.is_bootstrapped(header()).await;
     success(response.header);
@@ -1297,21 +1292,21 @@ async fn test_bootstrap_n3_and_restart_recovery() {
     assert_eq!(route.leader, Some(peer_record(N3_LEADER, 3)));
     assert_eq!(route.leader_term, Some(2));
 
-    let response = client.bootstrap(bootstrap_request(2, 3, 4)).await;
-    assert_eq!(already_bootstrapped(&failure(response.header)), N3_REGION);
-    let response = client.region_by_id(region_by_id_request(N3_REGION)).await;
+    let response = client.bootstrap(bootstrap_request(2)).await;
     success(response.header);
-    assert_eq!(response.route.unwrap().region, Some(n3_region()));
-
-    let response = client.bootstrap(bootstrap_request(16, 9, 10)).await;
-    assert_eq!(argument_field(&failure(response.header)), "id");
+    assert_eq!(
+        response.status,
+        native::BootstrapStatus::BootstrapReady as i32
+    );
+    assert_eq!(response.region, Some(n3_region()));
+    let response = client.bootstrap(bootstrap_request(16)).await;
+    assert_eq!(already_bootstrapped(&failure(response.header)), N3_REGION);
 
     drop(client);
     running.stop().await.unwrap();
 
-    let running = launch(config(dir.path())).await;
+    let running = launch(config_n3(dir.path())).await;
     let mut client = Client::connect(running.address).await;
-
     let response = client.all_stores(header()).await;
     success(response.header);
     assert!(response.stores.is_empty());
@@ -1409,7 +1404,7 @@ async fn test_bootstrap_visibility_concurrent() {
     let running = launch(config(dir.path())).await;
     let mut client = Client::connect(running.address).await;
 
-    let response = client.alloc_id(alloc_request(4)).await;
+    let response = client.alloc_id(alloc_request(2)).await;
     success(response.header);
     let response = client
         .put_store(put_store_request(store_record(STORE)))
@@ -1444,9 +1439,7 @@ async fn test_bootstrap_visibility_concurrent() {
     }
 
     tokio::task::yield_now().await;
-    let response = client
-        .bootstrap(bootstrap_request(STORE, REGION, PEER))
-        .await;
+    let response = client.bootstrap(bootstrap_request(STORE)).await;
     success(response.header);
     for reader in readers {
         reader.await.unwrap();
@@ -1471,51 +1464,49 @@ async fn test_concurrent_bootstrap_single_winner() {
     let running = launch(config(dir.path())).await;
     let mut client = Client::connect(running.address).await;
 
-    let response = client.alloc_id(alloc_request(7)).await;
+    let response = client.alloc_id(alloc_request(2)).await;
     success(response.header);
-    assert_eq!((response.first_id, response.count), (1, 7));
+    assert_eq!((response.first_id, response.count), (1, 2));
     let response = client
         .put_store(put_store_request(store_record(STORE)))
         .await;
     success(response.header);
-    let response = client.put_store(put_store_request(store_record(5))).await;
+    let response = client.put_store(put_store_request(store_record(1))).await;
     success(response.header);
 
     let mut first = Client::connect(running.address).await;
     let mut second = Client::connect(running.address).await;
     let (a, b) = tokio::join!(
-        first.bootstrap(bootstrap_request(STORE, REGION, PEER)),
-        second.bootstrap(bootstrap_request(5, 6, 7))
+        first.bootstrap(bootstrap_request(1)),
+        second.bootstrap(bootstrap_request(STORE))
     );
-    let winner = match (error_of(&a.header), error_of(&b.header)) {
+    let (winner_store, winner_region) = match (error_of(&a.header), error_of(&b.header)) {
         (None, Some(error)) => {
-            assert_eq!(already_bootstrapped(&error), REGION);
-            (STORE, REGION, PEER)
+            let rid = already_bootstrapped(&error);
+            (1, rid)
         }
         (Some(error), None) => {
-            assert_eq!(already_bootstrapped(&error), 6);
-            (5, 6, 7)
+            let rid = already_bootstrapped(&error);
+            (STORE, rid)
         }
-        _ => panic!("concurrent bootstrap must have exactly one winner"),
+        _ => panic!("concurrent bootstrap must have one winner"),
     };
 
-    let response = client
-        .bootstrap(bootstrap_request(winner.0, winner.1, winner.2))
-        .await;
+    let response = client.bootstrap(bootstrap_request(winner_store)).await;
     success(response.header);
+    assert_eq!(response.region.unwrap().region_id, winner_region);
 
     let response = client.is_bootstrapped(header()).await;
     success(response.header);
     assert!(response.bootstrapped);
-    let response = client.region_by_id(region_by_id_request(winner.1)).await;
-    success(response.header);
-    assert_eq!(response.route.unwrap().region.unwrap().region_id, winner.1);
-    let loser_region = if winner.1 == REGION { 6 } else { REGION };
     let response = client
-        .region_by_id(region_by_id_request(loser_region))
+        .region_by_id(region_by_id_request(winner_region))
         .await;
-    assert_eq!(region_not_found(&failure(response.header)), loser_region);
-
+    success(response.header);
+    assert_eq!(
+        response.route.unwrap().region.unwrap().region_id,
+        winner_region
+    );
     running.stop().await.unwrap();
 }
 

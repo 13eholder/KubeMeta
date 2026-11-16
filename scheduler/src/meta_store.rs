@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bincode::config;
-use bytes::Bytes;
 use kubemeta_rocksdb::{Db, IteratorMode, ReadOptions, WriteBatch};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CorruptState, MetaStoreError, StartupError};
-use crate::model::{ClusterId, MetaId, PeerId, PeerRecord, RegionEpoch, RegionId, StoreId};
-use crate::topology::{BootstrapTopology, validate};
-
+use crate::model::{
+    BOOTSTRAP_END_KEY, BOOTSTRAP_EPOCH_CONF_VER, BOOTSTRAP_EPOCH_VERSION, BOOTSTRAP_START_KEY,
+    ClusterId, MetaId,
+};
 const META_CF: &str = "meta";
 
 const CLUSTER_KEY: u8 = 0x01;
@@ -52,7 +52,6 @@ pub(crate) struct PersistedPeerV1 {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PersistedBootstrapV2 {
-    pub(crate) store_id: u64,
     pub(crate) region_id: u64,
     pub(crate) start_key: Vec<u8>,
     pub(crate) end_key: Vec<u8>,
@@ -60,7 +59,6 @@ pub(crate) struct PersistedBootstrapV2 {
     pub(crate) conf_ver: u64,
     pub(crate) peers: Vec<PersistedPeerV1>,
 }
-
 pub(crate) struct LoadedMetadata {
     pub(crate) cluster_id: ClusterId,
     pub(crate) allocator: AllocatorRecord,
@@ -377,12 +375,8 @@ fn verify_hard_state(
         store_ids.insert(store.store_id);
     }
     if let Some(bootstrap) = bootstrap {
-        let topology = bootstrap_topology(bootstrap)?;
-        validate(&topology).map_err(|error| CorruptState::new(format!("{error:?}")))?;
+        validate_bootstrap(bootstrap)?;
         check_id("region", bootstrap.region_id, allocator.issued_end)?;
-        if !store_ids.contains(&bootstrap.store_id) {
-            return Err(CorruptState::new("bootstrap store is not registered"));
-        }
         for peer in &bootstrap.peers {
             check_id("peer", peer.peer_id, allocator.issued_end)?;
             if !store_ids.contains(&peer.store_id) {
@@ -393,32 +387,43 @@ fn verify_hard_state(
     Ok(())
 }
 
-fn bootstrap_topology(record: &PersistedBootstrapV2) -> Result<BootstrapTopology, CorruptState> {
-    let store_id = StoreId::from(checked_id(record.store_id, "store")?);
-    let region_id = RegionId::from(checked_id(record.region_id, "region")?);
-    let mut peers = Vec::with_capacity(record.peers.len());
-    for peer in &record.peers {
-        peers.push(PeerRecord {
-            id: PeerId::from(checked_id(peer.peer_id, "peer")?),
-            store_id: StoreId::from(checked_id(peer.store_id, "store")?),
-        });
+fn validate_bootstrap(record: &PersistedBootstrapV2) -> Result<(), CorruptState> {
+    if record.peers.is_empty() {
+        return Err(CorruptState::new(
+            "bootstrap region peers must not be empty",
+        ));
     }
-    Ok(BootstrapTopology {
-        store_id,
-        region_id,
-        start_key: Bytes::from(record.start_key.clone()),
-        end_key: Bytes::from(record.end_key.clone()),
-        epoch: RegionEpoch {
-            version: record.version,
-            conf_ver: record.conf_ver,
-        },
-        peers,
-    })
-}
-
-fn checked_id(value: u64, kind: &str) -> Result<MetaId, CorruptState> {
-    MetaId::try_from(value)
-        .map_err(|_| CorruptState::new(format!("{kind} id {value} is not a valid metadata id")))
+    if record
+        .peers
+        .windows(2)
+        .any(|pair| pair[0].peer_id >= pair[1].peer_id)
+    {
+        return Err(CorruptState::new(
+            "bootstrap peer ids must be strictly increasing",
+        ));
+    }
+    let mut peer_stores = HashSet::with_capacity(record.peers.len());
+    for peer in &record.peers {
+        if !peer_stores.insert(peer.store_id) {
+            return Err(CorruptState::new("bootstrap peer store ids must be unique"));
+        }
+        if peer.peer_id == record.region_id || peer.store_id == record.region_id {
+            return Err(CorruptState::new(
+                "bootstrap region id, peer id, and store id must differ",
+            ));
+        }
+    }
+    if record.start_key.as_slice() != BOOTSTRAP_START_KEY
+        || record.end_key.as_slice() != BOOTSTRAP_END_KEY
+    {
+        return Err(CorruptState::new(
+            "bootstrap region range must match initial bounds",
+        ));
+    }
+    if record.version != BOOTSTRAP_EPOCH_VERSION || record.conf_ver != BOOTSTRAP_EPOCH_CONF_VER {
+        return Err(CorruptState::new("bootstrap region epoch must be (1, 1)"));
+    }
+    Ok(())
 }
 
 fn check_id(kind: &str, id: u64, issued_end: u64) -> Result<(), CorruptState> {

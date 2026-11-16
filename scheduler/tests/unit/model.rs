@@ -60,9 +60,9 @@ fn test_region_record_equality() {
 
 #[test]
 fn test_bootstrap_record_equality() {
-    let record = bootstrap(2, region(1, 1));
-    assert_eq!(record, bootstrap(2, region(1, 1)));
-    assert_ne!(record, bootstrap(3, region(1, 1)));
+    let record = bootstrap(region(1, 1));
+    assert_eq!(record, bootstrap(region(1, 1)));
+    assert_ne!(record, bootstrap(region(2, 1)));
 }
 
 #[test]
@@ -93,11 +93,8 @@ fn region(id: u64, conf_ver: u64) -> RegionRecord {
     }
 }
 
-fn bootstrap(store: u64, region: RegionRecord) -> BootstrapRecord {
-    BootstrapRecord {
-        store_id: store_id(store),
-        region,
-    }
+fn bootstrap(region: RegionRecord) -> BootstrapRecord {
+    BootstrapRecord { region }
 }
 
 fn member(id: u64, address: &str) -> SchedulerMemberRecord {

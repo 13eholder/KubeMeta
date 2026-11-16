@@ -162,28 +162,21 @@ pub(crate) struct StoreRecord {
     pub(crate) peer_address: CanonicalAddress,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IssuedPeer {
-    pub(crate) id: IssuedId,
-    pub(crate) store_id: StoreId,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BootstrapInput {
-    pub(crate) store_id: StoreId,
-    pub(crate) region_id: IssuedId,
-    pub(crate) start_key: Bytes,
-    pub(crate) end_key: Bytes,
-    pub(crate) epoch: RegionEpoch,
-    pub(crate) peers: Vec<IssuedPeer>,
-}
+pub(crate) const BOOTSTRAP_START_KEY: &[u8] = b"/registry/";
+pub(crate) const BOOTSTRAP_END_KEY: &[u8] = b"/registry0";
+pub(crate) const BOOTSTRAP_EPOCH_VERSION: u64 = 1;
+pub(crate) const BOOTSTRAP_EPOCH_CONF_VER: u64 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BootstrapRecord {
-    pub(crate) store_id: StoreId,
     pub(crate) region: RegionRecord,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BootstrapOutcome {
+    Pending,
+    Ready(RegionRecord),
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PeerRecord {
     pub(crate) id: PeerId,

@@ -16,6 +16,12 @@ struct RawConfig {
     listen_address: SocketAddr,
     advertise_address: String,
     data_dir: PathBuf,
+    #[serde(default = "default_bootstrap_peers")]
+    bootstrap_peers: u32,
+}
+
+fn default_bootstrap_peers() -> u32 {
+    3
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,6 +30,7 @@ pub struct Config {
     listen_address: SocketAddr,
     advertise_address: CanonicalAddress,
     data_dir: PathBuf,
+    bootstrap_peers: u32,
 }
 
 impl Config {
@@ -44,7 +51,16 @@ impl Config {
             advertise_address: CanonicalAddress::parse(advertise_address)
                 .map_err(ConfigError::InvalidAdvertiseAddress)?,
             data_dir,
+            bootstrap_peers: default_bootstrap_peers(),
         })
+    }
+
+    pub fn with_bootstrap_peers(mut self, bootstrap_peers: u32) -> Result<Self, ConfigError> {
+        if bootstrap_peers == 0 {
+            return Err(ConfigError::InvalidBootstrapPeers);
+        }
+        self.bootstrap_peers = bootstrap_peers;
+        Ok(self)
     }
 
     pub(crate) fn cluster_id(&self) -> ClusterId {
@@ -63,14 +79,20 @@ impl Config {
         &self.data_dir
     }
 
+    pub(crate) fn bootstrap_peers(&self) -> u32 {
+        self.bootstrap_peers
+    }
+
     fn from_toml(contents: &str) -> Result<Self, ConfigLoadError> {
         let raw: RawConfig = toml::from_str(contents)?;
-        Ok(Self::new(
+        let config = Self::new(
             raw.cluster_id,
             raw.listen_address,
             &raw.advertise_address,
             raw.data_dir,
-        )?)
+        )?
+        .with_bootstrap_peers(raw.bootstrap_peers)?;
+        Ok(config)
     }
 }
 

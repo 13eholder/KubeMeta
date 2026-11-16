@@ -48,14 +48,19 @@ message IsBootstrappedResponse {
 
 message BootstrapRequest {
   RequestHeader header = 1;
-  reserved 2;
-  reserved "store";
-  Region region = 3;
-  uint64 store_id = 4;
+  uint64 store_id = 2;
+}
+
+enum BootstrapStatus {
+  BOOTSTRAP_UNSPECIFIED = 0;
+  BOOTSTRAP_PENDING = 1;
+  BOOTSTRAP_READY = 2;
 }
 
 message BootstrapResponse {
   ResponseHeader header = 1;
+  BootstrapStatus status = 2;
+  Region region = 3;
 }
 
 message AllocIdRequest {

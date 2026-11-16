@@ -14,11 +14,10 @@ use crate::config::CanonicalAddress;
 use crate::error::{FatalError, OperationError, RequestError};
 use crate::metadata::Metadata;
 use crate::model::{
-    BootstrapInput, BootstrapRecord, ClusterId, IdRange, IssuedPeer, MetaId, PeerId, PeerRecord,
-    RegionEpoch, RegionHeartbeat, RegionId, RegionRecord, RegionRoute, ScanQuery, ScanResult,
-    StoreId, StoreRecord,
+    BootstrapOutcome, BootstrapRecord, ClusterId, IdRange, MetaId, PeerId, PeerRecord, RegionEpoch,
+    RegionHeartbeat, RegionId, RegionRecord, RegionRoute, ScanQuery, ScanResult, StoreId,
+    StoreRecord,
 };
-use crate::topology::{BootstrapTopology, canonicalize_peers, validate};
 use crate::tso::TsoAllocator;
 
 pub(crate) const MAX_ALLOC_COUNT: u32 = 10_000;
@@ -93,17 +92,23 @@ impl SchedulerService for Scheduler {
         ensure_serving(&self.metadata)?;
         let cluster_id = self.metadata.cluster_id();
         let mut request = request.into_inner();
-        let header = request.header.take();
-        if let Err(error) = request_cluster(header, cluster_id) {
+        if let Err(error) = request_cluster(request.header.take(), cluster_id) {
             return Ok(Response::new(bootstrap_error(cluster_id, error)));
         }
-        let input = match decode_bootstrap(request, &self.allocator) {
-            Ok(input) => input,
+        let store_id = match decode_store_id(request.store_id, "store_id") {
+            Ok(store_id) => store_id,
             Err(error) => return Ok(Response::new(bootstrap_error(cluster_id, error))),
         };
-        match self.metadata.bootstrap(input).await {
-            Ok(_record) => Ok(Response::new(native::BootstrapResponse {
+        match self.metadata.bootstrap(&self.allocator, store_id).await {
+            Ok(BootstrapOutcome::Pending) => Ok(Response::new(native::BootstrapResponse {
                 header: Some(response_header(cluster_id, None)),
+                status: native::BootstrapStatus::BootstrapPending as i32,
+                region: None,
+            })),
+            Ok(BootstrapOutcome::Ready(region)) => Ok(Response::new(native::BootstrapResponse {
+                header: Some(response_header(cluster_id, None)),
+                status: native::BootstrapStatus::BootstrapReady as i32,
+                region: Some(encode_region(region)),
             })),
             Err(OperationError::Request(error)) => {
                 Ok(Response::new(bootstrap_error(cluster_id, error)))
@@ -691,35 +696,35 @@ fn is_bootstrapped_error(
 ) -> native::IsBootstrappedResponse {
     native::IsBootstrappedResponse {
         header: Some(error_header(cluster_id, error)),
-        bootstrapped: false,
+        ..Default::default()
     }
 }
 
 fn bootstrap_error(cluster_id: ClusterId, error: RequestError) -> native::BootstrapResponse {
     native::BootstrapResponse {
         header: Some(error_header(cluster_id, error)),
+        ..Default::default()
     }
 }
 
 fn alloc_id_error(cluster_id: ClusterId, error: RequestError) -> native::AllocIdResponse {
     native::AllocIdResponse {
         header: Some(error_header(cluster_id, error)),
-        first_id: 0,
-        count: 0,
+        ..Default::default()
     }
 }
 
 fn put_store_error(cluster_id: ClusterId, error: RequestError) -> native::PutStoreResponse {
     native::PutStoreResponse {
         header: Some(error_header(cluster_id, error)),
-        store: None,
+        ..Default::default()
     }
 }
 
 fn get_store_error(cluster_id: ClusterId, error: RequestError) -> native::GetStoreResponse {
     native::GetStoreResponse {
         header: Some(error_header(cluster_id, error)),
-        store: None,
+        ..Default::default()
     }
 }
 
@@ -729,7 +734,7 @@ fn get_all_stores_error(
 ) -> native::GetAllStoresResponse {
     native::GetAllStoresResponse {
         header: Some(error_header(cluster_id, error)),
-        stores: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -739,7 +744,7 @@ fn store_heartbeat_error(
 ) -> native::StoreHeartbeatResponse {
     native::StoreHeartbeatResponse {
         header: Some(error_header(cluster_id, error)),
-        store_state: native::StoreState::Unspecified as i32,
+        ..Default::default()
     }
 }
 
@@ -749,14 +754,14 @@ fn region_heartbeat_error(
 ) -> native::RegionHeartbeatResponse {
     native::RegionHeartbeatResponse {
         header: Some(error_header(cluster_id, error)),
-        region_id: 0,
+        ..Default::default()
     }
 }
 
 fn get_region_error(cluster_id: ClusterId, error: RequestError) -> native::GetRegionResponse {
     native::GetRegionResponse {
         header: Some(error_header(cluster_id, error)),
-        route: None,
+        ..Default::default()
     }
 }
 
@@ -766,15 +771,14 @@ fn get_region_by_id_error(
 ) -> native::GetRegionByIdResponse {
     native::GetRegionByIdResponse {
         header: Some(error_header(cluster_id, error)),
-        route: None,
+        ..Default::default()
     }
 }
 
 fn scan_regions_error(cluster_id: ClusterId, error: RequestError) -> native::ScanRegionsResponse {
     native::ScanRegionsResponse {
         header: Some(error_header(cluster_id, error)),
-        routes: Vec::new(),
-        more: false,
+        ..Default::default()
     }
 }
 
@@ -826,76 +830,6 @@ fn decode_address(input: &str, field: &'static str) -> Result<CanonicalAddress, 
     CanonicalAddress::parse(input).map_err(|error| RequestError::InvalidArgument {
         field,
         reason: error.to_string(),
-    })
-}
-
-fn decode_bootstrap(
-    request: native::BootstrapRequest,
-    allocator: &Allocator,
-) -> Result<BootstrapInput, RequestError> {
-    let store_id = decode_store_id(request.store_id, "store_id")?;
-    let Some(region) = request.region else {
-        return Err(RequestError::InvalidArgument {
-            field: "region",
-            reason: "bootstrap region is required".to_owned(),
-        });
-    };
-    let region_id = decode_region_id(region.region_id, "region.region_id")?;
-    if region.peers.is_empty() {
-        return Err(RequestError::InvalidArgument {
-            field: "region.peers",
-            reason: "bootstrap region requires at least one peer".to_owned(),
-        });
-    }
-    let mut peers = Vec::with_capacity(region.peers.len());
-    for peer in region.peers {
-        peers.push(PeerRecord {
-            id: decode_peer_id(peer.peer_id, "region.peers")?,
-            store_id: decode_store_id(peer.store_id, "region.peers")?,
-        });
-    }
-    let Some(range) = region.range else {
-        return Err(RequestError::InvalidArgument {
-            field: "region.range",
-            reason: "bootstrap region interval is required".to_owned(),
-        });
-    };
-    let Some(epoch) = region.epoch else {
-        return Err(RequestError::InvalidArgument {
-            field: "region.epoch",
-            reason: "bootstrap region epoch is required".to_owned(),
-        });
-    };
-    let epoch = RegionEpoch {
-        version: epoch.version,
-        conf_ver: epoch.conf_ver,
-    };
-    canonicalize_peers(&mut peers);
-    let topology = BootstrapTopology {
-        store_id,
-        region_id,
-        start_key: range.start_key.clone(),
-        end_key: range.end_key.clone(),
-        epoch,
-        peers: peers.clone(),
-    };
-    validate(&topology)?;
-    allocator.require_issued(store_id.meta_id())?;
-    let region_proof = allocator.require_issued(region_id.meta_id())?;
-    let mut issued = Vec::with_capacity(peers.len());
-    for peer in &peers {
-        issued.push(IssuedPeer {
-            id: allocator.require_issued(peer.id.meta_id())?,
-            store_id: peer.store_id,
-        });
-    }
-    Ok(BootstrapInput {
-        store_id,
-        region_id: region_proof,
-        start_key: range.start_key,
-        end_key: range.end_key,
-        epoch,
-        peers: issued,
     })
 }
 

@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use tokio::sync::Mutex;
 
+use crate::allocator::Allocator;
 use crate::config::{CanonicalAddress, Config};
 use crate::error::{
     CorruptState, FatalError, FatalState, HardStateOperation, MetaStoreError, OperationError,
@@ -15,23 +17,24 @@ use crate::meta_store::{
     PersistedStoreV1, TsoRecord,
 };
 use crate::model::{
-    BootstrapInput, BootstrapRecord, ClusterId, HeartbeatOutcome, IdKind, IssuedId, MetaId, PeerId,
-    PeerRecord, RegionEpoch, RegionHeartbeat, RegionId, RegionRecord, RegionRoute,
+    BOOTSTRAP_END_KEY, BOOTSTRAP_EPOCH_CONF_VER, BOOTSTRAP_EPOCH_VERSION, BOOTSTRAP_START_KEY,
+    BootstrapOutcome, BootstrapRecord, ClusterId, HeartbeatOutcome, IdKind, IssuedId, MetaId,
+    PeerId, PeerRecord, RegionEpoch, RegionHeartbeat, RegionId, RegionRecord, RegionRoute,
     SCHEDULER_MEMBER_ID, ScanQuery, ScanResult, SchedulerMemberRecord, StoreId, StoreRecord,
 };
-use crate::topology::BootstrapTopology;
 
 const MAX_SCAN_LIMIT: u32 = 10_000;
 
 pub(crate) struct Metadata {
     cluster_id: ClusterId,
+    bootstrap_peers: u32,
     member: SchedulerMemberRecord,
     store: Arc<MetaStore>,
+    bootstrap_gate: Mutex<()>,
     commit: Mutex<()>,
     published: RwLock<PublishedMetadata>,
     fatal: Arc<FatalState>,
 }
-
 struct PublishedMetadata {
     stores: StoreRegistry,
     bootstrap: Option<BootstrapRecord>,
@@ -102,15 +105,6 @@ enum StorePlan {
     Commit(StoreRecord),
 }
 
-enum BootstrapPlan {
-    Unchanged(BootstrapRecord),
-    Commit {
-        record: BootstrapRecord,
-        persisted: PersistedBootstrapV2,
-        peer_ids: Vec<PeerId>,
-    },
-}
-
 impl Metadata {
     pub(crate) async fn open(
         config: &Config,
@@ -129,8 +123,10 @@ impl Metadata {
         Ok((
             Arc::new(Self {
                 cluster_id,
+                bootstrap_peers: config.bootstrap_peers(),
                 member,
                 store,
+                bootstrap_gate: Mutex::new(()),
                 commit: Mutex::new(()),
                 published: RwLock::new(published),
                 fatal,
@@ -191,11 +187,89 @@ impl Metadata {
 
     pub(crate) async fn bootstrap(
         self: &Arc<Self>,
-        input: BootstrapInput,
-    ) -> Result<BootstrapRecord, OperationError> {
+        allocator: &Arc<Allocator>,
+        store_id: StoreId,
+    ) -> Result<BootstrapOutcome, OperationError> {
         let metadata = Arc::clone(self);
-        let task = tokio::spawn(async move { metadata.bootstrap_committed(input).await });
+        let allocator = Arc::clone(allocator);
+        let task =
+            tokio::spawn(async move { metadata.bootstrap_committed(&allocator, store_id).await });
         join_commit(task, &self.fatal, HardStateOperation::Bootstrap).await
+    }
+
+    async fn bootstrap_committed(
+        &self,
+        allocator: &Arc<Allocator>,
+        store_id: StoreId,
+    ) -> Result<BootstrapOutcome, OperationError> {
+        let _gate = self.bootstrap_gate.lock().await;
+        let selected = {
+            let published = self.published.read().unwrap();
+            self.ensure_serving().map_err(OperationError::Fatal)?;
+            if let Some(winner) = &published.bootstrap {
+                if winner
+                    .region
+                    .peers
+                    .iter()
+                    .any(|peer| peer.store_id == store_id)
+                {
+                    return Ok(BootstrapOutcome::Ready(winner.region.clone()));
+                }
+                return Err(OperationError::Request(RequestError::AlreadyBootstrapped(
+                    winner.clone(),
+                )));
+            }
+            if !published.stores.by_id.contains_key(&store_id) {
+                return Err(OperationError::Request(RequestError::StoreNotFound(
+                    store_id,
+                )));
+            }
+            let required = self.bootstrap_peers as usize;
+            if published.stores.by_id.len() < required {
+                return Ok(BootstrapOutcome::Pending);
+            }
+            published
+                .stores
+                .by_id
+                .keys()
+                .copied()
+                .take(required)
+                .collect::<Vec<_>>()
+        };
+        let id_count = NonZeroU32::new(1 + self.bootstrap_peers)
+            .expect("bootstrap id allocation count must be nonzero");
+        let ids = allocator.allocate(id_count).await?;
+        let first = ids.first().get();
+        let region_id = RegionId::from(ids.first());
+        let peers = selected
+            .into_iter()
+            .enumerate()
+            .map(|(offset, peer_store_id)| PeerRecord {
+                id: PeerId::from(
+                    MetaId::try_from(first + 1 + offset as u64)
+                        .expect("allocated peer id must be valid"),
+                ),
+                store_id: peer_store_id,
+            })
+            .collect();
+        let region = RegionRecord {
+            id: region_id,
+            start_key: Bytes::from_static(BOOTSTRAP_START_KEY),
+            end_key: Bytes::from_static(BOOTSTRAP_END_KEY),
+            epoch: RegionEpoch {
+                version: BOOTSTRAP_EPOCH_VERSION,
+                conf_ver: BOOTSTRAP_EPOCH_CONF_VER,
+            },
+            peers,
+        };
+        self.commit_bootstrap(region.clone()).await?;
+        if region.peers.iter().any(|peer| peer.store_id == store_id) {
+            Ok(BootstrapOutcome::Ready(region))
+        } else {
+            Err(OperationError::Request(RequestError::AlreadyBootstrapped(
+                BootstrapRecord { region },
+            )))
+        }
     }
 
     pub(crate) async fn put_store(
@@ -364,30 +438,31 @@ impl Metadata {
         Ok(ScanResult { routes, more })
     }
 
-    async fn bootstrap_committed(
-        &self,
-        input: BootstrapInput,
-    ) -> Result<BootstrapRecord, OperationError> {
+    async fn commit_bootstrap(&self, region: RegionRecord) -> Result<(), OperationError> {
         let _commit = self.commit.lock().await;
         self.ensure_serving().map_err(OperationError::Fatal)?;
-        let plan = self
-            .plan_bootstrap(&input)
-            .map_err(OperationError::Request)?;
-        let (record, persisted, peer_ids) = match plan {
-            BootstrapPlan::Unchanged(record) => return Ok(record),
-            BootstrapPlan::Commit {
-                record,
-                persisted,
-                peer_ids,
-            } => (record, persisted, peer_ids),
+        let persisted = PersistedBootstrapV2 {
+            region_id: region.id.get(),
+            start_key: region.start_key.to_vec(),
+            end_key: region.end_key.to_vec(),
+            version: region.epoch.version,
+            conf_ver: region.epoch.conf_ver,
+            peers: region
+                .peers
+                .iter()
+                .map(|peer| PersistedPeerV1 {
+                    peer_id: peer.id.get(),
+                    store_id: peer.store_id.get(),
+                })
+                .collect(),
         };
         if let Err(source) = self.store.commit_bootstrap(persisted).await {
             return Err(OperationError::Fatal(
                 self.fatal.poison(HardStateOperation::Bootstrap, source),
             ));
         }
-        self.publish_bootstrap(&record, &peer_ids);
-        Ok(record)
+        self.publish_bootstrap(&BootstrapRecord { region });
+        Ok(())
     }
 
     async fn put_store_committed(
@@ -462,72 +537,6 @@ impl Metadata {
         }
     }
 
-    fn plan_bootstrap(&self, input: &BootstrapInput) -> Result<BootstrapPlan, RequestError> {
-        let topology = BootstrapTopology::from_input(input);
-        let published = self.published.read().unwrap();
-        let store_id = topology.store_id;
-        let region_id = topology.region_id;
-        let record = BootstrapRecord {
-            store_id,
-            region: topology.into_region_record(),
-        };
-        let bootstrapped = published.bootstrap.is_some();
-        let known_store = |id: StoreId| {
-            if bootstrapped {
-                published.claims.get(&id.meta_id()) == Some(&IdKind::Store)
-            } else {
-                published.stores.by_id.contains_key(&id)
-            }
-        };
-        if !known_store(record.store_id) {
-            return Err(RequestError::StoreNotFound(record.store_id));
-        }
-        for peer in &record.region.peers {
-            if !known_store(peer.store_id) {
-                return Err(RequestError::StoreNotFound(peer.store_id));
-            }
-        }
-        if let Some(winner) = &published.bootstrap {
-            if *winner == record {
-                return Ok(BootstrapPlan::Unchanged(winner.clone()));
-            }
-            return Err(RequestError::AlreadyBootstrapped(winner.clone()));
-        }
-        for id in std::iter::once(region_id.meta_id())
-            .chain(record.region.peers.iter().map(|peer| peer.id.meta_id()))
-        {
-            if published.claims.contains_key(&id) {
-                return Err(RequestError::InvalidArgument {
-                    field: "region_id",
-                    reason: "id is claimed by another object".to_string(),
-                });
-            }
-        }
-        let persisted = PersistedBootstrapV2 {
-            store_id: store_id.get(),
-            region_id: region_id.get(),
-            start_key: record.region.start_key.to_vec(),
-            end_key: record.region.end_key.to_vec(),
-            version: record.region.epoch.version,
-            conf_ver: record.region.epoch.conf_ver,
-            peers: record
-                .region
-                .peers
-                .iter()
-                .map(|peer| PersistedPeerV1 {
-                    peer_id: peer.id.get(),
-                    store_id: peer.store_id.get(),
-                })
-                .collect(),
-        };
-        let peer_ids = record.region.peers.iter().map(|peer| peer.id).collect();
-        Ok(BootstrapPlan::Commit {
-            record,
-            persisted,
-            peer_ids,
-        })
-    }
-
     fn publish_store(&self, record: &StoreRecord) {
         let mut published = self.published.write().unwrap();
         let PublishedMetadata { stores, claims, .. } = &mut *published;
@@ -556,7 +565,7 @@ impl Metadata {
         stores.address_owner.insert(record.peer_address, record.id);
     }
 
-    fn publish_bootstrap(&self, record: &BootstrapRecord, peer_ids: &[PeerId]) {
+    fn publish_bootstrap(&self, record: &BootstrapRecord) {
         let mut published = self.published.write().unwrap();
         let PublishedMetadata {
             bootstrap,
@@ -568,8 +577,8 @@ impl Metadata {
             .insert(record.region.clone())
             .expect("bootstrap region is not recorded with its claims");
         claims.insert(record.region.id.meta_id(), IdKind::Region);
-        for peer_id in peer_ids {
-            claims.insert(peer_id.meta_id(), IdKind::Peer);
+        for peer in &record.region.peers {
+            claims.insert(peer.id.meta_id(), IdKind::Peer);
         }
         *bootstrap = Some(record.clone());
     }
@@ -642,7 +651,6 @@ fn restore(loaded: LoadedMetadata) -> Result<PublishedMetadata, CorruptState> {
         None => None,
         Some(record) => {
             let region_meta_id = checked_meta_id(record.region_id, "region")?;
-            let store_id = StoreId::from(checked_meta_id(record.store_id, "store")?);
             claim(&mut claims, region_meta_id, IdKind::Region)?;
             let mut peers = Vec::with_capacity(record.peers.len());
             for peer in record.peers {
@@ -664,7 +672,7 @@ fn restore(loaded: LoadedMetadata) -> Result<PublishedMetadata, CorruptState> {
                 peers,
             };
             regions.insert(region.clone())?;
-            Some(BootstrapRecord { store_id, region })
+            Some(BootstrapRecord { region })
         }
     };
     Ok(PublishedMetadata {

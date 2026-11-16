@@ -18,6 +18,8 @@ pub enum ConfigError {
     InvalidClusterId,
     #[error("invalid advertise_address")]
     InvalidAdvertiseAddress(#[source] AddressError),
+    #[error("bootstrap_peers must be at least 1")]
+    InvalidBootstrapPeers,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -37,9 +37,8 @@ fn store_fixture(store_id: u64) -> PersistedStoreV1 {
     PersistedStoreV1 { store_id }
 }
 
-fn bootstrap_fixture(store_id: u64, region_id: u64, peers: &[(u64, u64)]) -> PersistedBootstrapV2 {
+fn bootstrap_fixture(region_id: u64, peers: &[(u64, u64)]) -> PersistedBootstrapV2 {
     PersistedBootstrapV2 {
-        store_id,
         region_id,
         start_key: b"/registry/".to_vec(),
         end_key: b"/registry0".to_vec(),
@@ -468,7 +467,7 @@ async fn test_load_bootstrap_store_unregistered() {
             cluster_entry(7),
             allocator_entry(6),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(3, 4, &[(5, 3)])),
+            bootstrap_entry(&bootstrap_fixture(4, &[(5, 3)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -484,7 +483,7 @@ async fn test_load_bootstrap_region_claimed_by_peer() {
             cluster_entry(7),
             allocator_entry(5),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(2, 4, &[(4, 2)])),
+            bootstrap_entry(&bootstrap_fixture(4, &[(4, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -500,7 +499,7 @@ async fn test_load_bootstrap_region_claimed_by_store() {
             cluster_entry(7),
             allocator_entry(5),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(2, 2, &[(3, 2)])),
+            bootstrap_entry(&bootstrap_fixture(2, &[(3, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -516,7 +515,7 @@ async fn test_load_bootstrap_above_issued_end() {
             cluster_entry(7),
             allocator_entry(5),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(2, 5, &[(4, 2)])),
+            bootstrap_entry(&bootstrap_fixture(5, &[(4, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -526,7 +525,7 @@ async fn test_load_bootstrap_above_issued_end() {
 #[tokio::test]
 async fn test_load_bootstrap_range() {
     let dir = TempDir::new("bootstrap-range");
-    let mut record = bootstrap_fixture(2, 3, &[(4, 2)]);
+    let mut record = bootstrap_fixture(3, &[(4, 2)]);
     record.end_key = b"/registry1".to_vec();
     raw_write(
         dir.path(),
@@ -544,7 +543,7 @@ async fn test_load_bootstrap_range() {
 #[tokio::test]
 async fn test_load_bootstrap_epoch() {
     let dir = TempDir::new("bootstrap-epoch");
-    let mut record = bootstrap_fixture(2, 3, &[(4, 2)]);
+    let mut record = bootstrap_fixture(3, &[(4, 2)]);
     record.version = 2;
     raw_write(
         dir.path(),
@@ -574,7 +573,7 @@ async fn test_commit_bootstrap_n3_reload() {
         store.commit_store(store_fixture(store_id)).await.unwrap();
     }
     store
-        .commit_bootstrap(bootstrap_fixture(2, 5, &[(6, 2), (7, 3), (8, 4)]))
+        .commit_bootstrap(bootstrap_fixture(5, &[(6, 2), (7, 3), (8, 4)]))
         .await
         .unwrap();
     drop(store);
@@ -583,7 +582,6 @@ async fn test_commit_bootstrap_n3_reload() {
         .await
         .unwrap();
     let bootstrap = loaded.bootstrap.expect("bootstrap record");
-    assert_eq!(bootstrap.store_id, 2);
     assert_eq!(bootstrap.region_id, 5);
     assert_eq!(
         bootstrap.peers,
@@ -608,23 +606,16 @@ async fn test_commit_bootstrap_n3_reload() {
 #[tokio::test]
 async fn test_load_bootstrap_v2_invalid() {
     let cases: Vec<(&str, PersistedBootstrapV2)> = vec![
-        (
-            "duplicate peer id",
-            bootstrap_fixture(2, 3, &[(6, 2), (6, 3)]),
-        ),
+        ("duplicate peer id", bootstrap_fixture(3, &[(6, 2), (6, 3)])),
         (
             "duplicate peer store",
-            bootstrap_fixture(2, 3, &[(6, 2), (7, 2)]),
+            bootstrap_fixture(3, &[(6, 2), (7, 2)]),
         ),
-        ("unsorted peers", bootstrap_fixture(2, 3, &[(7, 3), (6, 2)])),
-        ("empty peers", bootstrap_fixture(2, 3, &[])),
+        ("unsorted peers", bootstrap_fixture(3, &[(7, 3), (6, 2)])),
+        ("empty peers", bootstrap_fixture(3, &[])),
         (
             "peer store unregistered",
-            bootstrap_fixture(2, 3, &[(4, 2), (5, 9)]),
-        ),
-        (
-            "bootstrap store without peer",
-            bootstrap_fixture(3, 4, &[(5, 2)]),
+            bootstrap_fixture(3, &[(4, 2), (5, 9)]),
         ),
     ];
     for (tag, record) in cases {
@@ -657,7 +648,7 @@ async fn test_load_bootstrap_peer_at_issued_end() {
             cluster_entry(7),
             allocator_entry(6),
             store_entry(&store_fixture(2)),
-            bootstrap_entry(&bootstrap_fixture(2, 3, &[(6, 2)])),
+            bootstrap_entry(&bootstrap_fixture(3, &[(6, 2)])),
         ],
     );
     let detail = corrupt_detail(open_error(dir.path(), cluster_id(7)).await);
@@ -700,7 +691,7 @@ async fn test_commit_bootstrap_reload() {
         .unwrap();
     store.commit_store(store_fixture(2)).await.unwrap();
     store
-        .commit_bootstrap(bootstrap_fixture(2, 3, &[(4, 2)]))
+        .commit_bootstrap(bootstrap_fixture(3, &[(4, 2)]))
         .await
         .unwrap();
     drop(store);
@@ -709,7 +700,6 @@ async fn test_commit_bootstrap_reload() {
         .await
         .unwrap();
     let bootstrap = loaded.bootstrap.expect("bootstrap record");
-    assert_eq!(bootstrap.store_id, 2);
     assert_eq!(bootstrap.region_id, 3);
     assert_eq!(
         bootstrap.peers,

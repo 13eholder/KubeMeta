@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::*;
-use crate::model::IssuedPeer;
-
+use crate::allocator::Allocator;
 const CLUSTER: u64 = 7;
 const ADVERTISE: &str = "127.0.0.1:2379";
 const ISSUED_END: u64 = 16;
@@ -103,31 +102,19 @@ fn region_record_peers(region: u64, peers: &[(u64, u64)]) -> RegionRecord {
     }
 }
 
-fn bootstrap_input(store: u64, region: u64, peer_value: u64) -> BootstrapInput {
-    bootstrap_input_peers(store, region, &[(peer_value, store)])
-}
-
-fn bootstrap_input_peers(store: u64, region: u64, peers: &[(u64, u64)]) -> BootstrapInput {
-    BootstrapInput {
-        store_id: store_id(store),
-        region_id: issued(region),
-        start_key: Bytes::from_static(b"/registry/"),
-        end_key: Bytes::from_static(b"/registry0"),
-        epoch: RegionEpoch {
-            version: 1,
-            conf_ver: 1,
-        },
-        peers: peers
-            .iter()
-            .map(|&(peer_value, peer_store)| IssuedPeer {
-                id: issued(peer_value),
-                store_id: store_id(peer_store),
-            })
-            .collect(),
-    }
-}
-
 fn config(dir: &Path, cluster_id: u64, advertise: &str) -> Config {
+    Config::new(
+        cluster_id,
+        "127.0.0.1:0".parse().unwrap(),
+        advertise,
+        dir.to_path_buf(),
+    )
+    .unwrap()
+    .with_bootstrap_peers(1)
+    .unwrap()
+}
+
+fn config_n3(dir: &Path, cluster_id: u64, advertise: &str) -> Config {
     Config::new(
         cluster_id,
         "127.0.0.1:0".parse().unwrap(),
@@ -137,33 +124,51 @@ fn config(dir: &Path, cluster_id: u64, advertise: &str) -> Config {
     .unwrap()
 }
 
-async fn open_config(config: &Config) -> (Arc<Metadata>, Arc<FatalState>, AllocatorRecord) {
+async fn open_config(
+    config: &Config,
+) -> (
+    Arc<Metadata>,
+    Arc<Allocator>,
+    Arc<FatalState>,
+    AllocatorRecord,
+) {
     let fatal = FatalState::new();
-    let (metadata, allocator, _tso) = Metadata::open(config, Arc::clone(&fatal)).await.unwrap();
-    (metadata, fatal, allocator)
+    let (metadata, initial, _tso) = Metadata::open(config, Arc::clone(&fatal)).await.unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), initial);
+    (metadata, allocator, fatal, initial)
 }
 
-async fn open(dir: &Path) -> (Arc<Metadata>, Arc<FatalState>, AllocatorRecord) {
+async fn open(
+    dir: &Path,
+) -> (
+    Arc<Metadata>,
+    Arc<Allocator>,
+    Arc<FatalState>,
+    AllocatorRecord,
+) {
     open_config(&config(dir, CLUSTER, ADVERTISE)).await
 }
 
-async fn open_issued(dir: &Path) -> (Arc<Metadata>, Arc<FatalState>, AllocatorRecord) {
-    let (metadata, fatal, _initial) = open(dir).await;
-    metadata
-        .persist_allocator(AllocatorRecord {
-            issued_end: ISSUED_END,
-        })
-        .await
-        .unwrap();
-    let allocator = AllocatorRecord {
+async fn open_issued(
+    dir: &Path,
+) -> (
+    Arc<Metadata>,
+    Arc<Allocator>,
+    Arc<FatalState>,
+    AllocatorRecord,
+) {
+    let (metadata, _initial_alloc, fatal, _initial) = open(dir).await;
+    let record = AllocatorRecord {
         issued_end: ISSUED_END,
     };
-    (metadata, fatal, allocator)
+    metadata.persist_allocator(record).await.unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), record);
+    (metadata, allocator, fatal, record)
 }
 
-async fn reopen(dir: &Path) -> (Arc<Metadata>, AllocatorRecord) {
-    let (metadata, _fatal, allocator) = open(dir).await;
-    (metadata, allocator)
+async fn reopen(dir: &Path) -> (Arc<Metadata>, Arc<Allocator>, AllocatorRecord) {
+    let (metadata, allocator, _fatal, record) = open(dir).await;
+    (metadata, allocator, record)
 }
 
 async fn open_error(dir: &Path, cluster_id: u64) -> StartupError {
@@ -173,10 +178,25 @@ async fn open_error(dir: &Path, cluster_id: u64) -> StartupError {
     }
 }
 
-async fn bootstrap_error(metadata: &Arc<Metadata>, input: BootstrapInput) -> OperationError {
-    match metadata.bootstrap(input).await {
+async fn bootstrap_error(
+    metadata: &Arc<Metadata>,
+    allocator: &Arc<Allocator>,
+    store: StoreId,
+) -> OperationError {
+    match metadata.bootstrap(allocator, store).await {
         Err(error) => error,
-        Ok(record) => panic!("expected bootstrap rejection, got {record:?}"),
+        Ok(outcome) => panic!("expected bootstrap rejection, got {outcome:?}"),
+    }
+}
+
+async fn bootstrap_ready(
+    metadata: &Arc<Metadata>,
+    allocator: &Arc<Allocator>,
+    store: StoreId,
+) -> RegionRecord {
+    match metadata.bootstrap(allocator, store).await.unwrap() {
+        BootstrapOutcome::Ready(region) => region,
+        BootstrapOutcome::Pending => panic!("expected bootstrap ready"),
     }
 }
 
@@ -217,7 +237,7 @@ async fn wait_for_bootstrap(metadata: &Metadata) {
 #[tokio::test]
 async fn test_open_initializes_empty_hard_state() {
     let dir = TempDir::new("open-empty");
-    let (metadata, _fatal, allocator) = open(dir.path()).await;
+    let (metadata, alloc, _fatal, allocator) = open(dir.path()).await;
     assert_eq!(allocator, AllocatorRecord { issued_end: 1 });
     assert_eq!(metadata.cluster_id(), ClusterId::try_from(CLUSTER).unwrap());
     assert_eq!(metadata.member().id, SCHEDULER_MEMBER_ID);
@@ -236,9 +256,9 @@ async fn test_open_initializes_empty_hard_state() {
         assert!(published.regions.by_id.is_empty());
         assert!(published.regions.by_start.is_empty());
     }
-    drop(metadata);
+    drop((metadata, alloc));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, allocator) = reopen(dir.path()).await;
     assert_eq!(allocator, AllocatorRecord { issued_end: 1 });
     assert!(!metadata.is_bootstrapped());
 }
@@ -246,22 +266,31 @@ async fn test_open_initializes_empty_hard_state() {
 #[tokio::test]
 async fn test_open_restores_hard_state_and_current_member() {
     let dir = TempDir::new("open-restore");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, allocator, _fatal, _record) = open_issued(dir.path()).await;
     let store = metadata
         .put_store(issued(2), client(2), peer(2))
         .await
         .unwrap();
-    let bootstrap = metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap();
+    let region = bootstrap_ready(&metadata, &allocator, store_id(2)).await;
+    let bootstrap = BootstrapRecord {
+        region: region.clone(),
+    };
     assert_eq!(store, store_record(2));
-    assert_eq!(bootstrap.region, region_record(3, 4, 2));
-    drop(metadata);
+    assert_eq!(
+        region.peers,
+        vec![PeerRecord {
+            id: peer_id(17),
+            store_id: store_id(2)
+        }]
+    );
+    drop((metadata, allocator));
 
-    let (metadata, _fatal, allocator) =
+    let (metadata, allocator, _fatal, record) =
         open_config(&config(dir.path(), CLUSTER, "127.0.0.1:2380")).await;
     assert_eq!(
-        allocator,
+        record,
         AllocatorRecord {
-            issued_end: ISSUED_END
+            issued_end: ISSUED_END + 2
         }
     );
     assert_eq!(metadata.member().address.to_string(), "127.0.0.1:2380");
@@ -274,35 +303,42 @@ async fn test_open_restores_hard_state_and_current_member() {
     {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.bootstrap.as_ref(), Some(&bootstrap));
-        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
-        assert_eq!(entry.record, region_record(3, 4, 2));
+        let entry = published.regions.by_id.get(&region.id).unwrap();
+        assert_eq!(entry.record, region);
         assert!(entry.runtime.is_none());
         assert_eq!(
             published.regions.by_start.get(b"/registry/".as_slice()),
-            Some(&region_id(3))
+            Some(&region.id)
         );
         assert_eq!(published.claims.len(), 3);
         assert_eq!(published.claims.get(&meta(2)), Some(&IdKind::Store));
-        assert_eq!(published.claims.get(&meta(3)), Some(&IdKind::Region));
-        assert_eq!(published.claims.get(&meta(4)), Some(&IdKind::Peer));
+        assert_eq!(
+            published.claims.get(&region.id.meta_id()),
+            Some(&IdKind::Region)
+        );
+        assert_eq!(
+            published.claims.get(&peer_id(17).meta_id()),
+            Some(&IdKind::Peer)
+        );
         assert!(published.stores.address_owner.is_empty());
     }
     assert_eq!(
-        metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap(),
-        bootstrap
+        bootstrap_ready(&metadata, &allocator, store_id(2)).await,
+        region
     );
     assert!(matches!(
-        metadata.put_store(issued(3), client(3), peer(3)).await,
+        metadata
+            .put_store(issued(region.id.get()), client(3), peer(3))
+            .await,
         Err(OperationError::Request(
             RequestError::InvalidArgument { .. }
         ))
     ));
-    match bootstrap_error(&metadata, bootstrap_input(2, 3, 5)).await {
+    match bootstrap_error(&metadata, &allocator, store_id(5)).await {
         OperationError::Request(RequestError::AlreadyBootstrapped(record)) => {
             assert_eq!(record, bootstrap);
-            assert_eq!(record.store_id, store_id(2));
-            assert_eq!(record.region.id, region_id(3));
-            assert_eq!(record.region.peers[0].id, peer_id(4));
+            assert_eq!(record.region.id, region.id);
+            assert_eq!(record.region.peers[0].id, peer_id(17));
         }
         other => panic!("expected the winning bootstrap record, got {other:?}"),
     }
@@ -321,7 +357,7 @@ async fn test_open_rejects_cluster_mismatch() {
 #[tokio::test]
 async fn test_put_store_registers_and_is_idempotent() {
     let dir = TempDir::new("put-store-register");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, alloc, _fatal, _allocator) = open_issued(dir.path()).await;
     let expected = store_record(2);
     assert_eq!(
         metadata
@@ -351,9 +387,9 @@ async fn test_put_store_registers_and_is_idempotent() {
             Some(&store_id(2))
         );
     }
-    drop(metadata);
+    drop((metadata, alloc));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, allocator) = reopen(dir.path()).await;
     assert_eq!(
         allocator,
         AllocatorRecord {
@@ -378,7 +414,7 @@ async fn test_put_store_registers_and_is_idempotent() {
 #[tokio::test]
 async fn test_put_store_relocates_same_id() {
     let dir = TempDir::new("put-store-relocate");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, alloc, _fatal, _allocator) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
@@ -429,9 +465,9 @@ async fn test_put_store_relocates_same_id() {
             .unwrap(),
         store_record(2)
     );
-    drop(metadata);
+    drop((metadata, alloc));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, _allocator) = reopen(dir.path()).await;
     assert!(metadata.all_stores().is_empty());
     metadata
         .put_store(issued(2), client(2), peer(2))
@@ -443,7 +479,7 @@ async fn test_put_store_relocates_same_id() {
 #[tokio::test]
 async fn test_put_store_reports_url_conflicts() {
     let dir = TempDir::new("put-store-conflicts");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, alloc, _fatal, _allocator) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
@@ -487,9 +523,9 @@ async fn test_put_store_reports_url_conflicts() {
         metadata.all_stores(),
         vec![store_record(2), store_record(3)]
     );
-    drop(metadata);
+    drop((metadata, alloc));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, _allocator) = reopen(dir.path()).await;
     assert!(metadata.all_stores().is_empty());
     metadata
         .put_store(issued(2), client(2), peer(2))
@@ -508,14 +544,14 @@ async fn test_put_store_reports_url_conflicts() {
 #[tokio::test]
 async fn test_put_store_rejects_id_claimed_by_region() {
     let dir = TempDir::new("put-store-claimed-id");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, allocator, _fatal, _record) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
         .unwrap();
-    metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap();
+    let region = bootstrap_ready(&metadata, &allocator, store_id(2)).await;
 
-    for id in [3u64, 4] {
+    for id in [region.id.get(), region.peers[0].id.get()] {
         assert!(matches!(
             metadata.put_store(issued(id), client(id), peer(id)).await,
             Err(OperationError::Request(
@@ -524,9 +560,9 @@ async fn test_put_store_rejects_id_claimed_by_region() {
         ));
     }
     assert_eq!(metadata.all_stores(), vec![store_record(2)]);
-    drop(metadata);
+    drop((metadata, allocator));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _allocator, _record) = reopen(dir.path()).await;
     assert_eq!(
         metadata.published.read().unwrap().claims.get(&meta(2)),
         Some(&IdKind::Store)
@@ -537,7 +573,7 @@ async fn test_put_store_rejects_id_claimed_by_region() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_put_store_concurrent_url_claim_has_single_winner() {
     let dir = TempDir::new("put-store-concurrent-claim");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, alloc, _fatal, _allocator) = open_issued(dir.path()).await;
     let contested = address("127.0.0.3:2379");
     let mut tasks = Vec::new();
     for id in 2..10u64 {
@@ -569,9 +605,9 @@ async fn test_put_store_concurrent_url_claim_has_single_winner() {
         }
     }
     assert_eq!(metadata.all_stores(), vec![winner.clone()]);
-    drop(metadata);
+    drop((metadata, alloc));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, allocator) = reopen(dir.path()).await;
     assert_eq!(
         allocator,
         AllocatorRecord {
@@ -587,7 +623,7 @@ async fn test_put_store_concurrent_url_claim_has_single_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_put_store_concurrent_same_record() {
     let dir = TempDir::new("put-store-concurrent-same");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, alloc, _fatal, _allocator) = open_issued(dir.path()).await;
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let metadata = Arc::clone(&metadata);
@@ -605,9 +641,9 @@ async fn test_put_store_concurrent_same_record() {
         assert_eq!(published.stores.by_id.len(), 1);
         assert_eq!(published.stores.address_owner.len(), 2);
     }
-    drop(metadata);
+    drop((metadata, alloc));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, _allocator) = reopen(dir.path()).await;
     assert_eq!(
         store_claims(&metadata),
         std::collections::BTreeSet::from([meta(2)])
@@ -617,48 +653,55 @@ async fn test_put_store_concurrent_same_record() {
 #[tokio::test]
 async fn test_bootstrap_publishes_region_and_claims() {
     let dir = TempDir::new("bootstrap-commit");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, allocator, _fatal, _record) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
         .unwrap();
-    let input = bootstrap_input(2, 3, 4);
-    let record = metadata.bootstrap(input.clone()).await.unwrap();
-    assert_eq!(
-        record,
-        BootstrapRecord {
-            store_id: store_id(2),
-            region: region_record(3, 4, 2)
-        }
-    );
+    let region = bootstrap_ready(&metadata, &allocator, store_id(2)).await;
+    let record = BootstrapRecord {
+        region: region.clone(),
+    };
     assert!(metadata.is_bootstrapped());
-    assert_eq!(metadata.bootstrap(input.clone()).await.unwrap(), record);
+    assert_eq!(
+        bootstrap_ready(&metadata, &allocator, store_id(2)).await,
+        region
+    );
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
     {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.bootstrap.as_ref(), Some(&record));
-        let entry = published.regions.by_id.get(&region_id(3)).unwrap();
-        assert_eq!(entry.record, region_record(3, 4, 2));
+        let entry = published.regions.by_id.get(&region.id).unwrap();
+        assert_eq!(entry.record, region);
         assert!(entry.runtime.is_none());
         assert_eq!(
             published.regions.by_start.get(b"/registry/".as_slice()),
-            Some(&region_id(3))
+            Some(&region.id)
         );
         assert_eq!(published.claims.len(), 3);
-        assert_eq!(published.claims.get(&meta(3)), Some(&IdKind::Region));
-        assert_eq!(published.claims.get(&meta(4)), Some(&IdKind::Peer));
+        assert_eq!(
+            published.claims.get(&region.id.meta_id()),
+            Some(&IdKind::Region)
+        );
+        assert_eq!(
+            published.claims.get(&region.peers[0].id.meta_id()),
+            Some(&IdKind::Peer)
+        );
     }
-    drop(metadata);
+    drop((metadata, allocator));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, allocator, alloc_record) = reopen(dir.path()).await;
     assert_eq!(
-        allocator,
+        alloc_record,
         AllocatorRecord {
-            issued_end: ISSUED_END
+            issued_end: ISSUED_END + 2
         }
     );
     assert!(metadata.is_bootstrapped());
-    assert_eq!(metadata.bootstrap(input).await.unwrap(), record);
+    assert_eq!(
+        bootstrap_ready(&metadata, &allocator, store_id(2)).await,
+        region
+    );
     {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.claims.len(), 3);
@@ -670,67 +713,94 @@ async fn test_bootstrap_publishes_region_and_claims() {
 #[tokio::test]
 async fn test_bootstrap_n3_publishes_and_restores() {
     let dir = TempDir::new("bootstrap-n3");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
-    for store in [2u64, 3, 4] {
-        metadata
-            .put_store(issued(store), client(store), peer(store))
-            .await
-            .unwrap();
-    }
-    let input = bootstrap_input_peers(2, 5, &[(6, 2), (7, 3), (8, 4)]);
-    let record = metadata.bootstrap(input.clone()).await.unwrap();
+    let (metadata, init_alloc, _fatal, _record) =
+        open_config(&config_n3(dir.path(), CLUSTER, ADVERTISE)).await;
+    drop(init_alloc);
+    let alloc_record = AllocatorRecord {
+        issued_end: ISSUED_END,
+    };
+    metadata.persist_allocator(alloc_record).await.unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), alloc_record);
+
+    metadata
+        .put_store(issued(2), client(2), peer(2))
+        .await
+        .unwrap();
     assert_eq!(
-        record,
-        BootstrapRecord {
-            store_id: store_id(2),
-            region: region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]),
-        }
+        metadata.bootstrap(&allocator, store_id(2)).await.unwrap(),
+        BootstrapOutcome::Pending
+    );
+    metadata
+        .put_store(issued(3), client(3), peer(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        metadata.bootstrap(&allocator, store_id(3)).await.unwrap(),
+        BootstrapOutcome::Pending
+    );
+    metadata
+        .put_store(issued(4), client(4), peer(4))
+        .await
+        .unwrap();
+    let region = bootstrap_ready(&metadata, &allocator, store_id(4)).await;
+    assert_eq!(
+        bootstrap_ready(&metadata, &allocator, store_id(2)).await,
+        region
+    );
+    assert_eq!(
+        bootstrap_ready(&metadata, &allocator, store_id(3)).await,
+        region
     );
     assert!(metadata.is_bootstrapped());
+    assert_eq!(region.peers.len(), 3);
+    assert_eq!(
+        region.peers.iter().map(|p| p.store_id).collect::<Vec<_>>(),
+        vec![store_id(2), store_id(3), store_id(4)]
+    );
     {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.claims.len(), 7);
-        assert_eq!(published.claims.get(&meta(5)), Some(&IdKind::Region));
-        assert_eq!(published.claims.get(&meta(6)), Some(&IdKind::Peer));
-        assert_eq!(published.claims.get(&meta(7)), Some(&IdKind::Peer));
-        assert_eq!(published.claims.get(&meta(8)), Some(&IdKind::Peer));
-        let entry = published.regions.by_id.get(&region_id(5)).unwrap();
+        assert_eq!(
+            published.claims.get(&region.id.meta_id()),
+            Some(&IdKind::Region)
+        );
+        for p in &region.peers {
+            assert_eq!(published.claims.get(&p.id.meta_id()), Some(&IdKind::Peer));
+        }
+        let entry = published.regions.by_id.get(&region.id).unwrap();
         assert_eq!(entry.record.peers.len(), 3);
     }
     assert_eq!(
-        metadata
-            .get_region_by_id(region_id(5))
-            .unwrap()
-            .region
-            .peers,
-        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
+        metadata.get_region_by_id(region.id).unwrap().region.peers,
+        region.peers
     );
-    drop(metadata);
+    drop((metadata, allocator));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, allocator, _fatal, _rec) =
+        open_config(&config_n3(dir.path(), CLUSTER, ADVERTISE)).await;
     assert!(metadata.is_bootstrapped());
     assert!(metadata.all_stores().is_empty());
     assert_eq!(
         store_claims(&metadata),
         std::collections::BTreeSet::from([meta(2), meta(3), meta(4)])
     );
-    let restored = metadata.get_region_by_id(region_id(5)).unwrap();
-    assert_eq!(
-        restored.region.peers,
-        region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers
-    );
+    let restored = metadata.get_region_by_id(region.id).unwrap();
+    assert_eq!(restored.region.peers, region.peers);
     assert!(restored.leader.is_none());
     {
         let published = metadata.published.read().unwrap();
         assert_eq!(published.claims.len(), 7);
     }
-    assert_eq!(metadata.bootstrap(input).await.unwrap(), record);
+    assert_eq!(
+        bootstrap_ready(&metadata, &allocator, store_id(2)).await,
+        region
+    );
 }
 
 #[tokio::test]
 async fn test_bootstrap_rejects_unregistered_stores() {
     let dir = TempDir::new("bootstrap-invalid");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, allocator, _fatal, _record) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
@@ -741,14 +811,9 @@ async fn test_bootstrap_rejects_unregistered_stores() {
         .unwrap();
 
     assert!(matches!(
-        bootstrap_error(&metadata, bootstrap_input(3, 6, 7)).await,
+        bootstrap_error(&metadata, &allocator, store_id(3)).await,
         OperationError::Request(RequestError::StoreNotFound(_))
     ));
-
-    match bootstrap_error(&metadata, bootstrap_input_peers(2, 3, &[(4, 2), (7, 9)])).await {
-        OperationError::Request(RequestError::StoreNotFound(id)) => assert_eq!(id, store_id(9)),
-        other => panic!("expected store not found, got {other:?}"),
-    }
     assert!(!metadata.is_bootstrapped());
     {
         let published = metadata.published.read().unwrap();
@@ -756,9 +821,9 @@ async fn test_bootstrap_rejects_unregistered_stores() {
         assert!(published.regions.by_id.is_empty());
         assert!(published.regions.by_start.is_empty());
     }
-    drop(metadata);
+    drop((metadata, allocator));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _allocator, _record) = reopen(dir.path()).await;
     assert!(!metadata.is_bootstrapped());
     assert!(metadata.all_stores().is_empty());
     assert_eq!(
@@ -771,7 +836,7 @@ async fn test_bootstrap_rejects_unregistered_stores() {
 #[tokio::test]
 async fn test_bootstrap_conflicts_with_winner() {
     let dir = TempDir::new("bootstrap-conflict");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, allocator, _fatal, _record) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
@@ -780,24 +845,19 @@ async fn test_bootstrap_conflicts_with_winner() {
         .put_store(issued(3), client(3), peer(3))
         .await
         .unwrap();
-    let winner = metadata.bootstrap(bootstrap_input(2, 4, 5)).await.unwrap();
+    let winner = bootstrap_ready(&metadata, &allocator, store_id(2)).await;
+    let winner_record = BootstrapRecord {
+        region: winner.clone(),
+    };
 
-    let cases = [
-        bootstrap_input(2, 6, 7),
-        bootstrap_input(3, 8, 9),
-        bootstrap_input(2, 4, 10),
-        bootstrap_input(3, 4, 5),
-    ];
-    for case in cases {
-        match bootstrap_error(&metadata, case.clone()).await {
-            OperationError::Request(RequestError::AlreadyBootstrapped(record)) => {
-                assert_eq!(record, winner)
-            }
-            other => panic!("expected the winning record for {case:?}, got {other:?}"),
+    match bootstrap_error(&metadata, &allocator, store_id(3)).await {
+        OperationError::Request(RequestError::AlreadyBootstrapped(record)) => {
+            assert_eq!(record, winner_record)
         }
+        other => panic!("expected the winning record, got {other:?}"),
     }
     assert_eq!(
-        metadata.bootstrap(bootstrap_input(2, 4, 5)).await.unwrap(),
+        bootstrap_ready(&metadata, &allocator, store_id(2)).await,
         winner
     );
     {
@@ -805,18 +865,21 @@ async fn test_bootstrap_conflicts_with_winner() {
         assert_eq!(published.claims.len(), 4);
         assert_eq!(published.claims.get(&meta(2)), Some(&IdKind::Store));
         assert_eq!(published.claims.get(&meta(3)), Some(&IdKind::Store));
-        assert_eq!(published.claims.get(&meta(4)), Some(&IdKind::Region));
-        assert_eq!(published.claims.get(&meta(5)), Some(&IdKind::Peer));
-        assert!(!published.claims.contains_key(&meta(6)));
-        assert!(!published.claims.contains_key(&meta(8)));
-        assert!(!published.claims.contains_key(&meta(10)));
+        assert_eq!(
+            published.claims.get(&winner.id.meta_id()),
+            Some(&IdKind::Region)
+        );
+        assert_eq!(
+            published.claims.get(&winner.peers[0].id.meta_id()),
+            Some(&IdKind::Peer)
+        );
     }
-    drop(metadata);
+    drop((metadata, allocator));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, allocator, _record) = reopen(dir.path()).await;
     assert!(metadata.is_bootstrapped());
     assert_eq!(
-        metadata.bootstrap(bootstrap_input(2, 4, 5)).await.unwrap(),
+        bootstrap_ready(&metadata, &allocator, store_id(2)).await,
         winner
     );
 }
@@ -824,92 +887,72 @@ async fn test_bootstrap_conflicts_with_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_bootstrap_concurrent_unique_winner() {
     let dir = TempDir::new("bootstrap-concurrent");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
-    metadata
-        .put_store(issued(2), client(2), peer(2))
-        .await
-        .unwrap();
+    let (metadata, init_alloc, _fatal, _record) =
+        open_config(&config_n3(dir.path(), CLUSTER, ADVERTISE)).await;
+    drop(init_alloc);
+    let alloc_record = AllocatorRecord {
+        issued_end: ISSUED_END,
+    };
+    metadata.persist_allocator(alloc_record).await.unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), alloc_record);
+    for store in [2u64, 3, 4] {
+        metadata
+            .put_store(issued(store), client(store), peer(store))
+            .await
+            .unwrap();
+    }
     let mut tasks = Vec::new();
-    for (region, peer_value) in [(3u64, 4u64), (5, 6), (7, 8), (9, 10)] {
+    for store in [2u64, 3, 4, 2, 3, 4] {
         let metadata = Arc::clone(&metadata);
+        let allocator = Arc::clone(&allocator);
         tasks.push(tokio::spawn(async move {
-            metadata
-                .bootstrap(bootstrap_input(2, region, peer_value))
-                .await
+            metadata.bootstrap(&allocator, store_id(store)).await
         }));
     }
-    let mut results = Vec::new();
+    let mut regions = Vec::new();
     for task in tasks {
-        results.push(task.await.unwrap());
-    }
-    let winners: Vec<BootstrapRecord> = results
-        .iter()
-        .filter_map(|result| result.as_ref().ok().cloned())
-        .collect();
-    assert_eq!(winners.len(), 1);
-    let winner = winners[0].clone();
-    for result in &results {
-        if let Err(error) = result {
-            match error {
-                OperationError::Request(RequestError::AlreadyBootstrapped(record)) => {
-                    assert_eq!(*record, winner)
-                }
-                other => panic!("unexpected bootstrap error: {other:?}"),
-            }
+        match task.await.unwrap().unwrap() {
+            BootstrapOutcome::Ready(region) => regions.push(region),
+            BootstrapOutcome::Pending => panic!("all 3 stores are registered"),
         }
+    }
+    let winner = regions[0].clone();
+    for region in &regions {
+        assert_eq!(region, &winner);
     }
     {
         let published = metadata.published.read().unwrap();
-        assert_eq!(published.bootstrap.as_ref(), Some(&winner));
-        assert_eq!(published.claims.len(), 3);
         assert_eq!(
-            published.claims.get(&winner.store_id.meta_id()),
-            Some(&IdKind::Store)
+            published.bootstrap.as_ref(),
+            Some(&BootstrapRecord {
+                region: winner.clone()
+            })
         );
-        assert_eq!(
-            published.claims.get(&winner.region.id.meta_id()),
-            Some(&IdKind::Region)
-        );
-        assert_eq!(
-            published.claims.get(&winner.region.peers[0].id.meta_id()),
-            Some(&IdKind::Peer)
-        );
+        assert_eq!(published.claims.len(), 7);
         assert_eq!(published.regions.by_id.len(), 1);
     }
-    drop(metadata);
+    drop((metadata, allocator));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, allocator, _fatal, alloc_record) =
+        open_config(&config_n3(dir.path(), CLUSTER, ADVERTISE)).await;
     assert_eq!(
-        allocator,
+        alloc_record,
         AllocatorRecord {
-            issued_end: ISSUED_END
+            issued_end: ISSUED_END + 4
         }
     );
     assert!(metadata.is_bootstrapped());
-    let retry = BootstrapInput {
-        store_id: winner.store_id,
-        region_id: issued(winner.region.id.get()),
-        start_key: winner.region.start_key.clone(),
-        end_key: winner.region.end_key.clone(),
-        epoch: winner.region.epoch,
-        peers: winner
-            .region
-            .peers
-            .iter()
-            .map(|peer| IssuedPeer {
-                id: issued(peer.id.get()),
-                store_id: peer.store_id,
-            })
-            .collect(),
-    };
-    assert_eq!(metadata.bootstrap(retry).await.unwrap(), winner);
-    assert_eq!(metadata.published.read().unwrap().claims.len(), 3);
+    assert_eq!(
+        bootstrap_ready(&metadata, &allocator, store_id(3)).await,
+        winner
+    );
+    assert_eq!(metadata.published.read().unwrap().claims.len(), 7);
 }
 
 #[tokio::test]
 async fn test_put_store_survives_outer_cancellation() {
     let dir = TempDir::new("put-store-cancelled");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, _allocator, _fatal, _record) = open_issued(dir.path()).await;
     let guard = metadata.commit.lock().await;
     {
         let future = metadata.put_store(issued(2), client(2), peer(2));
@@ -920,9 +963,9 @@ async fn test_put_store_survives_outer_cancellation() {
     drop(guard);
     wait_for_store(&metadata, store_id(2)).await;
     assert_eq!(metadata.get_store(store_id(2)).unwrap(), store_record(2));
-    drop(metadata);
+    drop((metadata, _allocator));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, _allocator, allocator) = reopen(dir.path()).await;
     assert_eq!(
         allocator,
         AllocatorRecord {
@@ -938,37 +981,32 @@ async fn test_put_store_survives_outer_cancellation() {
 #[tokio::test]
 async fn test_bootstrap_survives_outer_cancellation() {
     let dir = TempDir::new("bootstrap-cancelled");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, allocator, _fatal, _record) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
         .unwrap();
     let guard = metadata.commit.lock().await;
     {
-        let future = metadata.bootstrap(bootstrap_input(2, 3, 4));
+        let future = metadata.bootstrap(&allocator, store_id(2));
         let mut future = std::pin::pin!(future);
         assert!(poll_once(&mut future).is_pending());
         assert!(!metadata.is_bootstrapped());
     }
     drop(guard);
     wait_for_bootstrap(&metadata).await;
-    drop(metadata);
+    drop((metadata, allocator));
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, allocator, _record) = reopen(dir.path()).await;
     assert!(metadata.is_bootstrapped());
-    assert_eq!(
-        metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap(),
-        BootstrapRecord {
-            store_id: store_id(2),
-            region: region_record(3, 4, 2)
-        }
-    );
+    let region = bootstrap_ready(&metadata, &allocator, store_id(2)).await;
+    assert_eq!(region.peers[0].store_id, store_id(2));
 }
 
 #[tokio::test]
 async fn test_poison_stops_hard_writes_without_publishing() {
     let dir = TempDir::new("poison");
-    let (metadata, fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, allocator, fatal, _record) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
@@ -985,7 +1023,7 @@ async fn test_poison_stops_hard_writes_without_publishing() {
     assert!(metadata.get_store(store_id(3)).is_err());
 
     let error = metadata
-        .bootstrap(bootstrap_input(2, 4, 5))
+        .bootstrap(&allocator, store_id(2))
         .await
         .unwrap_err();
     assert!(matches!(error, OperationError::Fatal(_)));
@@ -1017,7 +1055,7 @@ async fn test_poison_stops_hard_writes_without_publishing() {
         assert!(!published.claims.contains_key(&meta(4)));
         assert_eq!(published.stores.by_id.len(), 1);
     }
-    drop(metadata);
+    drop((metadata, allocator, fatal));
 
     let (metadata, allocator, tso) =
         Metadata::open(&config(dir.path(), CLUSTER, ADVERTISE), FatalState::new())
@@ -1040,7 +1078,7 @@ async fn test_poison_stops_hard_writes_without_publishing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_persist_allocator_serializes_with_put_store() {
     let dir = TempDir::new("persist-allocator");
-    let (metadata, _fatal, _allocator) = open(dir.path()).await;
+    let (metadata, _allocator, _fatal, _record) = open(dir.path()).await;
     let allocator = tokio::spawn({
         let metadata = Arc::clone(&metadata);
         async move {
@@ -1056,9 +1094,9 @@ async fn test_persist_allocator_serializes_with_put_store() {
     allocator.await.unwrap().unwrap();
     let record = store.await.unwrap().unwrap();
     assert_eq!(metadata.get_store(record.id).unwrap(), record);
-    drop(metadata);
+    drop((metadata, _allocator));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, _allocator, allocator) = reopen(dir.path()).await;
     assert_eq!(allocator, AllocatorRecord { issued_end: 9 });
     assert_eq!(
         store_claims(&metadata),
@@ -1123,19 +1161,24 @@ fn add_region_fixture(metadata: &Metadata, record: RegionRecord) {
 }
 
 async fn open_bootstrapped(dir: &Path) -> Arc<Metadata> {
-    let (metadata, _fatal, _allocator) = open_issued(dir).await;
+    let (metadata, _init_alloc, _fatal, _record) = open(dir).await;
+    let record = AllocatorRecord { issued_end: 3 };
+    metadata.persist_allocator(record).await.unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), record);
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
         .unwrap();
-    metadata.bootstrap(bootstrap_input(2, 3, 4)).await.unwrap();
+    let region = bootstrap_ready(&metadata, &allocator, store_id(2)).await;
+    assert_eq!(region.id, region_id(3));
+    assert_eq!(region.peers[0].id, peer_id(4));
     metadata
 }
 
 #[tokio::test]
 async fn test_store_heartbeat_updates_statistics_only() {
     let dir = TempDir::new("store-heartbeat");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, _allocator, _fatal, _record) = open_issued(dir.path()).await;
     metadata
         .put_store(issued(2), client(2), peer(2))
         .await
@@ -1157,9 +1200,9 @@ async fn test_store_heartbeat_updates_statistics_only() {
         assert_eq!(published.claims.len(), 1);
         assert!(published.regions.by_id.is_empty());
     }
-    drop(metadata);
+    drop((metadata, _allocator));
 
-    let (metadata, allocator) = reopen(dir.path()).await;
+    let (metadata, _allocator, allocator) = reopen(dir.path()).await;
     assert_eq!(
         allocator,
         AllocatorRecord {
@@ -1271,7 +1314,7 @@ async fn test_region_heartbeat_rejects_mismatched_region() {
     }
     drop(metadata);
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, _allocator) = reopen(dir.path()).await;
     let published = metadata.published.read().unwrap();
     let entry = published.regions.by_id.get(&region_id(3)).unwrap();
     assert_eq!(entry.record, region_record(3, 4, 2));
@@ -1281,63 +1324,57 @@ async fn test_region_heartbeat_rejects_mismatched_region() {
 #[tokio::test]
 async fn test_region_heartbeat_n3_peers() {
     let dir = TempDir::new("region-heartbeat-n3");
-    let (metadata, _fatal, _allocator) = open_issued(dir.path()).await;
+    let (metadata, init_alloc, _fatal, _record) =
+        open_config(&config_n3(dir.path(), CLUSTER, ADVERTISE)).await;
+    drop(init_alloc);
+    let alloc_record = AllocatorRecord {
+        issued_end: ISSUED_END,
+    };
+    metadata.persist_allocator(alloc_record).await.unwrap();
+    let allocator = Allocator::new(Arc::clone(&metadata), alloc_record);
     for store in [2u64, 3, 4] {
         metadata
             .put_store(issued(store), client(store), peer(store))
             .await
             .unwrap();
     }
-    metadata
-        .bootstrap(bootstrap_input_peers(2, 5, &[(6, 2), (7, 3), (8, 4)]))
-        .await
-        .unwrap();
+    let region = bootstrap_ready(&metadata, &allocator, store_id(2)).await;
+    let first_peer = region.peers[0].clone();
 
     let mut reordered = RegionHeartbeat {
-        region: region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]),
-        leader: PeerRecord {
-            id: peer_id(6),
-            store_id: store_id(2),
-        },
+        region: region.clone(),
+        leader: first_peer.clone(),
         leader_term: 2,
     };
     let outcome = metadata.region_heartbeat(reordered.clone()).unwrap();
     assert_eq!(outcome, HeartbeatOutcome::Applied);
-    let route = metadata.get_region_by_id(region_id(5)).unwrap();
-    assert_eq!(route.leader.unwrap().id, peer_id(6));
+    let route = metadata.get_region_by_id(region.id).unwrap();
+    assert_eq!(route.leader.as_ref().map(|p| p.id), Some(first_peer.id));
     assert_eq!(route.leader_term, Some(2));
 
+    let mut bad = reordered.clone();
+    bad.leader_term = 3;
+    bad.region.peers.reverse();
+    assert!(matches!(
+        metadata.region_heartbeat(bad),
+        Err(RequestError::InvalidArgument {
+            field: "region",
+            ..
+        })
+    ));
+
     reordered.leader_term = 3;
-    reordered.region.peers = vec![
-        PeerRecord {
-            id: peer_id(6),
-            store_id: store_id(2),
-        },
-        PeerRecord {
-            id: peer_id(7),
-            store_id: store_id(3),
-        },
-        PeerRecord {
-            id: peer_id(7),
-            store_id: store_id(3),
-        },
-    ];
-    let error = request_error(metadata.region_heartbeat(reordered.clone()));
-    assert_invalid_argument(error, "region");
-
-    reordered.region.peers = region_record_peers(5, &[(6, 2), (7, 3), (9, 4)]).peers;
-    let error = request_error(metadata.region_heartbeat(reordered.clone()));
-    assert_invalid_argument(error, "region");
-
-    reordered.region.peers = region_record_peers(5, &[(6, 2), (7, 3), (8, 4)]).peers;
-    let outcome = metadata.region_heartbeat(reordered).unwrap();
-    assert_eq!(outcome, HeartbeatOutcome::Applied);
-    {
-        let published = metadata.published.read().unwrap();
-        let entry = published.regions.by_id.get(&region_id(5)).unwrap();
-        assert_eq!(entry.runtime.as_ref().unwrap().leader_term, 3);
-        assert_eq!(entry.record.peers.len(), 3);
-    }
+    reordered.leader = region.peers[1].clone();
+    assert_eq!(
+        metadata.region_heartbeat(reordered).unwrap(),
+        HeartbeatOutcome::Applied
+    );
+    let route = metadata.get_region_by_id(region.id).unwrap();
+    assert_eq!(
+        route.leader.as_ref().map(|p| p.id),
+        Some(region.peers[1].id)
+    );
+    assert_eq!(route.leader_term, Some(3));
 }
 
 #[tokio::test]
@@ -1398,7 +1435,7 @@ async fn test_region_heartbeat_epoch_and_term_monotonicity() {
     }
     drop(metadata);
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, _allocator) = reopen(dir.path()).await;
     let published = metadata.published.read().unwrap();
     let entry = published.regions.by_id.get(&region_id(3)).unwrap();
     assert!(entry.runtime.is_none());
@@ -1609,7 +1646,7 @@ async fn test_soft_state_clears_on_reopen() {
     }
     drop(metadata);
 
-    let (metadata, _allocator) = reopen(dir.path()).await;
+    let (metadata, _alloc, _allocator) = reopen(dir.path()).await;
     assert!(metadata.is_bootstrapped());
     assert!(matches!(
         metadata.get_store(store_id(2)),
