@@ -30,46 +30,18 @@ func ModRevision(key string) Cmp {
 // 未知比较方式、未知 target 或不可转换的值类型保持构造 panic，不换成另一个值
 // 也不留下空 union。
 func Compare(cmp Cmp, result string, v any) Cmp {
-	var r pb.Compare_CompareResult
-	switch result {
-	case "=":
-		r = pb.Compare_EQUAL
-	case "!=":
-		r = pb.Compare_NOT_EQUAL
-	case ">":
-		r = pb.Compare_GREATER
-	case "<":
-		r = pb.Compare_LESS
-	default:
+	if result != "=" {
 		panic("clientv3: unknown compare result")
 	}
-	cmp.Result = r
+	cmp.Result = pb.Compare_EQUAL
 
 	switch cmp.Target {
-	case pb.Compare_VALUE:
-		val, ok := v.(string)
-		if !ok {
-			panic("clientv3: value compare is only with string values")
-		}
-		cmp.TargetUnion = &pb.Compare_Value{Value: []byte(val)}
-	case pb.Compare_LEASE:
-		leaseID, ok := v.(LeaseID)
-		if !ok {
-			panic("clientv3: lease compare is only with LeaseID")
-		}
-		cmp.TargetUnion = &pb.Compare_Lease{Lease: int64(leaseID)}
+	case pb.Compare_MOD:
+		cmp.TargetUnion = &pb.Compare_ModRevision{ModRevision: compareInt64(v)}
+	case pb.Compare_VERSION:
+		cmp.TargetUnion = &pb.Compare_Version{Version: compareInt64(v)}
 	default:
-		val := compareInt64(v)
-		switch cmp.Target {
-		case pb.Compare_CREATE:
-			cmp.TargetUnion = &pb.Compare_CreateRevision{CreateRevision: val}
-		case pb.Compare_MOD:
-			cmp.TargetUnion = &pb.Compare_ModRevision{ModRevision: val}
-		case pb.Compare_VERSION:
-			cmp.TargetUnion = &pb.Compare_Version{Version: val}
-		default:
-			panic("clientv3: unknown compare target")
-		}
+		panic("clientv3: unknown compare target")
 	}
 	return cmp
 }

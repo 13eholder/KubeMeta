@@ -138,6 +138,8 @@ func ClassifyError(op Operation, err *native.Error) (ErrorDecision, error) {
 		return ErrorDecision{Retry: RetryNone, Effect: conservativeEffect(op)}, nil
 	case *native.Error_AlreadyBootstrapped, *native.Error_AddressOccupied:
 		return ErrorDecision{Retry: RetryNone, Effect: conservativeEffect(op)}, nil
+	case *native.Error_StoreNotFound, *native.Error_IdExhausted:
+		return ErrorDecision{Retry: RetryNone, Effect: conservativeEffect(op)}, errors.New("compat: control-plane error is not applicable to kv callers")
 	default:
 		// 变体缺失或本版未知：不视为成功、不重放写。
 		return conservativeDecision(op), errors.New("compat: native error variant is missing or unknown")
@@ -187,15 +189,15 @@ func MapError(err *native.Error) error {
 			return rpctypes.ErrTimeout
 		case native.OutcomeUnknown_REPLY_LOST:
 			// 回执丢失：不编造超时，明确说明可能已生效。
-			return status.Errorf(codes.Unknown, "compat: outcome unknown after reply loss, the write may have taken effect: %s", diagnostic)
+			return status.Errorf(codes.Unavailable, "compat: outcome unknown after reply loss, the write may have taken effect: %s", diagnostic)
 		case native.OutcomeUnknown_FORWARD_TO_LEADER:
-			return status.Errorf(codes.Unknown, "compat: outcome unknown after leadership changed, the write may have taken effect: %s", diagnostic)
+			return status.Errorf(codes.Unavailable, "compat: outcome unknown after leadership changed, the write may have taken effect: %s", diagnostic)
 		default:
-			return unmappedError("outcome unknown cause is missing or unknown", diagnostic)
+			return status.Errorf(codes.Unavailable, "compat: outcome unknown cause is missing or unknown: %s", diagnostic)
 		}
 	case *native.Error_UnrepresentableRange:
 		return status.Errorf(codes.InvalidArgument, "compat: unrepresentable range: %s", diagnostic)
-	case *native.Error_AlreadyBootstrapped, *native.Error_AddressOccupied:
+	case *native.Error_AlreadyBootstrapped, *native.Error_AddressOccupied, *native.Error_StoreNotFound, *native.Error_IdExhausted:
 		// 控制面（Store→Scheduler）结构化结果，不属于 KV 调用面；
 		// 不向 KV 调用者假映射为业务 sentinel。
 		return unmappedError("control-plane error is not applicable to kv callers", diagnostic)
@@ -204,12 +206,18 @@ func MapError(err *native.Error) error {
 	}
 }
 
-func LeaderStoreHint(err *native.Error) uint64 {
-	kind, ok := err.GetKind().(*native.Error_NotLeader)
-	if !ok || kind.NotLeader == nil {
-		return 0
+func LeaderStoreHint(err *native.Error) (uint64, bool) {
+	switch kind := err.GetKind().(type) {
+	case *native.Error_NotLeader:
+		if kind.NotLeader != nil && kind.NotLeader.GetLeaderStoreId() != 0 {
+			return kind.NotLeader.GetLeaderStoreId(), true
+		}
+	case *native.Error_OutcomeUnknown:
+		if kind.OutcomeUnknown != nil && kind.OutcomeUnknown.GetLeaderStoreId() != 0 {
+			return kind.OutcomeUnknown.GetLeaderStoreId(), true
+		}
 	}
-	return kind.NotLeader.GetLeaderStoreId()
+	return 0, false
 }
 
 // unmappedError 构造兜底的 gRPC Unknown：没有对应 sentinel，也不能编造原因或

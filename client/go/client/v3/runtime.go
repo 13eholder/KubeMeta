@@ -517,7 +517,7 @@ func (c *Client) route(ctx context.Context, params routed) (*regionRoute, error)
 }
 
 func (c *Client) refreshRouteMetadata(route *regionRoute, nativeErr *native.Error) {
-	if storeID := compat.LeaderStoreHint(nativeErr); storeID != 0 {
+	if storeID, ok := compat.LeaderStoreHint(nativeErr); ok {
 		c.routes.applyLeaderHint(route, storeID)
 		return
 	}

@@ -70,7 +70,7 @@ func (kv *kv) Get(ctx context.Context, key string, opts ...OpOption) (*GetRespon
 		if decodeErr == nil {
 			return (*GetResponse)(out), nil
 		}
-		if hint := compat.LeaderStoreHint(resp.GetHeader().GetError()); hint != 0 && hint == route.storeID {
+		if hint, ok := compat.LeaderStoreHint(resp.GetHeader().GetError()); ok && hint == route.storeID {
 			c.invalidateStoreTarget(route.storeID, target)
 		}
 		lastErr = decodeErr

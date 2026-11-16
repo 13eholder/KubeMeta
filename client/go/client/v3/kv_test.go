@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -335,6 +336,134 @@ func TestCommitRetriesOnlyDefiniteRejections(t *testing.T) {
 		}
 		if cluster.store.casCount() != 0 {
 			t.Fatalf("cas calls = %d, want none against a mismatched cluster", cluster.store.casCount())
+		}
+	})
+}
+
+func TestCommitOutcomeUnknownUpdatesRouteWithoutReplay(t *testing.T) {
+	t.Run("forward to leader with hint routes subsequent calls to hinted store without replay", func(t *testing.T) {
+		cluster := newClusterStub(t, 15)
+		store2 := &kvStub{cluster: 15}
+		store2.setRangeFn(func(_ context.Context, _ int, req *native.RangeRequest) (*native.RangeResponse, error) {
+			return &native.RangeResponse{
+				Header:    &native.ResponseHeader{ClusterId: 15},
+				Execution: &native.ResultMeta{StoreId: 2, RegionId: req.GetContext().GetRegionId(), Revision: 6, RaftTerm: 2},
+				Result:    &native.RangeResult{},
+			}, nil
+		})
+		store2.setCasFn(func(_ context.Context, _ int, req *native.CasRequest) (*native.CasResponse, error) {
+			return &native.CasResponse{
+				Header:    &native.ResponseHeader{ClusterId: 15},
+				Execution: &native.ResultMeta{StoreId: 2, RegionId: req.GetContext().GetRegionId(), Revision: 7, RaftTerm: 2},
+				Result:    &native.CasResult{Kind: &native.CasResult_AppliedPut{AppliedPut: &native.AppliedPut{}}},
+			}, nil
+		})
+		store2Addr := startStubServer(t, func(server *grpc.Server) {
+			native.RegisterKvServer(server, store2)
+		})
+		cluster.scheduler.setStoreAddress(2, store2Addr)
+
+		storeTwoID := uint64(2)
+		cluster.store.setCasFn(func(context.Context, int, *native.CasRequest) (*native.CasResponse, error) {
+			return &native.CasResponse{Header: &native.ResponseHeader{
+				ClusterId: 15,
+				Error: &native.Error{
+					Message: "leader changed after proposal",
+					Kind: &native.Error_OutcomeUnknown{OutcomeUnknown: &native.OutcomeUnknown{
+						Cause:         native.OutcomeUnknown_FORWARD_TO_LEADER,
+						LeaderStoreId: &storeTwoID,
+					}},
+				},
+			}}, nil
+		})
+
+		client := cluster.connect(t, func(cfg *Config) { cfg.MaxUnaryRetries = 5 })
+		_, err := createTxn(client)
+		if err == nil || status.Code(err) != codes.Unavailable {
+			t.Fatalf("Commit() error = %v (code %v), want Unavailable", err, status.Code(err))
+		}
+		if cluster.store.casCount() != 1 || store2.casCount() != 0 {
+			t.Fatalf("cas calls = store1:%d store2:%d, want 1 and 0 without replay", cluster.store.casCount(), store2.casCount())
+		}
+		if cluster.scheduler.regionCalls() != 1 {
+			t.Fatalf("region lookups = %d, want 1", cluster.scheduler.regionCalls())
+		}
+
+		readResp, err := client.Get(context.Background(), testKey)
+		if err != nil {
+			t.Fatalf("subsequent Get() error = %v", err)
+		}
+		if readResp.Header.MemberId != 2 {
+			t.Fatalf("subsequent Get() member = %d, want 2", readResp.Header.MemberId)
+		}
+		if cluster.store.rangeCalls() != 0 || store2.rangeCalls() != 1 {
+			t.Fatalf("range calls = store1:%d store2:%d, want 0 and 1", cluster.store.rangeCalls(), store2.rangeCalls())
+		}
+		if cluster.scheduler.regionCalls() != 1 {
+			t.Fatalf("region lookups after hinted Get() = %d, want 1", cluster.scheduler.regionCalls())
+		}
+
+		writeResp, err := createTxn(client)
+		if err != nil {
+			t.Fatalf("subsequent Commit() error = %v", err)
+		}
+		if !writeResp.Succeeded || writeResp.Header.MemberId != 2 {
+			t.Fatalf("subsequent Commit() = %+v, want Succeeded on member 2", writeResp)
+		}
+		if cluster.store.casCount() != 1 || store2.casCount() != 1 {
+			t.Fatalf("cas calls = store1:%d store2:%d, want 1 and 1", cluster.store.casCount(), store2.casCount())
+		}
+	})
+
+	t.Run("forward to leader without hint invalidates cached route without replay", func(t *testing.T) {
+		cluster := newClusterStub(t, 16)
+		store2 := &kvStub{cluster: 16}
+		store2.setRangeFn(func(_ context.Context, _ int, req *native.RangeRequest) (*native.RangeResponse, error) {
+			return &native.RangeResponse{
+				Header:    &native.ResponseHeader{ClusterId: 16},
+				Execution: &native.ResultMeta{StoreId: 2, RegionId: req.GetContext().GetRegionId(), Revision: 8, RaftTerm: 2},
+				Result:    &native.RangeResult{},
+			}, nil
+		})
+		store2Addr := startStubServer(t, func(server *grpc.Server) {
+			native.RegisterKvServer(server, store2)
+		})
+		cluster.scheduler.setStoreAddress(2, store2Addr)
+
+		cluster.store.setCasFn(func(context.Context, int, *native.CasRequest) (*native.CasResponse, error) {
+			updated := stubRegionRoute()
+			updated.Leader = &native.Peer{PeerId: 2, StoreId: 2}
+			updated.Region.Peers = []*native.Peer{{PeerId: 1, StoreId: 1}, {PeerId: 2, StoreId: 2}}
+			cluster.scheduler.setRoute(updated)
+			return &native.CasResponse{Header: &native.ResponseHeader{
+				ClusterId: 16,
+				Error: &native.Error{
+					Message: "leader lost without known successor",
+					Kind: &native.Error_OutcomeUnknown{OutcomeUnknown: &native.OutcomeUnknown{
+						Cause: native.OutcomeUnknown_FORWARD_TO_LEADER,
+					}},
+				},
+			}}, nil
+		})
+
+		client := cluster.connect(t, func(cfg *Config) { cfg.MaxUnaryRetries = 5 })
+		_, err := createTxn(client)
+		if err == nil || status.Code(err) != codes.Unavailable {
+			t.Fatalf("Commit() error = %v (code %v), want Unavailable", err, status.Code(err))
+		}
+		if cluster.store.casCount() != 1 {
+			t.Fatalf("cas calls = %d, want 1", cluster.store.casCount())
+		}
+
+		readResp, err := client.Get(context.Background(), testKey)
+		if err != nil {
+			t.Fatalf("subsequent Get() error = %v", err)
+		}
+		if readResp.Header.MemberId != 2 || store2.rangeCalls() != 1 {
+			t.Fatalf("subsequent Get() member = %d store2 ranges = %d, want 2 and 1", readResp.Header.MemberId, store2.rangeCalls())
+		}
+		if cluster.scheduler.regionCalls() != 2 {
+			t.Fatalf("region lookups = %d, want 2 after route invalidation", cluster.scheduler.regionCalls())
 		}
 	})
 }

@@ -310,7 +310,6 @@ type RangeResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Kvs           []*KeyValue            `protobuf:"bytes,1,rep,name=kvs,proto3" json:"kvs,omitempty"`
 	Count         int64                  `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
-	More          bool                   `protobuf:"varint,3,opt,name=more,proto3" json:"more,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -357,13 +356,6 @@ func (x *RangeResult) GetCount() int64 {
 		return x.Count
 	}
 	return 0
-}
-
-func (x *RangeResult) GetMore() bool {
-	if x != nil {
-		return x.More
-	}
-	return false
 }
 
 type RangeResponse struct {
@@ -717,7 +709,6 @@ func (x *CasRequest) GetFailure() CasFailure {
 
 type AppliedPut struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Current       *KeyValue              `protobuf:"bytes,1,opt,name=current,proto3" json:"current,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -752,16 +743,9 @@ func (*AppliedPut) Descriptor() ([]byte, []int) {
 	return file_kubemeta_kv_proto_rawDescGZIP(), []int{9}
 }
 
-func (x *AppliedPut) GetCurrent() *KeyValue {
-	if x != nil {
-		return x.Current
-	}
-	return nil
-}
-
 type AppliedDelete struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Previous      *KeyValue              `protobuf:"bytes,1,opt,name=previous,proto3" json:"previous,omitempty"`
+	Deleted       bool                   `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -796,11 +780,11 @@ func (*AppliedDelete) Descriptor() ([]byte, []int) {
 	return file_kubemeta_kv_proto_rawDescGZIP(), []int{10}
 }
 
-func (x *AppliedDelete) GetPrevious() *KeyValue {
+func (x *AppliedDelete) GetDeleted() bool {
 	if x != nil {
-		return x.Previous
+		return x.Deleted
 	}
-	return nil
+	return false
 }
 
 type FailedNothing struct {
@@ -1083,11 +1067,10 @@ const file_kubemeta_kv_proto_rawDesc = "" +
 	"\x05limit\x18\x05 \x01(\x03R\x05limit\x12\x1b\n" +
 	"\tkeys_only\x18\x06 \x01(\bR\bkeysOnly\x12\x1d\n" +
 	"\n" +
-	"count_only\x18\a \x01(\bR\tcountOnly\"]\n" +
+	"count_only\x18\a \x01(\bR\tcountOnly\"I\n" +
 	"\vRangeResult\x12$\n" +
 	"\x03kvs\x18\x01 \x03(\v2\x12.kubemeta.KeyValueR\x03kvs\x12\x14\n" +
-	"\x05count\x18\x02 \x01(\x03R\x05count\x12\x12\n" +
-	"\x04more\x18\x03 \x01(\bR\x04more\"\xa4\x01\n" +
+	"\x05count\x18\x02 \x01(\x03R\x05count\"\xa4\x01\n" +
 	"\rRangeResponse\x120\n" +
 	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x122\n" +
 	"\texecution\x18\x02 \x01(\v2\x14.kubemeta.ResultMetaR\texecution\x12-\n" +
@@ -1108,12 +1091,11 @@ const file_kubemeta_kv_proto_rawDesc = "" +
 	"\x03key\x18\x03 \x01(\fR\x03key\x124\n" +
 	"\tcondition\x18\x04 \x01(\v2\x16.kubemeta.CasConditionR\tcondition\x121\n" +
 	"\bmutation\x18\x05 \x01(\v2\x15.kubemeta.CasMutationR\bmutation\x12.\n" +
-	"\afailure\x18\x06 \x01(\x0e2\x14.kubemeta.CasFailureR\afailure\":\n" +
+	"\afailure\x18\x06 \x01(\x0e2\x14.kubemeta.CasFailureR\afailure\"\f\n" +
 	"\n" +
-	"AppliedPut\x12,\n" +
-	"\acurrent\x18\x01 \x01(\v2\x12.kubemeta.KeyValueR\acurrent\"?\n" +
-	"\rAppliedDelete\x12.\n" +
-	"\bprevious\x18\x01 \x01(\v2\x12.kubemeta.KeyValueR\bprevious\"\x0f\n" +
+	"AppliedPut\")\n" +
+	"\rAppliedDelete\x12\x18\n" +
+	"\adeleted\x18\x01 \x01(\bR\adeleted\"\x0f\n" +
 	"\rFailedNothing\"A\n" +
 	"\x11FailedReadCurrent\x12,\n" +
 	"\acurrent\x18\x01 \x01(\v2\x12.kubemeta.KeyValueR\acurrent\"\x9f\x02\n" +
@@ -1187,25 +1169,23 @@ var file_kubemeta_kv_proto_depIdxs = []int32{
 	6,  // 10: kubemeta.CasRequest.condition:type_name -> kubemeta.CasCondition
 	8,  // 11: kubemeta.CasRequest.mutation:type_name -> kubemeta.CasMutation
 	0,  // 12: kubemeta.CasRequest.failure:type_name -> kubemeta.CasFailure
-	2,  // 13: kubemeta.AppliedPut.current:type_name -> kubemeta.KeyValue
-	2,  // 14: kubemeta.AppliedDelete.previous:type_name -> kubemeta.KeyValue
-	2,  // 15: kubemeta.FailedReadCurrent.current:type_name -> kubemeta.KeyValue
-	10, // 16: kubemeta.CasResult.applied_put:type_name -> kubemeta.AppliedPut
-	11, // 17: kubemeta.CasResult.applied_delete:type_name -> kubemeta.AppliedDelete
-	12, // 18: kubemeta.CasResult.failed_nothing:type_name -> kubemeta.FailedNothing
-	13, // 19: kubemeta.CasResult.failed_read_current:type_name -> kubemeta.FailedReadCurrent
-	19, // 20: kubemeta.CasResponse.header:type_name -> kubemeta.ResponseHeader
-	1,  // 21: kubemeta.CasResponse.execution:type_name -> kubemeta.ResultMeta
-	14, // 22: kubemeta.CasResponse.result:type_name -> kubemeta.CasResult
-	3,  // 23: kubemeta.Kv.Range:input_type -> kubemeta.RangeRequest
-	9,  // 24: kubemeta.Kv.CompareAndMutate:input_type -> kubemeta.CasRequest
-	5,  // 25: kubemeta.Kv.Range:output_type -> kubemeta.RangeResponse
-	15, // 26: kubemeta.Kv.CompareAndMutate:output_type -> kubemeta.CasResponse
-	25, // [25:27] is the sub-list for method output_type
-	23, // [23:25] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	2,  // 13: kubemeta.FailedReadCurrent.current:type_name -> kubemeta.KeyValue
+	10, // 14: kubemeta.CasResult.applied_put:type_name -> kubemeta.AppliedPut
+	11, // 15: kubemeta.CasResult.applied_delete:type_name -> kubemeta.AppliedDelete
+	12, // 16: kubemeta.CasResult.failed_nothing:type_name -> kubemeta.FailedNothing
+	13, // 17: kubemeta.CasResult.failed_read_current:type_name -> kubemeta.FailedReadCurrent
+	19, // 18: kubemeta.CasResponse.header:type_name -> kubemeta.ResponseHeader
+	1,  // 19: kubemeta.CasResponse.execution:type_name -> kubemeta.ResultMeta
+	14, // 20: kubemeta.CasResponse.result:type_name -> kubemeta.CasResult
+	3,  // 21: kubemeta.Kv.Range:input_type -> kubemeta.RangeRequest
+	9,  // 22: kubemeta.Kv.CompareAndMutate:input_type -> kubemeta.CasRequest
+	5,  // 23: kubemeta.Kv.Range:output_type -> kubemeta.RangeResponse
+	15, // 24: kubemeta.Kv.CompareAndMutate:output_type -> kubemeta.CasResponse
+	23, // [23:25] is the sub-list for method output_type
+	21, // [21:23] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_kubemeta_kv_proto_init() }

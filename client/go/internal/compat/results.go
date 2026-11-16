@@ -121,9 +121,6 @@ func DecodeRangeResponse(resp *native.RangeResponse, expectedCluster uint64) (*e
 	if result.Count < 0 || result.Count < int64(len(result.Kvs)) {
 		return nil, malformed, protocolError("range result count is inconsistent with returned kvs")
 	}
-	if result.More && result.Count <= int64(len(result.Kvs)) {
-		return nil, malformed, protocolError("range result more flag is inconsistent with count")
-	}
 	var kvs []*mvccpb.KeyValue
 	if n := len(result.Kvs); n > 0 {
 		kvs = make([]*mvccpb.KeyValue, 0, n)
@@ -137,7 +134,7 @@ func DecodeRangeResponse(resp *native.RangeResponse, expectedCluster uint64) (*e
 	return &etcdpb.RangeResponse{
 		Header: compatHeader(header, resp.Execution),
 		Kvs:    kvs,
-		More:   result.More,
+		More:   len(result.Kvs) > 0 && result.Count > int64(len(result.Kvs)),
 		Count:  result.Count,
 	}, ErrorDecision{}, nil
 }
@@ -192,7 +189,7 @@ func DecodeCasResponse(resp *native.CasResponse, expectedCluster uint64) (*etcdp
 	case *native.CasResult_AppliedDelete:
 		out.Succeeded = true
 		var deleted int64
-		if kind.AppliedDelete != nil && kind.AppliedDelete.Previous != nil {
+		if kind.AppliedDelete != nil && kind.AppliedDelete.GetDeleted() {
 			deleted = 1
 		}
 		out.Responses = []*etcdpb.ResponseOp{{Response: &etcdpb.ResponseOp_ResponseDeleteRange{

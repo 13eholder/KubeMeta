@@ -103,6 +103,30 @@ func nativeAlreadyBootstrapped() *native.Error {
 	}
 }
 
+func nativeAddressOccupied() *native.Error {
+	return &native.Error{
+		Message: "store address already occupied",
+		Kind: &native.Error_AddressOccupied{AddressOccupied: &native.AddressOccupied{
+			Address:      "127.0.0.1:20160",
+			OwnerStoreId: 2,
+		}},
+	}
+}
+
+func nativeStoreNotFound(store uint64) *native.Error {
+	return &native.Error{
+		Message: fmt.Sprintf("store %d is not registered", store),
+		Kind:    &native.Error_StoreNotFound{StoreNotFound: &native.StoreNotFound{StoreId: store}},
+	}
+}
+
+func nativeIdExhausted() *native.Error {
+	return &native.Error{
+		Message: "cluster id allocator exhausted",
+		Kind:    &native.Error_IdExhausted{IdExhausted: &native.IdExhausted{}},
+	}
+}
+
 func nativeNotLeader(leaderStore, leaderPeer uint64) *native.Error {
 	notLeader := &native.NotLeader{}
 	if leaderStore != 0 {
@@ -146,6 +170,9 @@ func TestErrorDecisionClassify(t *testing.T) {
 		{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, ""), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"outcome unknown cause value", nativeOutcomeUnknown(native.OutcomeUnknown_Cause(99), "future cause"), RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, false, false},
 		{"already bootstrapped", nativeAlreadyBootstrapped(), RetryNone, EffectReadOnly, RetryNone, EffectUnknown, false, false},
+		{"address occupied", nativeAddressOccupied(), RetryNone, EffectReadOnly, RetryNone, EffectUnknown, false, false},
+		{"store not found", nativeStoreNotFound(4), RetryNone, EffectReadOnly, RetryNone, EffectUnknown, true, true},
+		{"id exhausted", nativeIdExhausted(), RetryNone, EffectReadOnly, RetryNone, EffectUnknown, true, true},
 		{"unknown variant", &native.Error{Message: "opaque"}, RetryTemporary, EffectReadOnly, RetryNone, EffectUnknown, true, true},
 		{
 			"message text does not define the category",
@@ -235,11 +262,15 @@ func TestErrorDecisionMap(t *testing.T) {
 			{"route mismatch", nativeRouteMismatch(), codes.FailedPrecondition, "route mismatch"},
 			{"not admitted", nativeNotAdmitted("append rejected"), codes.Unavailable, "append rejected"},
 			{"read unavailable", nativeReadUnavailable("barrier wait timed out"), codes.Unavailable, "barrier wait timed out"},
-			{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), codes.Unknown, "may have taken effect"},
-			{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, "cause missing"), codes.Unknown, "cause missing"},
-			{"outcome forward to leader", nativeOutcomeUnknown(native.OutcomeUnknown_FORWARD_TO_LEADER, "leader changed"), codes.Unknown, "may have taken effect"},
+			{"outcome reply lost", nativeOutcomeUnknown(native.OutcomeUnknown_REPLY_LOST, "reply dropped"), codes.Unavailable, "may have taken effect"},
+			{"outcome unspecified cause", nativeOutcomeUnknown(native.OutcomeUnknown_UNSPECIFIED, "cause missing"), codes.Unavailable, "cause missing"},
+			{"outcome unknown cause value", nativeOutcomeUnknown(native.OutcomeUnknown_Cause(99), "future cause"), codes.Unavailable, "future cause"},
+			{"outcome forward to leader", nativeOutcomeUnknown(native.OutcomeUnknown_FORWARD_TO_LEADER, "leader changed"), codes.Unavailable, "may have taken effect"},
 			{"unknown variant", &native.Error{Message: "opaque"}, codes.Unknown, "opaque"},
 			{"already bootstrapped", nativeAlreadyBootstrapped(), codes.Unknown, "control-plane"},
+			{"address occupied", nativeAddressOccupied(), codes.Unknown, "control-plane"},
+			{"store not found", nativeStoreNotFound(4), codes.Unknown, "control-plane"},
+			{"id exhausted", nativeIdExhausted(), codes.Unknown, "control-plane"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -285,4 +316,49 @@ func TestErrorDecisionMap(t *testing.T) {
 			t.Fatalf("MapError(nil) = %v, want nil", err)
 		}
 	})
+}
+
+func TestLeaderStoreHint(t *testing.T) {
+	storeTwo := uint64(2)
+	peerFive := uint64(5)
+	cases := []struct {
+		name      string
+		err       *native.Error
+		wantStore uint64
+		wantOK    bool
+	}{
+		{"nil error", nil, 0, false},
+		{"unrelated error", nativeRegionNotFound(1), 0, false},
+		{"not leader with store hint", nativeNotLeader(7, 3), 7, true},
+		{"not leader without store hint", nativeNotLeader(0, 3), 0, false},
+		{"not leader nil payload", &native.Error{Kind: &native.Error_NotLeader{}}, 0, false},
+		{
+			"outcome unknown with store hint",
+			&native.Error{Kind: &native.Error_OutcomeUnknown{OutcomeUnknown: &native.OutcomeUnknown{
+				Cause:         native.OutcomeUnknown_FORWARD_TO_LEADER,
+				LeaderStoreId: &storeTwo,
+				LeaderPeerId:  &peerFive,
+			}}},
+			2,
+			true,
+		},
+		{
+			"outcome unknown without store hint",
+			&native.Error{Kind: &native.Error_OutcomeUnknown{OutcomeUnknown: &native.OutcomeUnknown{
+				Cause:        native.OutcomeUnknown_FORWARD_TO_LEADER,
+				LeaderPeerId: &peerFive,
+			}}},
+			0,
+			false,
+		},
+		{"outcome unknown nil payload", &native.Error{Kind: &native.Error_OutcomeUnknown{}}, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotStore, gotOK := LeaderStoreHint(tc.err)
+			if gotStore != tc.wantStore || gotOK != tc.wantOK {
+				t.Fatalf("LeaderStoreHint() = (%d, %v), want (%d, %v)", gotStore, gotOK, tc.wantStore, tc.wantOK)
+			}
+		})
+	}
 }

@@ -55,24 +55,6 @@ type Maintenance interface {
 	Status(ctx context.Context, endpoint string) (*StatusResponse, error)
 }
 
-// Cluster 是必要的成员管理调用面。
-type Cluster interface {
-	// MemberList 列出成员。
-	MemberList(ctx context.Context, opts ...OpOption) (*MemberListResponse, error)
-
-	// MemberAdd 以给定 peer 地址加入成员。
-	MemberAdd(ctx context.Context, peerAddrs []string) (*MemberAddResponse, error)
-
-	// MemberAddAsLearner 以 learner 身份加入成员。
-	MemberAddAsLearner(ctx context.Context, peerAddrs []string) (*MemberAddResponse, error)
-
-	// MemberRemove 移除成员。
-	MemberRemove(ctx context.Context, id uint64) (*MemberRemoveResponse, error)
-
-	// MemberPromote 把 learner 提升为成员。
-	MemberPromote(ctx context.Context, id uint64) (*MemberPromoteResponse, error)
-}
-
 // 以下类型是未实现接口在包内的唯一实现：每个入口以 panic 报告不可用，不返回
 // 成功空值、关闭的 channel、伪 header 或依赖 nil 接口的意外 panic。它们只把
 // 不可用行为写实，不构成可用能力。
@@ -105,28 +87,4 @@ var _ Maintenance = unavailableMaintenance{}
 
 func (unavailableMaintenance) Status(ctx context.Context, endpoint string) (*StatusResponse, error) {
 	panic(unavailablePanic("Maintenance.Status"))
-}
-
-type unavailableCluster struct{}
-
-var _ Cluster = unavailableCluster{}
-
-func (unavailableCluster) MemberList(ctx context.Context, opts ...OpOption) (*MemberListResponse, error) {
-	panic(unavailablePanic("Cluster.MemberList"))
-}
-
-func (unavailableCluster) MemberAdd(ctx context.Context, peerAddrs []string) (*MemberAddResponse, error) {
-	panic(unavailablePanic("Cluster.MemberAdd"))
-}
-
-func (unavailableCluster) MemberAddAsLearner(ctx context.Context, peerAddrs []string) (*MemberAddResponse, error) {
-	panic(unavailablePanic("Cluster.MemberAddAsLearner"))
-}
-
-func (unavailableCluster) MemberRemove(ctx context.Context, id uint64) (*MemberRemoveResponse, error) {
-	panic(unavailablePanic("Cluster.MemberRemove"))
-}
-
-func (unavailableCluster) MemberPromote(ctx context.Context, id uint64) (*MemberPromoteResponse, error) {
-	panic(unavailablePanic("Cluster.MemberPromote"))
 }

@@ -24,7 +24,6 @@ import (
 // （c.Get、c.Watch、c.Status、c.MemberList、c.Lease.Grant 等）以及替换实现的
 // 位置；Close 由 Client 自身明确声明，不依赖嵌入接口的同名方法提升。
 type Client struct {
-	Cluster
 	KV
 	Lease
 	Watcher
@@ -70,7 +69,6 @@ func New(cfg Config) (*Client, error) {
 		conns:       make(map[string]*grpc.ClientConn),
 		routes:      newRouteCache(),
 		stores:      make(map[uint64]storeTarget),
-		Cluster:     unavailableCluster{},
 		Lease:       unavailableLease{},
 		Watcher:     unavailableWatcher{},
 		Maintenance: unavailableMaintenance{},

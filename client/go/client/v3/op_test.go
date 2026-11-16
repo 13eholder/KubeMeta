@@ -143,7 +143,6 @@ func TestOpOptionTypeMismatchPanics(t *testing.T) {
 		{"OpPut", "WithCountOnly", func() { OpPut(key, "v", WithCountOnly()) }},
 		{"OpPut", "WithKeysOnly", func() { OpPut(key, "v", WithKeysOnly()) }},
 		{"OpPut", "WithProgressNotify", func() { OpPut(key, "v", WithProgressNotify()) }},
-		{"OpPut", "WithCreatedNotify", func() { OpPut(key, "v", WithCreatedNotify()) }},
 		// delete 只接受 WithRange/WithPrefix/WithPrevKV。
 		{"OpDelete", "WithRev", func() { OpDelete(key, WithRev(1)) }},
 		{"OpDelete", "WithLimit", func() { OpDelete(key, WithLimit(1)) }},
@@ -151,11 +150,9 @@ func TestOpOptionTypeMismatchPanics(t *testing.T) {
 		{"OpDelete", "WithKeysOnly", func() { OpDelete(key, WithKeysOnly()) }},
 		{"OpDelete", "WithLease", func() { OpDelete(key, WithLease(7)) }},
 		{"OpDelete", "WithProgressNotify", func() { OpDelete(key, WithProgressNotify()) }},
-		{"OpDelete", "WithCreatedNotify", func() { OpDelete(key, WithCreatedNotify()) }},
 		// range 只接受 WithRange/WithPrefix/WithRev/WithLimit/WithCountOnly/
 		// WithKeysOnly（以及 watch 记录的 Progress/Created）。
 		{"OpGet", "WithLease", func() { OpGet(key, WithLease(7)) }},
-		{"OpGet", "WithPrevKV", func() { OpGet(key, WithPrevKV()) }},
 	}
 	for _, tc := range cases {
 		func() {
@@ -183,18 +180,18 @@ func TestOpOptionLegalCombinations(t *testing.T) {
 		WithLimit(4),
 		WithCountOnly(),
 		WithKeysOnly(),
+		WithPrevKV(),
 		WithProgressNotify(),
-		WithCreatedNotify(),
 	)
-	if get.end != "z" || get.rev != 3 || get.limit != 4 || !get.countOnly || !get.keysOnly || !get.progressNotify || !get.createdNotify {
+	if get.end != "z" || get.rev != 3 || get.limit != 4 || !get.countOnly || !get.keysOnly || !get.prevKV || !get.progressNotify {
 		t.Errorf("legal get options not preserved: %+v", get)
 	}
 	grepo := get.toRequestOp().GetRequestRange()
 	if grepo == nil || string(grepo.RangeEnd) != "z" || grepo.Revision != 3 || grepo.Limit != 4 || !grepo.CountOnly || !grepo.KeysOnly {
 		t.Errorf("legal get options not in range DTO: %v", grepo)
 	}
-	if prefixed := OpGet("foo", WithPrefix()); prefixed.end != "fop" {
-		t.Errorf("OpGet+WithPrefix end = %q, want %q", prefixed.end, "fop")
+	if prefixed := OpGet("foo", WithRev(1), WithPrevKV(), WithPrefix(), WithProgressNotify()); prefixed.end != "fop" || prefixed.rev != 1 || !prefixed.prevKV || !prefixed.progressNotify {
+		t.Errorf("OpGet+watch options = %+v", prefixed)
 	}
 
 	put := OpPut("k", "v", WithLease(7), WithPrevKV())
@@ -213,5 +210,40 @@ func TestOpOptionLegalCombinations(t *testing.T) {
 	drepo := del.toRequestOp().GetRequestDeleteRange()
 	if drepo == nil || string(drepo.RangeEnd) != "l" || !drepo.PrevKv {
 		t.Errorf("legal delete options not in delete DTO: %v", drepo)
+	}
+}
+
+func TestCompareSubsetAndPanics(t *testing.T) {
+	modCmp := Compare(ModRevision("k"), "=", int64(5))
+	if modCmp.Target != pb.Compare_MOD || modCmp.Result != pb.Compare_EQUAL || (*pb.Compare)(&modCmp).GetModRevision() != 5 {
+		t.Fatalf("ModRevision compare = %+v", modCmp)
+	}
+	verCmp := Compare(Version("k"), "=", 3)
+	if verCmp.Target != pb.Compare_VERSION || verCmp.Result != pb.Compare_EQUAL || (*pb.Compare)(&verCmp).GetVersion() != 3 {
+		t.Fatalf("Version compare = %+v", verCmp)
+	}
+
+	panics := []struct {
+		name string
+		call func()
+	}{
+		{"not equal", func() { Compare(ModRevision("k"), "!=", 1) }},
+		{"greater", func() { Compare(ModRevision("k"), ">", 1) }},
+		{"less", func() { Compare(ModRevision("k"), "<", 1) }},
+		{"unknown operator", func() { Compare(ModRevision("k"), "~=", 1) }},
+		{"create target", func() { Compare(Cmp{Key: []byte("k"), Target: pb.Compare_CREATE}, "=", 1) }},
+		{"value target", func() { Compare(Cmp{Key: []byte("k"), Target: pb.Compare_VALUE}, "=", "v") }},
+		{"lease target", func() { Compare(Cmp{Key: []byte("k"), Target: pb.Compare_LEASE}, "=", LeaseID(1)) }},
+		{"non-integer value", func() { Compare(ModRevision("k"), "=", "1") }},
+	}
+	for _, tc := range panics {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s did not panic", tc.name)
+				}
+			}()
+			tc.call()
+		})
 	}
 }

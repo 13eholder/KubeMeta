@@ -89,7 +89,6 @@ func TestDecodeRangeResponse(t *testing.T) {
 			Result: &native.RangeResult{
 				Kvs:   []*native.KeyValue{{Key: []byte("/registry/pods/default/a"), Value: []byte("v1"), ModRevision: 1, Version: 1}},
 				Count: 3,
-				More:  true,
 			},
 		}
 		out, _, err := DecodeRangeResponse(resp, 1)
@@ -231,7 +230,6 @@ func TestDecodeRangeResponse(t *testing.T) {
 			{"missing result", &native.RangeResponse{Header: header, Execution: execution}},
 			{"negative count", &native.RangeResponse{Header: header, Execution: execution, Result: &native.RangeResult{Count: -1}}},
 			{"count below page size", &native.RangeResponse{Header: header, Execution: execution, Result: &native.RangeResult{Kvs: []*native.KeyValue{{Key: []byte("a")}}, Count: 0}}},
-			{"more without extra count", &native.RangeResponse{Header: header, Execution: execution, Result: &native.RangeResult{Kvs: []*native.KeyValue{{Key: []byte("a")}}, Count: 1, More: true}}},
 			{"nil key-value entry", &native.RangeResponse{Header: header, Execution: execution, Result: &native.RangeResult{Kvs: []*native.KeyValue{nil}, Count: 1}}},
 		}
 		for _, tc := range cases {
@@ -262,9 +260,7 @@ func TestDecodeCasResponse(t *testing.T) {
 	}
 
 	t.Run("applied put succeeds with empty put response", func(t *testing.T) {
-		result := &native.CasResult{Kind: &native.CasResult_AppliedPut{AppliedPut: &native.AppliedPut{
-			Current: &native.KeyValue{Key: []byte("/registry/pods/default/a"), Value: []byte("v2"), CreateRevision: 1, ModRevision: 2, Version: 2},
-		}}}
+		result := &native.CasResult{Kind: &native.CasResult_AppliedPut{AppliedPut: &native.AppliedPut{}}}
 		out, decision, err := DecodeCasResponse(casResponse(result), 1)
 		if err != nil {
 			t.Fatalf("DecodeCasResponse() error = %v", err)
@@ -292,7 +288,7 @@ func TestDecodeCasResponse(t *testing.T) {
 	})
 
 	t.Run("applied put without current does not fabricate a kv", func(t *testing.T) {
-		result := &native.CasResult{Kind: &native.CasResult_AppliedPut{AppliedPut: &native.AppliedPut{}}}
+		result := &native.CasResult{Kind: &native.CasResult_AppliedPut{}}
 		out, _, err := DecodeCasResponse(casResponse(result), 1)
 		if err != nil {
 			t.Fatalf("DecodeCasResponse() error = %v", err)
@@ -307,7 +303,7 @@ func TestDecodeCasResponse(t *testing.T) {
 
 	t.Run("applied delete counts the previous record", func(t *testing.T) {
 		result := &native.CasResult{Kind: &native.CasResult_AppliedDelete{AppliedDelete: &native.AppliedDelete{
-			Previous: &native.KeyValue{Key: []byte("/registry/pods/default/a"), Value: []byte("v2"), ModRevision: 2},
+			Deleted: true,
 		}}}
 		out, _, err := DecodeCasResponse(casResponse(result), 1)
 		if err != nil {

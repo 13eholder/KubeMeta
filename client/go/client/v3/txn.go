@@ -3,6 +3,7 @@ package clientv3
 import (
 	"context"
 
+	native "github.com/13eholder/KubeMeta/client/api/kubemeta"
 	pb "github.com/13eholder/KubeMeta/client/api/v3/etcdserverpb"
 	rpctypes "github.com/13eholder/KubeMeta/client/api/v3/v3rpc/rpctypes"
 	"github.com/13eholder/KubeMeta/client/internal/compat"
@@ -96,19 +97,37 @@ func (tx *txn) Commit() (*TxnResponse, error) {
 		if decodeErr == nil {
 			return (*TxnResponse)(out), nil
 		}
-		if hint := compat.LeaderStoreHint(resp.GetHeader().GetError()); hint != 0 && hint == route.storeID {
-			c.invalidateStoreTarget(route.storeID, target)
-		}
 		if decodeErr == rpctypes.ErrClusterIDMismatch {
 			c.failSticky(decodeErr)
 			return nil, decodeErr
 		}
+		nativeErr := resp.GetHeader().GetError()
+		validErrorEnvelope := resp.GetHeader().GetClusterId() == c.cluster && resp.GetExecution() == nil && resp.GetResult() == nil
+		if decision.Effect != compat.EffectNotApplied {
+			if validErrorEnvelope {
+				if hint, ok := compat.LeaderStoreHint(nativeErr); ok {
+					if hint == route.storeID {
+						c.invalidateStoreTarget(route.storeID, target)
+					} else {
+						c.routes.applyLeaderHint(route, hint)
+					}
+				} else if unknown := nativeErr.GetOutcomeUnknown(); unknown != nil && unknown.GetCause() == native.OutcomeUnknown_FORWARD_TO_LEADER {
+					c.routes.invalidateIfCurrent(route)
+				}
+			}
+			return nil, decodeErr
+		}
+		if validErrorEnvelope {
+			if hint, ok := compat.LeaderStoreHint(nativeErr); ok && hint == route.storeID {
+				c.invalidateStoreTarget(route.storeID, target)
+			}
+		}
 		lastErr = decodeErr
-		if decision.Effect != compat.EffectNotApplied || decision.Retry == compat.RetryNone {
+		if decision.Retry == compat.RetryNone {
 			return nil, decodeErr
 		}
 		if decision.Retry == compat.RetryRefreshMetadata {
-			c.refreshRouteMetadata(route, resp.GetHeader().GetError())
+			c.refreshRouteMetadata(route, nativeErr)
 		}
 		if callCtx.Err() != nil {
 			break

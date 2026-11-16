@@ -21,6 +21,55 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type BootstrapStatus int32
+
+const (
+	BootstrapStatus_BOOTSTRAP_UNSPECIFIED BootstrapStatus = 0
+	BootstrapStatus_BOOTSTRAP_PENDING     BootstrapStatus = 1
+	BootstrapStatus_BOOTSTRAP_READY       BootstrapStatus = 2
+)
+
+// Enum value maps for BootstrapStatus.
+var (
+	BootstrapStatus_name = map[int32]string{
+		0: "BOOTSTRAP_UNSPECIFIED",
+		1: "BOOTSTRAP_PENDING",
+		2: "BOOTSTRAP_READY",
+	}
+	BootstrapStatus_value = map[string]int32{
+		"BOOTSTRAP_UNSPECIFIED": 0,
+		"BOOTSTRAP_PENDING":     1,
+		"BOOTSTRAP_READY":       2,
+	}
+)
+
+func (x BootstrapStatus) Enum() *BootstrapStatus {
+	p := new(BootstrapStatus)
+	*p = x
+	return p
+}
+
+func (x BootstrapStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (BootstrapStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_kubemeta_scheduler_proto_enumTypes[0].Descriptor()
+}
+
+func (BootstrapStatus) Type() protoreflect.EnumType {
+	return &file_kubemeta_scheduler_proto_enumTypes[0]
+}
+
+func (x BootstrapStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use BootstrapStatus.Descriptor instead.
+func (BootstrapStatus) EnumDescriptor() ([]byte, []int) {
+	return file_kubemeta_scheduler_proto_rawDescGZIP(), []int{0}
+}
+
 // Scheduler 身份/地址
 type SchedulerMember struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -269,8 +318,7 @@ func (x *IsBootstrappedResponse) GetBootstrapped() bool {
 type BootstrapRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *RequestHeader         `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
-	Region        *Region                `protobuf:"bytes,3,opt,name=region,proto3" json:"region,omitempty"`
-	StoreId       uint64                 `protobuf:"varint,4,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
+	StoreId       uint64                 `protobuf:"varint,2,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -312,13 +360,6 @@ func (x *BootstrapRequest) GetHeader() *RequestHeader {
 	return nil
 }
 
-func (x *BootstrapRequest) GetRegion() *Region {
-	if x != nil {
-		return x.Region
-	}
-	return nil
-}
-
 func (x *BootstrapRequest) GetStoreId() uint64 {
 	if x != nil {
 		return x.StoreId
@@ -329,6 +370,8 @@ func (x *BootstrapRequest) GetStoreId() uint64 {
 type BootstrapResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Header        *ResponseHeader        `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
+	Status        BootstrapStatus        `protobuf:"varint,2,opt,name=status,proto3,enum=kubemeta.BootstrapStatus" json:"status,omitempty"`
+	Region        *Region                `protobuf:"bytes,3,opt,name=region,proto3" json:"region,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -366,6 +409,20 @@ func (*BootstrapResponse) Descriptor() ([]byte, []int) {
 func (x *BootstrapResponse) GetHeader() *ResponseHeader {
 	if x != nil {
 		return x.Header
+	}
+	return nil
+}
+
+func (x *BootstrapResponse) GetStatus() BootstrapStatus {
+	if x != nil {
+		return x.Status
+	}
+	return BootstrapStatus_BOOTSTRAP_UNSPECIFIED
+}
+
+func (x *BootstrapResponse) GetRegion() *Region {
+	if x != nil {
+		return x.Region
 	}
 	return nil
 }
@@ -1525,13 +1582,14 @@ const file_kubemeta_scheduler_proto_rawDesc = "" +
 	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\"n\n" +
 	"\x16IsBootstrappedResponse\x120\n" +
 	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12\"\n" +
-	"\fbootstrapped\x18\x02 \x01(\bR\fbootstrapped\"\x95\x01\n" +
+	"\fbootstrapped\x18\x02 \x01(\bR\fbootstrapped\"^\n" +
 	"\x10BootstrapRequest\x12/\n" +
-	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12(\n" +
-	"\x06region\x18\x03 \x01(\v2\x10.kubemeta.RegionR\x06region\x12\x19\n" +
-	"\bstore_id\x18\x04 \x01(\x04R\astoreIdJ\x04\b\x02\x10\x03R\x05store\"E\n" +
+	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x19\n" +
+	"\bstore_id\x18\x02 \x01(\x04R\astoreId\"\xa2\x01\n" +
 	"\x11BootstrapResponse\x120\n" +
-	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\"W\n" +
+	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x121\n" +
+	"\x06status\x18\x02 \x01(\x0e2\x19.kubemeta.BootstrapStatusR\x06status\x12(\n" +
+	"\x06region\x18\x03 \x01(\v2\x10.kubemeta.RegionR\x06region\"W\n" +
 	"\x0eAllocIdRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x17.kubemeta.RequestHeaderR\x06header\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\rR\x05count\"t\n" +
@@ -1610,7 +1668,11 @@ const file_kubemeta_scheduler_proto_rawDesc = "" +
 	"\x13ScanRegionsResponse\x120\n" +
 	"\x06header\x18\x01 \x01(\v2\x18.kubemeta.ResponseHeaderR\x06header\x12-\n" +
 	"\x06routes\x18\x02 \x03(\v2\x15.kubemeta.RegionRouteR\x06routes\x12\x12\n" +
-	"\x04more\x18\x03 \x01(\bR\x04more2\xd1\a\n" +
+	"\x04more\x18\x03 \x01(\bR\x04more*X\n" +
+	"\x0fBootstrapStatus\x12\x19\n" +
+	"\x15BOOTSTRAP_UNSPECIFIED\x10\x00\x12\x15\n" +
+	"\x11BOOTSTRAP_PENDING\x10\x01\x12\x13\n" +
+	"\x0fBOOTSTRAP_READY\x10\x022\xd1\a\n" +
 	"\tScheduler\x12G\n" +
 	"\n" +
 	"GetMembers\x12\x1b.kubemeta.GetMembersRequest\x1a\x1c.kubemeta.GetMembersResponse\x12S\n" +
@@ -1639,112 +1701,115 @@ func file_kubemeta_scheduler_proto_rawDescGZIP() []byte {
 	return file_kubemeta_scheduler_proto_rawDescData
 }
 
+var file_kubemeta_scheduler_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_kubemeta_scheduler_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_kubemeta_scheduler_proto_goTypes = []any{
-	(*SchedulerMember)(nil),         // 0: kubemeta.SchedulerMember
-	(*GetMembersRequest)(nil),       // 1: kubemeta.GetMembersRequest
-	(*GetMembersResponse)(nil),      // 2: kubemeta.GetMembersResponse
-	(*IsBootstrappedRequest)(nil),   // 3: kubemeta.IsBootstrappedRequest
-	(*IsBootstrappedResponse)(nil),  // 4: kubemeta.IsBootstrappedResponse
-	(*BootstrapRequest)(nil),        // 5: kubemeta.BootstrapRequest
-	(*BootstrapResponse)(nil),       // 6: kubemeta.BootstrapResponse
-	(*AllocIdRequest)(nil),          // 7: kubemeta.AllocIdRequest
-	(*AllocIdResponse)(nil),         // 8: kubemeta.AllocIdResponse
-	(*PutStoreRequest)(nil),         // 9: kubemeta.PutStoreRequest
-	(*PutStoreResponse)(nil),        // 10: kubemeta.PutStoreResponse
-	(*GetStoreRequest)(nil),         // 11: kubemeta.GetStoreRequest
-	(*GetStoreResponse)(nil),        // 12: kubemeta.GetStoreResponse
-	(*GetAllStoresRequest)(nil),     // 13: kubemeta.GetAllStoresRequest
-	(*GetAllStoresResponse)(nil),    // 14: kubemeta.GetAllStoresResponse
-	(*StoreHeartbeatRequest)(nil),   // 15: kubemeta.StoreHeartbeatRequest
-	(*StoreHeartbeatResponse)(nil),  // 16: kubemeta.StoreHeartbeatResponse
-	(*RegionHeartbeatRequest)(nil),  // 17: kubemeta.RegionHeartbeatRequest
-	(*RegionHeartbeatResponse)(nil), // 18: kubemeta.RegionHeartbeatResponse
-	(*TsoRequest)(nil),              // 19: kubemeta.TsoRequest
-	(*TsoResponse)(nil),             // 20: kubemeta.TsoResponse
-	(*GetRegionRequest)(nil),        // 21: kubemeta.GetRegionRequest
-	(*GetRegionResponse)(nil),       // 22: kubemeta.GetRegionResponse
-	(*GetRegionByIdRequest)(nil),    // 23: kubemeta.GetRegionByIdRequest
-	(*GetRegionByIdResponse)(nil),   // 24: kubemeta.GetRegionByIdResponse
-	(*ScanRegionsRequest)(nil),      // 25: kubemeta.ScanRegionsRequest
-	(*ScanRegionsResponse)(nil),     // 26: kubemeta.ScanRegionsResponse
-	(*ResponseHeader)(nil),          // 27: kubemeta.ResponseHeader
-	(*RequestHeader)(nil),           // 28: kubemeta.RequestHeader
-	(*Region)(nil),                  // 29: kubemeta.Region
-	(*Store)(nil),                   // 30: kubemeta.Store
-	(StoreState)(0),                 // 31: kubemeta.StoreState
-	(*Peer)(nil),                    // 32: kubemeta.Peer
-	(*RegionRoute)(nil),             // 33: kubemeta.RegionRoute
+	(BootstrapStatus)(0),            // 0: kubemeta.BootstrapStatus
+	(*SchedulerMember)(nil),         // 1: kubemeta.SchedulerMember
+	(*GetMembersRequest)(nil),       // 2: kubemeta.GetMembersRequest
+	(*GetMembersResponse)(nil),      // 3: kubemeta.GetMembersResponse
+	(*IsBootstrappedRequest)(nil),   // 4: kubemeta.IsBootstrappedRequest
+	(*IsBootstrappedResponse)(nil),  // 5: kubemeta.IsBootstrappedResponse
+	(*BootstrapRequest)(nil),        // 6: kubemeta.BootstrapRequest
+	(*BootstrapResponse)(nil),       // 7: kubemeta.BootstrapResponse
+	(*AllocIdRequest)(nil),          // 8: kubemeta.AllocIdRequest
+	(*AllocIdResponse)(nil),         // 9: kubemeta.AllocIdResponse
+	(*PutStoreRequest)(nil),         // 10: kubemeta.PutStoreRequest
+	(*PutStoreResponse)(nil),        // 11: kubemeta.PutStoreResponse
+	(*GetStoreRequest)(nil),         // 12: kubemeta.GetStoreRequest
+	(*GetStoreResponse)(nil),        // 13: kubemeta.GetStoreResponse
+	(*GetAllStoresRequest)(nil),     // 14: kubemeta.GetAllStoresRequest
+	(*GetAllStoresResponse)(nil),    // 15: kubemeta.GetAllStoresResponse
+	(*StoreHeartbeatRequest)(nil),   // 16: kubemeta.StoreHeartbeatRequest
+	(*StoreHeartbeatResponse)(nil),  // 17: kubemeta.StoreHeartbeatResponse
+	(*RegionHeartbeatRequest)(nil),  // 18: kubemeta.RegionHeartbeatRequest
+	(*RegionHeartbeatResponse)(nil), // 19: kubemeta.RegionHeartbeatResponse
+	(*TsoRequest)(nil),              // 20: kubemeta.TsoRequest
+	(*TsoResponse)(nil),             // 21: kubemeta.TsoResponse
+	(*GetRegionRequest)(nil),        // 22: kubemeta.GetRegionRequest
+	(*GetRegionResponse)(nil),       // 23: kubemeta.GetRegionResponse
+	(*GetRegionByIdRequest)(nil),    // 24: kubemeta.GetRegionByIdRequest
+	(*GetRegionByIdResponse)(nil),   // 25: kubemeta.GetRegionByIdResponse
+	(*ScanRegionsRequest)(nil),      // 26: kubemeta.ScanRegionsRequest
+	(*ScanRegionsResponse)(nil),     // 27: kubemeta.ScanRegionsResponse
+	(*ResponseHeader)(nil),          // 28: kubemeta.ResponseHeader
+	(*RequestHeader)(nil),           // 29: kubemeta.RequestHeader
+	(*Region)(nil),                  // 30: kubemeta.Region
+	(*Store)(nil),                   // 31: kubemeta.Store
+	(StoreState)(0),                 // 32: kubemeta.StoreState
+	(*Peer)(nil),                    // 33: kubemeta.Peer
+	(*RegionRoute)(nil),             // 34: kubemeta.RegionRoute
 }
 var file_kubemeta_scheduler_proto_depIdxs = []int32{
-	27, // 0: kubemeta.GetMembersResponse.header:type_name -> kubemeta.ResponseHeader
-	0,  // 1: kubemeta.GetMembersResponse.members:type_name -> kubemeta.SchedulerMember
-	28, // 2: kubemeta.IsBootstrappedRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 3: kubemeta.IsBootstrappedResponse.header:type_name -> kubemeta.ResponseHeader
-	28, // 4: kubemeta.BootstrapRequest.header:type_name -> kubemeta.RequestHeader
-	29, // 5: kubemeta.BootstrapRequest.region:type_name -> kubemeta.Region
-	27, // 6: kubemeta.BootstrapResponse.header:type_name -> kubemeta.ResponseHeader
-	28, // 7: kubemeta.AllocIdRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 8: kubemeta.AllocIdResponse.header:type_name -> kubemeta.ResponseHeader
-	28, // 9: kubemeta.PutStoreRequest.header:type_name -> kubemeta.RequestHeader
-	30, // 10: kubemeta.PutStoreRequest.store:type_name -> kubemeta.Store
-	27, // 11: kubemeta.PutStoreResponse.header:type_name -> kubemeta.ResponseHeader
-	30, // 12: kubemeta.PutStoreResponse.store:type_name -> kubemeta.Store
-	28, // 13: kubemeta.GetStoreRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 14: kubemeta.GetStoreResponse.header:type_name -> kubemeta.ResponseHeader
-	30, // 15: kubemeta.GetStoreResponse.store:type_name -> kubemeta.Store
-	28, // 16: kubemeta.GetAllStoresRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 17: kubemeta.GetAllStoresResponse.header:type_name -> kubemeta.ResponseHeader
-	30, // 18: kubemeta.GetAllStoresResponse.stores:type_name -> kubemeta.Store
-	28, // 19: kubemeta.StoreHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 20: kubemeta.StoreHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader
-	31, // 21: kubemeta.StoreHeartbeatResponse.store_state:type_name -> kubemeta.StoreState
-	28, // 22: kubemeta.RegionHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
-	29, // 23: kubemeta.RegionHeartbeatRequest.region:type_name -> kubemeta.Region
-	32, // 24: kubemeta.RegionHeartbeatRequest.leader:type_name -> kubemeta.Peer
-	27, // 25: kubemeta.RegionHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader
-	28, // 26: kubemeta.TsoRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 27: kubemeta.TsoResponse.header:type_name -> kubemeta.ResponseHeader
-	28, // 28: kubemeta.GetRegionRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 29: kubemeta.GetRegionResponse.header:type_name -> kubemeta.ResponseHeader
-	33, // 30: kubemeta.GetRegionResponse.route:type_name -> kubemeta.RegionRoute
-	28, // 31: kubemeta.GetRegionByIdRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 32: kubemeta.GetRegionByIdResponse.header:type_name -> kubemeta.ResponseHeader
-	33, // 33: kubemeta.GetRegionByIdResponse.route:type_name -> kubemeta.RegionRoute
-	28, // 34: kubemeta.ScanRegionsRequest.header:type_name -> kubemeta.RequestHeader
-	27, // 35: kubemeta.ScanRegionsResponse.header:type_name -> kubemeta.ResponseHeader
-	33, // 36: kubemeta.ScanRegionsResponse.routes:type_name -> kubemeta.RegionRoute
-	1,  // 37: kubemeta.Scheduler.GetMembers:input_type -> kubemeta.GetMembersRequest
-	3,  // 38: kubemeta.Scheduler.IsBootstrapped:input_type -> kubemeta.IsBootstrappedRequest
-	5,  // 39: kubemeta.Scheduler.Bootstrap:input_type -> kubemeta.BootstrapRequest
-	7,  // 40: kubemeta.Scheduler.AllocId:input_type -> kubemeta.AllocIdRequest
-	9,  // 41: kubemeta.Scheduler.PutStore:input_type -> kubemeta.PutStoreRequest
-	11, // 42: kubemeta.Scheduler.GetStore:input_type -> kubemeta.GetStoreRequest
-	13, // 43: kubemeta.Scheduler.GetAllStores:input_type -> kubemeta.GetAllStoresRequest
-	15, // 44: kubemeta.Scheduler.StoreHeartbeat:input_type -> kubemeta.StoreHeartbeatRequest
-	17, // 45: kubemeta.Scheduler.RegionHeartbeat:input_type -> kubemeta.RegionHeartbeatRequest
-	19, // 46: kubemeta.Scheduler.Tso:input_type -> kubemeta.TsoRequest
-	21, // 47: kubemeta.Scheduler.GetRegion:input_type -> kubemeta.GetRegionRequest
-	23, // 48: kubemeta.Scheduler.GetRegionById:input_type -> kubemeta.GetRegionByIdRequest
-	25, // 49: kubemeta.Scheduler.ScanRegions:input_type -> kubemeta.ScanRegionsRequest
-	2,  // 50: kubemeta.Scheduler.GetMembers:output_type -> kubemeta.GetMembersResponse
-	4,  // 51: kubemeta.Scheduler.IsBootstrapped:output_type -> kubemeta.IsBootstrappedResponse
-	6,  // 52: kubemeta.Scheduler.Bootstrap:output_type -> kubemeta.BootstrapResponse
-	8,  // 53: kubemeta.Scheduler.AllocId:output_type -> kubemeta.AllocIdResponse
-	10, // 54: kubemeta.Scheduler.PutStore:output_type -> kubemeta.PutStoreResponse
-	12, // 55: kubemeta.Scheduler.GetStore:output_type -> kubemeta.GetStoreResponse
-	14, // 56: kubemeta.Scheduler.GetAllStores:output_type -> kubemeta.GetAllStoresResponse
-	16, // 57: kubemeta.Scheduler.StoreHeartbeat:output_type -> kubemeta.StoreHeartbeatResponse
-	18, // 58: kubemeta.Scheduler.RegionHeartbeat:output_type -> kubemeta.RegionHeartbeatResponse
-	20, // 59: kubemeta.Scheduler.Tso:output_type -> kubemeta.TsoResponse
-	22, // 60: kubemeta.Scheduler.GetRegion:output_type -> kubemeta.GetRegionResponse
-	24, // 61: kubemeta.Scheduler.GetRegionById:output_type -> kubemeta.GetRegionByIdResponse
-	26, // 62: kubemeta.Scheduler.ScanRegions:output_type -> kubemeta.ScanRegionsResponse
-	50, // [50:63] is the sub-list for method output_type
-	37, // [37:50] is the sub-list for method input_type
-	37, // [37:37] is the sub-list for extension type_name
-	37, // [37:37] is the sub-list for extension extendee
-	0,  // [0:37] is the sub-list for field type_name
+	28, // 0: kubemeta.GetMembersResponse.header:type_name -> kubemeta.ResponseHeader
+	1,  // 1: kubemeta.GetMembersResponse.members:type_name -> kubemeta.SchedulerMember
+	29, // 2: kubemeta.IsBootstrappedRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 3: kubemeta.IsBootstrappedResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 4: kubemeta.BootstrapRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 5: kubemeta.BootstrapResponse.header:type_name -> kubemeta.ResponseHeader
+	0,  // 6: kubemeta.BootstrapResponse.status:type_name -> kubemeta.BootstrapStatus
+	30, // 7: kubemeta.BootstrapResponse.region:type_name -> kubemeta.Region
+	29, // 8: kubemeta.AllocIdRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 9: kubemeta.AllocIdResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 10: kubemeta.PutStoreRequest.header:type_name -> kubemeta.RequestHeader
+	31, // 11: kubemeta.PutStoreRequest.store:type_name -> kubemeta.Store
+	28, // 12: kubemeta.PutStoreResponse.header:type_name -> kubemeta.ResponseHeader
+	31, // 13: kubemeta.PutStoreResponse.store:type_name -> kubemeta.Store
+	29, // 14: kubemeta.GetStoreRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 15: kubemeta.GetStoreResponse.header:type_name -> kubemeta.ResponseHeader
+	31, // 16: kubemeta.GetStoreResponse.store:type_name -> kubemeta.Store
+	29, // 17: kubemeta.GetAllStoresRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 18: kubemeta.GetAllStoresResponse.header:type_name -> kubemeta.ResponseHeader
+	31, // 19: kubemeta.GetAllStoresResponse.stores:type_name -> kubemeta.Store
+	29, // 20: kubemeta.StoreHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 21: kubemeta.StoreHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader
+	32, // 22: kubemeta.StoreHeartbeatResponse.store_state:type_name -> kubemeta.StoreState
+	29, // 23: kubemeta.RegionHeartbeatRequest.header:type_name -> kubemeta.RequestHeader
+	30, // 24: kubemeta.RegionHeartbeatRequest.region:type_name -> kubemeta.Region
+	33, // 25: kubemeta.RegionHeartbeatRequest.leader:type_name -> kubemeta.Peer
+	28, // 26: kubemeta.RegionHeartbeatResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 27: kubemeta.TsoRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 28: kubemeta.TsoResponse.header:type_name -> kubemeta.ResponseHeader
+	29, // 29: kubemeta.GetRegionRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 30: kubemeta.GetRegionResponse.header:type_name -> kubemeta.ResponseHeader
+	34, // 31: kubemeta.GetRegionResponse.route:type_name -> kubemeta.RegionRoute
+	29, // 32: kubemeta.GetRegionByIdRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 33: kubemeta.GetRegionByIdResponse.header:type_name -> kubemeta.ResponseHeader
+	34, // 34: kubemeta.GetRegionByIdResponse.route:type_name -> kubemeta.RegionRoute
+	29, // 35: kubemeta.ScanRegionsRequest.header:type_name -> kubemeta.RequestHeader
+	28, // 36: kubemeta.ScanRegionsResponse.header:type_name -> kubemeta.ResponseHeader
+	34, // 37: kubemeta.ScanRegionsResponse.routes:type_name -> kubemeta.RegionRoute
+	2,  // 38: kubemeta.Scheduler.GetMembers:input_type -> kubemeta.GetMembersRequest
+	4,  // 39: kubemeta.Scheduler.IsBootstrapped:input_type -> kubemeta.IsBootstrappedRequest
+	6,  // 40: kubemeta.Scheduler.Bootstrap:input_type -> kubemeta.BootstrapRequest
+	8,  // 41: kubemeta.Scheduler.AllocId:input_type -> kubemeta.AllocIdRequest
+	10, // 42: kubemeta.Scheduler.PutStore:input_type -> kubemeta.PutStoreRequest
+	12, // 43: kubemeta.Scheduler.GetStore:input_type -> kubemeta.GetStoreRequest
+	14, // 44: kubemeta.Scheduler.GetAllStores:input_type -> kubemeta.GetAllStoresRequest
+	16, // 45: kubemeta.Scheduler.StoreHeartbeat:input_type -> kubemeta.StoreHeartbeatRequest
+	18, // 46: kubemeta.Scheduler.RegionHeartbeat:input_type -> kubemeta.RegionHeartbeatRequest
+	20, // 47: kubemeta.Scheduler.Tso:input_type -> kubemeta.TsoRequest
+	22, // 48: kubemeta.Scheduler.GetRegion:input_type -> kubemeta.GetRegionRequest
+	24, // 49: kubemeta.Scheduler.GetRegionById:input_type -> kubemeta.GetRegionByIdRequest
+	26, // 50: kubemeta.Scheduler.ScanRegions:input_type -> kubemeta.ScanRegionsRequest
+	3,  // 51: kubemeta.Scheduler.GetMembers:output_type -> kubemeta.GetMembersResponse
+	5,  // 52: kubemeta.Scheduler.IsBootstrapped:output_type -> kubemeta.IsBootstrappedResponse
+	7,  // 53: kubemeta.Scheduler.Bootstrap:output_type -> kubemeta.BootstrapResponse
+	9,  // 54: kubemeta.Scheduler.AllocId:output_type -> kubemeta.AllocIdResponse
+	11, // 55: kubemeta.Scheduler.PutStore:output_type -> kubemeta.PutStoreResponse
+	13, // 56: kubemeta.Scheduler.GetStore:output_type -> kubemeta.GetStoreResponse
+	15, // 57: kubemeta.Scheduler.GetAllStores:output_type -> kubemeta.GetAllStoresResponse
+	17, // 58: kubemeta.Scheduler.StoreHeartbeat:output_type -> kubemeta.StoreHeartbeatResponse
+	19, // 59: kubemeta.Scheduler.RegionHeartbeat:output_type -> kubemeta.RegionHeartbeatResponse
+	21, // 60: kubemeta.Scheduler.Tso:output_type -> kubemeta.TsoResponse
+	23, // 61: kubemeta.Scheduler.GetRegion:output_type -> kubemeta.GetRegionResponse
+	25, // 62: kubemeta.Scheduler.GetRegionById:output_type -> kubemeta.GetRegionByIdResponse
+	27, // 63: kubemeta.Scheduler.ScanRegions:output_type -> kubemeta.ScanRegionsResponse
+	51, // [51:64] is the sub-list for method output_type
+	38, // [38:51] is the sub-list for method input_type
+	38, // [38:38] is the sub-list for extension type_name
+	38, // [38:38] is the sub-list for extension extendee
+	0,  // [0:38] is the sub-list for field type_name
 }
 
 func init() { file_kubemeta_scheduler_proto_init() }
@@ -1761,13 +1826,14 @@ func file_kubemeta_scheduler_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kubemeta_scheduler_proto_rawDesc), len(file_kubemeta_scheduler_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_kubemeta_scheduler_proto_goTypes,
 		DependencyIndexes: file_kubemeta_scheduler_proto_depIdxs,
+		EnumInfos:         file_kubemeta_scheduler_proto_enumTypes,
 		MessageInfos:      file_kubemeta_scheduler_proto_msgTypes,
 	}.Build()
 	File_kubemeta_scheduler_proto = out.File

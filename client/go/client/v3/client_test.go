@@ -94,11 +94,6 @@ func TestUnimplementedEntriesPanic(t *testing.T) {
 		{"Watcher.Close", func() { _ = client.Watcher.Close() }},
 		{"Lease.Grant", func() { _, _ = client.Lease.Grant(context.Background(), 1) }},
 		{"Maintenance.Status", func() { _, _ = client.Maintenance.Status(context.Background(), "127.0.0.1:2379") }},
-		{"Cluster.MemberList", func() { _, _ = client.Cluster.MemberList(context.Background()) }},
-		{"Cluster.MemberAdd", func() { _, _ = client.Cluster.MemberAdd(context.Background(), []string{"127.0.0.1:2381"}) }},
-		{"Cluster.MemberAddAsLearner", func() { _, _ = client.Cluster.MemberAddAsLearner(context.Background(), []string{"127.0.0.1:2381"}) }},
-		{"Cluster.MemberRemove", func() { _, _ = client.Cluster.MemberRemove(context.Background(), 1) }},
-		{"Cluster.MemberPromote", func() { _, _ = client.Cluster.MemberPromote(context.Background(), 1) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

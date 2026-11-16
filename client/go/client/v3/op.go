@@ -38,7 +38,6 @@ type Op struct {
 	prevKV    bool
 
 	progressNotify bool
-	createdNotify  bool
 }
 
 // OpOption 按传入顺序修改 Op；后传入的覆盖先传入的。
@@ -206,7 +205,7 @@ func WithLease(leaseID LeaseID) OpOption {
 // 即构造 panic。
 func WithPrevKV() OpOption {
 	return func(op *Op) {
-		op.requireOpt("WithPrevKV", tPut, tDeleteRange)
+		op.requireOpt("WithPrevKV", tRange, tPut, tDeleteRange)
 		op.prevKV = true
 	}
 }
@@ -217,15 +216,6 @@ func WithProgressNotify() OpOption {
 	return func(op *Op) {
 		op.requireOpt("WithProgressNotify", tRange)
 		op.progressNotify = true
-	}
-}
-
-// WithCreatedNotify 让 watch 在创建时收到通知；在当前 op 记录中只对 range 形态
-// 记录，put/delete 传入即构造 panic。
-func WithCreatedNotify() OpOption {
-	return func(op *Op) {
-		op.requireOpt("WithCreatedNotify", tRange)
-		op.createdNotify = true
 	}
 }
 

@@ -17,21 +17,6 @@ type CompactResponse pb.CompactionResponse
 // StatusResponse 是 Status 的结果，字段沿用兼容 StatusResponse。
 type StatusResponse pb.StatusResponse
 
-// Member 是集群成员，字段沿用兼容 Member。
-type Member pb.Member
-
-// MemberAddResponse 是 MemberAdd/MemberAddAsLearner 的结果。
-type MemberAddResponse pb.MemberAddResponse
-
-// MemberRemoveResponse 是 MemberRemove 的结果。
-type MemberRemoveResponse pb.MemberRemoveResponse
-
-// MemberListResponse 是 MemberList 的结果。
-type MemberListResponse pb.MemberListResponse
-
-// MemberPromoteResponse 是 MemberPromote 的结果。
-type MemberPromoteResponse pb.MemberPromoteResponse
-
 // LeaseID 是租约 ID。
 type LeaseID int64
 

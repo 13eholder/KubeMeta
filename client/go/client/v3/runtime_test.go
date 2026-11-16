@@ -89,16 +89,17 @@ func stubNotLeader(leaderStore uint64) *native.Error {
 type schedulerStub struct {
 	native.UnimplementedSchedulerServer
 
-	mu           sync.Mutex
-	cluster      uint64
-	storeAddress string
-	route        *native.RegionRoute
-	regionErr    *native.Error
-	leaderAbsent int
-	hang         chan struct{}
-	members      int
-	regions      int
-	stores       int
+	mu             sync.Mutex
+	cluster        uint64
+	storeAddress   string
+	storeAddresses map[uint64]string
+	route          *native.RegionRoute
+	regionErr      *native.Error
+	leaderAbsent   int
+	hang           chan struct{}
+	members        int
+	regions        int
+	stores         int
 }
 
 func (s *schedulerStub) GetMembers(ctx context.Context, _ *native.GetMembersRequest) (*native.GetMembersResponse, error) {
@@ -154,6 +155,11 @@ func (s *schedulerStub) GetStore(_ context.Context, req *native.GetStoreRequest)
 	s.mu.Lock()
 	s.stores++
 	cluster, address := s.cluster, s.storeAddress
+	if s.storeAddresses != nil {
+		if specific, ok := s.storeAddresses[req.GetStoreId()]; ok {
+			address = specific
+		}
+	}
 	s.mu.Unlock()
 	if req.GetHeader().GetClusterId() != cluster {
 		return &native.GetStoreResponse{Header: &native.ResponseHeader{
@@ -195,6 +201,21 @@ func (s *schedulerStub) setLeaderAbsent(calls int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.leaderAbsent = calls
+}
+
+func (s *schedulerStub) setStoreAddress(storeID uint64, address string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.storeAddresses == nil {
+		s.storeAddresses = make(map[uint64]string)
+	}
+	s.storeAddresses[storeID] = address
+}
+
+func (s *schedulerStub) setRoute(route *native.RegionRoute) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.route = route
 }
 
 type kvStub struct {
