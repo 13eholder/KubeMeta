@@ -26,7 +26,7 @@
   <g>
     <rect x="190" y="162" width="480" height="78" rx="8" fill="#fff" stroke="#0969da" stroke-width="1.2"/>
     <text x="430" y="186" text-anchor="middle" font-size="14" font-weight="600" fill="#0969da">client/v3 门面层</text>
-    <text x="430" y="206" text-anchor="middle" font-size="12" fill="#1f2328">Client / KV / Txn / Watcher / Maintenance / Cluster 接口</text>
+    <text x="430" y="206" text-anchor="middle" font-size="12" fill="#1f2328">Client / KV / Txn / Watcher / Lease / Maintenance 接口</text>
     <text x="430" y="224" text-anchor="middle" font-size="12" fill="#57606a">Config、Op/Cmp/事务选项与结果类型的 etcd 形状声明</text>
   </g>
 

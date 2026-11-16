@@ -27,9 +27,9 @@ client/go/
 
 提供 etcd clientv3 的调用形状声明，并承载连接、集群绑定、路由缓存、有限重试与生命周期：
 
-- `Config` 与 `Client`（嵌入 `Cluster/KV/Lease/Watcher/Maintenance` 接口字段）；
-- `KV` 接口只保留 K8s 实际使用的 `Get`/`Txn`/`Compact`；`Txn` 接口提供 `If/Then/Else/Commit` 链式表达；`Get` 与 `Txn.Commit` 是真实实现，`Compact` 与 Watcher/Lease/Maintenance/Cluster 入口保持显式 panic；
-- 请求表达构造器：`OpGet/OpPut/OpDelete` 与 `WithRange/WithPrefix/WithRev/WithLimit` 等选项；比较条件 `Version(key)`、`ModRevision(key)` 经 `Compare(cmp, "=", v)` 组装。
+- `Config` 与 `Client`（仅嵌入 `KV/Lease/Watcher/Maintenance` 四组 K8s 运行时服务接口字段）；
+- `KV` 接口只保留 K8s 实际使用的 `Get`/`Txn`/`Compact`；`Txn` 接口提供 `If/Then/Else/Commit` 链式表达；`Get` 与 `Txn.Commit` 是真实实现，`Compact` 与 `Watcher`/`Lease`/`Maintenance` 入口保持显式 panic；
+- 请求表达构造器：`OpGet/OpPut/OpDelete` 与 `WithRange/WithPrefix/WithRev/WithLimit/WithCountOnly/WithKeysOnly/WithProgressNotify/WithPrevKV/WithLease` 等选项（`WithPrevKV` 可作为 Watch 选项记录在读 `Op` 上而不进入 `RangeRequest`，用于 `OpPut`/`OpDelete` 时进入请求 DTO 并由 `compat` 正规化显式拒绝）；比较条件 `Version(key)`、`ModRevision(key)` 经 `Compare(cmp, "=", v)` 组装。
 
 `New` 以 `Config.Endpoints` 为 Scheduler 引导地址（`http://host:port` 或 `host:port`，仅 http），在有界发现（默认 5 秒，取 `Context`/`DialTimeout` 更早期限，零值 `Context` 等价 `Background`）内经 `GetMembers` 校验响应并绑定非零 `cluster_id`；失败关闭部分连接，不返回半构造的 `Client`，`Endpoints()` 始终返回引导地址副本（不做端点同步）。
 
@@ -37,9 +37,9 @@ Config 支持矩阵：消费 `Endpoints`、`DialTimeout`、`Context`、`MaxUnary
 
 `Get`/`Txn.Commit` 的执行顺序：compat 阶段一 → 发现完整覆盖目标范围的Region及leader → 经GetStore取得并缓存当前Store业务地址 → compat阶段二绑定真实身份 → 发起数据RPC。地址缓存按实际target和连接实例失效，刷新保留序号水位，迟到查询或旧连接失败不能覆盖、删除或关闭新实例。Store重启换端点后，同一个Client可重新发现；发现侧StoreNotFound在原context、次数与退避预算内等待。不使用默认Region/epoch，越出路由范围在发送前拒绝。
 
-每次调用把原 context 与客户端关闭 context 合并。尝试上限为 1+`MaxUnaryRetries`（零值 3 次总尝试），默认退避 50ms，等待可取消：读的 transport 失败与暂时拒绝在预算内重试；写只重试确定未生效的拒绝（`NotAdmitted`、`RegionNotFound`/`RegionMismatch`/`EpochMismatch`/`KeyOutOfRegion`），已发出的 transport 失败与 `OutcomeUnknown` 保守返回、不重放——禁用 gRPC 默认重试，不装重试 interceptor。
+每次调用把原 context 与客户端关闭 context 合并。尝试上限为 1+`MaxUnaryRetries`（零值 3 次总尝试），默认退避 50ms，等待可取消：读的 transport 失败与暂时拒绝在预算内重试；写只重试确定未生效的拒绝（`NotAdmitted`、`NotLeader`、`RegionNotFound`、`RouteMismatch`），已发出的 transport 失败与 `OutcomeUnknown` 保守返回、严禁重放——禁用 gRPC 默认重试，不装重试 interceptor。
 
-NotLeader提示仍指向本次使用的Store时刷新该地址，避免陈旧但可达端点造成自重试循环。已经发送的写发生transport或未知结果时，当前调用立即返回且不重放；地址失效仅帮助后续独立调用。调用方应按结果确定性处理启动、选主和重新登记期间的正常错误。
+`NotLeader` 提示仍指向本次使用的 Store 时刷新该地址，避免陈旧但可达端点造成自重试循环。已经发送的写发生 transport 失败或收到 `OutcomeUnknown` 时，当前调用立即返回且严禁重放，但客户端会消费 `OutcomeUnknown` 中的 leader hint（如 `FORWARD_TO_LEADER`）更新路由缓存，无新 leader hint 时失效旧路由/地址缓存，从而加速后续独立请求收敛。调用方应按结果确定性处理启动、选主和重新登记期间的正常错误。
 
 响应 `cluster_id` 与绑定值不匹配时返回 canonical sentinel `rpctypes.ErrClusterIDMismatch`（经 compat 的身份不匹配路径与 `MapError`；服务端未给出结构化原因时是协议失败，不伪造 sentinel），客户端记 sticky 失败：后续调用直接返回同一 sentinel 且不再发起 RPC，不自动重新绑定，调用方须新建 `Client`。`Close` 幂等，先取消后台与在途等待，再释放 Scheduler 与 Store 的全部连接；`Ctx` 在 `Close` 后结束。各连接关闭异常由 Client 通过配置的 zap 记录为 `connection.close_failed`，继续关闭其余连接，`Close() error` 返回 nil；默认 Nop logger 保持，调用方拥有注入 logger 的 flush/关闭。
 
@@ -53,8 +53,8 @@ module 内唯一的纯适配点，只消费生成 DTO、`rpctypes` 与标准 gRP
 | `BindRangeRequest` | 请求·阶段二 | 参数 + 真实 header/RegionContext → 原生 `RangeRequest`；身份或 epoch 缺失即拒绝 |
 | `NormalizeTxnRequest` | 请求·阶段一 | etcd 受限 `TxnRequest` → 单个同 key 的 CAS 参数（单点 CAS 收敛）；四模板之外的组合显式拒绝 |
 | `BindTxnRequest` | 请求·阶段二 | 参数 + 真实 header/RegionContext → 原生单个 `CasRequest`；身份或 epoch 缺失即拒绝 |
-| `DecodeRangeResponse` | 响应 | 原生响应 → etcd `RangeResponse`；头字段 cluster/member/revision/term 同次组装，member 取 store_id |
-| `DecodeCasResponse` | 响应 | 原生 CAS 结果 → etcd `TxnResponse`（Applied*/Failed* 按领域分支编码） |
+| `DecodeRangeResponse` | 响应 | 原生响应 → etcd `RangeResponse`；头字段 cluster/member/revision/term 同次组装（member 取 `store_id`），校验 `count >= len(kvs)`，原生 `RangeResult` 不含 `more`，由 `len(kvs) > 0 && count > int64(len(kvs))` 还原 `RangeResponse.More` |
+| `DecodeCasResponse` | 响应 | 原生 CAS 结果 → etcd `TxnResponse`：`AppliedPut`（空消息，无回传 KV）→ `Succeeded=true`；`AppliedDelete`（仅含 `bool deleted`）→ `Succeeded=true` 且按 `deleted` 置 `Deleted` 为 `1` 或 `0`；`FailedNothing` → 空响应列表；`FailedReadCurrent` → 单条 `ResponseRange`（按 `current` 是否存在填 1 或 0 条 KV） |
 | `ClassifyError` | 错误 | 原生类型化错误 → 确定性的 Effect/Retry 判定（见下表） |
 | `MapError` | 错误 | 原生错误 → 公开兼容错误：有 canonical sentinel 时返回 sentinel（保持 `err == rpctypes.Err*` 可比较），其余用有依据的标准 gRPC status 并保留原生诊断 |
 
@@ -69,28 +69,32 @@ module 内唯一的纯适配点，只消费生成 DTO、`rpctypes` 与标准 gRP
 | 原生错误 | Effect | Retry |
 |---|---|---|
 | `InvalidRequest`（参数/集群不匹配） | 读 ReadOnly / 写 NotApplied | None（集群不匹配返回 `rpctypes.ErrClusterIDMismatch` 并记 sticky 失败，永不重新绑定） |
-| `RegionNotFound` / `RegionMismatch` / `EpochMismatch` / `KeyOutOfRegion` | 读 ReadOnly / 写 NotApplied | RefreshMetadata（刷新元数据后预算内重试） |
+| `RegionNotFound` / `RouteMismatch`（服务端 `RegionMismatch` / `EpochMismatch` / `KeyOutOfRegion` 统一编码） | 读 ReadOnly / 写 NotApplied | RefreshMetadata（刷新元数据后预算内重试） |
+| `NotLeader` | 读 ReadOnly / 写 NotApplied | RefreshMetadata（按 leader hint 或重新发现后预算内重试） |
 | `NotAdmitted` | 读 ReadOnly / 写 NotApplied | Temporary |
-| `ReadUnavailable` | 读 ReadOnly；写路径收到属于不相容响应 → 保守 Unknown | 读 Temporary |
+| `ReadUnavailable` | 读 ReadOnly；写路径收到属于不相容响应 → 保守 Unknown | 读 Temporary / 写 None |
 | `FutureRevision` | 读 ReadOnly / 写 NotApplied | None |
+| `UnrepresentableRange` | 读 ReadOnly / 写保守 Unknown | None |
 | `OutcomeUnknown`（读路径收到） | ReadOnly | Temporary |
-| `OutcomeUnknown`（写路径） | **Unknown，不得重放** | None |
+| `OutcomeUnknown`（写路径） | **Unknown，严禁重放** | None（消费 leader hint 更新或失效旧路由，加速后续独立请求收敛） |
 | `AlreadyBootstrapped` / `AddressOccupied` | 保守值 | None（控制面结果，不对 KV 状态做断言） |
-| 变体缺失或未知 | 保守值（写恒 Unknown） | — |
+| `StoreNotFound` / `IdExhausted` | 保守值（写恒 Unknown） | None（与 KV 操作不相容的控制面信封，`ClassifyError` 同时返回非 nil 不相容错误） |
+| 变体缺失或未知 | 保守值（写恒 Unknown） | 读 Temporary / 写 None |
 
 `MapError` 的公开映射：
 
 | 原生错误 | 公开错误 |
 |---|---|
-| `InvalidRequest.argument`（field == "key"） | `rpctypes.ErrEmptyKey` |
-| `InvalidRequest.argument`（其余） | gRPC `InvalidArgument` + 原生诊断 |
+| `InvalidRequest.argument` | gRPC `InvalidArgument` + 原生诊断（空 key 在阶段一 `Normalize*Request` 直接返回 `rpctypes.ErrEmptyKey`） |
 | `InvalidRequest.cluster_id_mismatch` | `rpctypes.ErrClusterIDMismatch` |
 | `RegionNotFound` | gRPC `Unavailable` |
-| `RegionMismatch` / `EpochMismatch` / `KeyOutOfRegion` | gRPC `FailedPrecondition` |
+| `RouteMismatch`（服务端 `RegionMismatch` / `EpochMismatch` / `KeyOutOfRegion`） | gRPC `FailedPrecondition` |
+| `NotLeader` | `rpctypes.ErrNotLeader` |
 | `NotAdmitted` / `ReadUnavailable` | gRPC `Unavailable` |
 | `FutureRevision` | `rpctypes.ErrFutureRev` |
-| `OutcomeUnknown`（Timeout） | gRPC `DeadlineExceeded`（保留原生诊断） |
-| `OutcomeUnknown`（ReplyLost） | gRPC `Unknown`，说明可能已生效 |
+| `UnrepresentableRange` | gRPC `InvalidArgument` + 原生诊断 |
+| `OutcomeUnknown`（`TIMEOUT`） | `rpctypes.ErrTimeout`（`codes.Unavailable`） |
+| `OutcomeUnknown`（`REPLY_LOST` / `FORWARD_TO_LEADER`） | gRPC `Unavailable`（保留原生诊断，说明写结果未知、可能已生效） |
 | 其余/不相容信封 | gRPC `Unknown` 兜底，不编造原因 |
 
 
@@ -123,7 +127,7 @@ internal/compat ──────────────┘
 | `Client.Close` / `Client.Ctx` / `Client.Endpoints` | 真实实现——Close 幂等、Ctx 关闭后结束、Endpoints 返回引导地址副本 |
 | `compat.Normalize*Request/Bind*Request/Decode*/ClassifyError/MapError` | 真实实现（纯函数） |
 | `kubernetes.Interface` 五个方法 | 真实实现（消费门面 KV 调用面） |
-| `KV.Compact`、Watcher/Lease/Maintenance/Cluster 入口 | 调用即 panic——本轮不实现，不返回成功空值、关闭的 channel 或伪 header |
+| `KV.Compact`、`Watcher`/`Lease`/`Maintenance` 入口 | 调用即 panic——本轮不实现，不返回成功空值、关闭的 channel 或伪 header |
 
 ## 使用示例
 
