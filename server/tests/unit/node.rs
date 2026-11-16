@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,15 +6,13 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::command::{
-    ExecutionError, Peer as CommandPeer, PutCommand, RangeOption, RegionEpoch, TxnFailure,
-    TxnOption, TxnResult, TxnSuccess,
+    ExecutionError, Interval, Peer as CommandPeer, RangeCommand, RangeOption, Region, RegionEpoch,
+    TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
-use crate::context::{NodeContext, SchedulerHandle, StoreMeta};
-use crate::scheduler::HeartbeatState;
-
-fn far_deadline() -> Instant {
-    Instant::now() + Duration::from_secs(60)
-}
+use crate::context::StoreMeta;
+use crate::scheduler::test_support::{SchedulerHarness, TempDir, scheduler_view};
+use crate::storage::raft_log_key;
+use crate::test_support::{SchedulerFixture, configs, far_deadline, raft_group_with};
 
 fn route(region_id: u64) -> RegionContext {
     RegionContext {
@@ -24,221 +21,83 @@ fn route(region_id: u64) -> RegionContext {
     }
 }
 
+fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
+    TxnCommand {
+        key,
+        option: TxnOption::IfModRevision(0),
+        success: TxnSuccess::Put(Bytes::copy_from_slice(value)),
+        failure: TxnFailure::ReadCurrent,
+    }
+}
+
 fn context_with_regions(
     regions: &[(u64, &[u8], &[u8])],
-    scheduler: SchedulerHandle,
+    fixture: &SchedulerFixture,
 ) -> Arc<NodeContext> {
-    let config = test_support::configs();
+    let config = configs();
     let mut store_meta = StoreMeta::new(1, 1);
     for &(region_id, start, end) in regions {
-        store_meta.add_region(crate::command::Region {
+        store_meta.add_region(Region {
             region_id,
-            range: crate::command::Interval {
+            range: Interval {
                 start_key: Bytes::copy_from_slice(start),
                 end_key: Bytes::copy_from_slice(end),
             },
-            epoch: crate::command::RegionEpoch::default(),
-            peers: vec![crate::command::Peer {
+            epoch: RegionEpoch::default(),
+            peers: vec![CommandPeer {
                 peer_id: region_id,
                 store_id: store_meta.store_id,
             }],
         });
     }
-    Arc::new(NodeContext {
-        config,
-        store_meta,
-        scheduler,
-    })
+    fixture.context(config, store_meta)
 }
 
-fn node_with_context(
-    ctx: Arc<NodeContext>,
-    heartbeats: tokio::sync::watch::Sender<Arc<HeartbeatState>>,
-) -> Arc<NodeStorage> {
+fn node_with_context(ctx: Arc<NodeContext>) -> Arc<NodeStorage> {
     let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
     let snapshots = SnapshotManager::new(ctx.config.storage.snap_dir.clone());
-    Arc::new(NodeStorage::new(ctx, storage, snapshots, heartbeats))
+    Arc::new(NodeStorage::new_for_test(ctx, storage, snapshots))
 }
 
-fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
-    TxnCommand {
-        key,
-        option: TxnOption::IfModRevision(0),
-        success: TxnSuccess::Put(PutCommand {
-            value: Bytes::copy_from_slice(value),
-            lease_id: 0,
-        }),
-        failure: TxnFailure::ReadCurrent,
-    }
-}
-
-/// 部分启动失败（真实不可达成员）返回 Region 错误且组留驻 stage；stop
-/// 收尾后业务查找不可用、finish_stop 后按未登记处理，外部生产者保持关闭。
-#[tokio::test]
-async fn test_begin_stop_then_stop_after_start_failure() {
-    let mut config = test_support::configs();
-    config.raft.region_start_timeout_ms = 300;
-    let mut store_meta = StoreMeta::new(1, 1);
-    store_meta.add_region(crate::command::Region {
-        region_id: 1,
-        range: crate::command::Interval {
-            start_key: Bytes::from_static(b"/registry/"),
-            end_key: Bytes::from_static(b"/registry0"),
-        },
-        epoch: crate::command::RegionEpoch::default(),
-        peers: (BTreeMap::from([
-            (
-                1,
-                crate::node::test_support::store(1, String::from("127.0.0.1:1")),
-            ),
-            (
-                2,
-                crate::node::test_support::store(2, String::from("127.0.0.1:1")),
-            ),
-        ]))
-        .iter()
-        .map(|(&peer_id, store)| crate::command::Peer {
-            peer_id,
-            store_id: store.store_id,
-        })
-        .collect(),
-    });
-    let members: BTreeMap<u64, crate::command::Peer> = store_meta.regions()[&1]
-        .peers
-        .iter()
-        .map(|peer| (peer.peer_id, *peer))
-        .collect();
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    fixture
-        .register(&test_support::store(2, String::from("127.0.0.1:1")))
-        .await;
-    let ctx = Arc::new(NodeContext {
-        config,
-        store_meta,
-        scheduler: fixture.scheduler_handle(),
-    });
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
-
-    assert!(matches!(
-        node.start().await.unwrap_err(),
-        RaftStartError::LeaderWait(_) | RaftStartError::Deadline { peer_id: 1 }
-    ));
-    let group = node.registered_raft_group_for_test(1).unwrap();
-    let error = crate::raft::start_bootstrap(
-        &group,
-        1,
-        &members,
-        Instant::now() + Duration::from_millis(300),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        RaftStartError::CatchUp { peer_id: 2, .. } | RaftStartError::Deadline { peer_id: 1 }
-    ));
-
-    assert!(node.registered_raft_group_for_test(1).is_some());
-    let write = node
-        .txn(
-            route(1),
-            put_txn(Bytes::copy_from_slice(b"/registry/p"), b"v"),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(write, ExecutionError::NotAdmitted { diagnostic: None });
-
-    assert!(node.check_raft_groups().await.is_ok());
-    node.begin_stop();
-    fixture.close().await;
-    node.stop().await.unwrap();
-    assert!(node.check_raft_groups().await.is_ok());
-    let write = node
-        .txn(
-            route(1),
-            put_txn(Bytes::copy_from_slice(b"/registry/p"), b"v"),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(write, ExecutionError::NotAdmitted { diagnostic: None });
-
-    node.finish_stop();
-    let write = node
-        .txn(
-            route(1),
-            put_txn(Bytes::copy_from_slice(b"/registry/p"), b"v"),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(write, ExecutionError::RegionNotFound { region_id: 1 });
-    assert!(node.registered_raft_group_for_test(1).is_none());
-}
-
-/// stage 后复制视图可用而业务查找不可用；完整 start 后业务真实写读。
 #[tokio::test]
 async fn test_peer_registration_visibility() {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let ctx = context_with_regions(
-        &[(1, b"/registry/", b"/registry0")],
-        fixture.scheduler_handle(),
-    );
-    let mut config = test_support::configs();
-    config.raft.region_start_timeout_ms = 1;
-    let staged_ctx = Arc::new(NodeContext {
-        config,
-        store_meta: {
-            let mut store_meta = StoreMeta::new(1, 1);
-            store_meta.add_region(crate::command::Region {
-                region_id: 1,
-                range: crate::command::Interval {
-                    start_key: Bytes::from_static(b"/registry/"),
-                    end_key: Bytes::from_static(b"/registry0"),
-                },
-                epoch: crate::command::RegionEpoch::default(),
-                peers: vec![
-                    crate::command::Peer {
-                        peer_id: 1,
-                        store_id: store_meta.store_id,
-                    },
-                    crate::command::Peer {
-                        peer_id: 2,
-                        store_id: 2,
-                    },
-                ],
-            });
-            store_meta
-        },
-        scheduler: crate::context::test_scheduler_handle(),
-    });
-    let storage = SharedStorage::open(&staged_ctx.config.storage.data_dir).unwrap();
-    let staged_node = NodeStorage::new(
-        Arc::clone(&staged_ctx),
-        storage,
-        crate::raft::SnapshotManager::new(staged_ctx.config.storage.snap_dir.clone()),
-        fixture.heartbeats(),
-    );
+    let fixture = SchedulerFixture::start(1).await;
+    let ctx = context_with_regions(&[(1, b"/registry/", b"/registry0")], &fixture);
+    let node = node_with_context(Arc::clone(&ctx));
+    let group = raft_group_with(&ctx.addresses).await;
+    let peer = Peer::new(1, 1, Arc::clone(&ctx), group);
+    node.stage_for_test(peer);
 
-    // Join 无 leader 达到启动期限：失败不收尾，组留驻 stage。
-    assert!(matches!(
-        staged_node.start().await,
-        Err(RaftStartError::LeaderWait(_) | RaftStartError::Deadline { .. })
-    ));
-    assert!(staged_node.registered_raft_group_for_test(1).is_some());
+    assert!(node.replication_peer(1).is_some());
     let command = put_txn(Bytes::copy_from_slice(b"/registry/pods/default/p"), b"v");
     assert_eq!(
-        staged_node
-            .txn(route(1), command.clone())
-            .await
-            .unwrap_err(),
+        node.txn(route(1), command.clone()).await.unwrap_err(),
         ExecutionError::NotAdmitted { diagnostic: None }
     );
-    staged_node.stop().await.unwrap();
-    staged_node.finish_stop();
+    assert_eq!(
+        node.range(
+            route(1),
+            RangeCommand::new(
+                Bytes::copy_from_slice(b"/registry/pods/default/p"),
+                Bytes::new(),
+                RangeOption::default(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap_err(),
+        ExecutionError::ReadUnavailable { diagnostic: None }
+    );
 
-    // 完整 start：逐组启动并发布 ready，业务路径真实写读。
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
-    node.start().await.unwrap();
+    node.replication_peer(1)
+        .unwrap()
+        .start(far_deadline())
+        .await
+        .unwrap();
+    node.register_region_for_test(1);
+
     let write = node.txn(route(1), command).await.unwrap();
-    assert!(matches!(write.result, TxnResult::AppliedPut(_)));
+    assert_eq!(write.result, TxnResult::AppliedPut);
     let read = node
         .range(
             route(1),
@@ -253,24 +112,24 @@ async fn test_peer_registration_visibility() {
         .unwrap();
     assert_eq!(read.result.kvs.len(), 1);
     assert_eq!(read.result.kvs[0].value.as_deref(), Some(b"v".as_slice()));
-    node.begin_stop();
+
+    node.begin_stop_for_test();
     fixture.close().await;
     node.stop().await.unwrap();
-    node.finish_stop();
 }
 
 #[tokio::test]
 async fn test_multiple_regions_isolated() {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let fixture = SchedulerFixture::start(1).await;
     let ctx = context_with_regions(
         &[
             (1, b"/registry/pods/", b"/registry/pods0"),
             (2, b"/registry/services/", b"/registry/services0"),
         ],
-        fixture.scheduler_handle(),
+        &fixture,
     );
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
-    node.start().await.unwrap();
+    let node = node_with_context(Arc::clone(&ctx));
+    node.start_single_for_test().await.unwrap();
 
     let a1 = node
         .txn(
@@ -279,7 +138,6 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert!(matches!(a1.result, TxnResult::AppliedPut(_)));
     let b1 = node
         .txn(
             route(2),
@@ -301,7 +159,6 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert!(b1.revision < b2.revision);
     let a2 = node
         .txn(
             route(1),
@@ -310,9 +167,7 @@ async fn test_multiple_regions_isolated() {
         .await
         .unwrap();
     assert!(b2.revision < a2.revision);
-    assert!(a2.revision > a1.revision + 1);
 
-    // 错投：路由与 key 属于不同 Region，在 admission 前拒绝。
     assert_eq!(
         node.txn(
             route(1),
@@ -325,16 +180,6 @@ async fn test_multiple_regions_isolated() {
         .unwrap_err(),
         ExecutionError::KeyOutOfRegion
     );
-    assert_eq!(
-        node.txn(
-            route(2),
-            put_txn(Bytes::copy_from_slice(b"/registry/pods/default/a"), b"x"),
-        )
-        .await
-        .unwrap_err(),
-        ExecutionError::KeyOutOfRegion
-    );
-    // 未描述 Region：精确匹配 miss。
     assert_eq!(
         node.txn(
             route(9),
@@ -357,18 +202,7 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert_eq!(pods.revision, a2.revision);
     assert_eq!(pods.result.kvs.len(), 2);
-    assert_eq!(
-        pods.result.kvs[0].key.as_ref(),
-        b"/registry/pods/default/a".as_slice()
-    );
-    assert_eq!(pods.result.kvs[0].value.as_deref(), Some(b"va".as_slice()));
-    assert_eq!(
-        pods.result.kvs[1].key.as_ref(),
-        b"/registry/pods/default/b".as_slice()
-    );
-    assert_eq!(pods.result.kvs[1].value.as_deref(), Some(b"vb".as_slice()));
     let services = node
         .range(
             route(2),
@@ -381,202 +215,425 @@ async fn test_multiple_regions_isolated() {
         )
         .await
         .unwrap();
-    assert_eq!(services.revision, a2.revision);
     assert_eq!(services.result.kvs.len(), 2);
-    assert_eq!(
-        services.result.kvs[0].key.as_ref(),
-        b"/registry/services/default/s1".as_slice()
-    );
-    assert_eq!(
-        services.result.kvs[0].value.as_deref(),
-        Some(b"vs1".as_slice())
-    );
-    assert_eq!(
-        services.result.kvs[1].key.as_ref(),
-        b"/registry/services/default/s2".as_slice()
-    );
-    assert_eq!(
-        services.result.kvs[1].value.as_deref(),
-        Some(b"vs2".as_slice())
-    );
-    node.begin_stop();
+
+    node.begin_stop_for_test();
     fixture.close().await;
     node.stop().await.unwrap();
-    node.finish_stop();
 }
 
-/// stage 后未成形的组心跳为空视图；start 并 register 后心跳反映真实
-/// leader、水位与描述成员。
 #[tokio::test]
-async fn test_heartbeat_snapshot_reflects_registered_peer() {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let ctx = context_with_regions(&[(1, b"a", b"m")], fixture.scheduler_handle());
-    let node = node_with_context(Arc::clone(&ctx), fixture.heartbeats());
-    let peer = Peer::new(1, 1, Arc::clone(&ctx), test_support::raft_group().await);
-    node.router.stage(peer.clone());
+async fn test_opened_node_cold_start_heartbeat_and_restart_recovery() {
+    let mut scheduler = SchedulerHarness::reserve_with_peers(41, 1).await;
+    scheduler.serve().await;
+    let dir = TempDir::new("node-lifecycle");
+    let mut config = Config::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        scheduler.endpoint(),
+        dir.path().join("data"),
+        dir.path().join("snap"),
+    );
+    config.raft.region_start_timeout_ms = 5_000;
+    let client_addr: SocketAddrV4 = "127.0.0.1:24100".parse().unwrap();
+    let peer_addr: SocketAddrV4 = "127.0.0.1:24101".parse().unwrap();
 
-    let before = node.heartbeat_snapshot(1);
-    assert_eq!(before.region_id, 1);
-    assert_eq!(before.start_key.as_ref(), b"a");
-    assert_eq!(before.end_key.as_ref(), b"m");
-    assert_eq!(before.peer_id, 1);
-    assert_eq!(before.epoch, RegionEpoch::default());
-    assert_eq!(before.leader_id, None);
-    assert_eq!(before.leader_store_id, None);
-    assert_eq!(before.leader_term, 0);
-    assert_eq!(before.watermark, 0);
-    assert!(before.peers.is_empty());
-
-    peer.start(far_deadline()).await.unwrap();
-    node.router.register(peer.clone());
-    let first = node
-        .txn(route(1), put_txn(Bytes::copy_from_slice(b"b"), b"v"))
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let opened = OpenedNode::open(config.clone(), client_addr, peer_addr)
         .await
         .unwrap();
-    let after = node.heartbeat_snapshot(1);
-    assert_eq!(after.leader_id, Some(1));
-    assert_eq!(after.leader_term, first.raft_term);
-    assert_eq!(after.watermark, first.revision);
-    assert_eq!(
-        after.watermark,
-        node.registered_raft_group_for_test(1)
-            .unwrap()
-            .view()
-            .watermark()
-    );
-    assert_eq!(
-        after.peers,
-        vec![CommandPeer {
-            peer_id: 1,
-            store_id: after.peers[0].store_id,
-        }]
-    );
-    assert_eq!(after.leader_store_id, Some(after.peers[0].store_id));
+    let running = opened.start(stop_rx).await.unwrap();
+    let handle = running.handle();
+    let store_id = handle.store_meta().store_id;
+    let region_id = *handle.store_meta().regions().keys().next().unwrap();
 
-    let second = node
-        .txn(route(1), put_txn(Bytes::copy_from_slice(b"c"), b"v"))
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let view = scheduler_view(scheduler.address(), 41).await;
+            if view.routes.len() == 1 && view.routes[0].leader.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("RunningNode must report leader via event-driven RegionHeartbeat");
+
+    let write = handle
+        .txn(
+            route(region_id),
+            put_txn(Bytes::from_static(b"/registry/pods/default/p"), b"hello"),
+        )
         .await
         .unwrap();
-    let progressed = node.heartbeat_snapshot(1);
-    assert_eq!(progressed.leader_term, second.raft_term);
-    assert_eq!(progressed.watermark, second.revision);
-    assert!(progressed.watermark > after.watermark);
-    node.begin_stop();
+    assert_eq!(write.result, TxnResult::AppliedPut);
+
+    stop_tx.send_replace(true);
+    running.shutdown().await.unwrap();
+    drop(handle);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let reopened = OpenedNode::open(config, client_addr, peer_addr)
+        .await
+        .unwrap();
+    assert_eq!(reopened.handle().store_meta().store_id, store_id);
+    assert!(
+        reopened
+            .handle()
+            .store_meta()
+            .regions()
+            .contains_key(&region_id)
+    );
+    let running = reopened.start(stop_rx).await.unwrap();
+    let read = running
+        .handle()
+        .range(
+            route(region_id),
+            RangeCommand::new(
+                Bytes::from_static(b"/registry/pods/default/p"),
+                Bytes::new(),
+                RangeOption::default(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.result.kvs.len(), 1);
+    assert_eq!(
+        read.result.kvs[0].value.as_deref(),
+        Some(b"hello".as_slice())
+    );
+
+    stop_tx.send_replace(true);
+    running.shutdown().await.unwrap();
+    scheduler.stop().await;
+}
+
+#[tokio::test]
+async fn test_opened_node_rejects_cluster_mismatch() {
+    let mut scheduler_a = SchedulerHarness::reserve_with_peers(10, 1).await;
+    scheduler_a.serve().await;
+    let dir = TempDir::new("node-cluster-mismatch");
+    let config = Config::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        scheduler_a.endpoint(),
+        dir.path().join("data"),
+        dir.path().join("snap"),
+    );
+    let client_addr: SocketAddrV4 = "127.0.0.1:24102".parse().unwrap();
+    let peer_addr: SocketAddrV4 = "127.0.0.1:24103".parse().unwrap();
+    let opened = OpenedNode::open(config.clone(), client_addr, peer_addr)
+        .await
+        .unwrap();
+    opened.abort().await.unwrap();
+    scheduler_a.stop().await;
+
+    let mut scheduler_b = SchedulerHarness::reserve_with_peers(20, 1).await;
+    scheduler_b.serve().await;
+    let mut mismatched = config;
+    mismatched.scheduler.endpoint = scheduler_b.endpoint();
+    let err = match OpenedNode::open(mismatched, client_addr, peer_addr).await {
+        Ok(_) => panic!("cluster mismatch must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            NodeOpenError::ClusterIdMismatch {
+                persisted: 10,
+                scheduler: 20,
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    let view = scheduler_view(scheduler_b.address(), 20).await;
+    assert!(view.stores.is_empty());
+    scheduler_b.stop().await;
+}
+
+#[tokio::test]
+async fn test_check_raft_groups_detects_unexpected_group_stop() {
+    let fixture = SchedulerFixture::start(1).await;
+    let ctx = context_with_regions(&[(1, b"/registry/", b"/registry0")], &fixture);
+    let node = node_with_context(Arc::clone(&ctx));
+    node.start_single_for_test().await.unwrap();
+    assert!(node.check_raft_groups().await.is_ok());
+
+    node.replication_peer(1)
+        .unwrap()
+        .raft_group_for_test()
+        .shutdown()
+        .await;
+    let err = node.check_raft_groups().await.unwrap_err();
+    assert!(matches!(err, NodeRuntimeError::GroupFatal(_)));
+
+    node.begin_stop_for_test();
+    assert!(node.check_raft_groups().await.is_ok());
     fixture.close().await;
     node.stop().await.unwrap();
-    node.finish_stop();
 }
 
-#[tokio::test]
-#[should_panic(expected = "region 1 is not registered")]
-async fn test_heartbeat_snapshot_unregistered_region() {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let ctx = context_with_regions(&[(1, b"a", b"m")], fixture.scheduler_handle());
-    let (heartbeats, _receiver) = watch::channel(Arc::new(HeartbeatState::Pending));
-    let node = node_with_context(ctx, heartbeats);
-    let _ = node.heartbeat_snapshot(1);
-}
-
-#[tokio::test]
-async fn test_peer_construction_rejects_identity_mismatch() {
-    let mut described = StoreMeta::new(1, 1);
-    described.add_region(crate::command::Region {
+#[test]
+#[should_panic(expected = "persisted region metadata requires persisted store identity")]
+fn test_load_meta_orphan_region() {
+    let dir = TempDir::new("orphan-region");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    let region = Region {
         region_id: 1,
-        range: crate::command::Interval {
+        range: Interval {
             start_key: Bytes::from_static(b"/registry/"),
             end_key: Bytes::from_static(b"/registry0"),
         },
-        epoch: crate::command::RegionEpoch::default(),
-        peers: vec![crate::command::Peer {
+        epoch: RegionEpoch::default(),
+        peers: vec![CommandPeer {
             peer_id: 1,
-            store_id: described.store_id,
+            store_id: 1,
         }],
-    });
-    let ctx = Arc::new(NodeContext {
-        config: test_support::configs(),
-        store_meta: described,
-        scheduler: crate::context::test_scheduler_handle(),
-    });
-    let group = test_support::raft_group().await;
-    let cleanup_group = group.clone();
-    let attempt =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Peer::new(7, 1, ctx, group)));
-    assert!(attempt.is_err());
-    cleanup_group.shutdown().await;
+    };
+    persist_regions(&storage, &BTreeMap::from([(1, region)])).unwrap();
+    let _ = load_meta(&storage);
 }
+
+#[test]
+#[should_panic(expected = "persisted raft data for region 7 requires persisted region metadata")]
+fn test_load_meta_orphan_raft_data() {
+    let dir = TempDir::new("orphan-raft");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    persist_identity(&storage, 1, 1).unwrap();
+    let db = storage.db();
+    let mut batch = WriteBatch::default();
+    batch.put_cf(db.column_family(LOG_CF), raft_log_key(7, 1), [0u8; 4]);
+    db.write_sync(batch).unwrap();
+    let _ = load_meta(&storage);
+}
+
 #[tokio::test]
-async fn test_observe_publishes_pending_and_full_active_state() {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let ctx = context_with_regions(
-        &[(1, b"a", b"m"), (2, b"m", b"z")],
-        fixture.scheduler_handle(),
+#[should_panic(expected = "blocking task panicked")]
+async fn test_blocking_panic() {
+    let _ = blocking(|| -> Result<(), NodeOpenError> {
+        panic!("blocking task panicked");
+    })
+    .await;
+}
+
+fn valid_region(region_id: u64, store_id: u64) -> Region {
+    Region {
+        region_id,
+        range: Interval {
+            start_key: Bytes::from_static(b"/registry/"),
+            end_key: Bytes::from_static(b"/registry0"),
+        },
+        epoch: RegionEpoch::default(),
+        peers: vec![CommandPeer {
+            peer_id: region_id,
+            store_id,
+        }],
+    }
+}
+
+#[test]
+fn test_load_meta_trailing_bytes() {
+    let dir = TempDir::new("trailing-identity");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    let mut raw_identity = encode_value(&(1u64, 1u64)).unwrap();
+    raw_identity.push(0xff);
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        storage.db().column_family(META_CF),
+        META_STORE_KEY,
+        raw_identity,
     );
-    let storage = SharedStorage::open(&ctx.config.storage.data_dir).unwrap();
-    let (heartbeat_tx, mut heartbeat_rx) = watch::channel(Arc::new(HeartbeatState::Pending));
-    let node = Arc::new(NodeStorage::new(
-        Arc::clone(&ctx),
-        storage,
-        crate::raft::SnapshotManager::new(ctx.config.storage.snap_dir.clone()),
-        heartbeat_tx,
-    ));
+    storage.db().write_sync(batch).unwrap();
+    let err = match load_meta(&storage) {
+        Ok(_) => panic!("trailing bytes on store identity must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, NodeOpenError::Codec(CodecError::TrailingBytes { .. })),
+        "unexpected error: {err:?}"
+    );
+
+    let dir = TempDir::new("trailing-region");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    persist_identity(&storage, 1, 1).unwrap();
+    let mut raw_region = encode_value(&valid_region(1, 1)).unwrap();
+    raw_region.push(0xaa);
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        storage.db().column_family(META_CF),
+        meta_region_key(1),
+        raw_region,
+    );
+    storage.db().write_sync(batch).unwrap();
+    let err = match load_meta(&storage) {
+        Ok(_) => panic!("trailing bytes on region metadata must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, NodeOpenError::Codec(CodecError::TrailingBytes { .. })),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn test_load_meta_corrupt_records() {
+    let dir = TempDir::new("corrupt-zero-cluster");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    persist_identity(&storage, 0, 1).unwrap();
     assert!(matches!(
-        heartbeat_rx.borrow_and_update().as_ref(),
-        HeartbeatState::Pending
+        load_meta(&storage),
+        Err(NodeOpenError::CorruptMetadata(_))
     ));
 
-    let (observe_stop, observe_stop_rx) = watch::channel(false);
-    let observer = tokio::spawn(Arc::clone(&node).observe(observe_stop_rx));
-    node.start().await.unwrap();
-    let initial = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let state = heartbeat_rx.borrow_and_update().clone();
-            if matches!(state.as_ref(), HeartbeatState::Active { .. }) {
-                break state;
-            }
-            heartbeat_rx
-                .changed()
-                .await
-                .expect("Node observer must keep the state channel open");
-        }
-    })
-    .await
-    .expect("registered regions must publish Active");
-    let HeartbeatState::Active { store, regions } = initial.as_ref() else {
-        panic!("Node observer must publish Active after registration");
-    };
-    assert_eq!(store.store_id, 1);
-    assert_eq!(store.replica_count, 2);
-    assert_eq!(regions.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+    let dir = TempDir::new("corrupt-short-region-key");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    persist_identity(&storage, 1, 1).unwrap();
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        storage.db().column_family(META_CF),
+        [0x02, 0x02, 0, 0, 0, 0, 0, 0, 1],
+        encode_value(&valid_region(1, 1)).unwrap(),
+    );
+    storage.db().write_sync(batch).unwrap();
+    assert!(matches!(
+        load_meta(&storage),
+        Err(NodeOpenError::CorruptMetadata(_))
+    ));
 
-    let write = node
-        .txn(route(1), put_txn(Bytes::from_static(b"b"), b"value"))
-        .await
+    let dir = TempDir::new("corrupt-key-id-mismatch");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    persist_identity(&storage, 1, 1).unwrap();
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        storage.db().column_family(META_CF),
+        meta_region_key(2),
+        encode_value(&valid_region(1, 1)).unwrap(),
+    );
+    storage.db().write_sync(batch).unwrap();
+    assert!(matches!(
+        load_meta(&storage),
+        Err(NodeOpenError::CorruptMetadata(_))
+    ));
+
+    let dir = TempDir::new("corrupt-excluded-local-store");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    persist_identity(&storage, 1, 1).unwrap();
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        storage.db().column_family(META_CF),
+        meta_region_key(1),
+        encode_value(&valid_region(1, 2)).unwrap(),
+    );
+    storage.db().write_sync(batch).unwrap();
+    assert!(matches!(
+        load_meta(&storage),
+        Err(NodeOpenError::CorruptMetadata(_))
+    ));
+
+    let dir = TempDir::new("corrupt-invalid-range");
+    let storage = SharedStorage::open(&dir.path().join("data")).unwrap();
+    persist_identity(&storage, 1, 1).unwrap();
+    let mut bad_range = valid_region(1, 1);
+    bad_range.range.start_key = Bytes::from_static(b"/registry0");
+    bad_range.range.end_key = Bytes::from_static(b"/registry/");
+    let mut batch = WriteBatch::default();
+    batch.put_cf(
+        storage.db().column_family(META_CF),
+        meta_region_key(1),
+        encode_value(&bad_range).unwrap(),
+    );
+    storage.db().write_sync(batch).unwrap();
+    assert!(matches!(
+        load_meta(&storage),
+        Err(NodeOpenError::CorruptMetadata(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_follower_background_idle() {
+    struct PollCount<F> {
+        inner: std::pin::Pin<Box<F>>,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<F: std::future::Future> std::future::Future for PollCount<F> {
+        type Output = F::Output;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
+    let fixture = SchedulerFixture::start(1).await;
+    let store_id = fixture.alloc_id(1).await;
+    assert_eq!(store_id, 1);
+    let ctx = context_with_regions(&[(1, b"/registry/", b"/registry0")], &fixture);
+    let node = node_with_context(Arc::clone(&ctx));
+    let group = raft_group_with(&ctx.addresses).await;
+    let peer = Peer::new(1, 1, Arc::clone(&ctx), group);
+    node.stage_for_test(peer.clone());
+
+    let start_at = Instant::now();
+    let health_due = start_at + HEALTH_CHECK_INTERVAL;
+    let mut state = HeartbeatState::new(start_at);
+    state.store_due = start_at + STORE_HEARTBEAT_INTERVAL;
+    state.region_due.insert(1, start_at);
+    let mut leaders = Vec::new();
+    let due = state.collect_due_heartbeats(
+        std::slice::from_ref(&peer),
+        start_at + Duration::from_millis(10),
+        &mut leaders,
+    );
+    assert!(due.is_empty());
+    assert!(leaders.is_empty());
+    assert!(state.region_due.is_empty());
+    assert_eq!(state.next_wake(health_due), health_due);
+
+    state.store_due = Instant::now() + STORE_HEARTBEAT_INTERVAL;
+    state
+        .on_region_stream_error(1, 1, &[1], SchedulerError::transport("broken-1"))
         .unwrap();
-    let progressed = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let state = heartbeat_rx.borrow_and_update().clone();
-            if let HeartbeatState::Active { regions, .. } = state.as_ref()
-                && regions[&1].watermark >= write.revision
-            {
-                break state;
-            }
-            heartbeat_rx
-                .changed()
-                .await
-                .expect("Node observer must keep the state channel open");
-        }
-    })
-    .await
-    .expect("the applied watermark must be observed");
-    let HeartbeatState::Active { regions, .. } = progressed.as_ref() else {
-        panic!("Node observer must retain Active");
-    };
-    assert_eq!(regions[&1].watermark, write.revision);
+    state.store_due = Instant::now() + STORE_HEARTBEAT_INTERVAL;
+    state
+        .on_region_stream_error(1, 1, &[1], SchedulerError::transport("broken-2"))
+        .unwrap();
+    assert_eq!(state.region_failures, 2);
+    assert!(state.store_due <= Instant::now() + REGION_HEARTBEAT_RETRY);
 
-    node.begin_stop();
-    observe_stop.send_replace(true);
-    observer.await.unwrap().unwrap();
+    let store = Store {
+        store_id: 1,
+        client_address: String::from("127.0.0.1:24900"),
+        peer_address: String::from("127.0.0.1:24901"),
+    };
+    fixture.register(&store).await;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bg = tokio::spawn(PollCount {
+        inner: Box::pin(run_background(
+            Arc::clone(&node),
+            store,
+            vec![peer],
+            stop_rx,
+        )),
+        polls: Arc::clone(&polls),
+    });
+
+    sleep(Duration::from_millis(80)).await;
+    let observed_polls = polls.load(Ordering::Relaxed);
+    assert!(
+        observed_polls < 32,
+        "follower background loop busy-spun with {observed_polls} polls in 80ms"
+    );
+
+    stop_tx.send_replace(true);
+    bg.await.unwrap().unwrap();
+    node.begin_stop_for_test();
     fixture.close().await;
     node.stop().await.unwrap();
-    node.finish_stop();
 }

@@ -5,8 +5,7 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 
 use super::*;
 use crate::command::{
-    DeleteCommand, KeyInterval, KeyRange, KeyValue, RangeResult, TxnFailure, TxnOption, TxnResult,
-    TxnSuccess,
+    KeyInterval, KeyRange, KeyValue, RangeResult, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
 
 fn invalid_argument(error: ExecutionError) -> (&'static str, &'static str) {
@@ -201,10 +200,7 @@ fn test_cas_supported_shapes() {
             ),
             TxnOption::IfModRevision(0),
             TxnFailure::Nothing,
-            TxnSuccess::Put(PutCommand {
-                value: Bytes::from_static(b"value"),
-                lease_id: 0,
-            }),
+            TxnSuccess::Put(Bytes::from_static(b"value")),
         ),
         (
             "upsert",
@@ -216,20 +212,14 @@ fn test_cas_supported_shapes() {
             ),
             TxnOption::IfModRevision(0),
             TxnFailure::ReadCurrent,
-            TxnSuccess::Put(PutCommand {
-                value: Bytes::from_static(b"next"),
-                lease_id: 0,
-            }),
+            TxnSuccess::Put(Bytes::from_static(b"next")),
         ),
         (
             "update",
             valid_update(),
             TxnOption::IfModRevision(9),
             TxnFailure::ReadCurrent,
-            TxnSuccess::Put(PutCommand {
-                value: Bytes::from_static(b"next"),
-                lease_id: 0,
-            }),
+            TxnSuccess::Put(Bytes::from_static(b"next")),
         ),
         (
             "version",
@@ -241,10 +231,7 @@ fn test_cas_supported_shapes() {
             ),
             TxnOption::IfVersion(3),
             TxnFailure::ReadCurrent,
-            TxnSuccess::Put(PutCommand {
-                value: Bytes::from_static(b"next"),
-                lease_id: 0,
-            }),
+            TxnSuccess::Put(Bytes::from_static(b"next")),
         ),
         (
             "delete",
@@ -256,7 +243,7 @@ fn test_cas_supported_shapes() {
             ),
             TxnOption::IfModRevision(9),
             TxnFailure::ReadCurrent,
-            TxnSuccess::Delete(DeleteCommand),
+            TxnSuccess::Delete,
         ),
     ];
 
@@ -415,7 +402,6 @@ fn test_kv_codec_roundtrip() {
                     version: 2,
                 }],
                 count: 2,
-                more: true,
             },
         },
     );
@@ -432,7 +418,6 @@ fn test_kv_codec_roundtrip() {
     );
     let result = range.result.unwrap();
     assert_eq!(result.count, 2);
-    assert!(result.more);
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.kvs[0].key, key);
     assert_eq!(result.kvs[0].value, value);
@@ -453,7 +438,6 @@ fn test_kv_codec_roundtrip() {
     let result = absent.result.unwrap();
     assert!(result.kvs.is_empty());
     assert_eq!(result.count, 0);
-    assert!(!result.more);
 
     let applied_put = cas_response(
         7,
@@ -462,13 +446,7 @@ fn test_kv_codec_roundtrip() {
         TxnOutcome {
             revision: 5,
             raft_term: 3,
-            result: TxnResult::AppliedPut(Some(KeyValue {
-                key: key.clone(),
-                value: Some(value.clone()),
-                create_revision: 2,
-                mod_revision: 5,
-                version: 2,
-            })),
+            result: TxnResult::AppliedPut,
         },
     );
     assert_eq!(applied_put.header.as_ref().unwrap().cluster_id, 7);
@@ -481,12 +459,10 @@ fn test_kv_codec_roundtrip() {
             raft_term: 3,
         })
     );
-    let Some(native::cas_result::Kind::AppliedPut(put)) = applied_put.result.unwrap().kind else {
-        panic!("applied put must keep its result branch");
-    };
-    let current = put.current.unwrap();
-    assert_eq!(current.key, key);
-    assert_eq!(current.value, value);
+    assert!(matches!(
+        applied_put.result.unwrap().kind,
+        Some(native::cas_result::Kind::AppliedPut(native::AppliedPut {}))
+    ));
 
     let applied_delete = cas_response(
         7,
@@ -495,39 +471,31 @@ fn test_kv_codec_roundtrip() {
         TxnOutcome {
             revision: 6,
             raft_term: 3,
-            result: TxnResult::AppliedDelete(None),
+            result: TxnResult::AppliedDelete(false),
         },
     );
     assert!(matches!(
         applied_delete.result.unwrap().kind,
         Some(native::cas_result::Kind::AppliedDelete(
-            native::AppliedDelete { previous: None }
+            native::AppliedDelete { deleted: false }
         ))
     ));
-    let applied_delete_previous = cas_response(
+    let applied_delete_true = cas_response(
         7,
         8,
         9,
         TxnOutcome {
             revision: 6,
             raft_term: 3,
-            result: TxnResult::AppliedDelete(Some(KeyValue {
-                key: key.clone(),
-                value: Some(value.clone()),
-                create_revision: 2,
-                mod_revision: 5,
-                version: 2,
-            })),
+            result: TxnResult::AppliedDelete(true),
         },
     );
-    let Some(native::cas_result::Kind::AppliedDelete(applied)) =
-        applied_delete_previous.result.unwrap().kind
-    else {
-        panic!("applied delete must keep its result branch");
-    };
-    let previous = applied.previous.unwrap();
-    assert_eq!(previous.key, key);
-    assert_eq!(previous.value, value);
+    assert!(matches!(
+        applied_delete_true.result.unwrap().kind,
+        Some(native::cas_result::Kind::AppliedDelete(
+            native::AppliedDelete { deleted: true }
+        ))
+    ));
 
     let failed_nothing = cas_response(
         7,

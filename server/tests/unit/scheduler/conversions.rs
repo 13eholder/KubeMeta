@@ -4,7 +4,7 @@ use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 
 use super::*;
-use crate::command::{Interval, Peer, Region, RegionEpoch, RegionRoute, Store, TsoRange};
+use crate::command::{Interval, Peer, Region, RegionEpoch, RegionHeartbeat, RegionRoute, Store};
 
 const CLUSTER: u64 = 41;
 

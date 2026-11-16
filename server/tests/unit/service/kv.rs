@@ -6,7 +6,7 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use tonic::Request;
 
 use super::*;
-use crate::context::{NodeContext, StoreMeta};
+use crate::context::StoreMeta;
 
 const KEY: &[u8] = b"/registry/pods/default/pod-a";
 const KEY_B: &[u8] = b"/registry/pods/default/pod-b";
@@ -177,21 +177,20 @@ fn range_result(response: &native::RangeResponse) -> &native::RangeResult {
 }
 
 struct StoreFixture {
-    tso: crate::node::test_support::TsoFixture,
+    scheduler: crate::test_support::SchedulerFixture,
     node: std::sync::Arc<crate::node::NodeStorage>,
 }
 
 impl StoreFixture {
     async fn close(self) {
-        self.node.begin_stop();
-        self.tso.close().await;
+        self.node.begin_stop_for_test();
+        self.scheduler.close().await;
         self.node.stop().await.unwrap();
-        self.node.finish_stop();
     }
 }
 
 async fn store() -> (KvStore, StoreFixture) {
-    let config = crate::node::test_support::configs();
+    let config = crate::test_support::configs();
     let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
     store_meta.add_region(crate::command::Region {
         region_id: 1,
@@ -205,23 +204,21 @@ async fn store() -> (KvStore, StoreFixture) {
             store_id: store_meta.store_id,
         }],
     });
-    let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
+    let fixture = crate::test_support::SchedulerFixture::start(CLUSTER_ID).await;
     let storage = crate::storage::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
-    let node = Arc::new(NodeStorage::new(
-        Arc::new(NodeContext {
-            config,
-            store_meta,
-            scheduler: fixture.scheduler_handle(),
-        }),
+    let node = Arc::new(NodeStorage::new_for_test(
+        fixture.context(config, store_meta),
         storage,
         snapshots,
-        fixture.heartbeats(),
     ));
-    node.start().await.unwrap();
+    node.start_single_for_test().await.unwrap();
     (
         KvStore::new(node.clone()),
-        StoreFixture { tso: fixture, node },
+        StoreFixture {
+            scheduler: fixture,
+            node,
+        },
     )
 }
 
@@ -237,13 +234,12 @@ async fn test_kv_create_update_delete() {
     assert_eq!(created_execution.region_id, 1);
     assert!(created_revision > 1);
     let term = created_execution.raft_term;
-    let CasResultKind::AppliedPut(applied) = cas_kind(&created) else {
-        panic!("create must report an applied put");
-    };
-    let current = applied
-        .current
-        .as_ref()
-        .expect("applied put must carry the written record");
+    assert!(matches!(
+        cas_kind(&created),
+        CasResultKind::AppliedPut(native::AppliedPut {})
+    ));
+    let created_read = call_range(&store, range(point(KEY), 0)).await;
+    let current = &range_result(&created_read).kvs[0];
     assert_eq!(current.value, b"v1".as_slice());
     assert_eq!(current.create_revision, created_revision);
     assert_eq!(current.mod_revision, created_revision);
@@ -254,13 +250,10 @@ async fn test_kv_create_update_delete() {
     let updated_revision = updated_execution.revision;
     assert!(updated_revision > created_revision);
     assert_eq!(updated_execution.raft_term, term);
-    let CasResultKind::AppliedPut(applied) = cas_kind(&updated) else {
-        panic!("update must report an applied put");
-    };
-    let current = applied.current.as_ref().unwrap();
-    assert_eq!(current.value, b"v2".as_slice());
-    assert_eq!(current.mod_revision, updated_revision);
-    assert_eq!(current.version, 2);
+    assert!(matches!(
+        cas_kind(&updated),
+        CasResultKind::AppliedPut(native::AppliedPut {})
+    ));
 
     let read = call_range(&store, range(point(KEY), 0)).await;
     assert!(read.header.as_ref().unwrap().error.is_none());
@@ -268,8 +261,9 @@ async fn test_kv_create_update_delete() {
     let result = range_result(&read);
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.count, 1);
-    assert!(!result.more);
     assert_eq!(result.kvs[0].value, b"v2".as_slice());
+    assert_eq!(result.kvs[0].mod_revision, updated_revision);
+    assert_eq!(result.kvs[0].version, 2);
 
     let deleted = call_cas(&store, delete_at(KEY, updated_revision)).await;
     let deleted_revision = execution(&deleted).revision;
@@ -277,11 +271,7 @@ async fn test_kv_create_update_delete() {
     let CasResultKind::AppliedDelete(applied) = cas_kind(&deleted) else {
         panic!("delete must report an applied delete");
     };
-    assert_eq!(
-        applied.previous.as_ref().unwrap().value,
-        b"v2".as_slice(),
-        "previous comes from the same compare"
-    );
+    assert!(applied.deleted);
 
     let missing = call_cas(&store, delete_at(KEY, updated_revision)).await;
     let missing_revision = execution(&missing).revision;
@@ -296,7 +286,6 @@ async fn test_kv_create_update_delete() {
     let result = range_result(&read);
     assert!(result.kvs.is_empty());
     assert_eq!(result.count, 0);
-    assert!(!result.more);
     fixture.close().await;
 }
 
@@ -324,9 +313,7 @@ async fn test_kv_range_projection_and_limit() {
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.kvs[0].key, KEY);
     assert_eq!(result.count, 2);
-    assert!(result.more);
 
-    // count_only 优先于 keys_only/limit：空 kvs、总 count、more=false。
     let mut count = range(
         interval(b"/registry/pods/", b"/registry/pods0"),
         second_revision,
@@ -338,7 +325,6 @@ async fn test_kv_range_projection_and_limit() {
     let result = range_result(&count);
     assert!(result.kvs.is_empty());
     assert_eq!(result.count, 2);
-    assert!(!result.more);
 
     // keys_only 只清空 value，保留 key 与版本元数据。
     let mut keys = range(
@@ -396,10 +382,12 @@ async fn test_kv_version_condition() {
     let updated = call_cas(&store, version_update(KEY, 1, b"v2")).await;
     let updated_revision = execution(&updated).revision;
     assert!(updated_revision > created_revision);
-    let CasResultKind::AppliedPut(applied) = cas_kind(&updated) else {
-        panic!("version match must apply put");
-    };
-    assert_eq!(applied.current.as_ref().unwrap().version, 2);
+    assert!(matches!(
+        cas_kind(&updated),
+        CasResultKind::AppliedPut(native::AppliedPut {})
+    ));
+    let updated_read = call_range(&store, range(point(KEY), 0)).await;
+    assert_eq!(range_result(&updated_read).kvs[0].version, 2);
 
     let stale = call_cas(&store, version_update(KEY, 1, b"v3")).await;
     assert!(execution(&stale).revision > updated_revision);
@@ -586,7 +574,7 @@ async fn test_kv_envelope_rejections() {
 async fn test_multiple_regions_response_identity() {
     const KEY2: &[u8] = b"/registry/services/default/svc-a";
 
-    let config = crate::node::test_support::configs();
+    let config = crate::test_support::configs();
     let mut store_meta = StoreMeta::new(CLUSTER_ID, 1);
     store_meta.add_region(crate::command::Region {
         region_id: 1,
@@ -612,22 +600,17 @@ async fn test_multiple_regions_response_identity() {
             store_id: store_meta.store_id,
         }],
     });
-    let fixture = crate::node::test_support::tso_fixture(CLUSTER_ID).await;
+    let fixture = crate::test_support::SchedulerFixture::start(CLUSTER_ID).await;
     let storage = crate::storage::SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshots = crate::raft::SnapshotManager::new(config.storage.snap_dir.clone());
-    let node = Arc::new(NodeStorage::new(
-        Arc::new(NodeContext {
-            config,
-            store_meta,
-            scheduler: fixture.scheduler_handle(),
-        }),
+    let node = Arc::new(NodeStorage::new_for_test(
+        fixture.context(config, store_meta),
         storage,
         snapshots,
-        fixture.heartbeats(),
     ));
-    node.start().await.unwrap();
+    node.start_single_for_test().await.unwrap();
     let fixture = StoreFixture {
-        tso: fixture,
+        scheduler: fixture,
         node: node.clone(),
     };
     let store = KvStore::new(node.clone());

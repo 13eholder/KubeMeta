@@ -14,7 +14,7 @@ use kubemeta_rocksdb::Db;
 pub(crate) const META_CF: &str = "meta";
 pub(crate) const LOG_CF: &str = "log";
 
-const RAFT_NS: u8 = 0x01;
+pub(crate) const RAFT_NS: u8 = 0x01;
 const META_NS: u8 = 0x02; // 存储系统元数据,例如store身份,region信息
 
 pub(crate) const RAFT_VOTE: u8 = 0x02;
@@ -75,16 +75,4 @@ impl SharedStorage {
     pub(crate) fn db(&self) -> Arc<Db> {
         Arc::clone(&self.db)
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum LogStoreError {
-    #[error(transparent)]
-    Db(#[from] kubemeta_rocksdb::Error),
-    #[error("failed to encode raft record: {0}")]
-    Encode(#[from] bincode::error::EncodeError),
-    #[error("failed to decode raft record: {0}")]
-    Decode(#[from] bincode::error::DecodeError),
-    #[error("blocking raft storage task failed")]
-    Join(#[source] tokio::task::JoinError),
 }

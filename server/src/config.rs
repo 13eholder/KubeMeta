@@ -47,10 +47,10 @@ pub(crate) struct SchedulerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NodeConfig {
-    /// 命令等待期限（毫秒）：permit 等待、admission、回执等待三段共享。
     #[serde(default = "default_command_timeout_ms")]
     pub(crate) command_timeout_ms: u64,
-    /// per-Region admission permit 容量。
+    #[serde(default = "default_bootstrap_timeout_ms")]
+    pub(crate) bootstrap_timeout_ms: u64,
     #[serde(default = "default_admission_permits")]
     pub(crate) admission_permits: NonZeroUsize,
 }
@@ -59,10 +59,13 @@ fn default_command_timeout_ms() -> u64 {
     3000
 }
 
+fn default_bootstrap_timeout_ms() -> u64 {
+    60_000
+}
+
 fn default_admission_permits() -> NonZeroUsize {
     NonZeroUsize::new(128).expect("default admission permits must be nonzero")
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StorageConfig {
@@ -159,6 +162,7 @@ impl Config {
             },
             node: NodeConfig {
                 command_timeout_ms: default_command_timeout_ms(),
+                bootstrap_timeout_ms: default_bootstrap_timeout_ms(),
                 admission_permits: default_admission_permits(),
             },
             raft: RaftConfig::default(),
@@ -174,6 +178,7 @@ impl Config {
     fn validate(&self) -> Result<(), ConfigLoadError> {
         for (field, value) in [
             ("node.command_timeout_ms", self.node.command_timeout_ms),
+            ("node.bootstrap_timeout_ms", self.node.bootstrap_timeout_ms),
             (
                 "raft.snapshot_chunk_bytes",
                 self.raft.snapshot_chunk_bytes as u64,

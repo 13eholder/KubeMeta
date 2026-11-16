@@ -6,16 +6,17 @@ use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
 use tokio::time::Instant;
 
 use super::*;
-use crate::bootstrap::{persist_identity, persist_regions};
 use crate::command::{
-    PutCommand, RaftCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand,
-    TxnFailure, TxnOption, TxnSuccess,
+    RaftCommand, RangeCommand, RangeOption, RegionContext, RegionEpoch, TxnCommand, TxnFailure,
+    TxnOption, TxnSuccess,
 };
-use crate::context::{NodeContext, StoreMeta};
-use crate::node::test_support::{configs, raft_group, snapshot_store, unique_dir};
+use crate::context::StoreMeta;
+use crate::node::{persist_identity, persist_regions};
 use crate::peer::Peer;
+use crate::test_support::{
+    SchedulerFixture, configs, far_deadline, raft_group, snapshot_store, store, unique_dir,
+};
 
-/// 屏障按完整 LogId 比较：旧 leader 的高 index 视图仍须 fail-fast。
 #[tokio::test]
 async fn test_read_barrier_rejects_stale_leader_view() {
     let config = configs();
@@ -32,40 +33,29 @@ async fn test_read_barrier_rejects_stale_leader_view() {
             store_id: store_meta.store_id,
         }],
     });
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let ctx = Arc::new(NodeContext {
-        config,
-        store_meta,
-        scheduler: fixture.scheduler_handle(),
-    });
-    let mut group = raft_group().await;
+    let fixture = SchedulerFixture::start(1).await;
+    let ctx = fixture.context(config, store_meta);
+    let (mut group, group_fixture) = raft_group().await;
     let live = Peer::new(1, 1, Arc::clone(&ctx), group.clone());
-    live.start(Instant::now() + Duration::from_secs(60))
-        .await
-        .unwrap();
+    live.start(far_deadline()).await.unwrap();
     let route = RegionContext {
         region_id: 1,
         epoch: RegionEpoch::default(),
     };
     let key = Bytes::from_static(b"/registry/pods/default/p");
-    // 先经真实路径提交一条日志，屏障水位必然为 Some。
     live.txn(
         route,
-        Instant::now() + Duration::from_secs(60),
+        far_deadline(),
         TxnCommand {
             key: key.clone(),
             option: TxnOption::IfModRevision(0),
-            success: TxnSuccess::Put(PutCommand {
-                value: Bytes::from_static(b"v"),
-                lease_id: 0,
-            }),
+            success: TxnSuccess::Put(Bytes::from_static(b"v")),
             failure: TxnFailure::ReadCurrent,
         },
     )
     .await
     .unwrap();
 
-    // 仅在本模块测试中替换私有 reader，构造旧 leader 的高 index 视图。
     let mut stale = StateMachine::new(snapshot_store(1).await);
     group.view_reader = stale.reader();
     stale
@@ -81,7 +71,7 @@ async fn test_read_barrier_rejects_stale_leader_view() {
     let result = tokio::spawn(async move {
         peer.range(
             route,
-            Instant::now() + Duration::from_secs(60),
+            far_deadline(),
             RangeCommand::new(key, Bytes::new(), RangeOption::default()).unwrap(),
         )
         .await
@@ -92,22 +82,26 @@ async fn test_read_barrier_rejects_stale_leader_view() {
     live.close();
     cleanup_peer.close();
     fixture.close().await;
-    let stale_task_result = tokio::spawn(async move { cleanup_peer.stop().await }).await;
-    assert!(
-        stale_task_result
-            .expect_err("the peer owner must observe the stale read panic")
-            .is_panic()
-    );
+    group_fixture.close().await;
+    cleanup_peer.stop().await.unwrap();
 }
 
 #[tokio::test]
-async fn test_bootstrap_unreachable_learner_deadline() {
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn test_bootstrap_three_voters_timeout_without_quorum() {
+    let fixture = SchedulerFixture::start(1).await;
+    let first_store = fixture.alloc_id(3).await;
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     fixture
-        .register(&crate::node::test_support::store(
-            2,
-            listener.local_addr().unwrap().to_string(),
+        .register(&store(
+            first_store + 1,
+            l2.local_addr().unwrap().to_string(),
+        ))
+        .await;
+    fixture
+        .register(&store(
+            first_store + 2,
+            l3.local_addr().unwrap().to_string(),
         ))
         .await;
     let config = configs();
@@ -120,7 +114,7 @@ async fn test_bootstrap_unreachable_learner_deadline() {
         &snapshots,
         &config.raft,
         &storage,
-        &fixture.scheduler_handle(),
+        &fixture.addresses(),
     )
     .await
     .unwrap();
@@ -129,14 +123,21 @@ async fn test_bootstrap_unreachable_learner_deadline() {
             1,
             crate::command::Peer {
                 peer_id: 1,
-                store_id: 1,
+                store_id: first_store,
             },
         ),
         (
             2,
             crate::command::Peer {
                 peer_id: 2,
-                store_id: 2,
+                store_id: first_store + 1,
+            },
+        ),
+        (
+            3,
+            crate::command::Peer {
+                peer_id: 3,
+                store_id: first_store + 2,
             },
         ),
     ]);
@@ -144,7 +145,7 @@ async fn test_bootstrap_unreachable_learner_deadline() {
     let result = start_bootstrap(&group, 1, &peers, deadline).await;
     assert!(matches!(
         result,
-        Err(RaftStartError::CatchUp { peer_id: 2, .. })
+        Err(RaftStartError::MembershipWait { peer_id: 1, .. })
             | Err(RaftStartError::Deadline { peer_id: 1 })
     ));
     let metrics = group.raft_for_test().metrics();
@@ -163,16 +164,16 @@ async fn test_bootstrap_unreachable_learner_deadline() {
             .membership()
             .voter_ids()
             .collect::<Vec<_>>(),
-        vec![1]
+        vec![1, 2, 3]
     );
     drop(metrics);
-    group.raft_for_test().shutdown().await.unwrap();
+    group.shutdown().await;
     fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_expired_bootstrap() {
-    let group = raft_group().await;
+    let (group, fixture) = raft_group().await;
     let result = start_bootstrap(
         &group,
         1,
@@ -200,12 +201,13 @@ async fn test_expired_bootstrap() {
             .is_none()
     );
     assert!(group.view().last_applied().is_none());
-    group.raft_for_test().shutdown().await.unwrap();
+    group.shutdown().await;
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_join_without_leader() {
-    let group = raft_group().await;
+    let (group, fixture) = raft_group().await;
     let peers = BTreeMap::from([(
         1,
         crate::command::Peer {
@@ -213,7 +215,7 @@ async fn test_join_without_leader() {
             store_id: 1,
         },
     )]);
-    let result = start_join(
+    let result = start_wait_ready(
         &group,
         1,
         &peers,
@@ -222,7 +224,8 @@ async fn test_join_without_leader() {
     .await;
     assert!(matches!(
         result,
-        Err(RaftStartError::LeaderWait(_)) | Err(RaftStartError::Deadline { peer_id: 1 })
+        Err(RaftStartError::MembershipWait { peer_id: 1, .. })
+            | Err(RaftStartError::Deadline { peer_id: 1 })
     ));
     assert!(
         group
@@ -234,22 +237,25 @@ async fn test_join_without_leader() {
             .is_none()
     );
     assert!(group.view().last_applied().is_none());
-    group.raft_for_test().shutdown().await.unwrap();
+    group.shutdown().await;
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_core_stop_reason_observes_lifecycle() {
-    let group = raft_group().await;
+    let (group, fixture) = raft_group().await;
     assert_eq!(group.core_stop_reason().await, None);
     group.shutdown().await;
     assert_eq!(
         group.core_stop_reason().await,
         Some(openraft::error::Fatal::Stopped)
     );
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn test_snapshot_policy() {
+    let fixture = SchedulerFixture::start(1).await;
     let snap_root = unique_dir("snap");
     let raft_config = crate::config::RaftConfig {
         snapshot_logs: 500,
@@ -264,7 +270,7 @@ async fn test_snapshot_policy() {
         &snapshot_manager,
         &raft_config,
         &storage,
-        &crate::context::test_scheduler_handle(),
+        &fixture.addresses(),
     )
     .await
     .unwrap();
@@ -330,7 +336,7 @@ async fn test_snapshot_policy() {
     assert_eq!(names.len(), 1);
     assert!(names[0].ends_with(".snap"));
     assert!(!names[0].starts_with("incoming-"));
-    group.raft_for_test().shutdown().await.unwrap();
+    group.shutdown().await;
     drop(group);
     drop(snapshot_manager);
     let recovered_manager = SnapshotManager::new(snap_root.clone());
@@ -341,13 +347,14 @@ async fn test_snapshot_policy() {
         &recovered_manager,
         &raft_config,
         &storage,
-        &crate::context::test_scheduler_handle(),
+        &fixture.addresses(),
     )
     .await
     .unwrap();
     assert_eq!(recovered.view().watermark(), 1505);
     assert_eq!(recovered.view().last_applied(), last_acknowledged);
-    recovered.raft_for_test().shutdown().await.unwrap();
+    recovered.shutdown().await;
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -373,7 +380,7 @@ async fn test_vote_only_waits_without_initializing() {
     let vote = openraft::Vote::new(3, 7);
     logs.save_vote(&vote).await.unwrap();
     let snapshots = SnapshotManager::new(config.storage.snap_dir.clone());
-    let fixture = crate::node::test_support::tso_fixture(1).await;
+    let fixture = SchedulerFixture::start(1).await;
     let group = create_raft(
         7,
         1,
@@ -381,21 +388,13 @@ async fn test_vote_only_waits_without_initializing() {
         &snapshots,
         &config.raft,
         &storage,
-        &fixture.scheduler_handle(),
+        &fixture.addresses(),
     )
     .await
     .unwrap();
     assert!(group.is_initialized().await.unwrap());
-    let peer = Peer::new(
-        7,
-        1,
-        Arc::new(NodeContext {
-            config,
-            store_meta,
-            scheduler: fixture.scheduler_handle(),
-        }),
-        group,
-    );
+    let ctx = fixture.context(config, store_meta);
+    let peer = Peer::new(7, 1, ctx, group);
     let result = peer.start(Instant::now() + Duration::from_millis(80)).await;
     assert!(matches!(
         result,

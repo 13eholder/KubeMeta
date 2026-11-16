@@ -9,12 +9,24 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::TypeConfig;
-use crate::codec::{decode_value, encode_value};
+use crate::codec::{CodecError, decode_value, encode_value};
 use crate::raft::join_error;
 use crate::storage::{
-    LOG_CF, LogStoreError, META_CF, RAFT_COMMITTED, RAFT_LAST_PURGED, RAFT_VOTE, raft_log_key,
-    raft_meta_key, raft_region_prefix,
+    LOG_CF, META_CF, RAFT_COMMITTED, RAFT_LAST_PURGED, RAFT_VOTE, raft_log_key, raft_meta_key,
+    raft_region_prefix,
 };
+
+#[derive(Debug, thiserror::Error)]
+enum LogStoreError {
+    #[error(transparent)]
+    Db(#[from] kubemeta_rocksdb::Error),
+    #[error("failed to encode raft record: {0}")]
+    Encode(#[from] bincode::error::EncodeError),
+    #[error("failed to decode raft record: {0}")]
+    Decode(#[from] CodecError),
+    #[error("blocking raft storage task failed")]
+    Join(#[source] tokio::task::JoinError),
+}
 
 type Entry = <TypeConfig as openraft::RaftTypeConfig>::Entry;
 type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;

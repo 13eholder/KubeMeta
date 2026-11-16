@@ -3,10 +3,8 @@ use openraft::{Membership, RaftSnapshotBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::command::{
-    DeleteCommand, PutCommand, RangeOption, TxnCommand, TxnFailure, TxnOption, TxnSuccess,
-};
-use crate::node::test_support::{snapshot_store, unique_dir};
+use crate::command::{RangeOption, TxnCommand, TxnFailure, TxnOption, TxnSuccess};
+use crate::test_support::{snapshot_store, unique_dir};
 
 async fn machine() -> StateMachine {
     StateMachine::new(snapshot_store(1).await)
@@ -31,10 +29,7 @@ fn txn(key: &'static [u8], value: &'static [u8], mod_revision: i64, revision: i6
         command: TxnCommand {
             key: Bytes::from_static(key),
             option: TxnOption::IfModRevision(mod_revision),
-            success: TxnSuccess::Put(PutCommand {
-                value: Bytes::from_static(value),
-                lease_id: 0,
-            }),
+            success: TxnSuccess::Put(Bytes::from_static(value)),
             failure: TxnFailure::ReadCurrent,
         },
     }
@@ -46,7 +41,7 @@ fn delete_txn(key: &'static [u8], mod_revision: i64, revision: i64) -> RaftComma
         command: TxnCommand {
             key: Bytes::from_static(key),
             option: TxnOption::IfModRevision(mod_revision),
-            success: TxnSuccess::Delete(DeleteCommand),
+            success: TxnSuccess::Delete,
             failure: TxnFailure::ReadCurrent,
         },
     }
@@ -212,7 +207,7 @@ async fn test_empty_delete_advances_watermark_without_mvcc_version() {
     assert_eq!(outcome.revision, 70);
     assert_eq!(
         outcome.result,
-        crate::command::TxnResult::AppliedDelete(None)
+        crate::command::TxnResult::AppliedDelete(false)
     );
 
     let view = reader.load();
@@ -239,9 +234,8 @@ async fn test_empty_delete_advances_watermark_without_mvcc_version() {
         panic!("put must produce a txn outcome");
     };
     assert_eq!(created.revision, 80);
-    let crate::command::TxnResult::AppliedPut(Some(record)) = &created.result else {
-        panic!("put must create a version");
-    };
+    assert_eq!(created.result, crate::command::TxnResult::AppliedPut);
+    let record = point(&reader.load(), key, 80).unwrap();
     assert_eq!(record.create_revision, 80);
     assert_eq!(record.mod_revision, 80);
     assert_eq!(reader.load().watermark(), 80);

@@ -23,8 +23,7 @@ impl PrefixBackend {
             let count = resource.map_or(0, |resource| resource.count(range.local(), at_revision));
             return RangeResult {
                 kvs: Vec::new(),
-                count: count.try_into().expect("range count must fit i64"),
-                more: false,
+                count,
             };
         }
         let (values, count) = resource.map_or_else(

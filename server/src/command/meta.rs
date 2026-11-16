@@ -59,6 +59,7 @@ pub(crate) struct Region {
     pub(crate) peers: Vec<Peer>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RegionRoute {
     pub(crate) region: Region,
@@ -70,6 +71,27 @@ pub(crate) struct RegionRoute {
 pub(crate) struct RegionContext {
     pub(crate) region_id: u64,
     pub(crate) epoch: RegionEpoch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoreHeartbeat {
+    pub(crate) store_id: u64,
+    pub(crate) replica_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegionHeartbeat {
+    pub(crate) region_id: u64,
+    pub(crate) store_id: u64,
+    pub(crate) start_key: Bytes,
+    pub(crate) end_key: Bytes,
+    pub(crate) peer_id: u64,
+    pub(crate) epoch: RegionEpoch,
+    pub(crate) peers: Vec<Peer>,
+    pub(crate) leader_id: Option<u64>,
+    pub(crate) leader_store_id: Option<u64>,
+    pub(crate) leader_term: u64,
+    pub(crate) watermark: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

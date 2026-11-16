@@ -6,13 +6,13 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::command::{
-    ExecutionError, Interval, Peer as Member, PutCommand, RangeCommand, RangeOption, Region,
-    RegionContext, RegionEpoch, TxnCommand, TxnFailure, TxnOption, TxnResult, TxnSuccess,
+    ExecutionError, Interval, Peer as Member, RangeCommand, RangeOption, Region, RegionContext,
+    RegionEpoch, TxnCommand, TxnFailure, TxnOption, TxnResult, TxnSuccess,
 };
-use crate::node::test_support;
 use crate::peer::Peer;
 use crate::raft::{SnapshotManager, create_raft};
 use crate::storage::SharedStorage;
+use crate::test_support::{self, SchedulerFixture};
 
 fn interval(region_id: u64, start: &[u8], end: &[u8]) -> Region {
     Region {
@@ -44,10 +44,7 @@ fn put_txn(key: Bytes, value: &[u8]) -> TxnCommand {
     TxnCommand {
         key,
         option: TxnOption::IfModRevision(0),
-        success: TxnSuccess::Put(PutCommand {
-            value: Bytes::copy_from_slice(value),
-            lease_id: 0,
-        }),
+        success: TxnSuccess::Put(Bytes::copy_from_slice(value)),
         failure: TxnFailure::ReadCurrent,
     }
 }
@@ -89,15 +86,11 @@ async fn test_region_descriptors_invalid() {
 
     // 经历失败的同一 StoreMeta 直接共享并装配真实组：
     // log_store 与 Peer 使用同一 Region ID，key 落在该 Region 描述范围内。
-    let fixture = crate::node::test_support::tso_fixture(1).await;
-    let ctx = Arc::new(NodeContext {
-        config: test_support::configs(),
-        store_meta: meta,
-        scheduler: fixture.scheduler_handle(),
-    });
-    let storage = SharedStorage::open(&test_support::unique_dir("data")).unwrap();
+    let fixture = SchedulerFixture::start(1).await;
     let config = test_support::configs();
+    let storage = SharedStorage::open(&config.storage.data_dir).unwrap();
     let snapshot_manager = SnapshotManager::new(config.storage.snap_dir.clone());
+    let ctx = fixture.context(config.clone(), meta);
     let raft_group = create_raft(
         7,
         7,
@@ -105,7 +98,7 @@ async fn test_region_descriptors_invalid() {
         &snapshot_manager,
         &config.raft,
         &storage,
-        &ctx.scheduler,
+        &ctx.addresses,
     )
     .await
     .unwrap();
@@ -120,7 +113,7 @@ async fn test_region_descriptors_invalid() {
         )
         .await
         .unwrap();
-    assert!(matches!(write.result, TxnResult::AppliedPut(_)));
+    assert_eq!(write.result, TxnResult::AppliedPut);
 
     let read = peer
         .range(

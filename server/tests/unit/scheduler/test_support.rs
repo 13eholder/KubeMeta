@@ -44,6 +44,10 @@ pub(crate) struct SchedulerHarness {
 
 impl SchedulerHarness {
     pub(crate) async fn reserve(cluster_id: u64) -> Self {
+        Self::reserve_with_peers(cluster_id, 3).await
+    }
+
+    pub(crate) async fn reserve_with_peers(cluster_id: u64, bootstrap_peers: u32) -> Self {
         let dir = TempDir::new("scheduler");
         let config = scheduler::Config::new(
             cluster_id,
@@ -51,7 +55,9 @@ impl SchedulerHarness {
             "127.0.0.1:2380",
             dir.path().to_path_buf(),
         )
-        .expect("scheduler config must be valid");
+        .expect("scheduler config must be valid")
+        .with_bootstrap_peers(bootstrap_peers)
+        .expect("bootstrap peers must be valid");
         let server = scheduler::start(config)
             .await
             .expect("scheduler must reserve its endpoint");
@@ -168,67 +174,4 @@ pub(crate) async fn scheduler_view(address: SocketAddr, cluster_id: u64) -> Sche
         stores,
         routes,
     }
-}
-
-pub(crate) async fn run_ports(
-    client: super::Client,
-    revisions: tokio::sync::mpsc::Receiver<crate::command::RevisionRequest>,
-    addresses: tokio::sync::mpsc::Receiver<crate::scheduler::PeerAddressRequest>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-) -> Result<(), super::ClientRunError> {
-    let mut workers = tokio::task::JoinSet::new();
-    let tso = super::TsoWorker::new(client.clone(), revisions, stop.clone());
-    workers.spawn(async move { ("tso", tso.run().await) });
-    let address = super::AddressWorker::new(client, addresses, stop.clone());
-    workers.spawn(async move { ("peer address", address.run().await) });
-    loop {
-        if *stop.borrow_and_update() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                changed.expect("fixture stop sender must outlive the ports");
-            }
-            joined = workers.join_next() => {
-                return match joined {
-                    Some(Ok((worker, Ok(())))) => {
-                        Err(super::ClientRunError::WorkerExited { worker })
-                    }
-                    Some(Ok((_, Err(error)))) => Err(error),
-                    Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                    Some(Err(_)) => Err(super::ClientRunError::WorkerExited { worker: "join" }),
-                    None => Err(super::ClientRunError::WorkerExited { worker: "all" }),
-                };
-            }
-        }
-    }
-    let mut panic = None;
-    let mut failure = None;
-    while let Some(joined) = workers.join_next().await {
-        match joined {
-            Ok((_, Ok(()))) => {}
-            Ok((worker, Err(error))) => {
-                if failure.is_some() {
-                    tracing::error!(event = "worker.failed", phase = "drain", worker, error = ?error);
-                } else {
-                    failure = Some(error);
-                }
-            }
-            Err(error) if error.is_panic() => {
-                if panic.is_none() {
-                    panic = Some(error.into_panic());
-                }
-            }
-            Err(_) => {
-                if failure.is_none() {
-                    failure = Some(super::ClientRunError::WorkerExited { worker: "join" });
-                }
-            }
-        }
-    }
-    if let Some(payload) = panic {
-        std::panic::resume_unwind(payload);
-    }
-    failure.map_or(Ok(()), Err)
 }

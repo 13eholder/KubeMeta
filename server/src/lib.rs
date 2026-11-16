@@ -1,4 +1,3 @@
-mod bootstrap;
 mod codec;
 mod command;
 mod config;
@@ -14,3 +13,7 @@ mod storage;
 
 pub use config::{CONFIG_FILE, Config, ConfigLoadError};
 pub use server::{BindError, RunError, Server};
+
+#[cfg(test)]
+#[path = "../tests/unit/test_support.rs"]
+pub(crate) mod test_support;

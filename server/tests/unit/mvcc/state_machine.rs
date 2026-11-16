@@ -1,18 +1,13 @@
 use bytes::Bytes;
 
 use super::*;
-use crate::command::{
-    DeleteCommand, KeyValue, PutCommand, RangeCommand, RangeOption, TxnOption, TxnResult,
-};
+use crate::command::{KeyValue, RangeCommand, RangeOption, TxnOption, TxnResult};
 
 fn create_txn(key: &'static [u8], value: &'static [u8]) -> TxnCommand {
     TxnCommand {
         key: Bytes::from_static(key),
         option: TxnOption::IfModRevision(0),
-        success: TxnSuccess::Put(PutCommand {
-            value: Bytes::from_static(value),
-            lease_id: 0,
-        }),
+        success: TxnSuccess::Put(Bytes::from_static(value)),
         failure: TxnFailure::Nothing,
     }
 }
@@ -21,10 +16,7 @@ fn update_txn(key: &'static [u8], value: &'static [u8], mod_revision: i64) -> Tx
     TxnCommand {
         key: Bytes::from_static(key),
         option: TxnOption::IfModRevision(mod_revision),
-        success: TxnSuccess::Put(PutCommand {
-            value: Bytes::from_static(value),
-            lease_id: 0,
-        }),
+        success: TxnSuccess::Put(Bytes::from_static(value)),
         failure: TxnFailure::ReadCurrent,
     }
 }
@@ -33,7 +25,7 @@ fn delete_txn(key: &'static [u8], mod_revision: i64) -> TxnCommand {
     TxnCommand {
         key: Bytes::from_static(key),
         option: TxnOption::IfModRevision(mod_revision),
-        success: TxnSuccess::Delete(DeleteCommand),
+        success: TxnSuccess::Delete,
         failure: TxnFailure::ReadCurrent,
     }
 }
@@ -61,7 +53,7 @@ fn test_state_machine_create() {
 
     let outcome = machine.apply_txn(create_txn(key, b"v1"), 10);
 
-    assert!(matches!(outcome, TxnResult::AppliedPut(Some(_))));
+    assert_eq!(outcome, TxnResult::AppliedPut);
     let stored = point(&machine, key, 10).unwrap();
     assert_eq!(stored.value.as_deref(), Some(b"v1".as_slice()));
     assert_eq!(stored.create_revision, 10);
@@ -73,10 +65,10 @@ fn test_state_machine_create() {
 fn test_state_machine_compare_failed() {
     let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/pod-a";
-    assert!(matches!(
+    assert_eq!(
         machine.apply_txn(create_txn(key, b"v1"), 10),
-        TxnResult::AppliedPut(Some(_))
-    ));
+        TxnResult::AppliedPut
+    );
 
     let failed = machine.apply_txn(update_txn(key, b"v2", 40), 40);
 
@@ -93,18 +85,14 @@ fn test_state_machine_compare_failed() {
 fn test_state_machine_delete() {
     let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/pod-a";
-    assert!(matches!(
+    assert_eq!(
         machine.apply_txn(create_txn(key, b"v1"), 10),
-        TxnResult::AppliedPut(Some(_))
-    ));
+        TxnResult::AppliedPut
+    );
 
     let outcome = machine.apply_txn(delete_txn(key, 10), 100);
 
-    let TxnResult::AppliedDelete(Some(deleted)) = outcome else {
-        panic!("applied delete must return the removed record");
-    };
-    assert_eq!(deleted.value.as_deref(), Some(b"v1".as_slice()));
-    assert_eq!(deleted.mod_revision, 10);
+    assert_eq!(outcome, TxnResult::AppliedDelete(true));
     assert_eq!(point(&machine, key, 100), None);
     let historical = point(&machine, key, 50).unwrap();
     assert_eq!(historical.value.as_deref(), Some(b"v1".as_slice()));
@@ -118,12 +106,11 @@ fn test_state_machine_empty_delete() {
 
     let outcome = machine.apply_txn(delete_txn(key, 0), 77);
 
-    assert_eq!(outcome, TxnResult::AppliedDelete(None));
+    assert_eq!(outcome, TxnResult::AppliedDelete(false));
     assert_eq!(point(&machine, key, 77), None);
     let created = machine.apply_txn(create_txn(key, b"v1"), 150);
-    let TxnResult::AppliedPut(Some(created)) = created else {
-        panic!("subsequent put must create a version");
-    };
+    assert_eq!(created, TxnResult::AppliedPut);
+    let created = point(&machine, key, 150).unwrap();
     assert_eq!(created.create_revision, 150);
     assert_eq!(created.mod_revision, 150);
 }
@@ -132,14 +119,14 @@ fn test_state_machine_empty_delete() {
 fn test_view_uses_explicit_read_revision() {
     let mut machine = MvccStateMachine::new();
     let key = b"/registry/pods/default/pod-a";
-    assert!(matches!(
+    assert_eq!(
         machine.apply_txn(create_txn(key, b"v1"), 10),
-        TxnResult::AppliedPut(Some(_))
-    ));
-    assert!(matches!(
+        TxnResult::AppliedPut
+    );
+    assert_eq!(
         machine.apply_txn(update_txn(key, b"v2", 10), 100),
-        TxnResult::AppliedPut(Some(_))
-    ));
+        TxnResult::AppliedPut
+    );
 
     let command = RangeCommand::new(
         Bytes::from_static(key),
@@ -166,32 +153,32 @@ fn test_view_snapshot_restore_roundtrip() {
     let mut machine = MvccStateMachine::new();
     let pod = b"/registry/pods/default/pod-a";
     let secret = b"/registry/secrets/default/s";
-    assert!(matches!(
+    assert_eq!(
         machine.apply_txn(create_txn(pod, b"v1"), 10),
-        TxnResult::AppliedPut(Some(_))
-    ));
-    assert!(matches!(
+        TxnResult::AppliedPut
+    );
+    assert_eq!(
         machine.apply_txn(create_txn(secret, b"s1"), 20),
-        TxnResult::AppliedPut(Some(_))
-    ));
-    assert!(matches!(
+        TxnResult::AppliedPut
+    );
+    assert_eq!(
         machine.apply_txn(update_txn(pod, b"v2", 10), 30),
-        TxnResult::AppliedPut(Some(_))
-    ));
-    assert!(matches!(
+        TxnResult::AppliedPut
+    );
+    assert_eq!(
         machine.apply_txn(delete_txn(pod, 30), 40),
-        TxnResult::AppliedDelete(Some(_))
-    ));
-    assert!(matches!(
+        TxnResult::AppliedDelete(true)
+    );
+    assert_eq!(
         machine.apply_txn(create_txn(pod, b"rebuilt"), 50),
-        TxnResult::AppliedPut(Some(_))
-    ));
+        TxnResult::AppliedPut
+    );
 
     let view: crate::mvcc::MvccView = machine.view();
-    assert!(matches!(
+    assert_eq!(
         machine.apply_txn(create_txn(b"/registry/pods/default/late", b"late"), 60),
-        TxnResult::AppliedPut(Some(_))
-    ));
+        TxnResult::AppliedPut
+    );
     let records = view.records().cloned().collect::<Vec<_>>();
     assert_eq!(
         records.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
@@ -224,15 +211,15 @@ fn test_view_snapshot_restore_roundtrip() {
         panic!("stale compare against restored state must fail");
     };
     assert_eq!(current.mod_revision, 50);
-    assert!(matches!(
+    assert_eq!(
         restored.apply_txn(update_txn(pod, b"v3", 50), 70),
-        TxnResult::AppliedPut(Some(_))
-    ));
+        TxnResult::AppliedPut
+    );
     assert_kv_read(point(&restored, pod, 75), pod, b"v3", 50, 70, 2);
-    let TxnResult::AppliedDelete(Some(prev)) = restored.apply_txn(delete_txn(pod, 70), 80) else {
-        panic!("delete against restored state must remove the record");
-    };
-    assert_eq!(prev.mod_revision, 70);
+    assert_eq!(
+        restored.apply_txn(delete_txn(pod, 70), 80),
+        TxnResult::AppliedDelete(true)
+    );
     assert_eq!(point(&restored, pod, 80), None);
 }
 

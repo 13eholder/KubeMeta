@@ -2,41 +2,26 @@ use std::num::NonZeroU32;
 
 use kubemeta_proto::kubemeta as native;
 
-use crate::command::{
-    Interval, Peer, Region, RegionEpoch, RegionRoute, Store, StoreState, TsoRange,
-};
+#[cfg(test)]
+use crate::command::RegionRoute;
+use crate::command::{Interval, Peer, Region, RegionEpoch, RegionHeartbeat, Store, StoreState};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BootstrapInput {
-    pub(crate) store_id: u64,
-    pub(crate) region: Region,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TsoRange {
+    pub(crate) first_revision: i64,
+    pub(crate) count: NonZeroU32,
+    pub(crate) current_revision: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BootstrapOutcome {
+    Pending,
+    Ready(Region),
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IdRange {
     pub(crate) first_id: u64,
     pub(crate) count: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StoreHeartbeat {
-    pub(crate) store_id: u64,
-    pub(crate) replica_count: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RegionHeartbeat {
-    pub(crate) region_id: u64,
-    pub(crate) store_id: u64,
-    pub(crate) start_key: bytes::Bytes,
-    pub(crate) end_key: bytes::Bytes,
-    pub(crate) peer_id: u64,
-    pub(crate) epoch: RegionEpoch,
-    pub(crate) peers: Vec<Peer>,
-    pub(crate) leader_id: Option<u64>,
-    pub(crate) leader_store_id: Option<u64>,
-    pub(crate) leader_term: u64,
-    pub(crate) watermark: i64,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -51,12 +36,22 @@ enum SchedulerErrorKind {
     RegionNotFound,
     StoreNotFound,
     AlreadyBootstrapped { region_id: u64 },
+    Transport,
+    Timeout,
     Other,
 }
 
 impl SchedulerError {
     fn new(kind: SchedulerErrorKind, message: String) -> Self {
         Self { kind, message }
+    }
+
+    pub(crate) fn transport(message: impl Into<String>) -> Self {
+        Self::new(SchedulerErrorKind::Transport, message.into())
+    }
+
+    pub(crate) fn timeout(message: impl Into<String>) -> Self {
+        Self::new(SchedulerErrorKind::Timeout, message.into())
     }
 
     #[cfg(test)]
@@ -68,6 +63,23 @@ impl SchedulerError {
         self.kind == SchedulerErrorKind::StoreNotFound
     }
 
+    pub(crate) fn is_transport(&self) -> bool {
+        self.kind == SchedulerErrorKind::Transport
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(
+            self.kind,
+            SchedulerErrorKind::Transport | SchedulerErrorKind::Timeout
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_timeout(&self) -> bool {
+        self.kind == SchedulerErrorKind::Timeout
+    }
+
+    #[cfg(test)]
     pub(crate) fn already_bootstrapped_region_id(&self) -> Option<u64> {
         match self.kind {
             SchedulerErrorKind::AlreadyBootstrapped { region_id } => Some(region_id),
@@ -75,8 +87,25 @@ impl SchedulerError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_already_bootstrapped(&self) -> bool {
         self.already_bootstrapped_region_id().is_some()
+    }
+}
+
+impl From<native::BootstrapResponse> for BootstrapOutcome {
+    fn from(response: native::BootstrapResponse) -> Self {
+        match native::BootstrapStatus::try_from(response.status) {
+            Ok(native::BootstrapStatus::BootstrapPending) => Self::Pending,
+            Ok(native::BootstrapStatus::BootstrapReady) => Self::Ready(Region::from(
+                response
+                    .region
+                    .expect("ready bootstrap response must carry a region"),
+            )),
+            Ok(native::BootstrapStatus::BootstrapUnspecified) | Err(_) => {
+                panic!("scheduler returned an unknown bootstrap status")
+            }
+        }
     }
 }
 
@@ -250,6 +279,7 @@ impl From<native::Store> for Store {
     }
 }
 
+#[cfg(test)]
 impl From<native::RegionRoute> for RegionRoute {
     fn from(route: native::RegionRoute) -> Self {
         let region = route.region.expect("region route must carry a region");

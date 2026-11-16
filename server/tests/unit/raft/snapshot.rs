@@ -2,7 +2,7 @@ use openraft::{CommittedLeaderId, LogId, SnapshotMeta, StoredMembership};
 
 use super::*;
 use crate::mvcc::{MvccStateMachine, MvccView};
-use crate::node::test_support::unique_dir;
+use crate::test_support::unique_dir;
 
 async fn store_in(tag: &str) -> (SnapshotStore, std::path::PathBuf) {
     let root = unique_dir(tag);

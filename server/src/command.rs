@@ -2,21 +2,19 @@ mod error;
 mod kv;
 pub(crate) mod meta;
 mod result;
-mod revision;
 
 pub(crate) use error::{ExecutionError, OutcomeUnknownCause};
 pub(crate) use kv::{
-    DeleteCommand, PutCommand, RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption,
-    TxnSuccess, ValidatedRange, split_key,
+    RangeCommand, RangeOption, TxnCommand, TxnFailure, TxnOption, TxnSuccess, ValidatedRange,
+    split_key,
 };
+#[cfg(test)]
+pub(crate) use meta::RegionRoute;
 pub(crate) use meta::{
-    Interval, KeyInterval, KeyRange, Peer, Region, RegionContext, RegionEpoch, RegionRoute, Store,
-    StoreState,
+    Interval, KeyInterval, KeyRange, Peer, Region, RegionContext, RegionEpoch, RegionHeartbeat,
+    Store, StoreHeartbeat, StoreState,
 };
 pub(crate) use result::{KeyValue, RangeOutcome, RangeResult, TxnOutcome, TxnResult};
-pub(crate) use revision::{
-    RevisionFailure, RevisionRequest, TsoRange, allocate_revision, peek_revision,
-};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]

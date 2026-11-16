@@ -1,45 +1,15 @@
-//! 节点共享上下文与 Region 描述；共享后不可变。
-
 use std::collections::{BTreeMap, BTreeSet};
 
-use tokio::sync::mpsc;
-
-use crate::command::{Peer, Region, RevisionRequest};
+use crate::command::{Peer, Region};
 use crate::config::Config;
-use crate::scheduler::PeerAddressRequest;
+use crate::raft::AddressBook;
+use crate::scheduler::Client;
 
 pub(crate) struct NodeContext {
     pub(crate) config: Config,
     pub(crate) store_meta: StoreMeta,
-    pub(crate) scheduler: SchedulerHandle,
-}
-
-pub(crate) struct SchedulerHandle {
-    pub(crate) revisions: mpsc::Sender<RevisionRequest>,
-    pub(crate) addresses: mpsc::Sender<PeerAddressRequest>,
-}
-
-#[cfg(test)]
-pub(crate) fn test_scheduler_handle() -> SchedulerHandle {
-    test_scheduler_ports().0
-}
-
-#[cfg(test)]
-pub(crate) fn test_scheduler_ports() -> (
-    SchedulerHandle,
-    mpsc::Receiver<RevisionRequest>,
-    mpsc::Receiver<PeerAddressRequest>,
-) {
-    let (revisions, revision_rx) = mpsc::channel(64);
-    let (addresses, address_rx) = mpsc::channel(64);
-    (
-        SchedulerHandle {
-            revisions,
-            addresses,
-        },
-        revision_rx,
-        address_rx,
-    )
+    pub(crate) scheduler: Client,
+    pub(crate) addresses: AddressBook,
 }
 
 pub(crate) struct StoreMeta {
@@ -113,7 +83,6 @@ impl StoreMeta {
         self.regions.insert(region_id, region);
     }
 
-    /// 只读访问。
     pub(crate) fn regions(&self) -> &BTreeMap<u64, Region> {
         &self.regions
     }

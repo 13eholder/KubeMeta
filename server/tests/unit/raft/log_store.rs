@@ -1,11 +1,11 @@
-use bincode::error::DecodeError;
 use kubemeta_rocksdb::WriteBatch;
 
-use crate::bootstrap::load_meta;
+use crate::codec::CodecError;
+use crate::node::{NodeOpenError, load_meta};
 use crate::storage::{META_CF, META_STORE_KEY, SharedStorage};
 
 fn storage() -> SharedStorage {
-    SharedStorage::open(&crate::node::test_support::unique_dir("raft-log-store")).unwrap()
+    SharedStorage::open(&crate::test_support::unique_dir("raft-log-store")).unwrap()
 }
 
 #[test]
@@ -19,7 +19,7 @@ fn test_corrupt_metadata_is_not_empty() {
         Err(error) => error,
     };
     assert!(
-        error.downcast_ref::<DecodeError>().is_some(),
-        "unexpected load_meta error: {error:#}"
+        matches!(error, NodeOpenError::Codec(CodecError::Decode(_))),
+        "unexpected load_meta error: {error:?}"
     );
 }

@@ -5,9 +5,9 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use kubemeta_proto::kubemeta::{self as native, outcome_unknown};
 
 use crate::command::{
-    DeleteCommand, ExecutionError, KeyValue, OutcomeUnknownCause, PutCommand, RangeCommand,
-    RangeOption, RangeOutcome, RegionContext, RegionEpoch, TxnCommand, TxnFailure, TxnOption,
-    TxnOutcome, TxnResult, TxnSuccess,
+    ExecutionError, KeyValue, OutcomeUnknownCause, RangeCommand, RangeOption, RangeOutcome,
+    RegionContext, RegionEpoch, TxnCommand, TxnFailure, TxnOption, TxnOutcome, TxnResult,
+    TxnSuccess,
 };
 
 impl TryFrom<native::RangeRequest> for RangeCommand {
@@ -67,10 +67,8 @@ impl TryFrom<native::CasRequest> for TxnCommand {
         };
 
         let success = match request.mutation.and_then(|mutation| mutation.kind) {
-            Some(MutationKind::PutValue(value)) => {
-                TxnSuccess::Put(PutCommand { value, lease_id: 0 })
-            }
-            Some(MutationKind::Delete(_)) => TxnSuccess::Delete(DeleteCommand),
+            Some(MutationKind::PutValue(value)) => TxnSuccess::Put(value),
+            Some(MutationKind::Delete(_)) => TxnSuccess::Delete,
             None => {
                 return Err(invalid_argument(
                     "mutation",
@@ -286,8 +284,7 @@ pub(crate) fn range_response(
                 .into_iter()
                 .map(native_key_value)
                 .collect(),
-            count: outcome.result.count,
-            more: outcome.result.more,
+            count: i64::try_from(outcome.result.count).expect("range count must fit i64"),
         }),
     }
 }
@@ -301,15 +298,9 @@ pub(crate) fn cas_response(
     outcome: TxnOutcome,
 ) -> native::CasResponse {
     let result = match outcome.result {
-        TxnResult::AppliedPut(current) => {
-            native::cas_result::Kind::AppliedPut(native::AppliedPut {
-                current: current.map(native_key_value),
-            })
-        }
-        TxnResult::AppliedDelete(previous) => {
-            native::cas_result::Kind::AppliedDelete(native::AppliedDelete {
-                previous: previous.map(native_key_value),
-            })
+        TxnResult::AppliedPut => native::cas_result::Kind::AppliedPut(native::AppliedPut {}),
+        TxnResult::AppliedDelete(deleted) => {
+            native::cas_result::Kind::AppliedDelete(native::AppliedDelete { deleted })
         }
         TxnResult::FailedNothing => {
             native::cas_result::Kind::FailedNothing(native::FailedNothing {})

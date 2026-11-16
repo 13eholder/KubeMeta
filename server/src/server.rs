@@ -1,25 +1,21 @@
-mod io;
-mod raft;
-
-use std::any::Any;
 use std::future::Future;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::pin;
 use std::sync::Arc;
 
 use kubemeta_proto::kubemeta::kv_server::KvServer;
-pub(crate) use raft::PeerServer;
-use tokio::net::TcpSocket;
+use kubemeta_proto::kubemeta::raft_server::RaftServer;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, watch};
-use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::task::{JoinError, JoinHandle};
 use tonic::transport::Server as TonicServer;
 use tonic::transport::server::TcpIncoming;
 
-use crate::bootstrap;
 use crate::config::Config;
-use crate::node::{NodeRuntimeError, NodeStorage};
-use crate::scheduler::ClientRunError;
-use crate::service::KvStore;
+use crate::node::{NodeOpenError, NodeRuntimeError, NodeStorage, OpenedNode};
+use crate::raft::RaftStartError;
+use crate::service::{KvStore, RaftService};
+
 pub(crate) const LISTEN_BACKLOG: u32 = 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -52,67 +48,22 @@ pub struct RunError {
 
 #[derive(Debug, thiserror::Error)]
 enum RunFailure {
-    #[error("bootstrap node: {0}")]
-    Bootstrap(#[source] anyhow::Error),
+    #[error("open node")]
+    Open(#[source] NodeOpenError),
     #[error("listen peer endpoint")]
     ListenPeer(#[source] std::io::Error),
     #[error("listen client endpoint")]
     ListenClient(#[source] std::io::Error),
+    #[error("start raft node")]
+    Start(#[from] RaftStartError),
     #[error(transparent)]
-    Start(crate::raft::RaftStartError),
-    #[error("serve client endpoint")]
-    Client(#[source] tonic::transport::Error),
-    #[error("client server task join failed")]
-    ClientJoin(#[source] JoinError),
-    #[error("client server ended before shutdown")]
-    ClientEnded,
-    #[error("peer server exited with a transport error")]
+    Node(#[from] NodeRuntimeError),
+    #[error("peer transport exited")]
     PeerTransport(#[source] tonic::transport::Error),
-    #[error("peer server exited before shutdown")]
-    PeerEnded,
-    #[error("peer server task ended unexpectedly")]
-    PeerCancelled(#[source] JoinError),
-    #[error("node runtime failed")]
-    Node(#[source] NodeRuntimeError),
-    #[error("control-plane client driver failed")]
-    ClientRun(#[source] ClientRunError),
-    #[error("background {worker} task ended before shutdown")]
-    WorkerEnded { worker: &'static str },
-    #[error("background worker task join failed")]
-    WorkerJoin(#[source] JoinError),
-}
-
-enum ExitEvent {
-    Failure(Box<RunFailure>),
-    Shutdown,
-    Panic(Box<dyn Any + Send>),
-}
-
-impl ExitEvent {
-    fn reason(&self) -> &'static str {
-        match self {
-            Self::Failure(_) => "runtime_failure",
-            Self::Shutdown => "requested",
-            Self::Panic(_) => "panic",
-        }
-    }
-}
-
-type WorkerJoin = Option<Result<(&'static str, Result<(), RunFailure>), JoinError>>;
-
-fn spawn_client(
-    listener: tokio::net::TcpListener,
-    node: Arc<NodeStorage>,
-    mut stop: watch::Receiver<bool>,
-) -> JoinHandle<Result<(), tonic::transport::Error>> {
-    tokio::spawn(async move {
-        TonicServer::builder()
-            .add_service(KvServer::new(KvStore::new(node)))
-            .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
-                while !*stop.borrow_and_update() && stop.changed().await.is_ok() {}
-            })
-            .await
-    })
+    #[error("client transport exited")]
+    ClientTransport(#[source] tonic::transport::Error),
+    #[error("{0} server exited before shutdown")]
+    UnexpectedExit(&'static str),
 }
 
 #[derive(Debug)]
@@ -125,9 +76,6 @@ pub struct Server {
 }
 
 impl Server {
-    // pub fn new(config: Config) -> Self {}
-    // pub async fn start() -> Result<(), BindError> {}
-
     pub fn bind(config: Config) -> Result<Server, BindError> {
         let client_address = config.network.client_address;
         let peer_address = config.network.peer_address;
@@ -187,323 +135,172 @@ impl Server {
         } = self;
 
         let mut shutdown = pin!(shutdown);
-
         let (stop, stop_rx) = watch::channel(false);
-        let assembled =
-            bootstrap::bootstrap(config, client_local_addr, peer_local_addr, stop_rx.clone())
-                .await
-                .map_err(|source| RunError {
-                    source: Box::new(RunFailure::Bootstrap(source)),
-                })?;
-        let node = assembled.node;
 
-        let mut workers: JoinSet<(&'static str, Result<(), RunFailure>)> = JoinSet::new();
-        let observer = Arc::clone(&node);
-        let observer_stop = stop_rx.clone();
-        workers.spawn(async move {
-            (
-                "Node observer",
-                observer
-                    .observe(observer_stop)
-                    .await
-                    .map_err(RunFailure::Node),
-            )
-        });
-        let bootstrap::SchedulerWorkers {
-            tso,
-            address,
-            store,
-            region,
-            producer,
-        } = assembled.workers;
-        workers.spawn(async move { ("tso", tso.run().await.map_err(RunFailure::ClientRun)) });
-        workers.spawn(async move {
-            (
-                "peer address",
-                address.run().await.map_err(RunFailure::ClientRun),
-            )
-        });
-        workers.spawn(async move {
-            (
-                "store heartbeat",
-                store.run().await.map_err(RunFailure::ClientRun),
-            )
-        });
-        workers.spawn(async move {
-            (
-                "region heartbeat",
-                region.run().await.map_err(RunFailure::ClientRun),
-            )
-        });
-        workers.spawn(async move {
-            (
-                "region heartbeat producer",
-                producer.run().await.map_err(RunFailure::ClientRun),
-            )
-        });
+        let opened = OpenedNode::open(config, client_local_addr, peer_local_addr)
+            .await
+            .map_err(|source| RunError {
+                source: Box::new(RunFailure::Open(source)),
+            })?;
+        let node_handle = opened.handle();
 
-        let listener = match peer_socket.listen(LISTEN_BACKLOG) {
+        let peer_listener = match peer_socket.listen(LISTEN_BACKLOG) {
             Ok(listener) => listener,
             Err(source) => {
-                return finish_run(
-                    Some(RunFailure::ListenPeer(source)),
-                    finalize_stop(
-                        &node,
-                        &stop,
-                        &mut workers,
-                        None,
-                        None,
-                        None,
-                        "peer_listen_failed",
-                    )
-                    .await,
-                );
+                let _ = opened.abort().await;
+                return Err(RunError {
+                    source: Box::new(RunFailure::ListenPeer(source)),
+                });
             }
         };
-        let peer_server = PeerServer::serve(listener, Arc::clone(&node));
-        let (peer_shutdown, mut peer_task) = peer_server.into_parts();
-        let start = node.start();
-        tokio::pin!(start);
-        let mut peer_consumed = false;
-        let (started, mut gate_event) = tokio::select! {
+        let (peer_shutdown, mut peer_task) = spawn_peer(peer_listener, Arc::clone(&node_handle));
+
+        let start = opened.start(stop_rx.clone());
+        let running = tokio::select! {
             biased;
-            joined = workers.join_next() => {
-                let event = background_exit(joined);
-                stop.send_replace(true);
-                ((&mut start).await, Some(event))
-            }
             result = &mut peer_task => {
-                peer_consumed = true;
-                let event = peer_exit(result);
+                let err = peer_exit(result);
                 stop.send_replace(true);
-                ((&mut start).await, Some(event))
+                let _ = node_handle.stop().await;
+                return Err(RunError { source: Box::new(err) });
             }
-            result = &mut start => (result, None),
-        };
-        if let Err(source) = started {
-            let failure = RunFailure::Start(source);
-            if matches!(gate_event, None | Some(ExitEvent::Shutdown)) {
-                gate_event = Some(ExitEvent::Failure(Box::new(failure)));
-            } else {
-                tracing::error!(event = "worker.failed", phase = "node_start", error = ?failure);
-            }
-        }
-        if let Some(event) = gate_event.take() {
-            let cleanup = finalize_stop(
-                &node,
-                &stop,
-                &mut workers,
-                None,
-                peer_shutdown,
-                (!peer_consumed).then_some(peer_task),
-                event.reason(),
-            )
-            .await;
-            return match event {
-                ExitEvent::Shutdown => finish_run(None, cleanup),
-                ExitEvent::Failure(primary) => finish_run(Some(*primary), cleanup),
-                ExitEvent::Panic(payload) => {
-                    let _ = cleanup;
-                    std::panic::resume_unwind(payload)
+            result = start => match result {
+                Ok(running) => running,
+                Err(source) => {
+                    let _ = peer_shutdown.send(());
+                    let _ = peer_task.await;
+                    return Err(RunError {
+                        source: Box::new(RunFailure::Start(source)),
+                    });
                 }
-            };
-        }
+            }
+        };
 
         let client_listener = match client_socket.listen(LISTEN_BACKLOG) {
             Ok(listener) => listener,
             Err(source) => {
-                node.begin_stop();
                 stop.send_replace(true);
-                let cleanup = finalize_stop(
-                    &node,
-                    &stop,
-                    &mut workers,
-                    None,
-                    peer_shutdown,
-                    Some(peer_task),
-                    "client_listen_failed",
-                )
-                .await;
-                return finish_run(Some(RunFailure::ListenClient(source)), cleanup);
+                let _ = peer_shutdown.send(());
+                let _ = running.shutdown().await;
+                let _ = peer_task.await;
+                return Err(RunError {
+                    source: Box::new(RunFailure::ListenClient(source)),
+                });
             }
         };
-        let store = node.store_meta();
-        tracing::info!(event = "process.ready", phase = "client_listen", cluster_id = store.cluster_id, store_id = store.store_id, address = %client_local_addr, peer_address = %peer_local_addr);
-        let mut client_task = spawn_client(client_listener, Arc::clone(&node), stop_rx.clone());
+
+        let handle = running.handle();
+        let store = handle.store_meta();
+        tracing::info!(
+            event = "process.ready",
+            phase = "client_listen",
+            cluster_id = store.cluster_id,
+            store_id = store.store_id,
+            address = %client_local_addr,
+            peer_address = %peer_local_addr
+        );
+        let mut client_task = spawn_client(client_listener, Arc::clone(&handle), stop_rx);
+
+        let mut running = running;
         let mut client_consumed = false;
-        let event = tokio::select! {
+        let mut peer_consumed = false;
+
+        let primary = tokio::select! {
             biased;
-            _ = &mut shutdown => ExitEvent::Shutdown,
-            joined = workers.join_next() => background_exit(joined),
+            _ = &mut shutdown => None,
+            result = running.wait_background() => result.err().map(RunFailure::Node),
             result = &mut peer_task => {
                 peer_consumed = true;
-                peer_exit(result)
+                Some(peer_exit(result))
             }
-            joined = &mut client_task => {
+            result = &mut client_task => {
                 client_consumed = true;
-                client_exit(joined)
+                Some(client_exit(result))
             }
         };
-        node.begin_stop();
+
+        running.begin_stop();
         stop.send_replace(true);
-        let cleanup = finalize_stop(
-            &node,
-            &stop,
-            &mut workers,
-            (!client_consumed).then_some(client_task),
-            peer_shutdown,
-            (!peer_consumed).then_some(peer_task),
-            event.reason(),
-        )
-        .await;
-        match event {
-            ExitEvent::Shutdown => finish_run(None, cleanup),
-            ExitEvent::Failure(primary) => finish_run(Some(*primary), cleanup),
-            ExitEvent::Panic(payload) => {
-                let _ = cleanup;
-                std::panic::resume_unwind(payload)
-            }
-        }
-    }
-}
 
-struct StopOutcome {
-    panic: Option<Box<dyn Any + Send>>,
-}
-
-async fn finalize_stop(
-    node: &NodeStorage,
-    stop: &watch::Sender<bool>,
-    workers: &mut JoinSet<(&'static str, Result<(), RunFailure>)>,
-    client_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
-    peer_shutdown: Option<oneshot::Sender<()>>,
-    peer_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
-    reason: &'static str,
-) -> StopOutcome {
-    let store = node.store_meta();
-    tracing::info!(
-        event = "shutdown.started",
-        phase = "server",
-        cluster_id = store.cluster_id,
-        store_id = store.store_id,
-        reason
-    );
-    node.begin_stop();
-    stop.send_replace(true);
-    let mut panic = None;
-    drain_workers(workers, &mut panic).await;
-    if let Err(source) = node.stop().await {
-        tracing::error!(event = "worker.failed", phase = "node_stop", error = ?source);
-    }
-    if let Some(client_task) = client_task {
-        match client_task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(source)) => {
-                tracing::error!(event = "shutdown.transport_error", phase = "client", error = ?source);
-            }
-            Err(source) if source.is_panic() => {
-                if panic.is_none() {
-                    panic = Some(source.into_panic());
-                }
-            }
-            Err(source) => {
-                tracing::error!(event = "worker.failed", phase = "client_join", error = ?source);
-            }
+        if !client_consumed
+            && let Err(err) = client_task.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
         }
-    }
-    if let Some(peer_shutdown) = peer_shutdown {
         let _ = peer_shutdown.send(());
-    }
-    if let Some(peer_task) = peer_task {
-        match peer_task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(source)) => {
-                tracing::error!(event = "shutdown.transport_error", phase = "peer", error = ?source);
-            }
-            Err(source) if source.is_panic() => {
-                if panic.is_none() {
-                    panic = Some(source.into_panic());
-                }
-            }
-            Err(source) => {
-                tracing::error!(event = "worker.failed", phase = "peer_join", error = ?source);
-            }
+        let shutdown_result = running.shutdown().await;
+        if !peer_consumed
+            && let Err(err) = peer_task.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
         }
+
+        if let Some(failure) = primary {
+            return Err(RunError {
+                source: Box::new(failure),
+            });
+        }
+        shutdown_result.map_err(|source| RunError {
+            source: Box::new(RunFailure::Node(source)),
+        })
     }
-    node.finish_stop();
-    tracing::info!(
-        event = "shutdown.completed",
-        phase = "server",
-        cluster_id = store.cluster_id,
-        store_id = store.store_id
-    );
-    StopOutcome { panic }
 }
 
-fn finish_run(primary: Option<RunFailure>, outcome: StopOutcome) -> Result<(), RunError> {
-    if let Some(panic) = outcome.panic {
-        std::panic::resume_unwind(panic);
-    }
-    primary.map_or(Ok(()), |source| {
-        Err(RunError {
-            source: Box::new(source),
-        })
+fn spawn_client(
+    listener: TcpListener,
+    node: Arc<NodeStorage>,
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<Result<(), tonic::transport::Error>> {
+    let service = KvServer::new(KvStore::new(node));
+    tokio::spawn(async move {
+        TonicServer::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            })
+            .await
     })
 }
 
-fn background_exit(joined: WorkerJoin) -> ExitEvent {
-    match joined {
-        Some(Ok((worker, Ok(())))) => {
-            ExitEvent::Failure(Box::new(RunFailure::WorkerEnded { worker }))
-        }
-        Some(Ok((_, Err(source)))) => ExitEvent::Failure(Box::new(source)),
-        Some(Err(source)) if source.is_panic() => ExitEvent::Panic(source.into_panic()),
-        Some(Err(source)) => ExitEvent::Failure(Box::new(RunFailure::WorkerJoin(source))),
-        None => ExitEvent::Failure(Box::new(RunFailure::WorkerEnded { worker: "all" })),
-    }
-}
-
-fn client_exit(result: Result<Result<(), tonic::transport::Error>, JoinError>) -> ExitEvent {
-    match result {
-        Ok(Ok(())) => ExitEvent::Failure(Box::new(RunFailure::ClientEnded)),
-        Ok(Err(source)) => ExitEvent::Failure(Box::new(RunFailure::Client(source))),
-        Err(source) if source.is_panic() => ExitEvent::Panic(source.into_panic()),
-        Err(source) => ExitEvent::Failure(Box::new(RunFailure::ClientJoin(source))),
-    }
-}
-
-async fn drain_workers(
-    workers: &mut JoinSet<(&'static str, Result<(), RunFailure>)>,
-    panic: &mut Option<Box<dyn Any + Send>>,
+fn spawn_peer(
+    listener: TcpListener,
+    node: Arc<NodeStorage>,
+) -> (
+    oneshot::Sender<()>,
+    JoinHandle<Result<(), tonic::transport::Error>>,
 ) {
-    while let Some(joined) = workers.join_next().await {
-        match joined {
-            Ok((_, Ok(()))) => {}
-            Ok((worker, Err(source))) => {
-                tracing::error!(event = "worker.failed", phase = "shutdown", worker, error = ?source);
-            }
-            Err(source) if source.is_panic() => {
-                if panic.is_none() {
-                    *panic = Some(source.into_panic());
-                }
-            }
-            Err(source) => {
-                tracing::error!(event = "worker.failed", phase = "shutdown", error = ?source);
-            }
-        }
-    }
+    let (shutdown, signal) = oneshot::channel();
+    let service = RaftServer::new(RaftService::new(node));
+    let task = tokio::spawn(async move {
+        TonicServer::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
+                let _ = signal.await;
+            })
+            .await
+    });
+    (shutdown, task)
 }
 
-fn peer_exit(result: Result<Result<(), tonic::transport::Error>, JoinError>) -> ExitEvent {
+fn client_exit(result: Result<Result<(), tonic::transport::Error>, JoinError>) -> RunFailure {
     match result {
-        Ok(Ok(())) => ExitEvent::Failure(Box::new(RunFailure::PeerEnded)),
-        Ok(Err(source)) => ExitEvent::Failure(Box::new(RunFailure::PeerTransport(source))),
-        Err(source) if source.is_panic() => ExitEvent::Panic(source.into_panic()),
-        Err(source) => ExitEvent::Failure(Box::new(RunFailure::PeerCancelled(source))),
+        Ok(Ok(())) => RunFailure::UnexpectedExit("client"),
+        Ok(Err(source)) => RunFailure::ClientTransport(source),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => unreachable!("client task is never aborted"),
     }
 }
 
-/// 只执行 `TcpSocket::bind`，不调用 listen，先于任何 Scheduler 副作用。
+fn peer_exit(result: Result<Result<(), tonic::transport::Error>, JoinError>) -> RunFailure {
+    match result {
+        Ok(Ok(())) => RunFailure::UnexpectedExit("peer"),
+        Ok(Err(source)) => RunFailure::PeerTransport(source),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => unreachable!("peer task is never aborted"),
+    }
+}
 fn bind_socket(address: SocketAddrV4) -> std::io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
@@ -514,7 +311,3 @@ fn bind_socket(address: SocketAddrV4) -> std::io::Result<TcpSocket> {
 #[cfg(test)]
 #[path = "../tests/unit/server.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/server/cluster.rs"]
-pub(crate) mod test_support;

@@ -36,14 +36,12 @@ impl MvccStateMachine {
             failure,
         } = txn;
         let result = match success {
-            // lease_id 不写入 MVCC 记录。
-            TxnSuccess::Put(put) => self.be.put(key, Some(put.value), revision, option),
-            TxnSuccess::Delete(_) => self.be.put(key, None, revision, option),
+            TxnSuccess::Put(value) => self.be.put(key, Some(value), revision, option),
+            TxnSuccess::Delete => self.be.put(key, None, revision, option),
         };
         match result {
-            super::backend::PutResult::Put(record) => TxnResult::AppliedPut(Some(record)),
-            super::backend::PutResult::Delete { prev } => TxnResult::AppliedDelete(Some(prev)),
-            super::backend::PutResult::Noop => TxnResult::AppliedDelete(None),
+            super::backend::PutResult::Put => TxnResult::AppliedPut,
+            super::backend::PutResult::Delete(deleted) => TxnResult::AppliedDelete(deleted),
             super::backend::PutResult::CompareFailed(current) => match failure {
                 TxnFailure::Nothing => TxnResult::FailedNothing,
                 TxnFailure::ReadCurrent => TxnResult::FailedReadCurrent(current),

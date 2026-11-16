@@ -1,51 +1,50 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use tokio::time::Instant;
+use openraft::error::ClientWriteError;
+use openraft::metrics::RaftMetrics;
+use tokio::sync::{Semaphore, watch};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::command::{
-    ExecutionError, KeyInterval, KeyRange, Peer as CommandPeer, RangeCommand, RangeOutcome, Region,
-    RegionContext, TxnCommand, TxnOutcome,
+    ExecutionError, KeyInterval, KeyRange, OutcomeUnknownCause, Peer as CommandPeer, RaftCommand,
+    RaftOutcome, RangeCommand, RangeOutcome, Region, RegionContext, RegionHeartbeat, TxnCommand,
+    TxnOutcome,
 };
 use crate::context::{NodeContext, StoreMeta};
-use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_join};
-use crate::scheduler::RegionHeartbeat;
+use crate::raft::{RaftGroup, RaftStartError, start_bootstrap, start_wait_ready};
 
-mod execution;
-use execution::PeerExecution;
+const MAX_REVISION_REPLACEMENTS: u8 = 3;
 
 #[derive(Clone)]
 pub(crate) struct Peer {
     region_id: u64,
     peer_id: u64,
-    /// 共享节点上下文。
     ctx: Arc<NodeContext>,
     raft_group: RaftGroup,
-    execution: Arc<PeerExecution>,
+    permits: Arc<Semaphore>,
+    closed: Arc<AtomicBool>,
 }
 
 impl Peer {
-    /// 构造 Region 执行句柄；permit 容量取自共享 Config，自建本组
     pub(crate) fn new(
         peer_id: u64,
         region_id: u64,
         ctx: Arc<NodeContext>,
         raft_group: RaftGroup,
     ) -> Self {
-        let execution = Arc::new(PeerExecution::new(
-            ctx.config.node.admission_permits.get(),
-            &ctx,
-        ));
+        let permits = Arc::new(Semaphore::new(ctx.config.node.admission_permits.get()));
         let peer = Self {
             region_id,
             peer_id,
             ctx,
             raft_group,
-            execution,
+            permits,
+            closed: Arc::new(AtomicBool::new(false)),
         };
-        // 实例 Region 必须已在共享 StoreMeta 中描述；缺失属于装配
-        // 不变量破坏，直接 fail-fast。
         assert!(
             peer.ctx.store_meta.regions().contains_key(&peer.region_id),
             "peer region {region_id} missing from shared store meta"
@@ -66,25 +65,28 @@ impl Peer {
             .map_err(|_| RaftStartError::Deadline {
                 peer_id: self.peer_id,
             })??;
-        if !initialized && self.should_bootstrap() {
+        if !initialized && self.is_bootstrap_leader() {
             start_bootstrap(&self.raft_group, self.peer_id, &peers, deadline).await?;
         } else {
-            start_join(&self.raft_group, self.peer_id, &peers, deadline).await?;
+            start_wait_ready(&self.raft_group, self.peer_id, &peers, deadline).await?;
         }
         self.assert_identity(&self.ctx.store_meta);
         Ok(())
     }
 
-    fn should_bootstrap(&self) -> bool {
-        self.region_meta().peers.len() == 1
+    fn is_bootstrap_leader(&self) -> bool {
+        self.region_meta()
+            .peers
+            .first()
+            .is_some_and(|peer| peer.peer_id == self.peer_id)
     }
 
     pub(crate) fn close(&self) {
-        self.execution.close();
+        self.closed.store(true, Ordering::Release);
     }
 
     pub(crate) async fn stop(&self) -> Result<(), openraft::error::Fatal<u64>> {
-        self.execution.stop().await;
+        self.close();
         self.raft_group.shutdown().await;
         match self.core_stop_reason().await {
             None | Some(openraft::error::Fatal::Stopped) => Ok(()),
@@ -94,6 +96,10 @@ impl Peer {
 
     pub(crate) async fn core_stop_reason(&self) -> Option<openraft::error::Fatal<u64>> {
         self.raft_group.core_stop_reason().await
+    }
+
+    pub(crate) fn metrics_watch(&self) -> watch::Receiver<RaftMetrics<u64, CommandPeer>> {
+        self.raft_group.metrics_watch()
     }
 
     pub(crate) fn assert_membership(&self) {
@@ -146,7 +152,6 @@ impl Peer {
         self.raft_group.install_snapshot(rpc).await
     }
 
-    /// 本组 Region ID。
     pub(crate) fn region_id(&self) -> u64 {
         self.region_id
     }
@@ -229,14 +234,11 @@ impl Peer {
             .expect("peer region must be described; enforced at construction")
     }
 
-    /// 本组描述的有限边界 [start, end)；描述存在性在构造时校验，
-    /// 共享后元数据不可变。
     fn region_bounds(&self) -> (&Bytes, &Bytes) {
         let region = self.region_meta();
         (&region.range.start_key, &region.range.end_key)
     }
 
-    /// 范围门禁（点）：start <= key < end；检查先于 admission。
     fn ensure_point_in_region(&self, key: &Bytes) -> Result<(), ExecutionError> {
         let (start, end) = self.region_bounds();
         if key < start || key >= end {
@@ -245,8 +247,6 @@ impl Peer {
         Ok(())
     }
 
-    /// 范围门禁（区间）：完整包含于 start..end；无上界区间不可能
-    /// 落在有限 Region 内。
     fn ensure_range_in_region(&self, full: &KeyRange) -> Result<(), ExecutionError> {
         match full {
             KeyRange::PointKey(key) => self.ensure_point_in_region(key),
@@ -266,8 +266,19 @@ impl Peer {
         }
     }
 
-    /// 写路径：permit 与 admission 各占同一 deadline 的一段；
-    /// admission 成功后立即转交完成任务，请求任务只等待转交结果。
+    async fn acquire_permit(
+        &self,
+        deadline: Instant,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, Arc<str>> {
+        tokio::select! {
+            biased;
+            result = Arc::clone(&self.permits).acquire_owned() => {
+                result.map_err(|_| Arc::from("admission permit semaphore is closed"))
+            }
+            _ = sleep_until(deadline) => Err(Arc::from("deadline expired awaiting admission permit")),
+        }
+    }
+
     pub(crate) async fn txn(
         &self,
         route: RegionContext,
@@ -281,15 +292,81 @@ impl Peer {
             });
         }
         self.ensure_point_in_region(&command.key)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(not_admitted("peer execution is closed to new admissions"));
+        }
+        let _permit = self.acquire_permit(deadline).await.map_err(not_admitted)?;
 
-        self.execution
-            .txn(self.raft_group.clone(), deadline, command)
+        for attempt in 0..=MAX_REVISION_REPLACEMENTS {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(not_admitted("peer closed before Raft admission"));
+            }
+            if Instant::now() >= deadline {
+                return Err(not_admitted("deadline expired before Raft admission"));
+            }
+            let min_revision = self.raft_group.view().watermark();
+            let allocation = self
+                .ctx
+                .scheduler
+                .allocate_revision(NonZeroU32::MIN, min_revision, deadline)
+                .await
+                .map_err(|error| not_admitted(error.to_string()))?;
+            self.ensure_local_leader()?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(not_admitted("peer closed before Raft admission"));
+            }
+            let receiver = match timeout_at(
+                deadline,
+                self.raft_group.client_write_ff(RaftCommand::Txn {
+                    revision: allocation.first_revision,
+                    command: command.clone(),
+                }),
+            )
             .await
+            {
+                Ok(Ok(receiver)) => receiver,
+                Ok(Err(error)) => return Err(not_admitted(error.to_string())),
+                Err(_) => return Err(not_admitted("deadline expired awaiting raft admission")),
+            };
+
+            let response = tokio::select! {
+                biased;
+                result = receiver => match result {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => return Err(write_client_error(error)),
+                    Err(_) => {
+                        return Err(ExecutionError::OutcomeUnknown {
+                            cause: OutcomeUnknownCause::ReplyLost,
+                            leader_peer_id: None,
+                            leader_store_id: None,
+                        });
+                    }
+                },
+                _ = sleep_until(deadline) => {
+                    return Err(ExecutionError::OutcomeUnknown {
+                        cause: OutcomeUnknownCause::Timeout,
+                        leader_peer_id: None,
+                        leader_store_id: None,
+                    });
+                }
+            };
+            match response.data {
+                RaftOutcome::Txn(outcome) => return Ok(outcome),
+                RaftOutcome::RevisionReject { watermark } => {
+                    if attempt >= MAX_REVISION_REPLACEMENTS {
+                        return Err(not_admitted(format!(
+                            "revision rejected at watermark {watermark} after {MAX_REVISION_REPLACEMENTS} replacements"
+                        )));
+                    }
+                }
+                RaftOutcome::Advance { .. } | RaftOutcome::None => {
+                    panic!("txn entry must produce a txn outcome")
+                }
+            }
+        }
+        unreachable!("txn replacement loop exits via return")
     }
 
-    /// 读路径：屏障在独立完成任务内执行，不受请求 deadline 约束；
-    /// permit 随屏障结果转交请求任务并覆盖同步扫描全程，屏障真实终结
-    /// 后才归还容量（取消/超时同样不提前释放）。
     pub(crate) async fn range(
         &self,
         route: RegionContext,
@@ -303,10 +380,143 @@ impl Peer {
             });
         }
         self.ensure_range_in_region(command.range().full())?;
-
-        self.execution
-            .range(self.raft_group.clone(), deadline, command)
+        if self.closed.load(Ordering::Acquire) {
+            return Err(read_unavailable(
+                "peer execution is closed to new admissions",
+            ));
+        }
+        let _permit = self
+            .acquire_permit(deadline)
             .await
+            .map_err(read_unavailable)?;
+
+        let min_revision = self.raft_group.view().watermark();
+        let current_revision = self
+            .ctx
+            .scheduler
+            .peek_revision(min_revision, deadline)
+            .await
+            .map_err(|error| read_unavailable(error.to_string()))?;
+        let requested_revision = command.option().at_revision;
+        if requested_revision > current_revision {
+            return Err(ExecutionError::FutureRevision {
+                requested_revision,
+                current_revision,
+            });
+        }
+        let target = if requested_revision == 0 {
+            current_revision
+        } else {
+            requested_revision
+        };
+        let mut view = self.raft_group.view();
+        if target > 0 && view.watermark() < target {
+            let metrics = self.raft_group.metrics();
+            if metrics.current_leader != Some(self.peer_id) {
+                return Err(self.not_leader_from_metrics(&metrics));
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(read_unavailable("peer closed before read barrier"));
+            }
+            let receiver = match timeout_at(
+                deadline,
+                self.raft_group
+                    .client_write_ff(RaftCommand::Advance { revision: target }),
+            )
+            .await
+            {
+                Ok(Ok(receiver)) => receiver,
+                Ok(Err(error)) => return Err(read_unavailable(error.to_string())),
+                Err(_) => return Err(read_unavailable("deadline expired awaiting read barrier")),
+            };
+            let response = tokio::select! {
+                biased;
+                result = receiver => match result {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => return Err(read_client_error(error)),
+                    Err(_) => return Err(read_unavailable("advance reply lost")),
+                },
+                _ = sleep_until(deadline) => {
+                    return Err(read_unavailable("deadline expired awaiting read barrier"));
+                }
+            };
+            let log_id = response.log_id;
+            let watermark = match response.data {
+                RaftOutcome::Advance { watermark } => watermark,
+                RaftOutcome::Txn(_) | RaftOutcome::RevisionReject { .. } | RaftOutcome::None => {
+                    panic!("advance entry must produce an advance outcome")
+                }
+            };
+            assert!(
+                watermark >= target,
+                "successful advance outcome must cover its requested revision"
+            );
+            view = self.raft_group.view();
+            assert!(
+                view.last_applied().is_some_and(|log| log >= log_id),
+                "published view must include the complete advance LogId"
+            );
+            assert!(
+                view.watermark() >= target,
+                "published view must cover the successful advance target"
+            );
+        }
+        Ok(view.range(&command, target, current_revision))
+    }
+
+    fn not_leader_from_metrics(&self, metrics: &RaftMetrics<u64, CommandPeer>) -> ExecutionError {
+        let leader_store_id = metrics.current_leader.and_then(|leader| {
+            metrics
+                .membership_config
+                .nodes()
+                .find(|(peer_id, _)| **peer_id == leader)
+                .map(|(_, node)| node.store_id)
+        });
+        ExecutionError::NotLeader {
+            leader_peer_id: metrics.current_leader,
+            leader_store_id,
+        }
+    }
+
+    fn ensure_local_leader(&self) -> Result<(), ExecutionError> {
+        let metrics = self.raft_group.metrics();
+        if metrics.current_leader != Some(self.peer_id) {
+            return Err(self.not_leader_from_metrics(&metrics));
+        }
+        Ok(())
+    }
+}
+
+fn write_client_error(error: ClientWriteError<u64, CommandPeer>) -> ExecutionError {
+    match error {
+        ClientWriteError::ForwardToLeader(forward) => ExecutionError::OutcomeUnknown {
+            cause: OutcomeUnknownCause::ForwardToLeader,
+            leader_peer_id: forward.leader_id,
+            leader_store_id: forward.leader_node.map(|node| node.store_id),
+        },
+        error => not_admitted(error.to_string()),
+    }
+}
+
+fn read_client_error(error: ClientWriteError<u64, CommandPeer>) -> ExecutionError {
+    match error {
+        ClientWriteError::ForwardToLeader(forward) => ExecutionError::NotLeader {
+            leader_peer_id: forward.leader_id,
+            leader_store_id: forward.leader_node.map(|node| node.store_id),
+        },
+        error => read_unavailable(error.to_string()),
+    }
+}
+
+fn not_admitted(diagnostic: impl Into<Arc<str>>) -> ExecutionError {
+    ExecutionError::NotAdmitted {
+        diagnostic: Some(diagnostic.into()),
+    }
+}
+
+fn read_unavailable(diagnostic: impl Into<Arc<str>>) -> ExecutionError {
+    ExecutionError::ReadUnavailable {
+        diagnostic: Some(diagnostic.into()),
     }
 }
 

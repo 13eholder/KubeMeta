@@ -3,7 +3,7 @@ mod prefix;
 use bytes::Bytes;
 pub(crate) use prefix::PrefixBackend;
 
-use super::key_index::{KeyIndex, LATEST_REVISION};
+use super::key_index::{IndexRecord, KeyIndex, LATEST_REVISION};
 use super::revision_value::RevisionValueStore;
 use crate::command::{KeyInterval, KeyRange, KeyValue, RangeOption, RangeResult, TxnOption};
 
@@ -17,11 +17,8 @@ pub(crate) struct RestoreError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PutResult {
     /// 条件成立，新记录已写入。
-    Put(KeyValue),
-    /// 条件成立，墓碑已写入；prev 为删除前最新记录。
-    Delete { prev: KeyValue },
-    /// 条件成立但 key 不存在且为删除：无 keyspace change。
-    Noop,
+    Put,
+    Delete(bool),
     /// 条件不成立，携带判定时的当前值。
     CompareFailed(Option<KeyValue>),
 }
@@ -91,15 +88,16 @@ impl DualTree {
         write_revision: i64,
         option: TxnOption,
     ) -> PutResult {
-        let current = self.get(index_key.as_ref(), LATEST_REVISION);
+        let current = self.key_index.lookup(index_key.as_ref(), LATEST_REVISION);
         if !condition_matches(current.as_ref(), option) {
-            return PutResult::CompareFailed(current);
+            return PutResult::CompareFailed(
+                current.map(|index| self.value_at(index.mod_revision)),
+            );
         }
 
         let Some(current) = current else {
-            // key 不存在：put 创建新记录；delete 无 keyspace change。
             if value.is_none() {
-                return PutResult::Noop;
+                return PutResult::Delete(false);
             }
             let stored = KeyValue {
                 key,
@@ -108,11 +106,12 @@ impl DualTree {
                 mod_revision: write_revision,
                 version: 1,
             };
-            self.revision_values.insert(stored.clone());
+            self.revision_values.insert(stored);
             self.key_index.put(index_key, write_revision);
-            return PutResult::Put(stored);
+            return PutResult::Put;
         };
 
+        let is_put = value.is_some();
         let stored = KeyValue {
             key,
             value,
@@ -120,14 +119,14 @@ impl DualTree {
             mod_revision: write_revision,
             version: current.version + 1,
         };
-        self.revision_values.insert(stored.clone());
+        self.revision_values.insert(stored);
 
-        if stored.value.is_some() {
+        if is_put {
             self.key_index.put(index_key, write_revision);
-            PutResult::Put(stored)
+            PutResult::Put
         } else {
             self.key_index.tombstone(&index_key, write_revision);
-            PutResult::Delete { prev: current }
+            PutResult::Delete(true)
         }
     }
 
@@ -173,8 +172,7 @@ impl DualTree {
     }
 }
 
-/// 校验最新 KeyValue 是否满足 TxnOption；key 不存在时按 revision 0 参与比较。
-pub(super) fn condition_matches(current: Option<&KeyValue>, option: TxnOption) -> bool {
+pub(super) fn condition_matches(current: Option<&IndexRecord>, option: TxnOption) -> bool {
     match option {
         TxnOption::IfModRevision(expected) => {
             current.map_or(0, |value| value.mod_revision) == expected
@@ -188,15 +186,10 @@ pub(super) fn finish_range(
     count: usize,
     option: RangeOption,
 ) -> RangeResult {
-    let more = count > values.len();
     if option.keys_only {
         for value in &mut values {
             value.value = Some(Bytes::new());
         }
     }
-    RangeResult {
-        kvs: values,
-        count: count.try_into().expect("range count must fit i64"),
-        more,
-    }
+    RangeResult { kvs: values, count }
 }

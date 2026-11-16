@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use bytes::Bytes;
 use kubemeta_proto::kubemeta as native;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
@@ -14,21 +15,13 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Status, Streaming};
 
-use crate::command::{RegionRoute, Store};
+#[cfg(test)]
+use crate::command::RegionRoute;
+use crate::command::{RegionHeartbeat, Store, StoreHeartbeat};
 
 mod convert;
-mod discovery;
-mod heartbeat;
-mod tso;
 
-pub(crate) use self::convert::{
-    BootstrapInput, IdRange, RegionHeartbeat, SchedulerError, StoreHeartbeat,
-};
-pub(crate) use self::discovery::{AddressWorker, PeerAddressRequest};
-pub(crate) use self::heartbeat::{
-    RegionHeartbeatScheduler, RegionHeartbeatWorker, StoreHeartbeatWorker,
-};
-pub(crate) use self::tso::TsoWorker;
+pub(crate) use self::convert::{BootstrapOutcome, IdRange, SchedulerError, TsoRange};
 
 pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const STORE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -40,31 +33,11 @@ pub(crate) const REGION_HEARTBEAT_MAX_FAILURES: u32 = 5;
 pub(crate) const REGION_HEARTBEAT_BUFFER: usize = 64;
 const TSO_STREAM_BUFFER: usize = 1;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum HeartbeatState {
-    #[default]
-    Pending,
-    Active {
-        store: StoreHeartbeat,
-        regions: BTreeMap<u64, RegionHeartbeat>,
-    },
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ClientRunError {
-    #[error("scheduler worker input closed before stop")]
-    InputClosed,
-    #[error("heartbeat worker failed")]
-    Heartbeat(#[source] SchedulerError),
-    #[error("client {worker} worker ended before stop")]
-    WorkerExited { worker: &'static str },
-}
-
 macro_rules! unary {
     ($client:ident, $request:expr, $method:ident, $decode:expr) => {{
         let deadline = Instant::now() + REQUEST_DEADLINE;
         let request = $request;
-        let response = timed($client.inner.$method(request), deadline).await;
+        let response = timed($client.inner.$method(request), deadline).await?;
         convert::validate($client.cluster_id, response.header.as_ref())?;
         Ok(($decode)(response))
     }};
@@ -107,7 +80,7 @@ impl Client {
             self.inner.get_members(native::GetMembersRequest {}),
             deadline,
         )
-        .await;
+        .await?;
         convert::validate_discovery(response.header.as_ref())
     }
 
@@ -142,16 +115,18 @@ impl Client {
         )
     }
 
-    pub(crate) async fn bootstrap(&mut self, input: &BootstrapInput) -> Result<(), SchedulerError> {
+    pub(crate) async fn bootstrap(
+        &mut self,
+        store_id: u64,
+    ) -> Result<BootstrapOutcome, SchedulerError> {
         unary!(
             self,
             native::BootstrapRequest {
                 header: self.header(),
-                region: Some((&input.region).into()),
-                store_id: input.store_id,
+                store_id,
             },
             bootstrap,
-            |_: native::BootstrapResponse| ()
+            BootstrapOutcome::from
         )
     }
 
@@ -166,6 +141,7 @@ impl Client {
         )
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_region(&mut self, key: Bytes) -> Result<RegionRoute, SchedulerError> {
         unary!(
             self,
@@ -183,27 +159,7 @@ impl Client {
         )
     }
 
-    pub(crate) async fn get_region_by_id(
-        &mut self,
-        region_id: u64,
-    ) -> Result<RegionRoute, SchedulerError> {
-        unary!(
-            self,
-            native::GetRegionByIdRequest {
-                header: self.header(),
-                region_id,
-            },
-            get_region_by_id,
-            |response: native::GetRegionByIdResponse| {
-                let route = response
-                    .route
-                    .expect("get region by id response must carry a route");
-                RegionRoute::from(route)
-            }
-        )
-    }
-
-    async fn get_store(&mut self, store_id: u64) -> Result<Store, SchedulerError> {
+    pub(crate) async fn get_store(&mut self, store_id: u64) -> Result<Store, SchedulerError> {
         unary!(
             self,
             native::GetStoreRequest {
@@ -220,47 +176,27 @@ impl Client {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) async fn get_all_stores(&mut self) -> Result<Vec<Store>, SchedulerError> {
-        unary!(
-            self,
-            native::GetAllStoresRequest {
-                header: self.header(),
-            },
-            get_all_stores,
-            |response: native::GetAllStoresResponse| {
-                response.stores.into_iter().map(Store::from).collect()
-            }
-        )
-    }
-
-    pub(crate) async fn register_store(&mut self, store: &Store) -> Result<(), SchedulerError> {
-        let mut last = None;
-        for attempt in 1..=STORE_HEARTBEAT_MAX_ATTEMPTS {
-            match self.put_store(store).await {
-                Ok(()) => return Ok(()),
-                Err(error) => last = Some(error),
-            }
-            if attempt < STORE_HEARTBEAT_MAX_ATTEMPTS {
-                sleep(STORE_HEARTBEAT_RETRY).await;
-            }
-        }
-        Err(last.expect("store registration retries produce a failure"))
-    }
-
     pub(crate) async fn store_heartbeat(
         &mut self,
         store: &Store,
-        input: &StoreHeartbeat,
-    ) -> Result<(), SchedulerError> {
+        heartbeat: &StoreHeartbeat,
+    ) -> Result<bool, SchedulerError> {
         let mut last = None;
+        let mut reregistered = false;
         for attempt in 1..=STORE_HEARTBEAT_MAX_ATTEMPTS {
-            match self.store_heartbeat_once(input).await {
-                Ok(()) => return Ok(()),
-                Err(error) if error.is_store_not_found() => match self.put_store(store).await {
-                    Ok(()) => return Ok(()),
-                    Err(error) => last = Some(error),
-                },
+            match self.store_heartbeat_once(heartbeat).await {
+                Ok(()) => return Ok(reregistered),
+                Err(error) if error.is_store_not_found() => {
+                    reregistered = true;
+                    match self.put_store(store).await {
+                        Ok(()) => match self.store_heartbeat_once(heartbeat).await {
+                            Ok(()) => return Ok(true),
+                            Err(error) => last = Some(error),
+                        },
+                        Err(error) if error.is_transient() => last = Some(error),
+                        Err(error) => return Err(error),
+                    }
+                }
                 Err(error) => last = Some(error),
             }
             if attempt < STORE_HEARTBEAT_MAX_ATTEMPTS {
@@ -283,13 +219,14 @@ impl Client {
         )
     }
 
-    pub(crate) async fn tso_allocate(
+    pub(crate) async fn allocate_revision(
         &self,
         count: NonZeroU32,
         min_revision: i64,
-    ) -> Result<crate::command::TsoRange, SchedulerError> {
+        deadline: Instant,
+    ) -> Result<TsoRange, SchedulerError> {
         let request = convert::tso_allocate_request(self.cluster_id, count, min_revision);
-        let response = self.tso_exchange(request).await?;
+        let response = self.tso_exchange(request, deadline).await?;
         Ok(convert::checked_tso_allocation(
             response,
             count,
@@ -297,42 +234,58 @@ impl Client {
         ))
     }
 
-    pub(crate) async fn tso_peek(&self, min_revision: i64) -> Result<i64, SchedulerError> {
+    pub(crate) async fn peek_revision(
+        &self,
+        min_revision: i64,
+        deadline: Instant,
+    ) -> Result<i64, SchedulerError> {
         let request = convert::tso_peek_request(self.cluster_id, min_revision);
-        let response = self.tso_exchange(request).await?;
+        let response = self.tso_exchange(request, deadline).await?;
         Ok(convert::checked_tso_peek(response, min_revision))
     }
 
     async fn tso_exchange(
         &self,
         request: native::TsoRequest,
+        deadline: Instant,
     ) -> Result<native::TsoResponse, SchedulerError> {
-        let mut slot = self.tso.lock().await;
-        let mut stream = match slot.take() {
-            Some(stream) => stream,
-            None => self.open_tso_stream().await,
+        let mut slot = timeout_at(deadline, self.tso.lock())
+            .await
+            .map_err(|_| SchedulerError::timeout("TSO stream lock timed out"))?;
+        let (mut stream, reused) = match slot.take() {
+            Some(stream) => (stream, true),
+            None => (self.open_tso_stream(deadline).await?, false),
         };
-        let response = stream.exchange(request).await;
+        let response = match stream.exchange(request, deadline).await {
+            Ok(response) => response,
+            Err(error) if reused && error.is_transport() && Instant::now() < deadline => {
+                stream = self.open_tso_stream(deadline).await?;
+                stream.exchange(request, deadline).await?
+            }
+            Err(error) => return Err(error),
+        };
         let result = convert::validate(self.cluster_id, response.header.as_ref());
         *slot = Some(stream);
         result?;
         Ok(response)
     }
 
-    async fn open_tso_stream(&self) -> TsoStream {
+    async fn open_tso_stream(&self, deadline: Instant) -> Result<TsoStream, SchedulerError> {
         let (requests, receiver) = mpsc::channel(TSO_STREAM_BUFFER);
-        let response = timed(
+        let responses = timed(
             self.inner.clone().tso(ReceiverStream::new(receiver)),
-            Instant::now() + REQUEST_DEADLINE,
+            deadline,
         )
-        .await;
-        TsoStream {
+        .await?;
+        Ok(TsoStream {
             requests,
-            responses: response,
-        }
+            responses,
+        })
     }
 
-    pub(crate) async fn open_region_heartbeat(&self) -> RegionHeartbeatSession {
+    pub(crate) async fn open_region_heartbeat(
+        &self,
+    ) -> Result<RegionHeartbeatSession, SchedulerError> {
         let (requests, receiver) = mpsc::channel(REGION_HEARTBEAT_BUFFER);
         let responses = timed(
             self.inner
@@ -340,14 +293,14 @@ impl Client {
                 .region_heartbeat(ReceiverStream::new(receiver)),
             Instant::now() + REQUEST_DEADLINE,
         )
-        .await;
-        RegionHeartbeatSession {
+        .await?;
+        Ok(RegionHeartbeatSession {
             cluster_id: self.cluster_id,
             requests,
             responses,
             pending: VecDeque::new(),
             failures: BTreeMap::new(),
-        }
+        })
     }
 }
 
@@ -357,16 +310,24 @@ struct TsoStream {
 }
 
 impl TsoStream {
-    async fn exchange(&mut self, request: native::TsoRequest) -> native::TsoResponse {
-        self.requests
-            .send(request)
-            .await
-            .unwrap_or_else(|_| panic!("TSO request stream closed"));
-        self.responses
-            .message()
-            .await
-            .unwrap_or_else(|status| panic!("scheduler TSO failed: {status}"))
-            .unwrap_or_else(|| panic!("TSO response stream ended before a response"))
+    async fn exchange(
+        &mut self,
+        request: native::TsoRequest,
+        deadline: Instant,
+    ) -> Result<native::TsoResponse, SchedulerError> {
+        match timeout_at(deadline, self.requests.send(request)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(SchedulerError::transport("TSO request stream closed")),
+            Err(_) => return Err(SchedulerError::timeout("TSO request send timed out")),
+        }
+        match timeout_at(deadline, self.responses.message()).await {
+            Ok(Ok(Some(response))) => Ok(response),
+            Ok(Ok(None)) => Err(SchedulerError::transport("TSO response stream ended")),
+            Ok(Err(status)) => Err(SchedulerError::transport(format!(
+                "scheduler TSO failed: {status}"
+            ))),
+            Err(_) => Err(SchedulerError::timeout("TSO response timed out")),
+        }
     }
 }
 
@@ -398,7 +359,7 @@ pub(crate) enum RegionHeartbeatEvent {
 }
 
 impl RegionHeartbeatSession {
-    pub(crate) fn try_send(&mut self, input: RegionHeartbeat) -> bool {
+    pub(crate) fn try_send(&mut self, input: RegionHeartbeat) -> Result<bool, SchedulerError> {
         let region_id = input.region_id;
         let request = convert::region_heartbeat_request(self.cluster_id, input);
         match self.requests.try_send(request) {
@@ -407,35 +368,49 @@ impl RegionHeartbeatSession {
                     region_id,
                     deadline: Instant::now() + REQUEST_DEADLINE,
                 });
-                true
+                Ok(true)
             }
-            Err(mpsc::error::TrySendError::Full(_)) => false,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                panic!("region heartbeat request stream is closed")
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SchedulerError::transport(
+                "region heartbeat request stream closed",
+            )),
         }
     }
 
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(crate) async fn next_event(&mut self) -> RegionHeartbeatEvent {
+    pub(crate) async fn next_event(&mut self) -> Result<RegionHeartbeatEvent, SchedulerError> {
         let deadline = match self.pending.front() {
             Some(front) => front.deadline,
             None => match self.responses.message().await {
                 Ok(Some(_)) => {
-                    panic!("region heartbeat response has no pending request")
+                    return Err(SchedulerError::transport(
+                        "region heartbeat response has no pending request",
+                    ));
                 }
-                Ok(None) => panic!("region heartbeat stream ended before a response"),
-                Err(status) => panic!("scheduler region heartbeat failed: {status}"),
+                Ok(None) => {
+                    return Err(SchedulerError::transport("region heartbeat stream ended"));
+                }
+                Err(status) => {
+                    return Err(SchedulerError::transport(format!(
+                        "scheduler region heartbeat failed: {status}"
+                    )));
+                }
             },
         };
         let response = match timeout_at(deadline, self.responses.message()).await {
             Ok(Ok(Some(response))) => response,
-            Ok(Ok(None)) => panic!("region heartbeat stream ended before a response"),
-            Ok(Err(status)) => panic!("scheduler region heartbeat failed: {status}"),
-            Err(_) => panic!("scheduler request deadline exceeded"),
+            Ok(Ok(None)) => {
+                return Err(SchedulerError::transport("region heartbeat stream ended"));
+            }
+            Ok(Err(status)) => {
+                return Err(SchedulerError::transport(format!(
+                    "scheduler region heartbeat failed: {status}"
+                )));
+            }
+            Err(_) => {
+                return Err(SchedulerError::timeout(
+                    "region heartbeat response deadline exceeded",
+                ));
+            }
         };
         let pending = self
             .pending
@@ -448,22 +423,22 @@ impl RegionHeartbeatSession {
                     "region heartbeat response region mismatch"
                 );
                 self.failures.remove(&pending.region_id);
-                RegionHeartbeatEvent::Accepted {
+                Ok(RegionHeartbeatEvent::Accepted {
                     region_id: pending.region_id,
-                }
+                })
             }
             Err(source) => {
                 let failures = self.failures.entry(pending.region_id).or_insert(0);
                 *failures += 1;
                 if *failures >= REGION_HEARTBEAT_MAX_FAILURES {
-                    RegionHeartbeatEvent::Failed {
+                    Ok(RegionHeartbeatEvent::Failed {
                         region_id: pending.region_id,
                         source,
-                    }
+                    })
                 } else {
-                    RegionHeartbeatEvent::Retry {
+                    Ok(RegionHeartbeatEvent::Retry {
                         region_id: pending.region_id,
-                    }
+                    })
                 }
             }
         }
@@ -473,11 +448,15 @@ impl RegionHeartbeatSession {
 async fn timed<T>(
     call: impl Future<Output = Result<tonic::Response<T>, Status>>,
     deadline: Instant,
-) -> T {
+) -> Result<T, SchedulerError> {
     match timeout_at(deadline, call).await {
-        Ok(Ok(response)) => response.into_inner(),
-        Ok(Err(status)) => panic!("scheduler rpc failed: {status}"),
-        Err(_elapsed) => panic!("scheduler request deadline exceeded"),
+        Ok(Ok(response)) => Ok(response.into_inner()),
+        Ok(Err(status)) => Err(SchedulerError::transport(format!(
+            "scheduler rpc failed: {status}"
+        ))),
+        Err(_) => Err(SchedulerError::timeout(
+            "scheduler request deadline exceeded",
+        )),
     }
 }
 

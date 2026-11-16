@@ -24,8 +24,8 @@ pub(crate) enum TxnOption {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TxnSuccess {
-    Put(PutCommand),
-    Delete(DeleteCommand),
+    Put(Bytes),
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,16 +33,6 @@ pub(crate) enum TxnFailure {
     Nothing,
     ReadCurrent,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PutCommand {
-    pub(crate) value: Bytes,
-    pub(crate) lease_id: i64,
-}
-
-/// 只在TxnCommand::Success::Delete分支使用,Key由TxnCommand::key提供。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DeleteCommand;
 
 /// Kubernetes 读取不使用 sort、min/max mod revision、min/max create revision 和 serializable。
 /// 只保留单点/前缀读取、limit、revision、count_only 和 keys_only。

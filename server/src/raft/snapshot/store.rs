@@ -248,7 +248,10 @@ impl SnapshotStore {
     }
 
     pub(in crate::raft) async fn begin_receive(&self) -> io::Result<SnapshotFile> {
-        let file = self.create_temp_file()?;
+        let store = self.clone();
+        let file = tokio::task::spawn_blocking(move || store.create_temp_file())
+            .await
+            .map_err(|error| io::Error::other(join_error(error)))??;
         Ok(SnapshotFile::from_file(file, true))
     }
 
