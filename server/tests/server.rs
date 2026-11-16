@@ -13,10 +13,10 @@ use kubemeta_proto::kubemeta::key_range::Kind as KeyKind;
 use kubemeta_proto::kubemeta::kv_client::KvClient;
 use kubemeta_proto::kubemeta::scheduler_client::SchedulerClient;
 use kubemeta_proto::kubemeta::{
-    CasCondition, CasFailure, CasMutation, CasRequest, CasResponse, DeleteMutation, Error,
-    GetAllStoresRequest, GetMembersRequest, InvalidArgument, KeyInterval, KeyRange, RangeRequest,
-    RangeResponse, RangeResult, RegionContext, RegionEpoch, RequestHeader, ResultMeta,
-    ScanRegionsRequest, Store,
+    AppliedPut, CasCondition, CasFailure, CasMutation, CasRequest, CasResponse, DeleteMutation,
+    Error, GetAllStoresRequest, GetMembersRequest, GetRegionRequest, InvalidArgument, KeyInterval,
+    KeyRange, RangeRequest, RangeResponse, RangeResult, RegionContext, RegionEpoch, RequestHeader,
+    ResultMeta, ScanRegionsRequest, Store,
 };
 use server::{Config, RunError, Server};
 use tokio::sync::oneshot;
@@ -268,17 +268,63 @@ struct TestScheduler {
 
 impl TestScheduler {
     async fn start(cluster_id: u64) -> Self {
+        Self::start_with_peers(cluster_id, 1).await
+    }
+
+    async fn start_with_peers(cluster_id: u64, bootstrap_peers: u32) -> Self {
         let directory = unique_dir("scheduler");
-        let config = scheduler::Config::new(
+        Self::launch_in(cluster_id, directory, bootstrap_peers).await
+    }
+
+    async fn restart_with_peers(cluster_id: u64, directory: PathBuf, bootstrap_peers: u32) -> Self {
+        Self::launch_in(cluster_id, directory, bootstrap_peers).await
+    }
+
+    async fn restart_at_with_peers(
+        cluster_id: u64,
+        listen_address: SocketAddr,
+        directory: PathBuf,
+        bootstrap_peers: u32,
+    ) -> Self {
+        Self::launch_at(cluster_id, listen_address, directory, bootstrap_peers).await
+    }
+
+    async fn launch_in(cluster_id: u64, directory: PathBuf, bootstrap_peers: u32) -> Self {
+        Self::launch_at(
             cluster_id,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            directory,
+            bootstrap_peers,
+        )
+        .await
+    }
+
+    async fn launch_at(
+        cluster_id: u64,
+        listen_address: SocketAddr,
+        directory: PathBuf,
+        bootstrap_peers: u32,
+    ) -> Self {
+        let config = scheduler::Config::new(
+            cluster_id,
+            listen_address,
             "127.0.0.1:2380",
             directory.clone(),
         )
-        .expect("scheduler config must be valid");
-        let server = scheduler::start(config)
-            .await
-            .expect("scheduler must reserve its endpoint");
+        .expect("scheduler config must be valid")
+        .with_bootstrap_peers(bootstrap_peers)
+        .expect("bootstrap peers must be valid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let server = loop {
+            match scheduler::start(config.clone()).await {
+                Ok(server) => break server,
+                Err(error) if tokio::time::Instant::now() < deadline => {
+                    let _ = error;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("scheduler must reserve its endpoint: {error}"),
+            }
+        };
         let address = server.local_addr();
         let (shutdown, receiver) = oneshot::channel();
         let task = tokio::spawn(server.serve(async move {
@@ -296,7 +342,7 @@ impl TestScheduler {
         self.address.to_string()
     }
 
-    async fn stop(mut self) {
+    async fn stop_keeping_dir(mut self) -> PathBuf {
         let _ = self.shutdown.send(());
         if tokio::time::timeout(Duration::from_secs(10), &mut self.task)
             .await
@@ -305,7 +351,12 @@ impl TestScheduler {
             self.task.abort();
             let _ = self.task.await;
         }
-        let _ = std::fs::remove_dir_all(&self.directory);
+        self.directory
+    }
+
+    async fn stop(self) {
+        let dir = self.stop_keeping_dir().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -353,7 +404,11 @@ async fn probe_route(client: &mut SchedulerClient<Channel>, cluster_id: u64) -> 
     let region = route.region?;
     let leader = route.leader?;
     let epoch = region.epoch.expect("region must carry an epoch");
-    let peer = region.peers.first().expect("region must carry its peer");
+    let peer = region
+        .peers
+        .iter()
+        .find(|p| p.peer_id == leader.peer_id)
+        .expect("route leader must belong to region peers");
     assert_eq!(
         peer.peer_id, leader.peer_id,
         "route leader must match the region peer"
@@ -769,13 +824,12 @@ async fn test_server_cas_matrix() {
     assert!(created_revision > 1);
     let term = created_execution.raft_term;
     assert!(term >= 1, "single voter must publish a real term");
-    let CasResultKind::AppliedPut(applied) = cas_kind(&created) else {
-        panic!("create must report an applied put");
-    };
-    let current = applied
-        .current
-        .as_ref()
-        .expect("applied put must carry the written record");
+    assert!(matches!(
+        cas_kind(&created),
+        CasResultKind::AppliedPut(AppliedPut {})
+    ));
+    let created_read = range_call(&mut kv, range(id, point(KEY), 0)).await;
+    let current = &range_result(&created_read).kvs[0];
     assert_eq!(current.value.as_ref(), b"v1");
     assert_eq!(current.create_revision, created_revision);
     assert_eq!(current.mod_revision, created_revision);
@@ -817,7 +871,7 @@ async fn test_server_cas_matrix() {
     let CasResultKind::AppliedDelete(applied) = cas_kind(&deleted) else {
         panic!("matching delete must report an applied delete");
     };
-    assert_eq!(applied.previous.as_ref().unwrap().value.as_ref(), b"v3");
+    assert!(applied.deleted);
 
     let missing = cas_call(&mut kv, delete_at(id, KEY, versioned_revision)).await;
     assert!(missing.header.as_ref().unwrap().error.is_none());
@@ -834,7 +888,6 @@ async fn test_server_cas_matrix() {
     let result = range_result(&read);
     assert!(result.kvs.is_empty());
     assert_eq!(result.count, 0);
-    assert!(!result.more);
 
     deployment.shutdown().await;
 }
@@ -882,7 +935,6 @@ async fn test_server_history_and_pagination() {
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.kvs[0].key.as_ref(), A);
     assert_eq!(result.count, 3);
-    assert!(result.more);
 
     let mut continue_a = A.to_vec();
     continue_a.push(0);
@@ -897,7 +949,6 @@ async fn test_server_history_and_pagination() {
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.kvs[0].key.as_ref(), B);
     assert_eq!(result.count, 2);
-    assert!(result.more);
 
     let mut continue_b = B.to_vec();
     continue_b.push(0);
@@ -912,9 +963,7 @@ async fn test_server_history_and_pagination() {
     assert_eq!(result.kvs.len(), 1);
     assert_eq!(result.kvs[0].key.as_ref(), C);
     assert_eq!(result.count, 1);
-    assert!(!result.more);
 
-    // count_only 优先于 keys_only/limit：空 kvs、总 count、more=false。
     let mut count = range(
         id,
         interval(b"/registry/pods/default/", b"/registry/pods/default0"),
@@ -928,7 +977,6 @@ async fn test_server_history_and_pagination() {
     let result = range_result(&count);
     assert!(result.kvs.is_empty());
     assert_eq!(result.count, 3);
-    assert!(!result.more);
 
     // keys_only 只清空 value，保留 key 与版本元数据。
     let mut keys = range(
@@ -951,7 +999,6 @@ async fn test_server_history_and_pagination() {
     assert_eq!(result.kvs[2].key.as_ref(), C);
     assert_eq!(result.kvs[2].mod_revision, current_revision);
 
-    // 未命中不是错误：空 kvs/count 0/more false。
     let missing = range_call(
         &mut kv,
         range(id, point(b"/registry/pods/default/missing"), 0),
@@ -961,7 +1008,6 @@ async fn test_server_history_and_pagination() {
     let result = range_result(&missing);
     assert!(result.kvs.is_empty());
     assert_eq!(result.count, 0);
-    assert!(!result.more);
 
     // future R：typed requested/current，不等待也不伪装追上，无 execution/result。
     let future = range_call(&mut kv, range(id, point(A), current_revision + 1)).await;
@@ -1361,4 +1407,431 @@ async fn test_concurrent_mixed_rw_consistent() {
     }
 
     deployment.shutdown().await;
+}
+
+struct ClusterNode {
+    config: Config,
+    dirs: ServerDirs,
+    running: Option<RunningServer>,
+}
+
+impl ClusterNode {
+    fn bind_and_run(config: Config, dirs: ServerDirs) -> Self {
+        let running = Self::spawn(&config);
+        Self {
+            config,
+            dirs,
+            running: Some(running),
+        }
+    }
+
+    fn spawn(config: &Config) -> RunningServer {
+        let server = Server::bind(config.clone()).unwrap();
+        let address = server.client_addr();
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(server.run(async move {
+            let _ = receiver.await;
+        }));
+        RunningServer {
+            address,
+            shutdown,
+            task,
+        }
+    }
+
+    fn restart(&mut self, scheduler_endpoint: Option<&str>) {
+        assert!(self.running.is_none());
+        if let Some(endpoint) = scheduler_endpoint {
+            self.config = Config::new(
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+                endpoint.parse().unwrap(),
+                self.dirs.data.clone(),
+                self.dirs.snap.clone(),
+            );
+        }
+        self.running = Some(Self::spawn(&self.config));
+    }
+
+    async fn stop(&mut self) {
+        if let Some(running) = self.running.take() {
+            stop_public_server(running).await;
+        }
+    }
+
+    fn client_addr(&self) -> SocketAddr {
+        self.running.as_ref().unwrap().address
+    }
+}
+
+struct ThreeNodeCluster {
+    cluster_id: u64,
+    scheduler: Option<TestScheduler>,
+    nodes: Vec<ClusterNode>,
+}
+
+impl ThreeNodeCluster {
+    async fn start() -> Self {
+        let cluster_id = next_cluster_id();
+        let scheduler = TestScheduler::start_with_peers(cluster_id, 3).await;
+        let mut nodes = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let (config, dirs) = deployment_config(&scheduler, "127.0.0.1:0".to_owned());
+            nodes.push(ClusterNode::bind_and_run(config, dirs));
+        }
+        let mut cluster = Self {
+            cluster_id,
+            scheduler: Some(scheduler),
+            nodes,
+        };
+        cluster.wait_leader(None).await;
+        cluster
+    }
+
+    fn scheduler(&self) -> &TestScheduler {
+        self.scheduler.as_ref().unwrap()
+    }
+
+    async fn wait_leader(&mut self, except_store: Option<u64>) -> Identity {
+        let mut client = scheduler_client(self.scheduler().address);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(id) = probe_route(&mut client, self.cluster_id).await
+                && except_store != Some(id.store_id)
+            {
+                let stores = all_stores(self.scheduler(), self.cluster_id).await;
+                if stores.iter().any(|s| s.store_id == id.store_id) {
+                    return id;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "3-node cluster must elect a leader before deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn node_index_for_store(&self, store_id: u64) -> usize {
+        let stores = all_stores(self.scheduler(), self.cluster_id).await;
+        let addr = stores
+            .into_iter()
+            .find(|s| s.store_id == store_id)
+            .unwrap()
+            .client_address;
+        self.nodes
+            .iter()
+            .position(|n| {
+                n.running
+                    .as_ref()
+                    .is_some_and(|r| r.address.to_string() == addr)
+            })
+            .unwrap()
+    }
+
+    async fn kv_for(&self, idx: usize) -> KvClient<Channel> {
+        KvClient::new(connect_channel(self.nodes[idx].client_addr()).await)
+    }
+
+    async fn shutdown(mut self) {
+        for node in &mut self.nodes {
+            node.stop().await;
+            node.dirs.remove();
+        }
+        if let Some(scheduler) = self.scheduler.take() {
+            scheduler.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_three_node_cluster_bootstrap_cas_range_and_not_leader_hint() {
+    let mut cluster = ThreeNodeCluster::start().await;
+    let id = cluster.wait_leader(None).await;
+    let stores = all_stores(cluster.scheduler(), cluster.cluster_id).await;
+    assert_eq!(stores.len(), 3);
+    let route = scan_route(cluster.scheduler(), cluster.cluster_id).await;
+    assert_eq!(route.region.as_ref().unwrap().peers.len(), 3);
+
+    let leader_idx = cluster.node_index_for_store(id.store_id).await;
+    let follower_idx = (leader_idx + 1) % 3;
+
+    let mut leader_kv = cluster.kv_for(leader_idx).await;
+    let mut follower_kv = cluster.kv_for(follower_idx).await;
+
+    let created = cas_call(&mut leader_kv, create(id, KEY, b"three-node-v1")).await;
+    assert!(created.header.as_ref().unwrap().error.is_none());
+    let rev = execution(&created).revision;
+    assert!(rev > 1);
+
+    let read = range_call(&mut leader_kv, range(id, point(KEY), 0)).await;
+    assert_eq!(range_result(&read).kvs[0].value.as_ref(), b"three-node-v1");
+
+    let follower_write = cas_call(
+        &mut follower_kv,
+        create(id, b"/registry/pods/default/f", b"x"),
+    )
+    .await;
+    let ErrorKind::NotLeader(hint) = error_kind(cas_error(&follower_write)) else {
+        panic!("follower write must return NotLeader");
+    };
+    assert_eq!(hint.leader_store_id, Some(id.store_id));
+
+    let follower_read = range_call(&mut follower_kv, range(id, point(KEY), 0)).await;
+    let ErrorKind::NotLeader(read_hint) = error_kind(range_error(&follower_read)) else {
+        panic!("follower read must return NotLeader");
+    };
+    assert_eq!(read_hint.leader_store_id, Some(id.store_id));
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_three_node_leader_failover_reroutes_and_serves() {
+    let mut cluster = ThreeNodeCluster::start().await;
+    let initial = cluster.wait_leader(None).await;
+    let old_leader_idx = cluster.node_index_for_store(initial.store_id).await;
+
+    let mut leader_kv = cluster.kv_for(old_leader_idx).await;
+    let first = cas_call(&mut leader_kv, create(initial, KEY, b"before-failover")).await;
+    let first_rev = execution(&first).revision;
+
+    cluster.nodes[old_leader_idx].stop().await;
+
+    let new_id = cluster.wait_leader(Some(initial.store_id)).await;
+    assert_ne!(new_id.store_id, initial.store_id);
+    let new_leader_idx = cluster.node_index_for_store(new_id.store_id).await;
+    let mut new_kv = cluster.kv_for(new_leader_idx).await;
+
+    let updated = cas_call(
+        &mut new_kv,
+        update(new_id, KEY, first_rev, b"after-failover"),
+    )
+    .await;
+    let updated_rev = execution(&updated).revision;
+    assert!(updated_rev > first_rev);
+
+    let read = range_call(&mut new_kv, range(new_id, point(KEY), 0)).await;
+    assert_eq!(range_result(&read).kvs[0].value.as_ref(), b"after-failover");
+    let hist = range_call(&mut new_kv, range(new_id, point(KEY), first_rev)).await;
+    assert_eq!(
+        range_result(&hist).kvs[0].value.as_ref(),
+        b"before-failover"
+    );
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_three_node_follower_restart_catches_up_and_forms_quorum() {
+    let mut cluster = ThreeNodeCluster::start().await;
+    let id = cluster.wait_leader(None).await;
+    let leader_idx = cluster.node_index_for_store(id.store_id).await;
+    let stopped_follower_idx = (leader_idx + 1) % 3;
+    let other_follower_idx = (leader_idx + 2) % 3;
+
+    cluster.nodes[stopped_follower_idx].stop().await;
+
+    let mut leader_kv = cluster.kv_for(leader_idx).await;
+    let w1 = cas_call(&mut leader_kv, create(id, KEY, b"while-down-1")).await;
+    let rev1 = execution(&w1).revision;
+    let w2 = cas_call(&mut leader_kv, update(id, KEY, rev1, b"while-down-2")).await;
+    let rev2 = execution(&w2).revision;
+    assert!(rev2 > rev1);
+
+    cluster.nodes[stopped_follower_idx].restart(None);
+    let restarted_addr = cluster.nodes[stopped_follower_idx]
+        .client_addr()
+        .to_string();
+    tokio::time::timeout(READY_DEADLINE, async {
+        loop {
+            let stores = all_stores(cluster.scheduler(), cluster.cluster_id).await;
+            if stores.iter().any(|s| s.client_address == restarted_addr) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("restarted follower must update its store address");
+    let _ = connect_channel(cluster.nodes[stopped_follower_idx].client_addr()).await;
+
+    cluster.nodes[other_follower_idx].stop().await;
+
+    let w3 = cas_call(
+        &mut leader_kv,
+        update(id, KEY, rev2, b"quorum-with-restarted"),
+    )
+    .await;
+    assert!(execution(&w3).revision > rev2);
+    let read = range_call(&mut leader_kv, range(id, point(KEY), 0)).await;
+    assert_eq!(
+        range_result(&read).kvs[0].value.as_ref(),
+        b"quorum-with-restarted"
+    );
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_three_node_full_cluster_restart_recovery() {
+    let mut cluster = ThreeNodeCluster::start().await;
+    let initial = cluster.wait_leader(None).await;
+    let leader_idx = cluster.node_index_for_store(initial.store_id).await;
+    let mut leader_kv = cluster.kv_for(leader_idx).await;
+
+    let w1 = cas_call(&mut leader_kv, create(initial, KEY, b"persisted-1")).await;
+    let rev1 = execution(&w1).revision;
+    let w2 = cas_call(&mut leader_kv, update(initial, KEY, rev1, b"persisted-2")).await;
+    let rev2 = execution(&w2).revision;
+    let before_route = scan_route(cluster.scheduler(), cluster.cluster_id).await;
+
+    for node in &mut cluster.nodes {
+        node.stop().await;
+    }
+    let sched_dir = cluster.scheduler.take().unwrap().stop_keeping_dir().await;
+
+    let resumed_scheduler =
+        TestScheduler::restart_with_peers(cluster.cluster_id, sched_dir, 3).await;
+    let endpoint = resumed_scheduler.endpoint();
+    cluster.scheduler = Some(resumed_scheduler);
+    for node in &mut cluster.nodes {
+        node.restart(Some(&endpoint));
+    }
+
+    let resumed = cluster.wait_leader(None).await;
+    assert_eq!(resumed.region_id, initial.region_id);
+    assert_eq!(resumed.cluster_id, initial.cluster_id);
+    let after_route = scan_route(cluster.scheduler(), cluster.cluster_id).await;
+    assert_eq!(
+        after_route.region.as_ref().unwrap().peers.len(),
+        before_route.region.as_ref().unwrap().peers.len()
+    );
+    let stores = all_stores(cluster.scheduler(), cluster.cluster_id).await;
+    assert_eq!(stores.len(), 3);
+
+    let resumed_leader_idx = cluster.node_index_for_store(resumed.store_id).await;
+    let mut resumed_kv = cluster.kv_for(resumed_leader_idx).await;
+    let latest = range_call(&mut resumed_kv, range(resumed, point(KEY), 0)).await;
+    assert_eq!(range_result(&latest).kvs[0].value.as_ref(), b"persisted-2");
+    assert_eq!(range_result(&latest).kvs[0].mod_revision, rev2);
+
+    let hist = range_call(&mut resumed_kv, range(resumed, point(KEY), rev1)).await;
+    assert_eq!(range_result(&hist).kvs[0].value.as_ref(), b"persisted-1");
+
+    let w3 = cas_call(&mut resumed_kv, update(resumed, KEY, rev2, b"persisted-3")).await;
+    assert!(execution(&w3).revision > rev2);
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_three_node_scheduler_restart_recovers_routing() {
+    let mut cluster = ThreeNodeCluster::start().await;
+    let initial = cluster.wait_leader(None).await;
+    let leader_idx = cluster.node_index_for_store(initial.store_id).await;
+    let mut leader_kv = cluster.kv_for(leader_idx).await;
+
+    let written = cas_call(
+        &mut leader_kv,
+        create(initial, KEY, b"before-sched-restart"),
+    )
+    .await;
+    assert!(written.header.as_ref().unwrap().error.is_none());
+    let rev1 = execution(&written).revision;
+    assert!(rev1 > 1);
+
+    let read_before = range_call(&mut leader_kv, range(initial, point(KEY), 0)).await;
+    assert_eq!(
+        range_result(&read_before).kvs[0].value.as_ref(),
+        b"before-sched-restart"
+    );
+
+    let old_scheduler = cluster.scheduler.take().unwrap();
+    let sched_addr = old_scheduler.address;
+    let sched_dir = old_scheduler.stop_keeping_dir().await;
+
+    let restarted_scheduler =
+        TestScheduler::restart_at_with_peers(cluster.cluster_id, sched_addr, sched_dir, 3).await;
+    assert_eq!(restarted_scheduler.address, sched_addr);
+    cluster.scheduler = Some(restarted_scheduler);
+
+    let mut client = scheduler_client(sched_addr);
+    let recovered = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            for node in &cluster.nodes {
+                assert!(
+                    !node.running.as_ref().unwrap().task.is_finished(),
+                    "all 3 server tasks must stay alive across scheduler restart"
+                );
+            }
+            let stores = all_stores(cluster.scheduler(), cluster.cluster_id).await;
+            if stores.len() == 3
+                && let Ok(Ok(resp)) = tokio::time::timeout(
+                    RPC_PROBE_TIMEOUT,
+                    client.get_region(GetRegionRequest {
+                        header: Some(RequestHeader {
+                            cluster_id: cluster.cluster_id,
+                        }),
+                        key: Bytes::from_static(KEY),
+                    }),
+                )
+                .await
+            {
+                let resp = resp.into_inner();
+                if resp.header.as_ref().is_some_and(|h| h.error.is_none())
+                    && let Some(route) = resp.route
+                    && let Some(region) = route.region
+                    && let Some(leader) = route.leader
+                    && stores.iter().any(|s| s.store_id == leader.store_id)
+                {
+                    let epoch = region.epoch.unwrap();
+                    break Identity {
+                        cluster_id: cluster.cluster_id,
+                        region_id: region.region_id,
+                        store_id: leader.store_id,
+                        epoch_version: epoch.version,
+                        epoch_conf_ver: epoch.conf_ver,
+                    };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("stores must re-register and restore GetRegion leader after scheduler restart");
+
+    assert_eq!(recovered.region_id, initial.region_id);
+    for node in &cluster.nodes {
+        assert!(!node.running.as_ref().unwrap().task.is_finished());
+    }
+
+    let recovered_leader_idx = cluster.node_index_for_store(recovered.store_id).await;
+    let mut recovered_kv = cluster.kv_for(recovered_leader_idx).await;
+
+    let hist = range_call(&mut recovered_kv, range(recovered, point(KEY), rev1)).await;
+    assert!(hist.header.as_ref().unwrap().error.is_none());
+    assert_eq!(
+        range_result(&hist).kvs[0].value.as_ref(),
+        b"before-sched-restart"
+    );
+
+    let updated = cas_call(
+        &mut recovered_kv,
+        update(recovered, KEY, rev1, b"after-sched-restart"),
+    )
+    .await;
+    assert!(updated.header.as_ref().unwrap().error.is_none());
+    let rev2 = execution(&updated).revision;
+    assert!(rev2 > rev1);
+
+    let latest = range_call(&mut recovered_kv, range(recovered, point(KEY), 0)).await;
+    assert!(latest.header.as_ref().unwrap().error.is_none());
+    assert_eq!(
+        range_result(&latest).kvs[0].value.as_ref(),
+        b"after-sched-restart"
+    );
+    assert_eq!(range_result(&latest).kvs[0].mod_revision, rev2);
+
+    cluster.shutdown().await;
 }
