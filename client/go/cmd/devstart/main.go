@@ -22,7 +22,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const defaultBasePort = 2379
+const (
+	defaultBasePort = 2379
+	nodeCount       = 3
+)
 
 const (
 	schedulerBinaryEnv = "KUBEMETA_DEVSTART_SCHEDULER_BIN"
@@ -30,7 +33,7 @@ const (
 )
 
 const (
-	readinessBudget = 30 * time.Second
+	readinessBudget = 45 * time.Second
 	probeInterval   = 50 * time.Millisecond
 	probeTimeout    = time.Second
 	stopGrace       = 10 * time.Second
@@ -43,7 +46,7 @@ type launchOptions struct {
 }
 
 func (o launchOptions) validate() error {
-	if o.basePort < 1 || o.basePort > 65533 {
+	if o.basePort < 1 || o.basePort > 65529 {
 		return fmt.Errorf("base-port exceeds the TCP port range")
 	}
 	return nil
@@ -53,12 +56,15 @@ func (o launchOptions) schedulerAddress() string {
 	return fmt.Sprintf("127.0.0.1:%d", o.basePort+1)
 }
 
-func (o launchOptions) clientAddress() string {
-	return fmt.Sprintf("127.0.0.1:%d", o.basePort)
+func (o launchOptions) clientAddress(index int) string {
+	if index == 0 {
+		return fmt.Sprintf("127.0.0.1:%d", o.basePort)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", o.basePort+1+index*2)
 }
 
-func (o launchOptions) peerAddress() string {
-	return fmt.Sprintf("127.0.0.1:%d", o.basePort+2)
+func (o launchOptions) peerAddress(index int) string {
+	return fmt.Sprintf("127.0.0.1:%d", o.basePort+2+index*2)
 }
 
 func main() {
@@ -103,8 +109,8 @@ func run(options launchOptions) error {
 	if err != nil {
 		return err
 	}
-	exits := make(chan *child, 2)
-	children := make([]*child, 0, 2)
+	exits := make(chan *child, 1+nodeCount)
+	children := make([]*child, 0, 1+nodeCount)
 	defer func() {
 		for index := len(children) - 1; index >= 0; index-- {
 			children[index].stop()
@@ -119,14 +125,16 @@ func run(options launchOptions) error {
 	}
 	scheduler := newChild("scheduler", schedulerBinary, schedulerWork, exits)
 	children = append(children, scheduler)
-	serverWork := filepath.Join(workDir, "server-work")
-	if err := writeConfig(
-		filepath.Join(serverWork, "server", "config", "config.toml"),
-		renderServerConfig(filepath.Join(serverWork, "data"), filepath.Join(serverWork, "snap"), options),
-	); err != nil {
-		return err
+	for i := range nodeCount {
+		serverWork := filepath.Join(workDir, fmt.Sprintf("server-%d-work", i+1))
+		if err := writeConfig(
+			filepath.Join(serverWork, "server", "config", "config.toml"),
+			renderServerConfig(i, filepath.Join(serverWork, "data"), filepath.Join(serverWork, "snap"), options),
+		); err != nil {
+			return err
+		}
+		children = append(children, newChild(fmt.Sprintf("server-%d", i+1), serverBinary, serverWork, exits))
 	}
-	children = append(children, newChild("server", serverBinary, serverWork, exits))
 	if err := scheduler.start(); err != nil {
 		return fmt.Errorf("spawn scheduler: %w", err)
 	}
@@ -147,9 +155,9 @@ func run(options launchOptions) error {
 	}
 	fmt.Printf("cluster_id=%d\nscheduler_address=%s\nscheduler_pid=%d\nwork_dir=%s\n",
 		clusterID, options.schedulerAddress(), scheduler.cmd.Process.Pid, workDir)
-	for _, server := range children[1:] {
-		fmt.Printf("server_pid=%d client_address=%s peer_address=%s data_dir=%s snap_dir=%s\n",
-			server.cmd.Process.Pid, options.clientAddress(), options.peerAddress(),
+	for i, server := range children[1:] {
+		fmt.Printf("server=%s server_pid=%d client_address=%s peer_address=%s data_dir=%s snap_dir=%s\n",
+			server.name, server.cmd.Process.Pid, options.clientAddress(i), options.peerAddress(i),
 			filepath.Join(server.cmd.Dir, "data"), filepath.Join(server.cmd.Dir, "snap"))
 	}
 	fmt.Printf("region_id=%d leader_peer_id=%d leader_store_id=%d leader_client_address=%s\nrange_cas_revision=%d\n",
@@ -300,7 +308,7 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 			return false
 		}
 		route := routeResponse.GetRoute()
-		if route.GetRegion() == nil || len(route.GetRegion().GetPeers()) != 1 || route.GetLeader().GetStoreId() == 0 {
+		if route.GetRegion() == nil || len(route.GetRegion().GetPeers()) != nodeCount || route.GetLeader().GetStoreId() == 0 {
 			return false
 		}
 		leaderStore := route.GetLeader().GetStoreId()
@@ -315,11 +323,13 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 			return false
 		}
 		dialer := net.Dialer{Timeout: probeTimeout}
-		connection, err := dialer.DialContext(ctx, "tcp", options.clientAddress())
-		if err != nil {
-			return false
+		for i := range nodeCount {
+			connection, err := dialer.DialContext(ctx, "tcp", options.clientAddress(i))
+			if err != nil {
+				return false
+			}
+			connection.Close()
 		}
-		connection.Close()
 		before, err := client.Get(ctx, key)
 		if err != nil || len(before.Kvs) > 1 {
 			return false
@@ -328,9 +338,7 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 		if len(before.Kvs) == 1 {
 			previous = before.Kvs[0].ModRevision
 		}
-		written, err := client.KV.Txn(ctx).
-			If(clientv3.Compare(clientv3.ModRevision(key), "=", previous)).
-			Then(clientv3.OpPut(key, value)).Commit()
+		written, err := readinessProbeTxn(ctx, client.KV, key, value, previous).Commit()
 		if err != nil || !written.Succeeded || written.Header.MemberId != leaderStore {
 			return false
 		}
@@ -348,6 +356,16 @@ func waitServersReady(children []*child, clusterID uint64, options launchOptions
 		return true
 	})
 	return proof, err
+}
+
+func readinessProbeTxn(ctx context.Context, kv clientv3.KV, key, value string, previous int64) clientv3.Txn {
+	txn := kv.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", previous)).
+		Then(clientv3.OpPut(key, value))
+	if previous > 0 {
+		txn = txn.Else(clientv3.OpGet(key))
+	}
+	return txn
 }
 
 func responseOK(header *kubemeta.ResponseHeader, clusterID uint64) bool {
@@ -444,12 +462,12 @@ func resolveBinary(envKey, name string) (string, error) {
 
 func renderSchedulerConfig(clusterID uint64, dataDir string, options launchOptions) []byte {
 	return []byte(fmt.Sprintf(
-		"cluster_id = %d\nlisten_address = %q\nadvertise_address = %q\ndata_dir = %q\n",
-		clusterID, options.schedulerAddress(), options.schedulerAddress(), dataDir,
+		"cluster_id = %d\nlisten_address = %q\nadvertise_address = %q\ndata_dir = %q\nbootstrap_peers = %d\n",
+		clusterID, options.schedulerAddress(), options.schedulerAddress(), dataDir, nodeCount,
 	))
 }
 
-func renderServerConfig(dataDir, snapDir string, options launchOptions) []byte {
+func renderServerConfig(index int, dataDir, snapDir string, options launchOptions) []byte {
 	return []byte(fmt.Sprintf(`[network]
 client_address = %q
 peer_address = %q
@@ -464,7 +482,7 @@ admission_permits = 128
 [storage]
 data_dir = %q
 snap_dir = %q
-`, options.clientAddress(), options.peerAddress(), options.schedulerAddress(),
+`, options.clientAddress(index), options.peerAddress(index), options.schedulerAddress(),
 		dataDir, snapDir))
 }
 
