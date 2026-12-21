@@ -26,3 +26,4 @@
 | 022 | error-thiserror-cleanup | refactor | done | server（错误类型与 source 链） | 2026-10-24 — 2026-10-24 |
 | 023 | startup-identity-refactor | refactor | done | server、scheduler、client/go；持久身份、运行地址发现与分阶段启动 | 2026-10-31 — 2026-11-01 |
 | 024 | collab-design-kickoff | refactor | done | server（scheduler、command、service、bootstrap、node、peer）、文档 | 2026-11-02 — 2026-11-16 |
+| 025 | three-node-convergence | refactor | done | scheduler、server、protos、client/go、docs；静态 3 节点协同首建、心跳自愈与归档封版 | 2026-11-16 — 2026-12-10 |
